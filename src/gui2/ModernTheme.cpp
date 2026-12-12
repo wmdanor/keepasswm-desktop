@@ -441,12 +441,14 @@ namespace ModernTheme
                 border: 1px solid %12;
                 font-weight: 600;
             }
-            QProgressBar#totpProgressBar, QProgressBar#strengthProgressBar, QProgressBar#unlockProgressBar {
+            QProgressBar#totpProgressBar, QProgressBar#strengthProgressBar, QProgressBar#unlockProgressBar,
+            QProgressBar#quickUnlockProgressBar {
                 background: %9;
                 border: none;
                 border-radius: 3px;
             }
-            QProgressBar#totpProgressBar::chunk, QProgressBar#strengthProgressBar::chunk, QProgressBar#unlockProgressBar::chunk {
+            QProgressBar#totpProgressBar::chunk, QProgressBar#strengthProgressBar::chunk,
+            QProgressBar#unlockProgressBar::chunk, QProgressBar#quickUnlockProgressBar::chunk {
                 background: %12;
                 border-radius: 3px;
             }
@@ -850,6 +852,38 @@ namespace ModernTheme
                 border: 1px solid %3;
             }
             QLabel#autoTypeHintLabel {
+                color: %4;
+                font-size: 8pt;
+            }
+            QDialog#modernQuickUnlockDialog {
+                background: %1;
+            }
+            QFrame#quickUnlockCard {
+                background: %2;
+                border: 1px solid %3;
+                border-radius: 10px;
+            }
+            QLabel#quickUnlockTitle {
+                color: %6;
+                font-size: 12pt;
+                font-weight: 700;
+            }
+            QLabel#quickUnlockDbLabel, QLabel#quickUnlockSubtitleLabel, QLabel#quickUnlockAuthSummaryLabel {
+                color: %4;
+                font-size: 8.5pt;
+            }
+            QLineEdit#quickUnlockPasswordInput {
+                background: %5;
+                border: 1px solid %3;
+                border-radius: 8px;
+                padding: 6px 10px;
+                font-size: 10.5pt;
+                color: %6;
+            }
+            QLineEdit#quickUnlockPasswordInput:focus {
+                border: 1px solid %7;
+            }
+            QLabel#quickUnlockHintLabel {
                 color: %4;
                 font-size: 8pt;
             }

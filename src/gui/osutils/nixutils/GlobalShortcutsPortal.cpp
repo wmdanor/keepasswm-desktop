@@ -66,7 +66,6 @@ GlobalShortcutsPortal::GlobalShortcutsPortal(QObject* parent)
                    qulonglong timestamp,
                    const QVariantMap& options) {
                 Q_UNUSED(timestamp)
-                Q_UNUSED(options)
 
                 if (!hasSession()) {
                     qWarning() << "Global shortcut activated without session";
@@ -74,6 +73,15 @@ GlobalShortcutsPortal::GlobalShortcutsPortal(QObject* parent)
                     qWarning() << "Global shortcut activated for wrong session:" << sessionHandle.path()
                                << "!=" << sessionPath().path();
                 } else if (shortcutId == "autotype") {
+                    const QByteArray activationToken = sanitizeActivationToken(options);
+                    if (!activationToken.isEmpty()) {
+                        qputenv("XDG_ACTIVATION_TOKEN", activationToken);
+                        QTimer::singleShot(1000, this, [activationToken] {
+                            if (qgetenv("XDG_ACTIVATION_TOKEN") == activationToken) {
+                                qunsetenv("XDG_ACTIVATION_TOKEN");
+                            }
+                        });
+                    }
                     emit globalShortcutTriggered(shortcutId);
                 } else {
                     qWarning() << "Unknown global shortcut activated:" << shortcutId;
@@ -96,6 +104,21 @@ GlobalShortcutsPortal::GlobalShortcutsPortal(QObject* parent)
 
     DesktopPortal::registerHostAppId(QGuiApplication::desktopFileName());
     createSession();
+}
+
+QByteArray GlobalShortcutsPortal::sanitizeActivationToken(const QVariantMap& options)
+{
+    const QString raw = options.value(QStringLiteral("activation_token")).toString().trimmed();
+    if (raw.isEmpty() || raw.size() > 1024) {
+        return {};
+    }
+    const QByteArray bytes = raw.toUtf8();
+    for (const unsigned char ch : bytes) {
+        if (ch < 0x20 || ch == 0x7f) {
+            return {};
+        }
+    }
+    return bytes;
 }
 
 bool GlobalShortcutsPortal::isAvailable() const

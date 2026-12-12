@@ -24,6 +24,7 @@
 #include "ModernFrontend.h"
 #include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
+#include "QuickUnlockDialog.h"
 #include "RemoteSyncState.h"
 #include "TemplateEditorDialog.h"
 #include "autotype/AutoType.h"
@@ -845,6 +846,12 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 #endif
 
     connect(autoType(), &AutoType::globalAutoTypeTriggered, this, &ModernWindow::performGlobalAutoType);
+    connect(autoType(), &AutoType::autotypeFinished, this, [this] {
+        if (std::exchange(m_relockAfterAutoType, false) && config()->get(Config::Security_RelockAutoType).toBool()
+            && m_session.isUnlocked() && !m_session.isBusy()) {
+            lock();
+        }
+    });
     registerGlobalAutoTypeShortcut();
 
     connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow* window) {
@@ -879,6 +886,10 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
                 m_showingTouchPrompt = true;
                 setUnlockStatus(tr("Touch your hardware key to continue…"), false);
             }
+            if (m_quickUnlockDialog && m_quickUnlockDialog->isVisible()) {
+                m_showingTouchPrompt = true;
+                m_quickUnlockDialog->setStatus(tr("Touch your hardware key to continue…"), false);
+            }
         },
         Qt::QueuedConnection);
     connect(
@@ -886,9 +897,15 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         &YubiKey::challengeCompleted,
         this,
         [this] {
-            if (m_showingTouchPrompt && m_status) {
+            if (m_showingTouchPrompt) {
                 m_showingTouchPrompt = false;
-                setUnlockStatus(m_unlocking ? tr("Unlocking database…") : QString(), false);
+                const QString msg = m_unlocking ? tr("Unlocking database…") : QString();
+                if (m_status) {
+                    setUnlockStatus(msg, false);
+                }
+                if (m_quickUnlockDialog && m_quickUnlockDialog->isVisible()) {
+                    m_quickUnlockDialog->setStatus(msg, false);
+                }
             }
         },
         Qt::QueuedConnection);
@@ -937,6 +954,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 
 ModernWindow::~ModernWindow()
 {
+    closeQuickUnlockDialog();
 #ifdef KPXC_FEATURE_BROWSER
     if (m_frontendHost) {
         browserService()->connectFrontendHost(nullptr);
@@ -1433,12 +1451,100 @@ void ModernWindow::performGlobalAutoType(const QString& search)
     if (!m_path.isEmpty()) {
         m_pendingGlobalAutoType = true;
         m_pendingGlobalAutoTypeSearch = search;
+        setUnlockStatus(tr("Unlock database to perform Auto-Type…"), false);
+        showQuickUnlockDialog(tr("Unlock database to perform Auto-Type"));
+    } else {
         bringToFront();
+        setUnlockStatus(tr("Open a database to perform Auto-Type…"), false);
+    }
+}
+
+void ModernWindow::showQuickUnlockDialog(const QString& subtitle)
+{
+    if (m_quickUnlockDialog) {
+        m_quickUnlockDialog->show();
+        m_quickUnlockDialog->raise();
+        m_quickUnlockDialog->activateWindow();
+        m_quickUnlockDialog->focusPasswordInput(true);
+        return;
+    }
+
+    YubiKey::KeyMap keys;
+    std::optional<YubiKeySlot> selectedSlot = m_rememberedYubiKeySlot;
+    if (m_hardwareKeyCombo) {
+        for (int i = 0; i < m_hardwareKeyCombo->count(); ++i) {
+            const auto data = m_hardwareKeyCombo->itemData(i);
+            if (data.canConvert<YubiKeySlot>()) {
+                keys.insert(data.value<YubiKeySlot>(), m_hardwareKeyCombo->itemText(i));
+            }
+        }
+        if (m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
+            selectedSlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
+        }
+    }
+    const bool useHardwareKey = m_useHardwareKey && m_useHardwareKey->isChecked();
+
+    auto* dlg = new QuickUnlockDialog(m_allowScreenCapture);
+    m_quickUnlockDialog = dlg;
+    dlg->configure(m_path, subtitle, m_keyFile ? m_keyFile->text() : QString(), keys, selectedSlot, useHardwareKey);
+
+    connect(dlg,
+            &QuickUnlockDialog::unlockRequested,
+            this,
+            [this](const QString& password, const QString& keyFile, const QSharedPointer<ChallengeResponseKey>& crKey) {
+                unlockWithCredentials(password, keyFile, crKey, true);
+            });
+    connect(dlg, &QuickUnlockDialog::refreshHardwareKeysRequested, this, &ModernWindow::pollHardwareKeys);
+    connect(dlg, &QuickUnlockDialog::openMainWindowRequested, this, [this] {
+        bringToFront();
+        closeQuickUnlockDialog();
         setUnlockStatus(tr("Unlock database to perform Auto-Type…"), false);
         if (m_password) {
             m_password->setFocus();
             m_password->selectAll();
         }
+    });
+    connect(dlg, &QDialog::rejected, this, [this] {
+        if (!m_session.isUnlocked()) {
+            cancelPendingGlobalAutoType();
+        }
+    });
+
+#ifdef Q_OS_MACOS
+    autoType()->raiseWindow();
+    Tools::wait(50);
+#endif
+    dlg->show();
+    dlg->raise();
+    dlg->activateWindow();
+    dlg->focusPasswordInput(false);
+
+    if (keys.isEmpty() && !m_pollingHardwareKeys) {
+        pollHardwareKeys();
+    }
+}
+
+void ModernWindow::closeQuickUnlockDialog()
+{
+    if (!m_quickUnlockDialog) {
+        return;
+    }
+    auto* dlg = m_quickUnlockDialog.data();
+    m_quickUnlockDialog.clear();
+    dlg->disconnect(this);
+    dlg->clearSensitiveInputs();
+    if (!dlg->close()) {
+        dlg->deleteLater();
+    }
+}
+
+void ModernWindow::cancelPendingGlobalAutoType()
+{
+    const bool hadPending = std::exchange(m_pendingGlobalAutoType, false);
+    m_pendingGlobalAutoTypeSearch.clear();
+    m_relockAfterAutoType = false;
+    if (hadPending && m_status && !m_session.isUnlocked() && !m_unlocking && !m_pendingBrowserUnlock) {
+        setUnlockStatus({}, false);
     }
 }
 
@@ -2295,15 +2401,20 @@ QWidget* ModernWindow::createUnlockPage()
             openDatabase(dbPath);
         }
     });
-#ifdef KPXC_FEATURE_BROWSER
     auto* escapeUnlockShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), scroll);
     escapeUnlockShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(escapeUnlockShortcut, &QShortcut::activated, this, [this] {
-        if (!m_session.isUnlocked() && m_pendingBrowserUnlock) {
-            cancelPendingBrowserUnlock();
+        if (!m_session.isUnlocked()) {
+#ifdef KPXC_FEATURE_BROWSER
+            if (m_pendingBrowserUnlock) {
+                cancelPendingBrowserUnlock();
+            }
+#endif
+            if (m_pendingGlobalAutoType) {
+                cancelPendingGlobalAutoType();
+            }
         }
     });
-#endif
     return scroll;
 }
 
@@ -2851,6 +2962,10 @@ void ModernWindow::onHardwareKeysDetected(bool found)
         m_refreshHardwareKeys->setEnabled(!m_unlocking);
     }
     if (!m_useHardwareKey || !m_hardwareKeyCombo) {
+        if (m_quickUnlockDialog) {
+            m_quickUnlockDialog->setHardwareKeys(found ? YubiKey::instance()->foundKeys() : YubiKey::KeyMap{},
+                                                 m_rememberedYubiKeySlot);
+        }
         return;
     }
 
@@ -2863,6 +2978,9 @@ void ModernWindow::onHardwareKeysDetected(bool found)
         m_hardwareKeyCombo->setEnabled(false);
         m_useHardwareKey->setChecked(false);
         m_useHardwareKey->setEnabled(false);
+        if (m_quickUnlockDialog) {
+            m_quickUnlockDialog->setHardwareKeys({}, m_rememberedYubiKeySlot);
+        }
         return;
     }
 
@@ -2884,6 +3002,9 @@ void ModernWindow::onHardwareKeysDetected(bool found)
         m_useHardwareKey->setChecked(false);
         m_useHardwareKey->setEnabled(false);
         m_hardwareKeyCombo->setEnabled(false);
+        if (m_quickUnlockDialog) {
+            m_quickUnlockDialog->setHardwareKeys({}, m_rememberedYubiKeySlot);
+        }
         return;
     }
 
@@ -2891,6 +3012,9 @@ void ModernWindow::onHardwareKeysDetected(bool found)
     m_useHardwareKey->setEnabled(allowSelect);
     m_useHardwareKey->setChecked(allowSelect && matchedRemembered);
     m_hardwareKeyCombo->setEnabled(allowSelect && matchedRemembered);
+    if (m_quickUnlockDialog) {
+        m_quickUnlockDialog->setHardwareKeys(keys, m_rememberedYubiKeySlot);
+    }
 }
 
 void ModernWindow::setUnlockStatus(const QString& text, bool isError)
@@ -3031,7 +3155,9 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
     m_pendingReload = false;
     m_pendingReloadTriggeredBySave = false;
     m_pendingGlobalAutoType = false;
+    m_relockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    closeQuickUnlockDialog();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
@@ -3089,21 +3215,32 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
 
 void ModernWindow::unlock(const QString& password)
 {
-    if (m_session.isBusy() || m_unlocking) {
-        return;
-    }
     QSharedPointer<ChallengeResponseKey> crKey;
     if (m_useHardwareKey && m_useHardwareKey->isChecked() && m_hardwareKeyCombo
         && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
         crKey = QSharedPointer<ChallengeResponseKey>::create(m_hardwareKeyCombo->currentData().value<YubiKeySlot>());
     }
-    const auto keyFile = m_keyFile->text();
+    const auto keyFile = m_keyFile ? m_keyFile->text() : QString();
+    unlockWithCredentials(password, keyFile, crKey, false);
+}
+
+bool ModernWindow::unlockWithCredentials(const QString& password,
+                                         const QString& keyFile,
+                                         const QSharedPointer<ChallengeResponseKey>& crKey,
+                                         bool fromQuickDialog)
+{
+    if (m_session.isBusy() || m_unlocking) {
+        return false;
+    }
     const auto dbPath = m_path;
     QString error;
 
     m_unlocking = true;
     setUnlockBusy(true);
     setUnlockStatus(tr("Unlocking database…"), false);
+    if (fromQuickDialog && m_quickUnlockDialog) {
+        m_quickUnlockDialog->setBusy(true, tr("Unlocking database…"));
+    }
     QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 
     const bool opened = m_session.unlock(dbPath, password, keyFile, &error, crKey);
@@ -3113,16 +3250,25 @@ void ModernWindow::unlock(const QString& password)
 
     if (!opened) {
         setUnlockStatus(error, true);
-        if (m_password) {
+        if (fromQuickDialog && m_quickUnlockDialog) {
+            m_quickUnlockDialog->setError(error);
+        } else if (m_password) {
             m_password->setFocus();
             m_password->selectAll();
         }
-        return;
+        return false;
     }
 
     if (m_password) {
         m_password->clear();
     }
+    if (fromQuickDialog && m_keyFile) {
+        m_keyFile->setText(keyFile);
+    }
+    if (fromQuickDialog && m_quickUnlockDialog) {
+        m_quickUnlockDialog->setBusy(false);
+    }
+    closeQuickUnlockDialog();
     setUnlockStatus({}, false);
     if (!dbPath.isEmpty() && config()->get(Config::RememberLastKeyFiles).toBool()) {
         const auto dbKey = QDir::toNativeSeparators(QFileInfo(dbPath).absoluteFilePath());
@@ -3154,11 +3300,16 @@ void ModernWindow::unlock(const QString& password)
         const auto search = m_pendingGlobalAutoTypeSearch;
         m_pendingGlobalAutoType = false;
         m_pendingGlobalAutoTypeSearch.clear();
+        m_relockAfterAutoType = config()->get(Config::Security_RelockAutoType).toBool();
         QTimer::singleShot(0, this, [this, search] {
             if (m_session.isUnlocked()) {
                 if (auto db = m_session.legacyDatabase()) {
                     autoType()->performGlobalAutoType({db}, search);
+                } else {
+                    m_relockAfterAutoType = false;
                 }
+            } else {
+                m_relockAfterAutoType = false;
             }
         });
     }
@@ -3166,6 +3317,7 @@ void ModernWindow::unlock(const QString& password)
     if (!wasBrowserUnlock && !wasGlobalAutoType && config()->get(Config::MinimizeAfterUnlock).toBool()) {
         minimizeOrHide();
     }
+    return true;
 }
 
 void ModernWindow::lock()
@@ -3181,7 +3333,9 @@ void ModernWindow::lock()
     m_pendingReload = false;
     m_pendingReloadTriggeredBySave = false;
     m_pendingGlobalAutoType = false;
+    m_relockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    closeQuickUnlockDialog();
     AutoTypeQuickDialog::clearRecentState();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
@@ -8554,7 +8708,9 @@ void ModernWindow::closeEvent(QCloseEvent* event)
     m_autoSavePending = false;
     ++m_healthScanGeneration;
     m_pendingGlobalAutoType = false;
+    m_relockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    closeQuickUnlockDialog();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }

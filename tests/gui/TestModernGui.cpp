@@ -53,8 +53,12 @@
 #include "gui2/ModernTheme.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
+#include "gui2/QuickUnlockDialog.h"
 #include "gui2/RemoteSyncState.h"
 #include "gui2/TemplateEditorDialog.h"
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
+#include "gui/osutils/nixutils/GlobalShortcutsPortal.h"
+#endif
 #include "keeshare/KeeShare.h"
 #include "keeshare/KeeShareSettings.h"
 #include "keys/FileKey.h"
@@ -317,6 +321,7 @@ private slots:
     void testBrowserReliabilityTrayCloseAndTemplateListLayout();
     void testExportAndAttachmentPermissionsAndPathSanitization();
     void testLockClosesAndScrubsAllOpenModalVaultDialogs();
+    void testAutoTypeLockedQuickUnlockDialog();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -5166,6 +5171,208 @@ void TestModernGui::testLockClosesAndScrubsAllOpenModalVaultDialogs()
         QTRY_VERIFY(weakDb.isNull());
         QVERIFY(QApplication::activeModalWidget() == nullptr);
     }
+}
+
+void TestModernGui::testAutoTypeLockedQuickUnlockDialog()
+{
+    const bool prevQuitOnLastWindowClosed = QApplication::quitOnLastWindowClosed();
+    QApplication::setQuitOnLastWindowClosed(false);
+    const auto restoreQuitBehavior = qScopeGuard(
+        [prevQuitOnLastWindowClosed] { QApplication::setQuitOnLastWindowClosed(prevQuitOnLastWindowClosed); });
+
+    if (autoType()->isAvailable()) {
+        const auto path = createDisposableVault(QStringLiteral("locked-quick-unlock.kdbx"));
+        QVERIFY(!path.isEmpty());
+        m_window->openDatabase(path);
+
+        auto* pages = m_window->findChild<QStackedWidget*>();
+        auto* statusLabel = m_window->findChild<QLabel*>(QStringLiteral("unlockStatusLabel"));
+        QVERIFY(pages && statusLabel);
+        QCOMPARE(pages->currentIndex(), 0);
+
+        auto findQuickUnlock = []() -> QuickUnlockDialog* {
+            for (auto* top : QApplication::topLevelWidgets()) {
+                if (auto* dlg = qobject_cast<QuickUnlockDialog*>(top); dlg && dlg->isVisible()) {
+                    return dlg;
+                }
+            }
+            return nullptr;
+        };
+        auto findAutoTypeDialog = []() -> AutoTypeQuickDialog* {
+            for (auto* top : QApplication::topLevelWidgets()) {
+                if (auto* dlg = qobject_cast<AutoTypeQuickDialog*>(top); dlg && dlg->isVisible()) {
+                    return dlg;
+                }
+            }
+            return nullptr;
+        };
+
+        // 1. Triggering global Auto-Type while hidden opens QuickUnlockDialog without raising main window
+        m_window->hide();
+        QTRY_VERIFY(!m_window->isVisible());
+
+        emit autoType() -> globalAutoTypeTriggered(QStringLiteral("Example"));
+        QPointer<QuickUnlockDialog> quickDlg;
+        QTRY_VERIFY([&] {
+            quickDlg = findQuickUnlock();
+            return quickDlg != nullptr;
+        }());
+        QVERIFY(!m_window->isVisible());
+        QVERIFY(quickDlg->windowFlags().testFlag(Qt::WindowStaysOnTopHint));
+
+        auto* dbLbl = quickDlg->findChild<QLabel*>(QStringLiteral("quickUnlockDbLabel"));
+        auto* pwInput = quickDlg->findChild<QLineEdit*>(QStringLiteral("quickUnlockPasswordInput"));
+        auto* statusLbl = quickDlg->findChild<QLabel*>(QStringLiteral("quickUnlockStatusLabel"));
+        QVERIFY(dbLbl && pwInput && statusLbl);
+        QVERIFY(dbLbl->text().contains(QStringLiteral("locked-quick-unlock.kdbx")));
+        QCOMPARE(pwInput->echoMode(), QLineEdit::Password);
+
+        // Password show/hide toggle switches EchoMode cleanly
+        QAction* eyeAction = nullptr;
+        for (auto* act : pwInput->actions()) {
+            if (act->isCheckable()) {
+                eyeAction = act;
+                break;
+            }
+        }
+        QVERIFY(eyeAction);
+        eyeAction->trigger();
+        QCOMPARE(pwInput->echoMode(), QLineEdit::Normal);
+        eyeAction->trigger();
+        QCOMPARE(pwInput->echoMode(), QLineEdit::Password);
+
+        // 2. Wrong password stays in QuickUnlockDialog with error feedback
+        pwInput->setText(QStringLiteral("wrong"));
+        QTest::keyClick(pwInput, Qt::Key_Return);
+        QTRY_VERIFY(statusLbl->isVisible());
+        QCOMPARE(statusLbl->property("role").toString(), QStringLiteral("errorText"));
+        QVERIFY(pwInput->isEnabled());
+        QCOMPARE(findQuickUnlock(), quickDlg.data());
+        QCOMPARE(pages->currentIndex(), 0);
+        QVERIFY(!m_window->isVisible());
+
+        // 3. Escape closes QuickUnlockDialog and cancels pending Auto-Type
+        QTest::keyClick(pwInput, Qt::Key_Escape);
+        QTRY_VERIFY(findQuickUnlock() == nullptr);
+        QTRY_VERIFY(!quickDlg);
+        m_window->openDatabase(path, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+        QTest::qWait(50);
+        QVERIFY(findAutoTypeDialog() == nullptr);
+        lockWindow();
+        QTRY_COMPARE(pages->currentIndex(), 0);
+
+        // 4. Options expand + Open App hands back to main window while preserving pending Auto-Type
+        m_window->hide();
+        QTRY_VERIFY(!m_window->isVisible());
+        emit autoType() -> globalAutoTypeTriggered(QStringLiteral("Example"));
+        QTRY_VERIFY([&] {
+            quickDlg = findQuickUnlock();
+            return quickDlg != nullptr;
+        }());
+        auto* optionsBtn = quickDlg->findChild<QPushButton*>(QStringLiteral("quickUnlockOptionsToggle"));
+        auto* advContainer = quickDlg->findChild<QWidget*>(QStringLiteral("quickUnlockAdvancedContainer"));
+        auto* openAppBtn = quickDlg->findChild<QPushButton*>(QStringLiteral("quickUnlockOpenAppButton"));
+        QVERIFY(optionsBtn && advContainer && openAppBtn);
+        QVERIFY(!advContainer->isVisible());
+        optionsBtn->click();
+        QTRY_VERIFY(advContainer->isVisible());
+        openAppBtn->click();
+        QTRY_VERIFY(findQuickUnlock() == nullptr);
+        QTRY_VERIFY(m_window->isVisible());
+        QVERIFY(statusLabel->text().contains(QStringLiteral("Auto-Type")));
+
+        QLineEdit* mainPwEdit = nullptr;
+        for (auto* edit : m_window->findChildren<QLineEdit*>()) {
+            if (edit->echoMode() == QLineEdit::Password && edit->objectName().isEmpty()) {
+                mainPwEdit = edit;
+                break;
+            }
+        }
+        QVERIFY(mainPwEdit);
+        mainPwEdit->setText(QStringLiteral("disposable"));
+        QTest::keyClick(mainPwEdit, Qt::Key_Return);
+        QTRY_COMPARE(pages->currentIndex(), 1);
+        QPointer<AutoTypeQuickDialog> handoffDlg;
+        QTRY_VERIFY([&] {
+            handoffDlg = findAutoTypeDialog();
+            return handoffDlg != nullptr;
+        }());
+        handoffDlg->reject();
+        QApplication::processEvents();
+        lockWindow();
+        QTRY_COMPARE(pages->currentIndex(), 0);
+
+        // 5. Happy path unlock via QuickUnlockDialog keeps main window hidden & honors Security_RelockAutoType
+        config()->set(Config::Security_RelockAutoType, true);
+        const auto restoreRelock = qScopeGuard([] { config()->set(Config::Security_RelockAutoType, false); });
+
+        m_window->hide();
+        QTRY_VERIFY(!m_window->isVisible());
+        emit autoType() -> globalAutoTypeTriggered(QStringLiteral("Example"));
+        QTRY_VERIFY([&] {
+            quickDlg = findQuickUnlock();
+            return quickDlg != nullptr;
+        }());
+        pwInput = quickDlg->findChild<QLineEdit*>(QStringLiteral("quickUnlockPasswordInput"));
+        QVERIFY(pwInput);
+        pwInput->setText(QStringLiteral("disposable"));
+        QTest::keyClick(pwInput, Qt::Key_Return);
+        QTRY_VERIFY(findQuickUnlock() == nullptr);
+        QTRY_COMPARE(pages->currentIndex(), 1);
+        QVERIFY(!m_window->isVisible());
+
+        QPointer<AutoTypeQuickDialog> selectDlg;
+        QTRY_VERIFY([&] {
+            selectDlg = findAutoTypeDialog();
+            return selectDlg != nullptr;
+        }());
+        auto* dlgSearch = selectDlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        QVERIFY(dlgSearch);
+        QCOMPARE(dlgSearch->text(), QStringLiteral("Example"));
+
+        selectDlg->reject();
+        QTRY_COMPARE(pages->currentIndex(), 0);
+
+        // 6. No-database fallback raises main window with guidance status
+        m_window.reset();
+        QApplication::processEvents();
+        ModernWindow emptyWindow(true);
+        emptyWindow.resize(900, 620);
+        emptyWindow.hide();
+        QTRY_VERIFY(!emptyWindow.isVisible());
+        emit autoType() -> globalAutoTypeTriggered({});
+        QTRY_VERIFY(emptyWindow.isVisible());
+        auto* emptyStatus = emptyWindow.findChild<QLabel*>(QStringLiteral("unlockStatusLabel"));
+        QVERIFY(emptyStatus && emptyStatus->text().contains(QStringLiteral("Auto-Type")));
+    }
+
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
+    QCOMPARE(GlobalShortcutsPortal::sanitizeActivationToken({}), QByteArray());
+    QCOMPARE(
+        GlobalShortcutsPortal::sanitizeActivationToken({{QStringLiteral("activation_token"), QStringLiteral("   ")}}),
+        QByteArray());
+    QCOMPARE(GlobalShortcutsPortal::sanitizeActivationToken(
+                 {{QStringLiteral("activation_token"), QStringLiteral("  tok-abc_123  ")}}),
+             QByteArray("tok-abc_123"));
+    QCOMPARE(GlobalShortcutsPortal::sanitizeActivationToken(
+                 {{QStringLiteral("activation_token"), QStringLiteral("bad\ntok")}}),
+             QByteArray());
+    QCOMPARE(GlobalShortcutsPortal::sanitizeActivationToken({{QStringLiteral("activation_token"),
+                                                              QStringLiteral("bad\x1f"
+                                                                             "tok")}}),
+             QByteArray());
+    QCOMPARE(GlobalShortcutsPortal::sanitizeActivationToken({{QStringLiteral("activation_token"),
+                                                              QStringLiteral("bad\x7f"
+                                                                             "tok")}}),
+             QByteArray());
+    QCOMPARE(GlobalShortcutsPortal::sanitizeActivationToken(
+                 {{QStringLiteral("activation_token"), QString(1025, QLatin1Char('x'))}}),
+             QByteArray());
+    QCOMPARE(GlobalShortcutsPortal::sanitizeActivationToken(
+                 {{QStringLiteral("activation_token"), QString(1024, QLatin1Char('x'))}}),
+             QByteArray(1024, 'x'));
+#endif
 }
 
 #include "TestModernGui.moc"

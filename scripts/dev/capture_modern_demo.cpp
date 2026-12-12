@@ -17,6 +17,7 @@
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
+#include "gui2/QuickUnlockDialog.h"
 #include "gui2/RemoteSyncState.h"
 #include "gui2/TemplateEditorDialog.h"
 #include "keys/CompositeKey.h"
@@ -36,6 +37,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
@@ -45,6 +47,8 @@
 #include <QTest>
 #include <QTimer>
 #include <QTreeWidget>
+
+#include <optional>
 
 namespace
 {
@@ -646,6 +650,18 @@ int main(int argc, char* argv[])
             lockBtn->click();
             pumpUi(60);
         }
+        {
+            QPointer<QuickUnlockDialog> quickDlg = new QuickUnlockDialog(true);
+            quickDlg->configure(
+                vaultPath, QStringLiteral("Unlock database to perform Auto-Type"), {}, {}, std::nullopt, false);
+            quickDlg->show();
+            pumpUi(80);
+            rec.snap(quickDlg.data(), outDir + QStringLiteral("/modern_19_quick_unlock_light.png"));
+            if (quickDlg) {
+                quickDlg->close();
+                pumpUi(40);
+            }
+        }
     } else {
         // Dark theme captures
         window.openDatabase(vaultPath, QStringLiteral("disposable"));
@@ -844,6 +860,29 @@ int main(int argc, char* argv[])
             }
         }
         rec.snap(&window, outDir + QStringLiteral("/modern_01b_unlock_error_dark.png"));
+
+        {
+            QPointer<QuickUnlockDialog> quickDlg = new QuickUnlockDialog(true);
+            quickDlg->configure(vaultPath,
+                                QStringLiteral("Unlock database to perform Auto-Type"),
+                                QStringLiteral("/tmp/example-vault.keyx"),
+                                {},
+                                std::nullopt,
+                                false);
+            quickDlg->show();
+            pumpUi(60);
+            if (auto* optBtn = quickDlg->findChild<QPushButton*>(QStringLiteral("quickUnlockOptionsToggle"))) {
+                optBtn->click();
+                pumpUi(40);
+            }
+            quickDlg->setError(QStringLiteral("Invalid credentials were provided, please try again."));
+            pumpUi(80);
+            rec.snap(quickDlg.data(), outDir + QStringLiteral("/modern_19b_quick_unlock_dark.png"));
+            if (quickDlg) {
+                quickDlg->close();
+                pumpUi(40);
+            }
+        }
     }
 
     clipboard()->clearCopiedText();

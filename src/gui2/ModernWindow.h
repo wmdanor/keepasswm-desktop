@@ -34,6 +34,7 @@
 
 #include <optional>
 
+class ChallengeResponseKey;
 class Database;
 #ifdef KPXC_FEATURE_FDOSECRETS
 class DatabaseTabWidget;
@@ -63,6 +64,7 @@ class QStackedWidget;
 class QToolButton;
 class QTreeWidget;
 class QTreeWidgetItem;
+class QuickUnlockDialog;
 
 class ModernWindow : public QMainWindow
 {
@@ -107,6 +109,9 @@ private:
     void applySettingsChanges();
     void registerGlobalAutoTypeShortcut();
     void performGlobalAutoType(const QString& search);
+    void showQuickUnlockDialog(const QString& subtitle);
+    void closeQuickUnlockDialog();
+    void cancelPendingGlobalAutoType();
     void performEntryAutoType(const QUuid& id, const QString& sequence = {});
     void populateAutoTypeMenu(QMenu* menu, const QUuid& id, const VaultSession::EntryDetails& details);
     void connectDatabaseSignals(const QSharedPointer<Database>& db);
@@ -138,6 +143,10 @@ private:
     void recordRecentDatabase(const QString& path);
     void saveLastDatabase();
     void unlock(const QString& password);
+    bool unlockWithCredentials(const QString& password,
+                               const QString& keyFile,
+                               const QSharedPointer<ChallengeResponseKey>& crKey,
+                               bool fromQuickDialog = false);
     void lock();
     void dismissVaultDialogsOnLock();
     bool save();
@@ -275,6 +284,7 @@ private:
     bool m_unlocking = false;
     bool m_wasUnlocked = false;
     bool m_pendingGlobalAutoType = false;
+    bool m_relockAfterAutoType = false;
     QString m_pendingGlobalAutoTypeSearch;
     bool m_pendingBrowserUnlock = false;
     bool m_suppressExternalRefresh = false;
@@ -319,6 +329,7 @@ private:
     QPointer<QDialog> m_updateCheckDialog;
     QPointer<QDialog> m_totpQrDialog;
     QPointer<QDialog> m_htmlExportDialog;
+    QPointer<QuickUnlockDialog> m_quickUnlockDialog;
     QTimer m_totpTimer;
     QTimer m_externalMutationTimer;
 
