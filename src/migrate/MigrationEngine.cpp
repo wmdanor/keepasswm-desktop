@@ -434,7 +434,13 @@ namespace Migration
                     addInt32(0);
                     return;
                 }
-                QStringList keys = customData->keys();
+                QStringList keys;
+                for (const QString& key : customData->keys()) {
+                    if (key == CustomData::LastModified || key == CustomData::RandomSlug) {
+                        continue;
+                    }
+                    keys.append(key);
+                }
                 std::sort(keys.begin(), keys.end());
                 addInt32(keys.size());
                 for (const QString& key : keys) {
@@ -3724,6 +3730,7 @@ namespace Migration
                     archiveTargetCache.insert(origGroupUuid, qMakePair(relPath, archiveGroupUuid));
                 }
 
+                const TimeInfo origTimeInfo = liveEntry->timeInfo();
                 QString moveErr;
                 if (!session.moveEntry(liveEntry->uuid(), archiveGroupUuid, &moveErr)) {
                     delete rep;
@@ -3738,6 +3745,11 @@ namespace Migration
                     out.operationsReport.append(opRep);
                     continue;
                 }
+                TimeInfo preservedTime = origTimeInfo;
+                preservedTime.setLocationChanged(liveEntry->timeInfo().locationChanged());
+                liveEntry->setUpdateTimeinfo(false);
+                liveEntry->setTimeInfo(preservedTime);
+                liveEntry->setUpdateTimeinfo(true);
 
                 const QString archivePath = archivePathString(relPath);
                 opRep.insert(QStringLiteral("status"), QStringLiteral("ok"));

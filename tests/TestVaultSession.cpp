@@ -32,11 +32,15 @@
 #include "keys/ChallengeResponseKey.h"
 #include "keys/FileKey.h"
 #include "keys/PasswordKey.h"
+#include "migrate/MigrationEngine.h"
 #include "mock/MockClock.h"
 
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -88,6 +92,7 @@ private slots:
     void testCreateUpdateMaterializeAndSaveEntryAsTemplate();
     void testSecurityAndTemplateValidationRegressions();
     void testSaveBackupPreservesBlockHashWatcherAndSubsequentSave();
+    void testMigratedEntriesRecognizedInVaultSession();
 
 private:
     QTemporaryDir m_dir;
@@ -2644,6 +2649,152 @@ void TestVaultSession::testSaveBackupPreservesBlockHashWatcherAndSubsequentSave(
     }
     QTRY_VERIFY(fileChangedSpy.count() >= 1);
     QCOMPARE(fileChangedSpy.first().at(0).toBool(), false);
+}
+
+void TestVaultSession::testMigratedEntriesRecognizedInVaultSession()
+{
+    const auto srcPath = m_dir.filePath(QStringLiteral("vaultsession-mig-src.kdbx"));
+    const auto outPath = m_dir.filePath(QStringLiteral("vaultsession-mig-out.kdbx"));
+    const auto planPath = m_dir.filePath(QStringLiteral("vaultsession-mig-plan.json"));
+
+    QUuid folderUuid;
+    QUuid cardEntryUuid;
+    QUuid loginEntryUuid;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* walletGrp = new Group();
+        walletGrp->setUuid(QUuid::createUuid());
+        walletGrp->setName(QStringLiteral("Wallets"));
+        walletGrp->setParent(db.rootGroup());
+        folderUuid = walletGrp->uuid();
+
+        auto* card = new Entry();
+        card->setUuid(QUuid::createUuid());
+        card->setTitle(QStringLiteral("Personal Card"));
+        card->setNotes(QStringLiteral("Card notes preserved"));
+        card->attributes()->set(QStringLiteral("1p_holder"), QStringLiteral("Jordan Demo"), false);
+        card->attributes()->set(QStringLiteral("1p_num"), QStringLiteral("4111 0000 1111 2222"), true);
+        card->attributes()->set(QStringLiteral("1p_cvv"), QStringLiteral("654"), true);
+        card->attributes()->set(QStringLiteral("1p_branch"), QStringLiteral("Main St"), false);
+        card->setTotp(Totp::createSettings(QStringLiteral("JBSWY3DPEHPK3PXP")));
+        card->attachments()->set(QStringLiteral("receipt.txt"), QByteArrayLiteral("receipt-data"));
+        Entry* hist = card->clone(Entry::CloneNoFlags);
+        hist->attributes()->set(QStringLiteral("1p_cvv"), QStringLiteral("000"), true);
+        card->addHistoryItem(hist);
+        card->setGroup(walletGrp);
+        cardEntryUuid = card->uuid();
+
+        auto* login = new Entry();
+        login->setUuid(QUuid::createUuid());
+        login->setTitle(QStringLiteral("Portal Login"));
+        login->setUsername(QStringLiteral("jordan"));
+        login->setPassword(QStringLiteral("PortalPass!42"));
+        login->attributes()->set(QStringLiteral("1p_ab12_pin"), QStringLiteral("9988"), true);
+        login->setGroup(walletGrp);
+        loginEntryUuid = login->uuid();
+
+        QString err;
+        QVERIFY2(db.saveAs(srcPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    const auto scanRes = Migration::scanDatabase(srcPath, {Migration::AuthMode::ExplicitKey, {}, false, m_key}, false);
+    QCOMPARE(scanRes.exitCode, 0);
+    const QString fp = scanRes.payload.value(QStringLiteral("database"))
+                           .toObject()
+                           .value(QStringLiteral("state_fingerprint"))
+                           .toString();
+
+    QJsonObject plan;
+    plan.insert(QStringLiteral("schema_version"), 1);
+    plan.insert(QStringLiteral("plan_id"), QStringLiteral("vaultsession-compat-01"));
+    plan.insert(QStringLiteral("source_fingerprint"), fp);
+    plan.insert(
+        QStringLiteral("operations"),
+        QJsonArray{QJsonObject{{QStringLiteral("op"), QStringLiteral("recreate_entry")},
+                               {QStringLiteral("entry_uuid"), Migration::formatUuid(cardEntryUuid)},
+                               {QStringLiteral("target_template_uuid"), QStringLiteral("builtin:credit-card")},
+                               {QStringLiteral("field_mappings"),
+                                QJsonArray{QJsonObject{{QStringLiteral("source"), QStringLiteral("1p_holder")},
+                                                       {QStringLiteral("destination"), QStringLiteral("Cardholder")}},
+                                           QJsonObject{{QStringLiteral("source"), QStringLiteral("1p_num")},
+                                                       {QStringLiteral("destination"), QStringLiteral("Card Number")}},
+                                           QJsonObject{{QStringLiteral("source"), QStringLiteral("1p_cvv")},
+                                                       {QStringLiteral("destination"), QStringLiteral("CVV")}}}}},
+                   QJsonObject{{QStringLiteral("op"), QStringLiteral("rename_field")},
+                               {QStringLiteral("entry_uuid"), Migration::formatUuid(loginEntryUuid)},
+                               {QStringLiteral("from_field"), QStringLiteral("1p_ab12_pin")},
+                               {QStringLiteral("to_field"), QStringLiteral("Support PIN")}}});
+    QVERIFY(Migration::writeJsonFileAtomic0600(planPath, plan));
+
+    const auto applyRes =
+        Migration::applyMigration(srcPath, planPath, outPath, {Migration::AuthMode::ExplicitKey, {}, false, m_key});
+    QVERIFY2(applyRes.exitCode == 0, qPrintable(applyRes.errorMessage));
+
+    const auto mappings = applyRes.payload.value(QStringLiteral("uuid_mappings")).toArray();
+    QCOMPARE(mappings.size(), 1);
+    const QUuid repCardUuid = Migration::parseUuidFlexible(
+        mappings.first().toObject().value(QStringLiteral("replacement_entry_uuid")).toString());
+    const QUuid archiveGroupUuid = Migration::parseUuidFlexible(
+        mappings.first().toObject().value(QStringLiteral("archive_group_uuid")).toString());
+    QVERIFY(!repCardUuid.isNull() && !archiveGroupUuid.isNull());
+
+    VaultSession session;
+    QString err;
+    QVERIFY2(session.unlock(outPath, QStringLiteral("disposable"), {}, &err), qPrintable(err));
+
+    // Replacement card is recognized with full Credit Card template schema
+    const auto repDetails = session.details(repCardUuid);
+    QVERIFY(repDetails.hasTemplateSchema);
+    QCOMPARE(repDetails.templateName, QStringLiteral("Credit Card"));
+    QCOMPARE(repDetails.groupId, folderUuid);
+    QVERIFY(repDetails.totp.configured);
+    QCOMPARE(repDetails.attachments.size(), 1);
+    QCOMPARE(repDetails.history.size(), 2); // setTotp() + explicit addHistoryItem()
+    QVERIFY(session.fieldValue(repCardUuid, EntryAttributes::UserNameKey).isEmpty());
+    QCOMPARE(session.fieldValue(repCardUuid, QStringLiteral("Card Number")), QStringLiteral("4111 0000 1111 2222"));
+    QCOMPARE(session.fieldValue(repCardUuid, QStringLiteral("CVV")), QStringLiteral("654"));
+    QCOMPARE(session.fieldValue(repCardUuid, QStringLiteral("1p_branch")), QStringLiteral("Main St"));
+
+    bool sawProtectedCvv = false;
+    bool sawUnmappedBranch = false;
+    for (const auto& fld : repDetails.fields) {
+        if (fld.key == QStringLiteral("CVV")) {
+            sawProtectedCvv = fld.protectedValue && fld.fromTemplate;
+        } else if (fld.key == QStringLiteral("1p_branch")) {
+            sawUnmappedBranch = !fld.fromTemplate && !fld.protectedValue;
+        }
+    }
+    QVERIFY(sawProtectedCvv && sawUnmappedBranch);
+
+    // Renamed field login is intact with updated protected field
+    QCOMPARE(session.fieldValue(loginEntryUuid, QStringLiteral("Support PIN")), QStringLiteral("9988"));
+    const auto loginDetails = session.details(loginEntryUuid);
+    QVERIFY(!loginDetails.hasTemplateSchema);
+    bool sawSupportPinProt = false;
+    for (const auto& fld : loginDetails.fields) {
+        if (fld.key == QStringLiteral("Support PIN")) {
+            sawSupportPinProt = fld.protectedValue;
+        }
+    }
+    QVERIFY(sawSupportPinProt);
+
+    // Global search excludes /_Migration Archive, while direct archive group listing still finds untouched original
+    VaultSession::EntryFilter queryFilter;
+    queryFilter.smart = VaultSession::SmartFilter::AllItems;
+    queryFilter.query = QStringLiteral("Personal Card");
+    const auto searchHits = session.entries(queryFilter);
+    QCOMPARE(searchHits.size(), 1);
+    QCOMPARE(searchHits.first().id, repCardUuid);
+
+    VaultSession::EntryFilter archFilter;
+    archFilter.smart = VaultSession::SmartFilter::None;
+    archFilter.groupId = archiveGroupUuid;
+    const auto archEntries = session.entries(archFilter);
+    QCOMPARE(archEntries.size(), 1);
+    QCOMPARE(archEntries.first().id, cardEntryUuid);
+    QCOMPARE(session.fieldValue(cardEntryUuid, QStringLiteral("1p_num")), QStringLiteral("4111 0000 1111 2222"));
 }
 
 #include "TestVaultSession.moc"

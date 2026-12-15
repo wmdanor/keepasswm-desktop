@@ -155,7 +155,12 @@ add_unit_test(NAME testdatabase SOURCES TestDatabase.cpp
         LIBS testsupport ${TEST_LIBRARIES})
 
 add_unit_test(NAME testvaultsession SOURCES TestVaultSession.cpp
-        LIBS testsupport ${TEST_LIBRARIES})
+        LIBS keepassxc_migrate testsupport ${TEST_LIBRARIES})
+
+add_unit_test(NAME testmigration SOURCES TestMigration.cpp
+        LIBS testsupport keepassxc_migrate ${TEST_LIBRARIES})
+target_compile_definitions(testmigration PRIVATE KEEPASSXC_MIGRATE_PATH="$<TARGET_FILE:keepassxc-migrate>")
+add_dependencies(testmigration keepassxc-migrate)
 
 add_unit_test(NAME testtools SOURCES TestTools.cpp
         LIBS testsupport ${TEST_LIBRARIES})

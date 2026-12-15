@@ -75,6 +75,7 @@
 #include "sshagent/KeeAgentSettings.h"
 #include "sshagent/SSHAgent.h"
 #endif
+#include "migrate/MigrationEngine.h"
 #include "util/TemporaryFile.h"
 
 #include <QAbstractButton>
@@ -90,6 +91,7 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QImage>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -328,6 +330,7 @@ private slots:
     void testLockClosesAndScrubsAllOpenModalVaultDialogs();
     void testAutoTypeLockedQuickUnlockDialog();
     void testCustomFieldsAndRecentListsDelegateLayout();
+    void testMigratedDatabaseDisplaysInModernGui();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -5613,6 +5616,190 @@ void TestModernGui::testCustomFieldsAndRecentListsDelegateLayout()
     QVERIFY2(r0.bottom() < r1.top(),
              qPrintable(
                  QStringLiteral("Overlap between recent db row 0 (%1) and row 1 (%2)").arg(r0.bottom()).arg(r1.top())));
+}
+
+void TestModernGui::testMigratedDatabaseDisplaysInModernGui()
+{
+    const auto srcPath = m_dir.filePath(QStringLiteral("modern-mig-src.kdbx"));
+    const auto outPath = m_dir.filePath(QStringLiteral("modern-mig-out.kdbx"));
+    const auto planPath = m_dir.filePath(QStringLiteral("modern-mig-plan.json"));
+
+    QUuid cardUuid;
+    QUuid loginUuid;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* finance = new Group();
+        finance->setUuid(QUuid::createUuid());
+        finance->setName(QStringLiteral("Finance"));
+        finance->setParent(db.rootGroup());
+
+        auto* cardsGrp = new Group();
+        cardsGrp->setUuid(QUuid::createUuid());
+        cardsGrp->setName(QStringLiteral("Imported Cards"));
+        cardsGrp->setParent(finance);
+
+        auto* card = new Entry();
+        card->setUuid(QUuid::createUuid());
+        card->setTitle(QStringLiteral("Corporate Visa"));
+        card->attributes()->set(QStringLiteral("1p_holder"), QStringLiteral("Alice Example"), false);
+        card->attributes()->set(QStringLiteral("1p_num"), QStringLiteral("4111 2222 3333 4444"), false);
+        card->attributes()->set(QStringLiteral("1p_cvv"), QStringLiteral("987"), true);
+        card->attributes()->set(QStringLiteral("1p_extra_tag"), QStringLiteral("Legacy Branch"), false);
+        card->setTotp(Totp::createSettings(QStringLiteral("JBSWY3DPEHPK3PXP")));
+        card->attachments()->set(QStringLiteral("statement.pdf"), QByteArrayLiteral("%PDF-1.4\n"));
+        card->setGroup(cardsGrp);
+        cardUuid = card->uuid();
+
+        auto* login = new Entry();
+        login->setUuid(QUuid::createUuid());
+        login->setTitle(QStringLiteral("Work Portal"));
+        login->setUsername(QStringLiteral("alice"));
+        login->setPassword(QStringLiteral("PortalPass!99"));
+        login->attributes()->set(QStringLiteral("1p_hex_pin"), QStringLiteral("4321"), true);
+        login->setGroup(cardsGrp);
+        loginUuid = login->uuid();
+
+        QString err;
+        QVERIFY2(db.saveAs(srcPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    const auto scanRes = Migration::scanDatabase(srcPath, {Migration::AuthMode::ExplicitKey, {}, false, m_key}, false);
+    QCOMPARE(scanRes.exitCode, 0);
+    const QString fp = scanRes.payload.value(QStringLiteral("database"))
+                           .toObject()
+                           .value(QStringLiteral("state_fingerprint"))
+                           .toString();
+
+    QJsonObject plan;
+    plan.insert(QStringLiteral("schema_version"), 1);
+    plan.insert(QStringLiteral("plan_id"), QStringLiteral("modern-gui-mig-01"));
+    plan.insert(QStringLiteral("source_fingerprint"), fp);
+    plan.insert(
+        QStringLiteral("operations"),
+        QJsonArray{QJsonObject{{QStringLiteral("op"), QStringLiteral("recreate_entry")},
+                               {QStringLiteral("entry_uuid"), Migration::formatUuid(cardUuid)},
+                               {QStringLiteral("target_template_uuid"), QStringLiteral("builtin:credit-card")},
+                               {QStringLiteral("field_mappings"),
+                                QJsonArray{QJsonObject{{QStringLiteral("source"), QStringLiteral("1p_holder")},
+                                                       {QStringLiteral("destination"), QStringLiteral("Cardholder")}},
+                                           QJsonObject{{QStringLiteral("source"), QStringLiteral("1p_num")},
+                                                       {QStringLiteral("destination"), QStringLiteral("Card Number")}},
+                                           QJsonObject{{QStringLiteral("source"), QStringLiteral("1p_cvv")},
+                                                       {QStringLiteral("destination"), QStringLiteral("CVV")}}}}},
+                   QJsonObject{{QStringLiteral("op"), QStringLiteral("rename_field")},
+                               {QStringLiteral("entry_uuid"), Migration::formatUuid(loginUuid)},
+                               {QStringLiteral("from_field"), QStringLiteral("1p_hex_pin")},
+                               {QStringLiteral("to_field"), QStringLiteral("Support PIN")}}});
+    QVERIFY(Migration::writeJsonFileAtomic0600(planPath, plan));
+
+    const auto applyRes =
+        Migration::applyMigration(srcPath, planPath, outPath, {Migration::AuthMode::ExplicitKey, {}, false, m_key});
+    QVERIFY2(applyRes.exitCode == 0, qPrintable(applyRes.errorMessage));
+
+    m_window->openDatabase(outPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* searchEdit = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    QVERIFY(pages && groups && entries && searchEdit);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto findTreeItem = [&](const QString& name, bool insideArchive) -> QTreeWidgetItem* {
+        groups->expandAll();
+        QTreeWidgetItemIterator it(groups);
+        while (*it) {
+            if ((*it)->text(0) == name) {
+                bool inArch = false;
+                for (QTreeWidgetItem* p = (*it)->parent(); p != nullptr; p = p->parent()) {
+                    if (p->text(0) == QLatin1String(Migration::ArchiveGroupName)) {
+                        inArch = true;
+                        break;
+                    }
+                }
+                if (inArch == insideArchive) {
+                    return *it;
+                }
+            }
+            ++it;
+        }
+        return nullptr;
+    };
+
+    // 1. Active Imported Cards folder contains replacement Credit Card and renamed Work Portal
+    auto* activeCardsItem = findTreeItem(QStringLiteral("Imported Cards"), false);
+    QVERIFY(activeCardsItem);
+    groups->setCurrentItem(activeCardsItem);
+    QTRY_COMPARE(entries->count(), 2);
+
+    auto selectEntryByTitle = [&](const QString& title) -> bool {
+        for (int i = 0; i < entries->count(); ++i) {
+            if (entries->item(i)->text() == title) {
+                entries->clearSelection();
+                entries->item(i)->setSelected(true);
+                entries->setCurrentRow(i);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    QVERIFY(selectEntryByTitle(QStringLiteral("Corporate Visa")));
+    QTRY_COMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(),
+                 QStringLiteral("Corporate Visa"));
+    auto* cardNumLbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Card Number"));
+    auto* cvvLbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_CVV"));
+    auto* cvvReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewCustomReveal_CVV"));
+    auto* extraLbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_1p_extra_tag"));
+    QVERIFY(cardNumLbl && cvvLbl && cvvReveal && extraLbl);
+    QCOMPARE(cardNumLbl->text(), QStringLiteral("4111 2222 3333 4444"));
+    QCOMPARE(cvvLbl->text(), QStringLiteral("••••"));
+    cvvReveal->click();
+    QCOMPARE(cvvLbl->text(), QStringLiteral("987"));
+    QCOMPARE(extraLbl->text(), QStringLiteral("Legacy Branch"));
+    // No empty username/password leak onto Credit Card view
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewUsernameCopy")));
+
+    // Open in-pane editor and confirm Credit Card template is recognized
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QPointer<EntryEditorWidget> editor = nullptr;
+    QTRY_VERIFY((editor = m_window->findChild<EntryEditorWidget*>()) != nullptr);
+    auto* tmplCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    QVERIFY(tmplCombo);
+    QCOMPARE(tmplCombo->currentText(), QStringLiteral("Credit Card"));
+    editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(editor.isNull());
+
+    // 2. Verify renamed field on Work Portal preserves protected masking
+    QVERIFY(selectEntryByTitle(QStringLiteral("Work Portal")));
+    QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Support PIN")) != nullptr);
+    auto* pinLbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Support PIN"));
+    auto* pinReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewCustomReveal_Support PIN"));
+    QVERIFY(pinLbl && pinReveal);
+    QCOMPARE(pinLbl->text(), QStringLiteral("••••"));
+    pinReveal->click();
+    QCOMPARE(pinLbl->text(), QStringLiteral("4321"));
+
+    // 3. Global search excludes _Migration Archive original entry
+    auto* allItems = findSidebarItem(groups, QStringLiteral("All Items"));
+    QVERIFY(allItems);
+    groups->setCurrentItem(allItems);
+    QTRY_COMPARE(entries->count(), 3);
+    searchEdit->setText(QStringLiteral("Corporate Visa"));
+    QTRY_COMPARE(entries->count(), 1);
+    searchEdit->clear();
+    QTRY_COMPARE(entries->count(), 3);
+
+    // 4. Archived subfolder in _Migration Archive retains untouched original entry
+    auto* archivedCardsItem = findTreeItem(QStringLiteral("Imported Cards"), true);
+    QVERIFY(archivedCardsItem);
+    groups->setCurrentItem(archivedCardsItem);
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Corporate Visa"));
+    QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_1p_num")) != nullptr);
+    QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_1p_num"))->text(),
+             QStringLiteral("4111 2222 3333 4444"));
 }
 
 #include "TestModernGui.moc"
