@@ -27,10 +27,13 @@
 #include <QCheckBox>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QCursor>
 #include <QDialog>
 #include <QDir>
+#include <QFrame>
 #include <QGroupBox>
 #include <QImage>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -284,6 +287,14 @@ namespace
         email->setPassword(QStringLiteral("P4@sW8!rT2#mN6$vB9xQ"));
         email->setUrl(QStringLiteral("https://mail.example.net"));
         email->setTags(QStringLiteral("personal"));
+        email->attributes()->set(QStringLiteral("73b86_Mother's maiden name"), QStringLiteral("Smith"), false);
+        email->attributes()->set(QStringLiteral("Additional Details_PIN"), QStringLiteral("1234"), true);
+        email->attributes()->set(
+            QStringLiteral("Contact Information_internal_email"), QStringLiteral("internal@example.net"), false);
+        email->attributes()->set(QStringLiteral("c8e4d_cardholder name"), QStringLiteral("Alex Demo"), false);
+        email->attributes()->set(QStringLiteral("c8e4d_expiry date"), QStringLiteral("09/28"), false);
+        email->attributes()->set(QStringLiteral("c8e4d_number"), QStringLiteral("4539 1284 5509 8412"), false);
+        email->attributes()->set(QStringLiteral("c8e4d_verification number"), QStringLiteral("742"), true);
         email->setGroup(personal);
 
         auto* templatesGroup = new Group();
@@ -446,11 +457,59 @@ int main(int argc, char* argv[])
         }
         pumpUi(60);
         if (entries) {
+            entries->clearSelection();
             if (auto* ghItem = findEntryStartingWith(entries, QStringLiteral("GitHub (Demo)"))) {
-                entries->setCurrentItem(ghItem);
+                entries->setCurrentItem(ghItem, QItemSelectionModel::ClearAndSelect);
             }
         }
         pumpUi(80);
+    };
+
+    auto captureCustomFieldsEditShot = [&window, &rec](const QString& outPath) {
+        auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+        auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (groups) {
+            groups->expandAll();
+            if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {
+                groups->setCurrentItem(allItems);
+            }
+        }
+        pumpUi(60);
+        if (entries) {
+            entries->clearSelection();
+            if (auto* emailItem = findEntryStartingWith(entries, QStringLiteral("Email Account"))) {
+                entries->setCurrentItem(emailItem, QItemSelectionModel::ClearAndSelect);
+            }
+        }
+        pumpUi(80);
+        if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
+            editBtn->click();
+        }
+        pumpUi(80);
+        if (auto* editor = window.findChild<EntryEditorWidget*>()) {
+            auto* list = editor->findChild<QListWidget*>(QStringLiteral("customFieldsList"));
+            auto* listFrame = editor->findChild<QFrame*>(QStringLiteral("customFieldsListFrame"));
+            if (auto* scroll = editor->findChild<QScrollArea*>()) {
+                if (listFrame) {
+                    scroll->ensureWidgetVisible(listFrame, 0, 24);
+                    scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->value() + 40);
+                }
+            }
+            pumpUi(80);
+            if (list && list->count() >= 2) {
+                list->setCurrentRow(0);
+                pumpUi(40);
+                const QPoint hoverPt = list->visualItemRect(list->item(1)).center();
+                QCursor::setPos(list->viewport()->mapToGlobal(hoverPt));
+                QTest::mouseMove(list->viewport(), hoverPt);
+                list->viewport()->update();
+            }
+        }
+        rec.snap(&window, outPath);
+        if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+            cancelBtn->click();
+        }
+        pumpUi(60);
     };
 
     if (theme == QStringLiteral("light")) {
@@ -530,6 +589,8 @@ int main(int argc, char* argv[])
             cancelBtn->click();
         }
         pumpUi(60);
+        captureCustomFieldsEditShot(outDir + QStringLiteral("/modern_04b_custom_fields_light.png"));
+        selectDemoEntry();
         if (auto* newBtn = window.findChild<QPushButton*>(QStringLiteral("newEntryButton"))) {
             newBtn->click();
         }
@@ -761,6 +822,8 @@ int main(int argc, char* argv[])
             discardTimer.stop();
             pumpUi(80);
         }
+
+        captureCustomFieldsEditShot(outDir + QStringLiteral("/modern_08b_custom_fields_dark.png"));
 
         if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
             if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {

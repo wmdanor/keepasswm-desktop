@@ -18,19 +18,86 @@
 #include "CustomFieldsEditor.h"
 
 #include "gui/Icons.h"
+#include "gui2/ModernTheme.h"
 
+#include <QApplication>
 #include <QCheckBox>
+#include <QFontMetrics>
 #include <QFormLayout>
+#include <QFrame>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QStyledItemDelegate>
+
+#include <algorithm>
 
 namespace
 {
+    QColor blendColor(const QColor& a, const QColor& b, qreal weightA)
+    {
+        const qreal t = std::clamp(weightA, 0.0, 1.0);
+        return QColor::fromRgbF(a.redF() * t + b.redF() * (1.0 - t),
+                                a.greenF() * t + b.greenF() * (1.0 - t),
+                                a.blueF() * t + b.blueF() * (1.0 - t),
+                                a.alphaF() * t + b.alphaF() * (1.0 - t));
+    }
+
+    class CustomFieldListDelegate final : public QStyledItemDelegate
+    {
+    public:
+        explicit CustomFieldListDelegate(QObject* parent = nullptr)
+            : QStyledItemDelegate(parent)
+        {
+        }
+
+        void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+        {
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+
+            const auto c = ModernTheme::colors(QApplication::palette());
+            const bool selected = option.state.testFlag(QStyle::State_Selected);
+            const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
+            const QRect pillRect = option.rect.adjusted(2, 1, -2, -1);
+
+            if (selected) {
+                const auto fill =
+                    option.state.testFlag(QStyle::State_Active) ? c.accent : blendColor(c.accent, c.paneBg, 0.72);
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(fill);
+                painter->drawRoundedRect(pillRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+            } else if (hovered) {
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(c.hoverBg);
+                painter->drawRoundedRect(pillRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+            }
+
+            const QRect textRect = pillRect.adjusted(8, 0, -8, 0);
+            auto textFont = option.font;
+            if (selected) {
+                textFont.setWeight(QFont::DemiBold);
+            }
+            painter->setFont(textFont);
+            painter->setPen(selected ? c.accentText : c.primaryText);
+            const auto elided = QFontMetrics(textFont).elidedText(
+                index.data(Qt::DisplayRole).toString(), Qt::ElideRight, std::max(0, textRect.width()));
+            painter->drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, elided);
+
+            painter->restore();
+        }
+
+        QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& /*index*/) const override
+        {
+            return QSize(option.rect.width(), std::max(30, option.fontMetrics.height() + 12));
+        }
+    };
+
     class FieldForm : public QWidget
     {
     public:
@@ -195,20 +262,35 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
     layout->addLayout(controls);
 
     auto* body = new QHBoxLayout;
-    m_fields = new QListWidget(this);
+    auto* listFrame = new QFrame(this);
+    listFrame->setObjectName(QStringLiteral("customFieldsListFrame"));
+    listFrame->setMinimumWidth(160);
+    listFrame->setMaximumWidth(230);
+    auto* listFrameLayout = new QVBoxLayout(listFrame);
+    listFrameLayout->setContentsMargins(4, 4, 4, 4);
+    listFrameLayout->setSpacing(0);
+
+    m_fields = new QListWidget(listFrame);
     m_fields->setObjectName(QStringLiteral("customFieldsList"));
+    m_fields->setFrameShape(QFrame::NoFrame);
+    m_fields->viewport()->setAutoFillBackground(false);
+    m_fields->setItemDelegate(new CustomFieldListDelegate(m_fields));
+    m_fields->setUniformItemSizes(true);
+    m_fields->setSpacing(2);
+    m_fields->setMouseTracking(true);
+    m_fields->viewport()->setMouseTracking(true);
+    m_fields->setTextElideMode(Qt::ElideRight);
     m_fields->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_fields->setMinimumWidth(120);
-    m_fields->setMaximumWidth(180);
     m_fields->setAccessibleName(tr("Custom fields"));
+    listFrameLayout->addWidget(m_fields);
     setFocusProxy(m_fields);
-    body->addWidget(m_fields, 1);
+    body->addWidget(listFrame, 2);
     m_forms = new QStackedWidget(this);
     auto* empty = new QLabel(tr("Add a field to store another value on this entry."), m_forms);
     empty->setWordWrap(true);
     empty->setAlignment(Qt::AlignTop);
     m_forms->addWidget(empty);
-    body->addWidget(m_forms, 2);
+    body->addWidget(m_forms, 3);
     layout->addLayout(body, 1);
 
     for (const auto& field : fields) {
@@ -231,10 +313,14 @@ void CustomFieldsEditor::appendField(const VaultSession::Field* field)
     const auto untitled = tr("Unnamed field");
     auto* form = new FieldForm(field, m_forms);
     m_forms->addWidget(form);
-    auto* item = new QListWidgetItem(field && !field->label.isEmpty() ? field->label : untitled, m_fields);
+    const QString displayText = field && !field->label.isEmpty() ? field->label : untitled;
+    auto* item = new QListWidgetItem(displayText, m_fields);
+    item->setToolTip(displayText);
     item->setData(Qt::UserRole, QVariant::fromValue(static_cast<QWidget*>(form)));
     connect(form->nameEditor(), &QLineEdit::textEdited, form, [this, item, untitled](const QString& name) {
-        item->setText(name.trimmed().isEmpty() ? untitled : name);
+        const QString nextLabel = name.trimmed().isEmpty() ? untitled : name;
+        item->setText(nextLabel);
+        item->setToolTip(nextLabel);
         markDirty();
     });
     connect(form->protectCheckBox(), &QCheckBox::toggled, this, [this] { markDirty(); });

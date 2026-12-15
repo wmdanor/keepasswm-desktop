@@ -205,7 +205,18 @@ namespace ModernTheme
                 padding: 6px 4px;
                 outline: 0;
             }
-            QListWidget#customFieldsList, QListWidget#recentDatabasesList,
+            QFrame#customFieldsListFrame, QFrame#recentDatabasesFrame {
+                background: %6;
+                border: 1px solid %7;
+                border-radius: 8px;
+            }
+            QListWidget#customFieldsList, QListWidget#recentDatabasesList {
+                background: transparent;
+                color: %2;
+                border: none;
+                padding: 0px;
+                outline: 0;
+            }
             QListWidget#iconStandardList, QListWidget#iconCustomList {
                 background: %6;
                 color: %2;
@@ -214,19 +225,13 @@ namespace ModernTheme
                 padding: 4px;
                 outline: 0;
             }
-            QListWidget#customFieldsList::item, QListWidget#recentDatabasesList::item {
-                border-radius: 5px;
-                padding: 4px 8px;
-            }
             QListWidget#iconStandardList::item, QListWidget#iconCustomList::item {
                 border-radius: 8px;
                 padding: 4px;
             }
-            QListWidget#customFieldsList::item:hover, QListWidget#recentDatabasesList::item:hover,
             QListWidget#iconStandardList::item:hover, QListWidget#iconCustomList::item:hover {
                 background: %14;
             }
-            QListWidget#customFieldsList::item:selected, QListWidget#recentDatabasesList::item:selected,
             QListWidget#iconStandardList::item:selected, QListWidget#iconCustomList::item:selected {
                 background: %12;
                 color: %15;
