@@ -611,14 +611,17 @@ namespace Migration
                 }
 
                 // Map built-in names to materialized DB UUIDs if already materialized
-                auto tempDb = QSharedPointer<Database>::create();
-                VaultSession builtinSession;
-                if (builtinSession.adoptDatabase(tempDb, &adoptErr)) {
-                    for (const auto& bi : builtinSession.templates()) {
-                        if (bi.builtIn) {
-                            const QUuid matUuid = materializedByNameLower.value(bi.name.toLower());
-                            if (!matUuid.isNull()) {
-                                idx.builtinIdByMaterializedUuid.insert(matUuid, bi.id);
+                if (!materializedByNameLower.isEmpty()) {
+                    auto tempDb = QSharedPointer<Database>::create();
+                    tempDb->setKey(QSharedPointer<CompositeKey>::create(), false, false, false);
+                    VaultSession builtinSession;
+                    if (builtinSession.adoptDatabase(tempDb, &adoptErr)) {
+                        for (const auto& bi : builtinSession.templates()) {
+                            if (bi.builtIn) {
+                                const QUuid matUuid = materializedByNameLower.value(bi.name.toLower());
+                                if (!matUuid.isNull()) {
+                                    idx.builtinIdByMaterializedUuid.insert(matUuid, bi.id);
+                                }
                             }
                         }
                     }
@@ -2123,6 +2126,7 @@ namespace Migration
         CommandResult res;
         if (builtinOnly || dbPath.isEmpty()) {
             auto tempDb = QSharedPointer<Database>::create();
+            tempDb->setKey(QSharedPointer<CompositeKey>::create(), false, false, false);
             return exportTemplatesObject(tempDb, true, redacted);
         }
 
@@ -2616,6 +2620,11 @@ namespace Migration
         {
             auto copy = QSharedPointer<Database>::create();
             copy->setEmitModified(false);
+            copy->setKey(src.key() ? src.key()
+                                   : QSharedPointer<const CompositeKey>(QSharedPointer<CompositeKey>::create()),
+                         false,
+                         false,
+                         false);
             copy->setFormatVersion(src.formatVersion());
             copy->setCipher(src.cipher());
             copy->setCompressionAlgorithm(src.compressionAlgorithm());
