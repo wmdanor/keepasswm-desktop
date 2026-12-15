@@ -322,6 +322,7 @@ if(KPXC_FEATURE_NETWORK)
 endif()
 
 add_subdirectory(cli)
+add_subdirectory(migrate)
 add_subdirectory(thirdparty)
 
 add_subdirectory(autotype)

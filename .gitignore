@@ -32,3 +32,17 @@ out/
 # vcpkg
 vcpkg_installed*/
 
+# Migration utility artefacts & non-fixture KDBX databases
+*.kdbx
+*.kdbx.tmp*
+*.kdbx.bak*
+!share/demo.kdbx
+!tests/data/*.kdbx
+!tests/data/**/*.kdbx
+!utils/fuzz-testing/*.kdbx
+migration-runs/
+migration-artifacts/
+*.migration-report.json
+*.migration-inventory.json
+*.migration-plan.local.json
+
