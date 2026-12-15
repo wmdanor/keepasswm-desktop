@@ -48,6 +48,7 @@
 #include "gui/reports/ReportsDialog.h"
 #include "gui2/AutoTypeQuickDialog.h"
 #include "gui2/ClassicBridge.h"
+#include "gui2/CustomFieldsEditor.h"
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/IconPickerDialog.h"
 #include "gui2/ModernTheme.h"
@@ -87,6 +88,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFrame>
 #include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -107,6 +109,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyledItemDelegate>
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTest>
@@ -115,7 +118,9 @@
 #include <QToolButton>
 #include <QTreeWidget>
 
+#include <algorithm>
 #include <memory>
+#include <typeinfo>
 #ifdef Q_OS_UNIX
 #include <sys/stat.h>
 #endif
@@ -322,6 +327,7 @@ private slots:
     void testExportAndAttachmentPermissionsAndPathSanitization();
     void testLockClosesAndScrubsAllOpenModalVaultDialogs();
     void testAutoTypeLockedQuickUnlockDialog();
+    void testCustomFieldsAndRecentListsDelegateLayout();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -5436,6 +5442,177 @@ void TestModernGui::testAutoTypeLockedQuickUnlockDialog()
                  {{QStringLiteral("activation_token"), QString(1024, QLatin1Char('x'))}}),
              QByteArray(1024, 'x'));
 #endif
+}
+
+void TestModernGui::testCustomFieldsAndRecentListsDelegateLayout()
+{
+    // 1. Stylesheet guard: neither Light nor Dark theme emits ::item QSS for delegate-owned lists
+    {
+        QPalette lightPal = m_window->palette();
+        lightPal.setColor(QPalette::Window, QColor(QStringLiteral("#f5f6f8")));
+        lightPal.setColor(QPalette::Base, Qt::white);
+        lightPal.setColor(QPalette::Text, QColor(QStringLiteral("#1f2328")));
+        const auto lightColors = ModernTheme::colors(lightPal);
+        QVERIFY(!lightColors.dark);
+
+        QPalette darkPal = lightPal;
+        darkPal.setColor(QPalette::Window, QColor(QStringLiteral("#232629")));
+        darkPal.setColor(QPalette::Base, QColor(QStringLiteral("#1b1e20")));
+        darkPal.setColor(QPalette::Text, QColor(QStringLiteral("#eff0f1")));
+        const auto darkColors = ModernTheme::colors(darkPal);
+        QVERIFY(darkColors.dark);
+
+        for (const auto& colors : {lightColors, darkColors}) {
+            const QString css = ModernTheme::buildStylesheet(colors);
+            QVERIFY(!css.contains(QStringLiteral("customFieldsList::item")));
+            QVERIFY(!css.contains(QStringLiteral("recentDatabasesList::item")));
+            QVERIFY(css.contains(QStringLiteral("QFrame#customFieldsListFrame")));
+            QVERIFY(css.contains(QStringLiteral("QFrame#recentDatabasesFrame")));
+        }
+    }
+
+    config()->set(Config::RememberLastDatabases, true);
+
+    const QString recentOtherPath = createDisposableVault(QStringLiteral("recent-list-layout.kdbx"));
+    QVERIFY(!recentOtherPath.isEmpty());
+
+    const QString customFieldsPath = m_dir.filePath(QStringLiteral("custom-fields-layout.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Custom Fields Entry"));
+        entry->setUsername(QStringLiteral("alex"));
+        entry->setPassword(QStringLiteral("CustomSecret!1"));
+        entry->attributes()->set(QStringLiteral("73b86_Mother's maiden name"), QStringLiteral("Smith"), false);
+        entry->attributes()->set(QStringLiteral("Additional Details_PIN"), QStringLiteral("1234"), true);
+        entry->attributes()->set(
+            QStringLiteral("Contact Information_internal_email"), QStringLiteral("internal@example.com"), false);
+        entry->attributes()->set(QStringLiteral("c8e4d_cardholder name"), QStringLiteral("Alex Demo"), false);
+        entry->attributes()->set(QStringLiteral("c8e4d_expiry date"), QStringLiteral("09/28"), false);
+        entry->attributes()->set(QStringLiteral("c8e4d_number"), QStringLiteral("45391284"), false);
+        entry->attributes()->set(QStringLiteral("c8e4d_verification number"), QStringLiteral("742"), true);
+        entry->setGroup(db.rootGroup());
+        QString error;
+        QVERIFY2(db.saveAs(customFieldsPath, Database::Atomic, {}, &error), qPrintable(error));
+    }
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+
+    m_window->openDatabase(recentOtherPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+
+    m_window->openDatabase(customFieldsPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* editBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editBtn);
+    editBtn->click();
+    QApplication::processEvents();
+
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* customFields = editor->findChild<CustomFieldsEditor*>(QStringLiteral("editorCustomFields"));
+    auto* listFrame = editor->findChild<QFrame*>(QStringLiteral("customFieldsListFrame"));
+    auto* list = editor->findChild<QListWidget*>(QStringLiteral("customFieldsList"));
+    QVERIFY(customFields && listFrame && list);
+
+    if (auto* scroll = editor->findChild<QScrollArea*>()) {
+        scroll->ensureWidgetVisible(listFrame);
+        QApplication::processEvents();
+    }
+
+    // 2. Custom fields list uses clean NoFrame wrapper, custom delegate, uniform sizing, mouse tracking, and tooltips
+    QCOMPARE(list->parentWidget(), listFrame);
+    QCOMPARE(list->frameShape(), QFrame::NoFrame);
+    QVERIFY(list->viewport() && !list->viewport()->autoFillBackground());
+    QVERIFY(list->uniformItemSizes());
+    QVERIFY(list->spacing() >= 2);
+    QCOMPARE(list->horizontalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+    QCOMPARE(list->textElideMode(), Qt::ElideRight);
+    QVERIFY(list->hasMouseTracking());
+    QVERIFY(list->viewport()->hasMouseTracking());
+    QVERIFY(list->itemDelegate() != nullptr);
+    QVERIFY(typeid(*list->itemDelegate()) != typeid(QStyledItemDelegate));
+    QCOMPARE(list->count(), 7);
+
+    const int minCustomRowHeight = std::max(30, list->fontMetrics().height() + 10);
+    for (int i = 0; i < list->count(); ++i) {
+        auto* item = list->item(i);
+        QVERIFY(item);
+        QCOMPARE(item->toolTip(), item->text());
+        const QRect rect = list->visualItemRect(item);
+        QVERIFY(rect.height() >= minCustomRowHeight);
+        if (i + 1 < list->count()) {
+            const QRect nextRect = list->visualItemRect(list->item(i + 1));
+            QVERIFY2(rect.bottom() < nextRect.top(),
+                     qPrintable(QStringLiteral("Overlap between custom field row %1 (%2) and row %3 (%4)")
+                                    .arg(i)
+                                    .arg(rect.bottom())
+                                    .arg(i + 1)
+                                    .arg(nextRect.top())));
+        }
+    }
+
+    list->setCurrentRow(0);
+    QApplication::processEvents();
+    QTest::mouseMove(list->viewport(), list->visualItemRect(list->item(1)).center());
+    QApplication::processEvents();
+    QVERIFY(list->visualItemRect(list->item(0)).bottom() < list->visualItemRect(list->item(1)).top());
+
+    // Renaming updates both list item text and hover tooltip
+    auto* formStack = customFields->findChild<QStackedWidget*>();
+    QVERIFY(formStack && formStack->currentWidget());
+    QLineEdit* nameEdit = nullptr;
+    for (auto* candidate : formStack->currentWidget()->findChildren<QLineEdit*>()) {
+        if (candidate->echoMode() == QLineEdit::Normal) {
+            nameEdit = candidate;
+            break;
+        }
+    }
+    QVERIFY(nameEdit);
+    nameEdit->setFocus();
+    nameEdit->selectAll();
+    QTest::keyClicks(nameEdit, QStringLiteral("Renamed Custom Field Tooltip"));
+    QApplication::processEvents();
+    QCOMPARE(list->item(0)->text(), QStringLiteral("Renamed Custom Field Tooltip"));
+    QCOMPARE(list->item(0)->toolTip(), QStringLiteral("Renamed Custom Field Tooltip"));
+
+    // 3. Recent Databases list on unlock page shares the same non-overlapping delegate & frame structure
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+
+    auto* recentFrame = m_window->findChild<QFrame*>(QStringLiteral("recentDatabasesFrame"));
+    auto* recentList = m_window->findChild<QListWidget*>(QStringLiteral("recentDatabasesList"));
+    QVERIFY(recentFrame && recentList);
+    QCOMPARE(recentList->parentWidget(), recentFrame);
+    QCOMPARE(recentList->frameShape(), QFrame::NoFrame);
+    QVERIFY(recentList->viewport() && !recentList->viewport()->autoFillBackground());
+    QVERIFY(recentList->uniformItemSizes());
+    QVERIFY(recentList->spacing() >= 2);
+    QCOMPARE(recentList->horizontalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+    QVERIFY(recentList->hasMouseTracking());
+    QVERIFY(recentList->viewport()->hasMouseTracking());
+    QVERIFY(recentList->itemDelegate() != nullptr);
+    QVERIFY(typeid(*recentList->itemDelegate()) != typeid(QStyledItemDelegate));
+    QCOMPARE(recentList->count(), 2);
+
+    recentList->setCurrentRow(0);
+    QApplication::processEvents();
+    QTest::mouseMove(recentList->viewport(), recentList->visualItemRect(recentList->item(1)).center());
+    QApplication::processEvents();
+
+    const QRect r0 = recentList->visualItemRect(recentList->item(0));
+    const QRect r1 = recentList->visualItemRect(recentList->item(1));
+    QVERIFY(r0.height() >= 44);
+    QVERIFY(r1.height() >= 44);
+    QVERIFY2(r0.bottom() < r1.top(),
+             qPrintable(
+                 QStringLiteral("Overlap between recent db row 0 (%1) and row 1 (%2)").arg(r0.bottom()).arg(r1.top())));
 }
 
 #include "TestModernGui.moc"

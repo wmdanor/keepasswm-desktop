@@ -123,6 +123,7 @@
 #include <QStringDecoder>
 #include <QStyle>
 #include <QStyleOption>
+#include <QStyledItemDelegate>
 #include <QTabWidget>
 #include <QTextEdit>
 #include <QTextLayout>
@@ -446,6 +447,101 @@ namespace
         }
         return entry.groupName;
     }
+
+    QColor blendColor(const QColor& a, const QColor& b, qreal weightA)
+    {
+        const qreal t = std::clamp(weightA, 0.0, 1.0);
+        return QColor::fromRgbF(a.redF() * t + b.redF() * (1.0 - t),
+                                a.greenF() * t + b.greenF() * (1.0 - t),
+                                a.blueF() * t + b.blueF() * (1.0 - t),
+                                a.alphaF() * t + b.alphaF() * (1.0 - t));
+    }
+
+    class RecentDatabaseListDelegate final : public QStyledItemDelegate
+    {
+    public:
+        explicit RecentDatabaseListDelegate(QObject* parent = nullptr)
+            : QStyledItemDelegate(parent)
+        {
+        }
+
+        void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+        {
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+
+            const auto c = ModernTheme::colors(QApplication::palette());
+            const bool selected = option.state.testFlag(QStyle::State_Selected);
+            const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
+            const QRect pillRect = option.rect.adjusted(2, 1, -2, -1);
+
+            if (selected) {
+                const auto fill =
+                    option.state.testFlag(QStyle::State_Active) ? c.accent : blendColor(c.accent, c.paneBg, 0.72);
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(fill);
+                painter->drawRoundedRect(pillRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+            } else if (hovered) {
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(c.hoverBg);
+                painter->drawRoundedRect(pillRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+            }
+
+            const QRect contentRect = pillRect.adjusted(8, 5, -8, -5);
+            int textLeft = contentRect.left();
+
+            const auto icon = index.data(Qt::DecorationRole).value<QIcon>();
+            if (!icon.isNull()) {
+                const QSize iconSize(18, 18);
+                const QRect iconRect(
+                    textLeft, contentRect.center().y() - iconSize.height() / 2, iconSize.width(), iconSize.height());
+                icon.paint(painter, iconRect, Qt::AlignCenter, selected ? QIcon::Selected : QIcon::Normal);
+                textLeft += iconSize.width() + 8;
+            }
+
+            const QString display = index.data(Qt::DisplayRole).toString();
+            const int nl = display.indexOf(QLatin1Char('\n'));
+            const QString title = nl >= 0 ? display.left(nl) : display;
+            const QString subtitle = nl >= 0 ? display.mid(nl + 1) : index.data(Qt::UserRole).toString();
+
+            const int textWidth = std::max(0, contentRect.right() - textLeft);
+            auto titleFont = option.font;
+            titleFont.setWeight(QFont::DemiBold);
+            auto subFont = option.font;
+            subFont.setPointSizeF(std::max(7.5, subFont.pointSizeF() - 0.8));
+
+            const QFontMetrics titleFm(titleFont);
+            const QFontMetrics subFm(subFont);
+            const int totalTextH = subtitle.isEmpty() ? titleFm.height() : (titleFm.height() + subFm.height() + 2);
+            const int topY = contentRect.center().y() - totalTextH / 2;
+
+            painter->setFont(titleFont);
+            painter->setPen(selected ? c.accentText : c.primaryText);
+            const QRect titleRect(textLeft, topY, textWidth, titleFm.height());
+            painter->drawText(
+                titleRect, Qt::AlignLeft | Qt::AlignVCenter, titleFm.elidedText(title, Qt::ElideRight, textWidth));
+
+            if (!subtitle.isEmpty()) {
+                painter->setFont(subFont);
+                painter->setPen(selected ? blendColor(c.accentText, c.accent, 0.82) : c.infoText);
+                const QRect subRect(textLeft, titleRect.bottom() + 2, textWidth, subFm.height());
+                painter->drawText(
+                    subRect, Qt::AlignLeft | Qt::AlignVCenter, subFm.elidedText(subtitle, Qt::ElideMiddle, textWidth));
+            }
+
+            painter->restore();
+        }
+
+        QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& /*index*/) const override
+        {
+            auto titleFont = option.font;
+            titleFont.setWeight(QFont::DemiBold);
+            auto subFont = option.font;
+            subFont.setPointSizeF(std::max(7.5, subFont.pointSizeF() - 0.8));
+            const int height = std::max(44, QFontMetrics(titleFont).height() + QFontMetrics(subFont).height() + 14);
+            return QSize(option.rect.width(), height);
+        }
+    };
 
     class EntryDragListWidget final : public QListWidget
     {
@@ -2361,14 +2457,28 @@ QWidget* ModernWindow::createUnlockPage()
     recentHeader->addWidget(m_clearRecentButton);
     recentLayout->addLayout(recentHeader);
 
-    m_recentList = new QListWidget(m_recentSection);
+    auto* recentFrame = new QFrame(m_recentSection);
+    recentFrame->setObjectName(QStringLiteral("recentDatabasesFrame"));
+    recentFrame->setMinimumHeight(88);
+    recentFrame->setMaximumHeight(144);
+    recentFrame->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto* recentFrameLayout = new QVBoxLayout(recentFrame);
+    recentFrameLayout->setContentsMargins(4, 4, 4, 4);
+    recentFrameLayout->setSpacing(0);
+
+    m_recentList = new QListWidget(recentFrame);
     m_recentList->setObjectName(QStringLiteral("recentDatabasesList"));
-    m_recentList->setMinimumHeight(80);
-    m_recentList->setMaximumHeight(132);
-    m_recentList->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_recentList->setFrameShape(QFrame::NoFrame);
+    m_recentList->viewport()->setAutoFillBackground(false);
+    m_recentList->setItemDelegate(new RecentDatabaseListDelegate(m_recentList));
+    m_recentList->setUniformItemSizes(true);
+    m_recentList->setSpacing(2);
+    m_recentList->setMouseTracking(true);
+    m_recentList->viewport()->setMouseTracking(true);
     m_recentList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_recentList->setTextElideMode(Qt::ElideMiddle);
-    recentLayout->addWidget(m_recentList);
+    recentFrameLayout->addWidget(m_recentList);
+    recentLayout->addWidget(recentFrame);
     m_recentSection->setVisible(false);
     cardLayout->addWidget(m_recentSection);
 
