@@ -1,0 +1,689 @@
+{
+    "command": "inspect",
+    "entries": [
+        {
+            "attachments": [],
+            "auto_type": {
+                "associations": [],
+                "default_sequence_custom_placeholders": [],
+                "enabled": true,
+                "group_enabled": true,
+                "has_custom_default_sequence": false,
+                "obfuscation": 0
+            },
+            "browser": {
+                "additional_url_count": 0,
+                "hide_entry": false,
+                "not_http_auth": false,
+                "only_http_auth": false,
+                "skip_auto_submit": false
+            },
+            "creation_time_utc": "2026-12-15T21:04:41Z",
+            "custom_data_keys": [],
+            "custom_fields": [
+                {
+                    "can_rename": true,
+                    "display_label": "1p_ab12cd_support_pin",
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "1p_ab12cd_support_pin",
+                    "populated": true,
+                    "protected": true,
+                    "template_position": -1,
+                    "value_length": 18
+                },
+                {
+                    "can_rename": true,
+                    "display_label": "1p_f00d_section_sep",
+                    "field_type": "Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "1p_f00d_section_sep",
+                    "populated": true,
+                    "protected": false,
+                    "template_position": -1,
+                    "value_length": 3
+                }
+            ],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "exclude_from_reports": false,
+            "expires": false,
+            "expiry_time_utc": null,
+            "group_path": "/Finance",
+            "group_uuid": "10000000-0000-4000-8000-000000000002",
+            "has_custom_colors": false,
+            "has_override_url": false,
+            "history": [],
+            "history_count": 0,
+            "icon_number": 0,
+            "icon_uuid": null,
+            "last_modified_utc": "2026-12-15T21:04:41Z",
+            "migration_eligible": true,
+            "passkey_present": false,
+            "recreate_blockers": [],
+            "references": {
+                "has_outbound_references": false,
+                "inbound_reference_count": 0,
+                "outbound_target_uuids": []
+            },
+            "reserved_attributes": [],
+            "special_metadata_flags": [],
+            "ssh_agent_present": false,
+            "standard_fields": {
+                "Notes": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 19
+                },
+                "Password": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": true,
+                    "value_length": 17
+                },
+                "Title": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 15
+                },
+                "URL": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 29
+                },
+                "UserName": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 27
+                }
+            },
+            "status": "candidate",
+            "tags": [
+                "sso",
+                "work"
+            ],
+            "template_unpopulated_fields": [],
+            "title": "Work SSO Portal",
+            "totp": {
+                "configured": false,
+                "storage_keys": [],
+                "valid": false
+            },
+            "uuid": "20000000-0000-4000-8000-000000000001"
+        },
+        {
+            "attachments": [],
+            "auto_type": {
+                "associations": [],
+                "default_sequence_custom_placeholders": [],
+                "enabled": true,
+                "group_enabled": true,
+                "has_custom_default_sequence": false,
+                "obfuscation": 0
+            },
+            "browser": {
+                "additional_url_count": 0,
+                "hide_entry": false,
+                "not_http_auth": false,
+                "only_http_auth": false,
+                "skip_auto_submit": false
+            },
+            "creation_time_utc": "2026-12-15T21:04:41Z",
+            "custom_data_keys": [],
+            "custom_fields": [
+                {
+                    "can_rename": true,
+                    "display_label": "1p_ab12cd_support_pin",
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "1p_ab12cd_support_pin",
+                    "populated": true,
+                    "protected": true,
+                    "template_position": -1,
+                    "value_length": 18
+                }
+            ],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "exclude_from_reports": false,
+            "expires": false,
+            "expiry_time_utc": null,
+            "group_path": "/Finance",
+            "group_uuid": "10000000-0000-4000-8000-000000000002",
+            "has_custom_colors": false,
+            "has_override_url": false,
+            "history": [],
+            "history_count": 0,
+            "icon_number": 0,
+            "icon_uuid": null,
+            "last_modified_utc": "2026-12-15T21:04:41Z",
+            "migration_eligible": true,
+            "passkey_present": false,
+            "recreate_blockers": [],
+            "references": {
+                "has_outbound_references": false,
+                "inbound_reference_count": 0,
+                "outbound_target_uuids": []
+            },
+            "reserved_attributes": [],
+            "special_metadata_flags": [],
+            "ssh_agent_present": false,
+            "standard_fields": {
+                "Notes": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": false,
+                    "value_length": 0
+                },
+                "Password": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": true,
+                    "value_length": 17
+                },
+                "Title": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 19
+                },
+                "URL": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 29
+                },
+                "UserName": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 14
+                }
+            },
+            "status": "candidate",
+            "tags": [
+                "api",
+                "work"
+            ],
+            "template_unpopulated_fields": [],
+            "title": "Partner Billing API",
+            "totp": {
+                "configured": false,
+                "storage_keys": [],
+                "valid": false
+            },
+            "uuid": "20000000-0000-4000-8000-000000000002"
+        },
+        {
+            "attachments": [],
+            "auto_type": {
+                "associations": [],
+                "default_sequence_custom_placeholders": [],
+                "enabled": true,
+                "group_enabled": true,
+                "has_custom_default_sequence": false,
+                "obfuscation": 0
+            },
+            "browser": {
+                "additional_url_count": 0,
+                "hide_entry": false,
+                "not_http_auth": false,
+                "only_http_auth": false,
+                "skip_auto_submit": false
+            },
+            "creation_time_utc": "2026-12-15T21:04:41Z",
+            "custom_data_keys": [],
+            "custom_fields": [],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "exclude_from_reports": false,
+            "expires": false,
+            "expiry_time_utc": null,
+            "group_path": "/Finance",
+            "group_uuid": "10000000-0000-4000-8000-000000000002",
+            "has_custom_colors": false,
+            "has_override_url": false,
+            "history": [],
+            "history_count": 0,
+            "icon_number": 0,
+            "icon_uuid": null,
+            "last_modified_utc": "2026-12-15T21:04:41Z",
+            "migration_eligible": true,
+            "passkey_present": false,
+            "recreate_blockers": [],
+            "references": {
+                "has_outbound_references": false,
+                "inbound_reference_count": 0,
+                "outbound_target_uuids": []
+            },
+            "reserved_attributes": [],
+            "special_metadata_flags": [],
+            "ssh_agent_present": false,
+            "standard_fields": {
+                "Notes": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": false,
+                    "value_length": 0
+                },
+                "Password": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": true,
+                    "value_length": 17
+                },
+                "Title": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 21
+                },
+                "URL": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": false,
+                    "value_length": 0
+                },
+                "UserName": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 24
+                }
+            },
+            "status": "candidate",
+            "tags": [],
+            "template_unpopulated_fields": [],
+            "title": "Legacy Shared Account",
+            "totp": {
+                "configured": false,
+                "storage_keys": [],
+                "valid": false
+            },
+            "uuid": "20000000-0000-4000-8000-000000000005"
+        },
+        {
+            "attachments": [],
+            "auto_type": {
+                "associations": [],
+                "default_sequence_custom_placeholders": [],
+                "enabled": true,
+                "group_enabled": true,
+                "has_custom_default_sequence": false,
+                "obfuscation": 0
+            },
+            "browser": {
+                "additional_url_count": 0,
+                "hide_entry": false,
+                "not_http_auth": false,
+                "only_http_auth": false,
+                "skip_auto_submit": false
+            },
+            "creation_time_utc": "2026-12-15T21:04:41Z",
+            "custom_data_keys": [],
+            "custom_fields": [
+                {
+                    "can_rename": true,
+                    "display_label": "1p_88bc10_cvv",
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "1p_88bc10_cvv",
+                    "populated": true,
+                    "protected": true,
+                    "template_position": -1,
+                    "value_length": 18
+                },
+                {
+                    "can_rename": true,
+                    "display_label": "1p_a4f9c2_card_number",
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "1p_a4f9c2_card_number",
+                    "populated": true,
+                    "protected": true,
+                    "template_position": -1,
+                    "value_length": 19
+                },
+                {
+                    "can_rename": true,
+                    "display_label": "1p_a4f9c2_cardholder",
+                    "field_type": "Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "1p_a4f9c2_cardholder",
+                    "populated": true,
+                    "protected": false,
+                    "template_position": -1,
+                    "value_length": 9
+                },
+                {
+                    "can_rename": true,
+                    "display_label": "Legacy Bank Branch",
+                    "field_type": "Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "Legacy Bank Branch",
+                    "populated": true,
+                    "protected": false,
+                    "template_position": -1,
+                    "value_length": 11
+                }
+            ],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "exclude_from_reports": false,
+            "expires": false,
+            "expiry_time_utc": null,
+            "group_path": "/Finance/Banking",
+            "group_uuid": "10000000-0000-4000-8000-000000000003",
+            "has_custom_colors": false,
+            "has_override_url": false,
+            "history": [
+                {
+                    "attachment_count": 0,
+                    "custom_field_count": 1,
+                    "index": 0,
+                    "last_modified_utc": "2026-12-15T21:04:41Z"
+                }
+            ],
+            "history_count": 1,
+            "icon_number": 0,
+            "icon_uuid": null,
+            "last_modified_utc": "2026-12-15T21:04:41Z",
+            "migration_eligible": true,
+            "passkey_present": false,
+            "recreate_blockers": [],
+            "references": {
+                "has_outbound_references": false,
+                "inbound_reference_count": 0,
+                "outbound_target_uuids": []
+            },
+            "reserved_attributes": [
+                "otp"
+            ],
+            "special_metadata_flags": [],
+            "ssh_agent_present": false,
+            "standard_fields": {
+                "Notes": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 22
+                },
+                "Password": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": true,
+                    "value_length": 0
+                },
+                "Title": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 19
+                },
+                "URL": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": false,
+                    "value_length": 0
+                },
+                "UserName": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": false,
+                    "value_length": 0
+                }
+            },
+            "status": "candidate",
+            "tags": [
+                "card",
+                "finance"
+            ],
+            "template_unpopulated_fields": [],
+            "title": "Acme Corporate Visa",
+            "totp": {
+                "algorithm": "SHA-1",
+                "configured": true,
+                "digits": 6,
+                "format": "OTPURL",
+                "steam": false,
+                "step_seconds": 30,
+                "storage_keys": [
+                    "otp"
+                ],
+                "valid": true
+            },
+            "uuid": "20000000-0000-4000-8000-000000000003"
+        },
+        {
+            "attachments": [],
+            "auto_type": {
+                "associations": [],
+                "default_sequence_custom_placeholders": [],
+                "enabled": true,
+                "group_enabled": true,
+                "has_custom_default_sequence": false,
+                "obfuscation": 0
+            },
+            "browser": {
+                "additional_url_count": 0,
+                "hide_entry": false,
+                "not_http_auth": false,
+                "only_http_auth": false,
+                "skip_auto_submit": false
+            },
+            "creation_time_utc": "2026-12-15T21:04:41Z",
+            "custom_data_keys": [],
+            "custom_fields": [
+                {
+                    "can_rename": true,
+                    "display_label": "1p_88bc10_cvv",
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "1p_88bc10_cvv",
+                    "populated": true,
+                    "protected": true,
+                    "template_position": -1,
+                    "value_length": 18
+                },
+                {
+                    "can_rename": true,
+                    "display_label": "1p_a4f9c2_card_number",
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "1p_a4f9c2_card_number",
+                    "populated": true,
+                    "protected": true,
+                    "template_position": -1,
+                    "value_length": 19
+                },
+                {
+                    "can_rename": true,
+                    "display_label": "1p_a4f9c2_cardholder",
+                    "field_type": "Inline",
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "name": "1p_a4f9c2_cardholder",
+                    "populated": true,
+                    "protected": false,
+                    "template_position": -1,
+                    "value_length": 9
+                }
+            ],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "exclude_from_reports": false,
+            "expires": false,
+            "expiry_time_utc": null,
+            "group_path": "/Finance/Banking",
+            "group_uuid": "10000000-0000-4000-8000-000000000003",
+            "has_custom_colors": false,
+            "has_override_url": false,
+            "history": [],
+            "history_count": 0,
+            "icon_number": 0,
+            "icon_uuid": null,
+            "last_modified_utc": "2026-12-15T21:04:41Z",
+            "migration_eligible": true,
+            "passkey_present": false,
+            "recreate_blockers": [],
+            "references": {
+                "has_outbound_references": false,
+                "inbound_reference_count": 0,
+                "outbound_target_uuids": []
+            },
+            "reserved_attributes": [],
+            "special_metadata_flags": [],
+            "ssh_agent_present": false,
+            "standard_fields": {
+                "Notes": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": false,
+                    "value_length": 0
+                },
+                "Password": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": true,
+                    "value_length": 0
+                },
+                "Title": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": true,
+                    "protected": false,
+                    "value_length": 17
+                },
+                "URL": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": false,
+                    "value_length": 0
+                },
+                "UserName": {
+                    "from_template": false,
+                    "is_multiline": false,
+                    "is_reference": false,
+                    "populated": false,
+                    "protected": false,
+                    "value_length": 0
+                }
+            },
+            "status": "candidate",
+            "tags": [
+                "card",
+                "finance"
+            ],
+            "template_unpopulated_fields": [],
+            "title": "Backup Mastercard",
+            "totp": {
+                "configured": false,
+                "storage_keys": [],
+                "valid": false
+            },
+            "uuid": "20000000-0000-4000-8000-000000000004"
+        }
+    ],
+    "inspected_count": 5,
+    "invalid_uuids": [],
+    "missing_uuids": [],
+    "redacted": false,
+    "requested_count": 5,
+    "schema_version": 1,
+    "state_fingerprint": "sha256:9895fdfcb67f169b2fbe9411fc9ca3fc15fd1f242f35cb58a932b0d9b8305085"
+}

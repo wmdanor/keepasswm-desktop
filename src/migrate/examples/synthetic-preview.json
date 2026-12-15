@@ -1,0 +1,223 @@
+{
+    "command": "preview",
+    "dry_run": true,
+    "errors": [],
+    "input_fingerprint": "sha256:9895fdfcb67f169b2fbe9411fc9ca3fc15fd1f242f35cb58a932b0d9b8305085",
+    "operations": [
+        {
+            "applied_mappings": [
+                {
+                    "destination": "Cardholder",
+                    "protected": false,
+                    "source": "1p_a4f9c2_cardholder"
+                },
+                {
+                    "destination": "Card Number",
+                    "protected": true,
+                    "source": "1p_a4f9c2_card_number"
+                },
+                {
+                    "destination": "CVV",
+                    "protected": true,
+                    "source": "1p_88bc10_cvv"
+                }
+            ],
+            "archive_group_path": "/_Migration Archive/Finance/Banking",
+            "archive_group_uuid": "8b118daf-ab08-42fc-940c-0903905c9a7a",
+            "authored_operation_index": 0,
+            "entry_uuid": "20000000-0000-4000-8000-000000000003",
+            "mapping_preset": "1p_card_to_builtin_credit_card",
+            "op": "recreate_entry",
+            "operation_index": 0,
+            "original_entry_uuid": "20000000-0000-4000-8000-000000000003",
+            "original_group_path": "/Finance/Banking",
+            "original_group_uuid": "10000000-0000-4000-8000-000000000003",
+            "populated_template_defaults": [],
+            "preserved_attachment_count": 0,
+            "preserved_history_count": 1,
+            "preserved_totp": true,
+            "preserved_unmapped_custom_fields": [
+                "Legacy Bank Branch"
+            ],
+            "preserved_unmapped_standard_fields": [
+                "Title",
+                "Notes"
+            ],
+            "replacement_entry_uuid": "f0484820-b904-4153-b4d1-8c4ae8a61236",
+            "resolved_template_uuid": "2aae910b-b2a4-4a63-ad36-c1d3c285f14b",
+            "skipped_optional_mappings": [
+                "1p_optional_issuer"
+            ],
+            "status": "ok",
+            "target_template_name": "Credit Card",
+            "target_template_uuid": "builtin:credit-card"
+        },
+        {
+            "applied_mappings": [
+                {
+                    "destination": "Cardholder",
+                    "protected": false,
+                    "source": "1p_a4f9c2_cardholder"
+                },
+                {
+                    "destination": "Card Number",
+                    "protected": true,
+                    "source": "1p_a4f9c2_card_number"
+                },
+                {
+                    "destination": "CVV",
+                    "protected": true,
+                    "source": "1p_88bc10_cvv"
+                }
+            ],
+            "archive_group_path": "/_Migration Archive/Finance/Banking",
+            "archive_group_uuid": "8b118daf-ab08-42fc-940c-0903905c9a7a",
+            "authored_operation_index": 0,
+            "entry_uuid": "20000000-0000-4000-8000-000000000004",
+            "mapping_preset": "1p_card_to_builtin_credit_card",
+            "op": "recreate_entry",
+            "operation_index": 1,
+            "original_entry_uuid": "20000000-0000-4000-8000-000000000004",
+            "original_group_path": "/Finance/Banking",
+            "original_group_uuid": "10000000-0000-4000-8000-000000000003",
+            "populated_template_defaults": [],
+            "preserved_attachment_count": 0,
+            "preserved_history_count": 0,
+            "preserved_totp": false,
+            "preserved_unmapped_custom_fields": [],
+            "preserved_unmapped_standard_fields": [
+                "Title"
+            ],
+            "replacement_entry_uuid": "36c4ca35-0f0b-4e2b-94f0-b50687450088",
+            "resolved_template_uuid": "2aae910b-b2a4-4a63-ad36-c1d3c285f14b",
+            "skipped_optional_mappings": [
+                "1p_optional_issuer"
+            ],
+            "status": "ok",
+            "target_template_name": "Credit Card",
+            "target_template_uuid": "builtin:credit-card"
+        },
+        {
+            "applied": true,
+            "authored_operation_index": 1,
+            "entry_uuid": "20000000-0000-4000-8000-000000000001",
+            "from_field": "1p_ab12cd_support_pin",
+            "op": "rename_field",
+            "operation_index": 2,
+            "protected": true,
+            "status": "ok",
+            "to_field": "Support PIN"
+        },
+        {
+            "applied": false,
+            "authored_operation_index": 1,
+            "entry_uuid": "20000000-0000-4000-8000-000000000001",
+            "from_field": "1p_optional_hint",
+            "op": "rename_field",
+            "operation_index": 3,
+            "status": "noop_optional",
+            "to_field": "Password Hint"
+        },
+        {
+            "applied": true,
+            "authored_operation_index": 1,
+            "entry_uuid": "20000000-0000-4000-8000-000000000002",
+            "from_field": "1p_ab12cd_support_pin",
+            "op": "rename_field",
+            "operation_index": 4,
+            "protected": true,
+            "status": "ok",
+            "to_field": "Support PIN"
+        },
+        {
+            "applied": false,
+            "authored_operation_index": 1,
+            "entry_uuid": "20000000-0000-4000-8000-000000000002",
+            "from_field": "1p_optional_hint",
+            "op": "rename_field",
+            "operation_index": 5,
+            "status": "noop_optional",
+            "to_field": "Password Hint"
+        },
+        {
+            "applied": true,
+            "authored_operation_index": 2,
+            "entry_uuid": "20000000-0000-4000-8000-000000000001",
+            "from_field": "1p_f00d_section_sep",
+            "op": "rename_field",
+            "operation_index": 6,
+            "protected": false,
+            "status": "ok",
+            "to_field": "Legacy Separator"
+        },
+        {
+            "authored_operation_index": 3,
+            "entry_uuid": "20000000-0000-4000-8000-000000000005",
+            "op": "skip",
+            "operation_index": 7,
+            "reason": "Shared legacy login intentionally kept unchanged in this batch.",
+            "status": "skipped"
+        }
+    ],
+    "plan_id": "batch-2026-example-001",
+    "projected_output_fingerprint": "sha256:b4e22850a234993c18203ca544958bb2abc2d6902ede776b98cd5d19572e126a",
+    "schema_version": 1,
+    "summary": {
+        "authored_operations": 4,
+        "error_count": 0,
+        "expanded_operations": 8,
+        "noop_optional_count": 2,
+        "recreate_entry_applied": 2,
+        "rename_field_applied": 3,
+        "skip_count": 1,
+        "warning_count": 0
+    },
+    "uuid_mappings": [
+        {
+            "archive_group_path": "/_Migration Archive/Finance/Banking",
+            "archive_group_uuid": "8b118daf-ab08-42fc-940c-0903905c9a7a",
+            "original_entry_uuid": "20000000-0000-4000-8000-000000000003",
+            "original_group_path": "/Finance/Banking",
+            "original_group_uuid": "10000000-0000-4000-8000-000000000003",
+            "replacement_entry_uuid": "f0484820-b904-4153-b4d1-8c4ae8a61236",
+            "target_template_name": "Credit Card",
+            "target_template_uuid": "2aae910b-b2a4-4a63-ad36-c1d3c285f14b"
+        },
+        {
+            "archive_group_path": "/_Migration Archive/Finance/Banking",
+            "archive_group_uuid": "8b118daf-ab08-42fc-940c-0903905c9a7a",
+            "original_entry_uuid": "20000000-0000-4000-8000-000000000004",
+            "original_group_path": "/Finance/Banking",
+            "original_group_uuid": "10000000-0000-4000-8000-000000000003",
+            "replacement_entry_uuid": "36c4ca35-0f0b-4e2b-94f0-b50687450088",
+            "target_template_name": "Credit Card",
+            "target_template_uuid": "2aae910b-b2a4-4a63-ad36-c1d3c285f14b"
+        }
+    ],
+    "valid": true,
+    "validation": {
+        "command": "validate",
+        "plan_id": "batch-2026-example-001",
+        "schema_version": 1,
+        "source_entry_count": 5,
+        "source_fingerprint": "sha256:9895fdfcb67f169b2fbe9411fc9ca3fc15fd1f242f35cb58a932b0d9b8305085",
+        "target_entry_count": 8,
+        "target_fingerprint": "sha256:b4e22850a234993c18203ca544958bb2abc2d6902ede776b98cd5d19572e126a",
+        "valid": true,
+        "validated_recreate_mappings": [
+            {
+                "original_entry_uuid": "20000000-0000-4000-8000-000000000003",
+                "replacement_entry_uuid": "f0484820-b904-4153-b4d1-8c4ae8a61236",
+                "resolved_template_uuid": "2aae910b-b2a4-4a63-ad36-c1d3c285f14b"
+            },
+            {
+                "original_entry_uuid": "20000000-0000-4000-8000-000000000004",
+                "replacement_entry_uuid": "36c4ca35-0f0b-4e2b-94f0-b50687450088",
+                "resolved_template_uuid": "2aae910b-b2a4-4a63-ad36-c1d3c285f14b"
+            }
+        ],
+        "violation_count": 0,
+        "violations": []
+    },
+    "warnings": []
+}

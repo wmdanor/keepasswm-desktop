@@ -1,0 +1,500 @@
+{
+    "builtin_only": false,
+    "command": "templates",
+    "entity_model": {
+        "default_login_type": "login (no _etm_template_uuid attribute)",
+        "immutable": true,
+        "replacement_workflow": "Create new template-linked entry in original group -> validate -> move original into /_Migration Archive/<relative folder path>",
+        "template_instance_type": "template (_etm_template_uuid stores uppercase 32-hex UUID of template definition)"
+    },
+    "redacted": false,
+    "required_metadata": {
+        "applied_plans_metadata_custom_data_key": "KeePassXC.Migration.AppliedPlans",
+        "archive_root_group_name": "_Migration Archive",
+        "custom_field_order_custom_data_key": "KeePassXC.CustomFieldOrder",
+        "definition_field_label_prefix": "_etm_title_",
+        "definition_field_position_prefix": "_etm_position_",
+        "definition_field_type_prefix": "_etm_type_",
+        "definition_marker_attribute": "_etm_template",
+        "definition_marker_value": "1",
+        "instance_template_link_attribute": "_etm_template_uuid",
+        "instance_template_link_format": "32-char uppercase hex UUID (also parsed with hyphens/braces)"
+    },
+    "reserved_fields": {
+        "reserved_attachment_keys": [
+            "KeeAgent.settings"
+        ],
+        "reserved_attribute_prefixes": [
+            "_etm_",
+            "KPEX_PASSKEY",
+            "KPXC_PASSKEY",
+            "KP2A_URL"
+        ],
+        "reserved_exact_attribute_keys": [
+            "otp",
+            "TOTP Seed",
+            "TOTP Settings",
+            "TimeOtp-Secret-Base32",
+            "TimeOtp-Algorithm",
+            "TimeOtp-Length",
+            "TimeOtp-Period",
+            "_EXEC_CMD",
+            "KPEX_PASSKEY"
+        ],
+        "standard_fields_cannot_rename": [
+            "Title",
+            "UserName",
+            "Password",
+            "URL",
+            "Notes"
+        ]
+    },
+    "schema_version": 1,
+    "standard_storage_fields": [
+        {
+            "always_present_in_vault": true,
+            "database_memory_protection_default": false,
+            "key": "Title"
+        },
+        {
+            "always_present_in_vault": true,
+            "database_memory_protection_default": false,
+            "key": "UserName"
+        },
+        {
+            "always_present_in_vault": true,
+            "database_memory_protection_default": true,
+            "key": "Password"
+        },
+        {
+            "always_present_in_vault": true,
+            "database_memory_protection_default": false,
+            "key": "URL"
+        },
+        {
+            "always_present_in_vault": true,
+            "database_memory_protection_default": false,
+            "key": "Notes"
+        }
+    ],
+    "state_fingerprint": "sha256:9895fdfcb67f169b2fbe9411fc9ca3fc15fd1f242f35cb58a932b0d9b8305085",
+    "supported_field_types": [
+        {
+            "description": "Single-line unprotected string field",
+            "name": "Inline",
+            "protected": false,
+            "writable": true
+        },
+        {
+            "description": "Single-line memory-protected string field",
+            "name": "Protected Inline",
+            "protected": true,
+            "writable": true
+        },
+        {
+            "description": "Multi-line unprotected text field",
+            "name": "Multiline",
+            "protected": false,
+            "writable": true
+        },
+        {
+            "description": "Multi-line memory-protected text field",
+            "name": "Protected Multiline",
+            "protected": true,
+            "writable": true
+        },
+        {
+            "description": "Single-line URL field (alias: URL)",
+            "name": "Inline URL",
+            "protected": false,
+            "writable": true
+        },
+        {
+            "description": "Date/expiry input field such as MM/YY (alias: Date)",
+            "name": "Date Time",
+            "protected": false,
+            "writable": true
+        },
+        {
+            "description": "Visual section header only; cannot store values or be a mapping destination",
+            "name": "Divider",
+            "protected": false,
+            "writable": false
+        }
+    ],
+    "templates": [
+        {
+            "fields": [
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Cardholder",
+                    "label": "Cardholder",
+                    "position": 0,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Card Number",
+                    "label": "Card Number",
+                    "position": 1,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Expiration Date",
+                    "label": "Expiration Date",
+                    "position": 2,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Protected Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "CVV",
+                    "label": "CVV",
+                    "position": 3,
+                    "protected_required": true,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Protected Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "PIN",
+                    "label": "PIN",
+                    "position": 4,
+                    "protected_required": true,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Issuer",
+                    "label": "Issuer",
+                    "position": 5,
+                    "protected_required": false,
+                    "writable": true
+                }
+            ],
+            "icon_number": 66,
+            "icon_uuid": null,
+            "id": "builtin:credit-card",
+            "is_builtin": true,
+            "materialized_in_database": false,
+            "name": "Credit Card",
+            "target_template_uuid": "builtin:credit-card",
+            "template_uuid": null,
+            "template_uuid_hex": null
+        },
+        {
+            "fields": [
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Bank Name",
+                    "label": "Bank Name",
+                    "position": 0,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Account Holder",
+                    "label": "Account Holder",
+                    "position": 1,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Protected Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Account Number",
+                    "label": "Account Number",
+                    "position": 2,
+                    "protected_required": true,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Routing / Sort Code",
+                    "label": "Routing / Sort Code",
+                    "position": 3,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "IBAN",
+                    "label": "IBAN",
+                    "position": 4,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "SWIFT / BIC",
+                    "label": "SWIFT / BIC",
+                    "position": 5,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Protected Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "PIN",
+                    "label": "PIN",
+                    "position": 6,
+                    "protected_required": true,
+                    "writable": true
+                }
+            ],
+            "icon_number": 37,
+            "icon_uuid": null,
+            "id": "builtin:bank-account",
+            "is_builtin": true,
+            "materialized_in_database": false,
+            "name": "Bank Account",
+            "target_template_uuid": "builtin:bank-account",
+            "template_uuid": null,
+            "template_uuid_hex": null
+        },
+        {
+            "fields": [
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Multiline",
+                    "has_default_value": false,
+                    "is_custom_field": false,
+                    "is_divider": false,
+                    "is_standard_field": true,
+                    "key": "Notes",
+                    "label": "Notes",
+                    "position": 0,
+                    "protected_required": false,
+                    "writable": true
+                }
+            ],
+            "icon_number": 44,
+            "icon_uuid": null,
+            "id": "builtin:secure-note",
+            "is_builtin": true,
+            "materialized_in_database": false,
+            "name": "Secure Note",
+            "target_template_uuid": "builtin:secure-note",
+            "template_uuid": null,
+            "template_uuid_hex": null
+        },
+        {
+            "fields": [
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "SSID",
+                    "label": "SSID",
+                    "position": 0,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Protected Inline",
+                    "has_default_value": false,
+                    "is_custom_field": false,
+                    "is_divider": false,
+                    "is_standard_field": true,
+                    "key": "Password",
+                    "label": "Password",
+                    "position": 1,
+                    "protected_required": true,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Security",
+                    "label": "Security",
+                    "position": 2,
+                    "protected_required": false,
+                    "writable": true
+                }
+            ],
+            "icon_number": 1,
+            "icon_uuid": null,
+            "id": "builtin:wifi",
+            "is_builtin": true,
+            "materialized_in_database": false,
+            "name": "Wi-Fi Network",
+            "target_template_uuid": "builtin:wifi",
+            "template_uuid": null,
+            "template_uuid_hex": null
+        },
+        {
+            "fields": [
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Full Name",
+                    "label": "Full Name",
+                    "position": 0,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Email",
+                    "label": "Email",
+                    "position": 1,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Phone",
+                    "label": "Phone",
+                    "position": 2,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Multiline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "Address",
+                    "label": "Address",
+                    "position": 3,
+                    "protected_required": false,
+                    "writable": true
+                },
+                {
+                    "default_value": "",
+                    "default_value_redacted": false,
+                    "field_type": "Protected Inline",
+                    "has_default_value": false,
+                    "is_custom_field": true,
+                    "is_divider": false,
+                    "is_standard_field": false,
+                    "key": "ID Number",
+                    "label": "ID Number",
+                    "position": 4,
+                    "protected_required": true,
+                    "writable": true
+                }
+            ],
+            "icon_number": 9,
+            "icon_uuid": null,
+            "id": "builtin:identity",
+            "is_builtin": true,
+            "materialized_in_database": false,
+            "name": "Identity",
+            "target_template_uuid": "builtin:identity",
+            "template_uuid": null,
+            "template_uuid_hex": null
+        }
+    ]
+}

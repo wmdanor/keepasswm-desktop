@@ -1,0 +1,70 @@
+{
+    "schema_version": 1,
+    "plan_id": "batch-2026-example-001",
+    "description": "Synthetic demonstration batch: normalize 1Password custom fields and recreate card entries with builtin:credit-card template.",
+    "source_fingerprint": "sha256:9895fdfcb67f169b2fbe9411fc9ca3fc15fd1f242f35cb58a932b0d9b8305085",
+    "mapping_presets": {
+        "1p_card_to_builtin_credit_card": {
+            "target_template_uuid": "builtin:credit-card",
+            "description": "Map 1Password card hex attributes onto KeePassXC Credit Card template fields.",
+            "field_mappings": [
+                {
+                    "source": "1p_a4f9c2_cardholder",
+                    "destination": "Cardholder"
+                },
+                {
+                    "source": "1p_a4f9c2_card_number",
+                    "destination": "Card Number"
+                },
+                {
+                    "source": "1p_88bc10_cvv",
+                    "destination": "CVV"
+                },
+                {
+                    "source": "1p_optional_issuer",
+                    "destination": "Issuer",
+                    "optional": true
+                }
+            ]
+        }
+    },
+    "operations": [
+        {
+            "op": "recreate_entry",
+            "entry_uuids": [
+                "20000000-0000-4000-8000-000000000003",
+                "20000000-0000-4000-8000-000000000004"
+            ],
+            "mapping_preset": "1p_card_to_builtin_credit_card"
+        },
+        {
+            "op": "rename_field",
+            "entry_uuids": [
+                "20000000-0000-4000-8000-000000000001",
+                "20000000-0000-4000-8000-000000000002"
+            ],
+            "renames": [
+                {
+                    "from_field": "1p_ab12cd_support_pin",
+                    "to_field": "Support PIN"
+                },
+                {
+                    "from_field": "1p_optional_hint",
+                    "to_field": "Password Hint",
+                    "optional": true
+                }
+            ]
+        },
+        {
+            "op": "rename_field",
+            "entry_uuid": "20000000-0000-4000-8000-000000000001",
+            "from_field": "1p_f00d_section_sep",
+            "to_field": "Legacy Separator"
+        },
+        {
+            "op": "skip",
+            "entry_uuid": "20000000-0000-4000-8000-000000000005",
+            "reason": "Shared legacy login intentionally kept unchanged in this batch."
+        }
+    ]
+}

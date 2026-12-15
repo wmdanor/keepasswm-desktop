@@ -1,0 +1,607 @@
+{
+    "command": "scan",
+    "custom_field_frequencies": [
+        {
+            "associated_entity_types": [
+                {
+                    "candidate_count": 2,
+                    "count": 2,
+                    "entity_kind": "login",
+                    "template_name": "Login (Default)",
+                    "template_uuid": null
+                }
+            ],
+            "can_rename_count": 2,
+            "candidate_count": 2,
+            "count": 2,
+            "empty_count": 0,
+            "from_template_count": 0,
+            "name": "CustomField_0001",
+            "populated_count": 2,
+            "protected_count": 2,
+            "status_counts": {
+                "archived": 0,
+                "candidate": 2,
+                "recycled": 0,
+                "template_definition": 0
+            },
+            "unprotected_count": 0
+        },
+        {
+            "associated_entity_types": [
+                {
+                    "candidate_count": 2,
+                    "count": 2,
+                    "entity_kind": "login",
+                    "template_name": "Login (Default)",
+                    "template_uuid": null
+                }
+            ],
+            "can_rename_count": 2,
+            "candidate_count": 2,
+            "count": 2,
+            "empty_count": 0,
+            "from_template_count": 0,
+            "name": "CustomField_0002",
+            "populated_count": 2,
+            "protected_count": 2,
+            "status_counts": {
+                "archived": 0,
+                "candidate": 2,
+                "recycled": 0,
+                "template_definition": 0
+            },
+            "unprotected_count": 0
+        },
+        {
+            "associated_entity_types": [
+                {
+                    "candidate_count": 2,
+                    "count": 2,
+                    "entity_kind": "login",
+                    "template_name": "Login (Default)",
+                    "template_uuid": null
+                }
+            ],
+            "can_rename_count": 2,
+            "candidate_count": 2,
+            "count": 2,
+            "empty_count": 0,
+            "from_template_count": 0,
+            "name": "CustomField_0003",
+            "populated_count": 2,
+            "protected_count": 0,
+            "status_counts": {
+                "archived": 0,
+                "candidate": 2,
+                "recycled": 0,
+                "template_definition": 0
+            },
+            "unprotected_count": 2
+        },
+        {
+            "associated_entity_types": [
+                {
+                    "candidate_count": 2,
+                    "count": 2,
+                    "entity_kind": "login",
+                    "template_name": "Login (Default)",
+                    "template_uuid": null
+                }
+            ],
+            "can_rename_count": 2,
+            "candidate_count": 2,
+            "count": 2,
+            "empty_count": 0,
+            "from_template_count": 0,
+            "name": "CustomField_0004",
+            "populated_count": 2,
+            "protected_count": 2,
+            "status_counts": {
+                "archived": 0,
+                "candidate": 2,
+                "recycled": 0,
+                "template_definition": 0
+            },
+            "unprotected_count": 0
+        },
+        {
+            "associated_entity_types": [
+                {
+                    "candidate_count": 1,
+                    "count": 1,
+                    "entity_kind": "login",
+                    "template_name": "Login (Default)",
+                    "template_uuid": null
+                }
+            ],
+            "can_rename_count": 1,
+            "candidate_count": 1,
+            "count": 1,
+            "empty_count": 0,
+            "from_template_count": 0,
+            "name": "CustomField_0005",
+            "populated_count": 1,
+            "protected_count": 0,
+            "status_counts": {
+                "archived": 0,
+                "candidate": 1,
+                "recycled": 0,
+                "template_definition": 0
+            },
+            "unprotected_count": 1
+        },
+        {
+            "associated_entity_types": [
+                {
+                    "candidate_count": 1,
+                    "count": 1,
+                    "entity_kind": "login",
+                    "template_name": "Login (Default)",
+                    "template_uuid": null
+                }
+            ],
+            "can_rename_count": 1,
+            "candidate_count": 1,
+            "count": 1,
+            "empty_count": 0,
+            "from_template_count": 0,
+            "name": "CustomField_0006",
+            "populated_count": 1,
+            "protected_count": 0,
+            "status_counts": {
+                "archived": 0,
+                "candidate": 1,
+                "recycled": 0,
+                "template_definition": 0
+            },
+            "unprotected_count": 1
+        }
+    ],
+    "database": {
+        "applied_plan_ids": [],
+        "archive_group_uuid": null,
+        "default_username_configured": false,
+        "entry_templates_group_uuid": null,
+        "file_sha256": "sha256:c21f12f79b62ee3c8f14bd6bde1b21386364c1df296321b193f6176cb3a692a7",
+        "format_version": "3.1",
+        "name": "[REDACTED]",
+        "recycle_bin_enabled": true,
+        "recycle_bin_uuid": null,
+        "state_fingerprint": "sha256:9895fdfcb67f169b2fbe9411fc9ca3fc15fd1f242f35cb58a932b0d9b8305085"
+    },
+    "entries": [
+        {
+            "custom_fields": [
+                {
+                    "can_rename": true,
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "name": "CustomField_0004",
+                    "populated": true,
+                    "protected": true
+                },
+                {
+                    "can_rename": true,
+                    "field_type": "Inline",
+                    "from_template": false,
+                    "name": "CustomField_0005",
+                    "populated": true,
+                    "protected": false
+                }
+            ],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "group_path": "/Group_0002",
+            "group_uuid": "10000000-0000-4000-8000-000000000002",
+            "migration_eligible": true,
+            "presence": {
+                "attachment_count": 0,
+                "has_attachments": false,
+                "has_history": false,
+                "has_outbound_references": false,
+                "has_passkey": false,
+                "has_special_metadata": false,
+                "has_ssh_agent": false,
+                "has_totp": false,
+                "history_count": 0,
+                "inbound_reference_count": 0,
+                "special_metadata_flags": [],
+                "totp_valid": false
+            },
+            "recreate_blockers": [],
+            "standard_fields": {
+                "Notes": {
+                    "populated": true,
+                    "protected": false
+                },
+                "Password": {
+                    "populated": true,
+                    "protected": true
+                },
+                "Title": {
+                    "populated": true,
+                    "protected": false
+                },
+                "URL": {
+                    "populated": true,
+                    "protected": false
+                },
+                "UserName": {
+                    "populated": true,
+                    "protected": false
+                }
+            },
+            "status": "candidate",
+            "tags": [
+                "Tag_0004",
+                "Tag_0005"
+            ],
+            "title": "Entry_0001",
+            "uuid": "20000000-0000-4000-8000-000000000001"
+        },
+        {
+            "custom_fields": [
+                {
+                    "can_rename": true,
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "name": "CustomField_0004",
+                    "populated": true,
+                    "protected": true
+                }
+            ],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "group_path": "/Group_0002",
+            "group_uuid": "10000000-0000-4000-8000-000000000002",
+            "migration_eligible": true,
+            "presence": {
+                "attachment_count": 0,
+                "has_attachments": false,
+                "has_history": false,
+                "has_outbound_references": false,
+                "has_passkey": false,
+                "has_special_metadata": false,
+                "has_ssh_agent": false,
+                "has_totp": false,
+                "history_count": 0,
+                "inbound_reference_count": 0,
+                "special_metadata_flags": [],
+                "totp_valid": false
+            },
+            "recreate_blockers": [],
+            "standard_fields": {
+                "Notes": {
+                    "populated": false,
+                    "protected": false
+                },
+                "Password": {
+                    "populated": true,
+                    "protected": true
+                },
+                "Title": {
+                    "populated": true,
+                    "protected": false
+                },
+                "URL": {
+                    "populated": true,
+                    "protected": false
+                },
+                "UserName": {
+                    "populated": true,
+                    "protected": false
+                }
+            },
+            "status": "candidate",
+            "tags": [
+                "Tag_0001",
+                "Tag_0005"
+            ],
+            "title": "Entry_0002",
+            "uuid": "20000000-0000-4000-8000-000000000002"
+        },
+        {
+            "custom_fields": [],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "group_path": "/Group_0002",
+            "group_uuid": "10000000-0000-4000-8000-000000000002",
+            "migration_eligible": true,
+            "presence": {
+                "attachment_count": 0,
+                "has_attachments": false,
+                "has_history": false,
+                "has_outbound_references": false,
+                "has_passkey": false,
+                "has_special_metadata": false,
+                "has_ssh_agent": false,
+                "has_totp": false,
+                "history_count": 0,
+                "inbound_reference_count": 0,
+                "special_metadata_flags": [],
+                "totp_valid": false
+            },
+            "recreate_blockers": [],
+            "standard_fields": {
+                "Notes": {
+                    "populated": false,
+                    "protected": false
+                },
+                "Password": {
+                    "populated": true,
+                    "protected": true
+                },
+                "Title": {
+                    "populated": true,
+                    "protected": false
+                },
+                "URL": {
+                    "populated": false,
+                    "protected": false
+                },
+                "UserName": {
+                    "populated": true,
+                    "protected": false
+                }
+            },
+            "status": "candidate",
+            "tags": [],
+            "title": "Entry_0003",
+            "uuid": "20000000-0000-4000-8000-000000000005"
+        },
+        {
+            "custom_fields": [
+                {
+                    "can_rename": true,
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "name": "CustomField_0001",
+                    "populated": true,
+                    "protected": true
+                },
+                {
+                    "can_rename": true,
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "name": "CustomField_0002",
+                    "populated": true,
+                    "protected": true
+                },
+                {
+                    "can_rename": true,
+                    "field_type": "Inline",
+                    "from_template": false,
+                    "name": "CustomField_0003",
+                    "populated": true,
+                    "protected": false
+                },
+                {
+                    "can_rename": true,
+                    "field_type": "Inline",
+                    "from_template": false,
+                    "name": "CustomField_0006",
+                    "populated": true,
+                    "protected": false
+                }
+            ],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "group_path": "/Group_0002/Group_0003",
+            "group_uuid": "10000000-0000-4000-8000-000000000003",
+            "migration_eligible": true,
+            "presence": {
+                "attachment_count": 0,
+                "has_attachments": false,
+                "has_history": true,
+                "has_outbound_references": false,
+                "has_passkey": false,
+                "has_special_metadata": false,
+                "has_ssh_agent": false,
+                "has_totp": true,
+                "history_count": 1,
+                "inbound_reference_count": 0,
+                "special_metadata_flags": [],
+                "totp_valid": true
+            },
+            "recreate_blockers": [],
+            "standard_fields": {
+                "Notes": {
+                    "populated": true,
+                    "protected": false
+                },
+                "Password": {
+                    "populated": false,
+                    "protected": true
+                },
+                "Title": {
+                    "populated": true,
+                    "protected": false
+                },
+                "URL": {
+                    "populated": false,
+                    "protected": false
+                },
+                "UserName": {
+                    "populated": false,
+                    "protected": false
+                }
+            },
+            "status": "candidate",
+            "tags": [
+                "Tag_0002",
+                "Tag_0003"
+            ],
+            "title": "Entry_0004",
+            "uuid": "20000000-0000-4000-8000-000000000003"
+        },
+        {
+            "custom_fields": [
+                {
+                    "can_rename": true,
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "name": "CustomField_0001",
+                    "populated": true,
+                    "protected": true
+                },
+                {
+                    "can_rename": true,
+                    "field_type": "Protected Inline",
+                    "from_template": false,
+                    "name": "CustomField_0002",
+                    "populated": true,
+                    "protected": true
+                },
+                {
+                    "can_rename": true,
+                    "field_type": "Inline",
+                    "from_template": false,
+                    "name": "CustomField_0003",
+                    "populated": true,
+                    "protected": false
+                }
+            ],
+            "entity_type": {
+                "is_template_definition": false,
+                "kind": "login",
+                "template_name": "Login (Default)",
+                "template_uuid": null,
+                "template_uuid_hex": null
+            },
+            "group_path": "/Group_0002/Group_0003",
+            "group_uuid": "10000000-0000-4000-8000-000000000003",
+            "migration_eligible": true,
+            "presence": {
+                "attachment_count": 0,
+                "has_attachments": false,
+                "has_history": false,
+                "has_outbound_references": false,
+                "has_passkey": false,
+                "has_special_metadata": false,
+                "has_ssh_agent": false,
+                "has_totp": false,
+                "history_count": 0,
+                "inbound_reference_count": 0,
+                "special_metadata_flags": [],
+                "totp_valid": false
+            },
+            "recreate_blockers": [],
+            "standard_fields": {
+                "Notes": {
+                    "populated": false,
+                    "protected": false
+                },
+                "Password": {
+                    "populated": false,
+                    "protected": true
+                },
+                "Title": {
+                    "populated": true,
+                    "protected": false
+                },
+                "URL": {
+                    "populated": false,
+                    "protected": false
+                },
+                "UserName": {
+                    "populated": false,
+                    "protected": false
+                }
+            },
+            "status": "candidate",
+            "tags": [
+                "Tag_0002",
+                "Tag_0003"
+            ],
+            "title": "Entry_0005",
+            "uuid": "20000000-0000-4000-8000-000000000004"
+        }
+    ],
+    "groups": [
+        {
+            "child_group_uuids": [
+                "10000000-0000-4000-8000-000000000002"
+            ],
+            "direct_entry_count": 0,
+            "is_migration_archive": false,
+            "is_recycle_bin": false,
+            "is_recycled": false,
+            "is_root": true,
+            "is_templates_group": false,
+            "migration_eligible": true,
+            "name": "Group_0001",
+            "parent_uuid": null,
+            "path": "/",
+            "status": "root",
+            "uuid": "10000000-0000-4000-8000-000000000001"
+        },
+        {
+            "child_group_uuids": [
+                "10000000-0000-4000-8000-000000000003"
+            ],
+            "direct_entry_count": 3,
+            "is_migration_archive": false,
+            "is_recycle_bin": false,
+            "is_recycled": false,
+            "is_root": false,
+            "is_templates_group": false,
+            "migration_eligible": true,
+            "name": "Group_0002",
+            "parent_uuid": "10000000-0000-4000-8000-000000000001",
+            "path": "/Group_0002",
+            "status": "active",
+            "uuid": "10000000-0000-4000-8000-000000000002"
+        },
+        {
+            "child_group_uuids": [],
+            "direct_entry_count": 2,
+            "is_migration_archive": false,
+            "is_recycle_bin": false,
+            "is_recycled": false,
+            "is_root": false,
+            "is_templates_group": false,
+            "migration_eligible": true,
+            "name": "Group_0003",
+            "parent_uuid": "10000000-0000-4000-8000-000000000002",
+            "path": "/Group_0002/Group_0003",
+            "status": "active",
+            "uuid": "10000000-0000-4000-8000-000000000003"
+        }
+    ],
+    "redacted": true,
+    "schema_version": 1,
+    "summary": {
+        "archived_entries": 0,
+        "candidate_entries": 5,
+        "distinct_custom_fields": 6,
+        "entries_with_attachments": 0,
+        "entries_with_history": 1,
+        "entries_with_special_metadata": 0,
+        "entries_with_totp": 1,
+        "recycled_entries": 0,
+        "template_definitions": 0,
+        "total_entries": 5,
+        "total_groups": 3
+    }
+}
