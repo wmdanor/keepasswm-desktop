@@ -19,6 +19,7 @@
 
 #include "cli/Utils.h"
 #include "core/AutoTypeAssociations.h"
+#include "core/Clock.h"
 #include "core/CustomData.h"
 #include "core/Database.h"
 #include "core/Entry.h"
@@ -31,6 +32,7 @@
 #include "core/Totp.h"
 #include "core/VaultSession.h"
 #include "format/KeePass2.h"
+#include "format/KeePass2Writer.h"
 #include "keys/CompositeKey.h"
 #include "keys/FileKey.h"
 #include "keys/PasswordKey.h"
@@ -45,11 +47,14 @@
 #include <QJsonDocument>
 #include <QMap>
 #include <QMetaType>
+#include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QSet>
 #include <QtEndian>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -2317,6 +2322,3118 @@ namespace Migration
 
         res.exitCode = 0;
         res.payload = root;
+        return res;
+    }
+
+    namespace
+    {
+        QJsonArray issuesToJson(const QList<ValidationIssue>& issues)
+        {
+            QJsonArray arr;
+            for (const auto& issue : issues) {
+                QJsonObject obj;
+                obj.insert(QStringLiteral("code"), issue.code);
+                obj.insert(QStringLiteral("message"), issue.message);
+                if (issue.operationIndex >= 0) {
+                    obj.insert(QStringLiteral("operation_index"), issue.operationIndex);
+                }
+                if (issue.authoredOperationIndex >= 0) {
+                    obj.insert(QStringLiteral("authored_operation_index"), issue.authoredOperationIndex);
+                }
+                if (!issue.entryUuid.isNull()) {
+                    obj.insert(QStringLiteral("entry_uuid"), formatUuid(issue.entryUuid));
+                }
+                if (!issue.field.isEmpty()) {
+                    obj.insert(QStringLiteral("field"), issue.field);
+                }
+                arr.append(obj);
+            }
+            return arr;
+        }
+
+        void addIssue(QList<ValidationIssue>& list,
+                      const QString& code,
+                      const QString& message,
+                      int opIdx = -1,
+                      int authoredIdx = -1,
+                      const QUuid& entryUuid = {},
+                      const QString& field = {})
+        {
+            list.append({code, message, opIdx, authoredIdx, entryUuid, field});
+        }
+
+        bool hasOnlyAllowedKeys(const QJsonObject& obj, const QSet<QString>& allowedKeys, QStringList& unexpectedKeys)
+        {
+            unexpectedKeys.clear();
+            for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+                if (!allowedKeys.contains(it.key())) {
+                    unexpectedKeys.append(it.key());
+                }
+            }
+            std::sort(unexpectedKeys.begin(), unexpectedKeys.end());
+            return unexpectedKeys.isEmpty();
+        }
+
+        bool parseMappingItem(const QJsonValue& val,
+                              FieldMapping& outMapping,
+                              QList<ValidationIssue>& errors,
+                              int authoredIdx,
+                              const QString& contextLabel)
+        {
+            if (!val.isObject()) {
+                addIssue(errors,
+                         QStringLiteral("invalid_mapping_item"),
+                         QObject::tr("%1 must be a JSON object.").arg(contextLabel),
+                         -1,
+                         authoredIdx);
+                return false;
+            }
+            const QJsonObject obj = val.toObject();
+            static const QSet<QString> allowed{
+                QStringLiteral("source"), QStringLiteral("destination"), QStringLiteral("optional")};
+            QStringList extra;
+            if (!hasOnlyAllowedKeys(obj, allowed, extra)) {
+                addIssue(errors,
+                         QStringLiteral("unexpected_plan_property"),
+                         QObject::tr("Unexpected property '%1' in %2 (secrets or arbitrary values are forbidden).")
+                             .arg(extra.first(), contextLabel),
+                         -1,
+                         authoredIdx,
+                         {},
+                         extra.first());
+                return false;
+            }
+            const QJsonValue srcVal = obj.value(QStringLiteral("source"));
+            const QJsonValue dstVal = obj.value(QStringLiteral("destination"));
+            if (!srcVal.isString() || srcVal.toString().isEmpty() || !dstVal.isString()
+                || dstVal.toString().trimmed().isEmpty()) {
+                addIssue(errors,
+                         QStringLiteral("invalid_mapping_item"),
+                         QObject::tr("%1 requires non-empty string 'source' and 'destination'.").arg(contextLabel),
+                         -1,
+                         authoredIdx);
+                return false;
+            }
+            bool opt = false;
+            if (obj.contains(QStringLiteral("optional"))) {
+                const QJsonValue optVal = obj.value(QStringLiteral("optional"));
+                if (!optVal.isBool()) {
+                    addIssue(errors,
+                             QStringLiteral("invalid_mapping_item"),
+                             QObject::tr("'optional' in %1 must be a boolean.").arg(contextLabel),
+                             -1,
+                             authoredIdx);
+                    return false;
+                }
+                opt = optVal.toBool();
+            }
+            outMapping.source = srcVal.toString();
+            outMapping.destination = dstVal.toString();
+            outMapping.optional = opt;
+            return true;
+        }
+
+        bool isValidPlanId(const QString& id)
+        {
+            static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9._:-]{1,128}$"));
+            return re.match(id).hasMatch();
+        }
+
+        bool isValidFingerprint(const QString& fp)
+        {
+            static const QRegularExpression re(QStringLiteral("^sha256:[0-9a-f]{64}$"));
+            return re.match(fp).hasMatch();
+        }
+
+        bool templateIdsEquivalent(const QString& a, const QString& b)
+        {
+            const QString ta = a.trimmed();
+            const QString tb = b.trimmed();
+            if (ta == tb) {
+                return true;
+            }
+            if (ta.startsWith(QLatin1String("builtin:")) || tb.startsWith(QLatin1String("builtin:"))) {
+                return false;
+            }
+            const QUuid ua = parseUuidFlexible(ta);
+            const QUuid ub = parseUuidFlexible(tb);
+            return !ua.isNull() && ua == ub;
+        }
+
+        QStringList relativeGroupPathNames(const Database& db, const Group* group)
+        {
+            QStringList path;
+            const Group* root = db.rootGroup();
+            for (const Group* cursor = group; cursor != nullptr && cursor != root; cursor = cursor->parentGroup()) {
+                path.prepend(cursor->name());
+            }
+            return path;
+        }
+
+        QString archivePathString(const QStringList& relativeNames)
+        {
+            if (relativeNames.isEmpty()) {
+                return QStringLiteral("/") + QLatin1String(ArchiveGroupName);
+            }
+            return QStringLiteral("/") + QLatin1String(ArchiveGroupName) + QLatin1Char('/')
+                   + relativeNames.join(QLatin1Char('/'));
+        }
+
+        const Group* findArchiveTargetGroup(const Database& db, const QStringList& relativeNames)
+        {
+            const Group* archiveRoot = findMigrationArchiveGroup(db);
+            if (!archiveRoot) {
+                return nullptr;
+            }
+            const Group* cursor = archiveRoot;
+            for (const QString& folderName : relativeNames) {
+                const Group* next = nullptr;
+                for (const Group* child : cursor->children()) {
+                    if (child && !child->isRecycled() && child->name() == folderName) {
+                        next = child;
+                        break;
+                    }
+                }
+                if (!next) {
+                    return nullptr;
+                }
+                cursor = next;
+            }
+            return cursor;
+        }
+
+        bool ensureArchiveTargetGroup(VaultSession& session,
+                                      Database& db,
+                                      const QStringList& relativeNames,
+                                      QUuid& outGroupUuid,
+                                      QString* error)
+        {
+            const Group* root = db.rootGroup();
+            if (!root) {
+                if (error) {
+                    *error = QObject::tr("Root group is missing.");
+                }
+                return false;
+            }
+
+            const Group* archiveConst = findMigrationArchiveGroup(db);
+            QUuid cursorUuid = archiveConst ? archiveConst->uuid() : QUuid();
+            if (cursorUuid.isNull()) {
+                VaultSession::GroupEdit edit{QLatin1String(ArchiveGroupName)};
+                edit.searchingEnabled = 2; // Group::Disable
+                edit.autoTypeEnabled = 2; // Group::Disable
+                edit.browserHideEntries = 1; // Group::Enable
+                cursorUuid = session.createGroup(root->uuid(), edit, error);
+                if (cursorUuid.isNull()) {
+                    return false;
+                }
+            }
+
+            for (const QString& folderName : relativeNames) {
+                const Group* cursor = db.rootGroup()->findGroupByUuid(cursorUuid);
+                if (!cursor) {
+                    if (error) {
+                        *error = QObject::tr("Archive parent group vanished unexpectedly.");
+                    }
+                    return false;
+                }
+                QUuid childUuid;
+                for (const Group* child : cursor->children()) {
+                    if (child && !child->isRecycled() && child->name() == folderName) {
+                        childUuid = child->uuid();
+                        break;
+                    }
+                }
+                if (childUuid.isNull()) {
+                    VaultSession::GroupEdit subEdit(folderName);
+                    subEdit.searchingEnabled = 2;
+                    subEdit.autoTypeEnabled = 2;
+                    subEdit.browserHideEntries = 1;
+                    childUuid = session.createGroup(cursorUuid, subEdit, error);
+                    if (childUuid.isNull()) {
+                        return false;
+                    }
+                }
+                cursorUuid = childUuid;
+            }
+
+            outGroupUuid = cursorUuid;
+            return true;
+        }
+
+        bool isStandardFieldProtectedDefault(const Metadata* meta,
+                                             const QHash<QString, const VaultSession::TemplateField*>& schemaMap,
+                                             const QString& key)
+        {
+            const auto* sf = schemaMap.value(key, nullptr);
+            if (sf && sf->protectedValue) {
+                return true;
+            }
+            if (!meta) {
+                return key == EntryAttributes::PasswordKey;
+            }
+            if (key == EntryAttributes::TitleKey) {
+                return meta->protectTitle();
+            }
+            if (key == EntryAttributes::UserNameKey) {
+                return meta->protectUsername();
+            }
+            if (key == EntryAttributes::PasswordKey) {
+                return meta->protectPassword();
+            }
+            if (key == EntryAttributes::URLKey) {
+                return meta->protectUrl();
+            }
+            if (key == EntryAttributes::NotesKey) {
+                return meta->protectNotes();
+            }
+            return false;
+        }
+
+        bool entryReferencesCustomField(const Entry& entry, const QString& fieldName)
+        {
+            if (sortedCustomPlaceholders(entry.defaultAutoTypeSequence()).contains(fieldName)) {
+                return true;
+            }
+            if (sortedCustomPlaceholders(entry.overrideUrl()).contains(fieldName)) {
+                return true;
+            }
+            for (const auto& assoc : entry.autoTypeAssociations()->getAll()) {
+                if (sortedCustomPlaceholders(assoc.sequence).contains(fieldName)) {
+                    return true;
+                }
+            }
+            const auto* attrs = entry.attributes();
+            for (const QString& k : attrs->keys()) {
+                if (sortedCustomPlaceholders(attrs->value(k)).contains(fieldName)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        QSharedPointer<Database> cloneDatabaseInMemory(const Database& src)
+        {
+            auto copy = QSharedPointer<Database>::create();
+            copy->setEmitModified(false);
+            copy->setFormatVersion(src.formatVersion());
+            copy->setCipher(src.cipher());
+            copy->setCompressionAlgorithm(src.compressionAlgorithm());
+            if (src.kdf()) {
+                copy->setKdf(src.kdf()->clone());
+            }
+            copy->setPublicCustomData(src.publicCustomData());
+            copy->setDeletedObjects(src.deletedObjects());
+
+            auto* dstMeta = copy->metadata();
+            const auto* srcMeta = src.metadata();
+            dstMeta->setUpdateDatetime(false);
+            dstMeta->copyAttributesFrom(srcMeta);
+            dstMeta->setNameChanged(srcMeta->nameChanged());
+            dstMeta->setDescriptionChanged(srcMeta->descriptionChanged());
+            dstMeta->setDefaultUserNameChanged(srcMeta->defaultUserNameChanged());
+            dstMeta->setDatabaseKeyChanged(srcMeta->databaseKeyChanged());
+            dstMeta->setRecycleBinChanged(srcMeta->recycleBinChanged());
+            dstMeta->setEntryTemplatesGroupChanged(srcMeta->entryTemplatesGroupChanged());
+            dstMeta->setSettingsChanged(srcMeta->settingsChanged());
+            for (const QUuid& iconUuid : srcMeta->customIconsOrder()) {
+                dstMeta->addCustomIcon(iconUuid, srcMeta->customIcon(iconUuid));
+            }
+            dstMeta->customData()->copyDataFrom(srcMeta->customData());
+
+            Group* oldRoot =
+                copy->setRootGroup(src.rootGroup()->clone(Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+            delete oldRoot;
+
+            // Restore exact TimeInfo and group/entry pointer links altered by Group::clone/Entry::setGroup
+            QHash<QUuid, const Entry*> srcEntries;
+            QHash<QUuid, const Group*> srcGroups;
+            for (const Group* g : src.rootGroup()->groupsRecursive(true)) {
+                srcGroups.insert(g->uuid(), g);
+                for (const Entry* e : g->entries()) {
+                    srcEntries.insert(e->uuid(), e);
+                }
+            }
+            for (Group* g : copy->rootGroup()->groupsRecursive(true)) {
+                const Group* sg = srcGroups.value(g->uuid(), nullptr);
+                if (sg) {
+                    g->setUpdateTimeinfo(false);
+                    g->setTimeInfo(sg->timeInfo());
+                    g->setPreviousParentGroupUuid(sg->previousParentGroupUuid());
+                    if (sg->lastTopVisibleEntry()) {
+                        g->setLastTopVisibleEntry(
+                            copy->rootGroup()->findEntryByUuid(sg->lastTopVisibleEntry()->uuid()));
+                    }
+                    g->setUpdateTimeinfo(true);
+                }
+                for (Entry* e : g->entries()) {
+                    const Entry* se = srcEntries.value(e->uuid(), nullptr);
+                    if (se) {
+                        e->setUpdateTimeinfo(false);
+                        e->setTimeInfo(se->timeInfo());
+                        e->setPreviousParentGroupUuid(se->previousParentGroupUuid());
+                        e->setUpdateTimeinfo(true);
+                    }
+                }
+            }
+
+            if (srcMeta->recycleBin()) {
+                dstMeta->setRecycleBin(copy->rootGroup()->findGroupByUuid(srcMeta->recycleBin()->uuid()));
+            }
+            if (srcMeta->entryTemplatesGroup()) {
+                dstMeta->setEntryTemplatesGroup(
+                    copy->rootGroup()->findGroupByUuid(srcMeta->entryTemplatesGroup()->uuid()));
+            }
+            if (srcMeta->lastSelectedGroup()) {
+                dstMeta->setLastSelectedGroup(copy->rootGroup()->findGroupByUuid(srcMeta->lastSelectedGroup()->uuid()));
+            }
+            if (srcMeta->lastTopVisibleGroup()) {
+                dstMeta->setLastTopVisibleGroup(
+                    copy->rootGroup()->findGroupByUuid(srcMeta->lastTopVisibleGroup()->uuid()));
+            }
+
+            dstMeta->setUpdateDatetime(true);
+            copy->updateTagList();
+            copy->markAsClean();
+            copy->setEmitModified(true);
+            return copy;
+        }
+
+        struct ResolvedTargetTemplate
+        {
+            bool isBuiltin = false;
+            QString canonicalTargetId; // "builtin:..." or hyphenated UUID
+            QString builtinId;
+            QUuid existingEntryUuid;
+            QString name;
+            QList<VaultSession::TemplateField> schema;
+        };
+
+        bool resolveTargetTemplateForBatch(const VaultSession& session,
+                                           const Database& db,
+                                           const Group* archiveGroup,
+                                           const QString& requestedRaw,
+                                           const QHash<QString, QUuid>& materializedBuiltins,
+                                           ResolvedTargetTemplate& out,
+                                           QString& outErrorCode,
+                                           QString& outErrorMsg)
+        {
+            const QString req = requestedRaw.trimmed();
+            if (req.isEmpty()) {
+                outErrorCode = QStringLiteral("invalid_target_template");
+                outErrorMsg = QObject::tr("target_template_uuid cannot be empty.");
+                return false;
+            }
+
+            const auto allTemplates = session.templates();
+            if (req.startsWith(QLatin1String("builtin:"))) {
+                // First check if already materialized in this batch or previously in DB
+                const QUuid preMat = materializedBuiltins.value(req);
+                if (!preMat.isNull()) {
+                    for (const auto& t : allTemplates) {
+                        if (!t.builtIn && t.entryUuid == preMat) {
+                            out.isBuiltin = true;
+                            out.canonicalTargetId = req;
+                            out.builtinId = req;
+                            out.existingEntryUuid = t.entryUuid;
+                            out.name = t.name;
+                            out.schema = t.fields;
+                            return true;
+                        }
+                    }
+                }
+                for (const auto& t : allTemplates) {
+                    if (t.builtIn && t.id == req) {
+                        out.isBuiltin = true;
+                        out.canonicalTargetId = req;
+                        out.builtinId = req;
+                        out.name = t.name;
+                        out.schema = t.fields;
+                        return true;
+                    }
+                }
+                outErrorCode = QStringLiteral("invalid_target_template");
+                outErrorMsg = QObject::tr("Unknown built-in template '%1'.").arg(req);
+                return false;
+            }
+
+            const QUuid targetUuid = parseUuidFlexible(req);
+            if (targetUuid.isNull()) {
+                outErrorCode = QStringLiteral("invalid_target_template");
+                outErrorMsg = QObject::tr("Malformed target_template_uuid '%1'.").arg(req);
+                return false;
+            }
+
+            const Entry* rawDef = db.rootGroup()->findEntryByUuid(targetUuid);
+            if (!rawDef || !isTemplateEntry(db, *rawDef)
+                || (archiveGroup && isInSubtree(rawDef->group(), archiveGroup))) {
+                outErrorCode = QStringLiteral("invalid_target_template");
+                outErrorMsg = QObject::tr("Target template UUID %1 does not refer to a valid active template.")
+                                  .arg(formatUuid(targetUuid));
+                return false;
+            }
+
+            for (const auto& t : allTemplates) {
+                if (!t.builtIn && t.entryUuid == targetUuid) {
+                    out.isBuiltin = false;
+                    out.canonicalTargetId = formatUuid(targetUuid);
+                    out.existingEntryUuid = targetUuid;
+                    out.name = t.name;
+                    out.schema = t.fields;
+                    return true;
+                }
+            }
+
+            outErrorCode = QStringLiteral("invalid_target_template");
+            outErrorMsg = QObject::tr("Target template UUID %1 is unavailable.").arg(formatUuid(targetUuid));
+            return false;
+        }
+
+        // Compute normalized map of customData ignoring auto-generated keys
+        QMap<QString, QString> userCustomDataMap(const CustomData* cd, bool ignoreCustomFieldOrder = false)
+        {
+            QMap<QString, QString> out;
+            if (!cd) {
+                return out;
+            }
+            for (const QString& k : cd->keys()) {
+                if (k == CustomData::LastModified || k == CustomData::RandomSlug
+                    || (ignoreCustomFieldOrder && k == CustomFieldOrderKey)) {
+                    continue;
+                }
+                out.insert(k, cd->value(k));
+            }
+            return out;
+        }
+
+        bool entriesMatchExact(const Entry& expected,
+                               const Entry& actual,
+                               const Metadata& expectedMeta,
+                               const Metadata& actualMeta,
+                               bool ignoreUuid,
+                               bool ignoreTimeLocation,
+                               bool ignoreCustomFieldOrder,
+                               QString& mismatchReason)
+        {
+            if (!ignoreUuid && expected.uuid() != actual.uuid()) {
+                mismatchReason = QStringLiteral("entry UUID mismatch");
+                return false;
+            }
+            if (expected.iconNumber() != actual.iconNumber() || expected.iconUuid() != actual.iconUuid()) {
+                mismatchReason = QStringLiteral("icon mismatch");
+                return false;
+            }
+            if (expected.foregroundColor() != actual.foregroundColor()
+                || expected.backgroundColor() != actual.backgroundColor()
+                || expected.overrideUrl() != actual.overrideUrl() || expected.tags() != actual.tags()
+                || expected.excludeFromReports() != actual.excludeFromReports()) {
+                mismatchReason = QStringLiteral("visual/tag/override metadata mismatch");
+                return false;
+            }
+
+            const TimeInfo& eti = expected.timeInfo();
+            const TimeInfo& ati = actual.timeInfo();
+            if (eti.expires() != ati.expires()
+                || eti.creationTime().toUTC().toSecsSinceEpoch() != ati.creationTime().toUTC().toSecsSinceEpoch()
+                || eti.lastModificationTime().toUTC().toSecsSinceEpoch()
+                       != ati.lastModificationTime().toUTC().toSecsSinceEpoch()
+                || (eti.expires()
+                    && eti.expiryTime().toUTC().toSecsSinceEpoch() != ati.expiryTime().toUTC().toSecsSinceEpoch())) {
+                mismatchReason = QStringLiteral("timestamp/expiry mismatch");
+                return false;
+            }
+            if (!ignoreTimeLocation
+                && eti.locationChanged().toUTC().toSecsSinceEpoch()
+                       != ati.locationChanged().toUTC().toSecsSinceEpoch()) {
+                mismatchReason = QStringLiteral("locationChanged timestamp mismatch");
+                return false;
+            }
+
+            if (expected.autoTypeEnabled() != actual.autoTypeEnabled()
+                || expected.autoTypeObfuscation() != actual.autoTypeObfuscation()
+                || expected.defaultAutoTypeSequence() != actual.defaultAutoTypeSequence()
+                || *expected.autoTypeAssociations() != *actual.autoTypeAssociations()) {
+                mismatchReason = QStringLiteral("Auto-Type settings or associations mismatch");
+                return false;
+            }
+
+            const EntryAttributes* ea = expected.attributes();
+            const EntryAttributes* aa = actual.attributes();
+            QStringList eKeys = ea->keys();
+            QStringList aKeys = aa->keys();
+            std::sort(eKeys.begin(), eKeys.end());
+            std::sort(aKeys.begin(), aKeys.end());
+            if (eKeys != aKeys) {
+                mismatchReason = QStringLiteral("attribute key set mismatch");
+                return false;
+            }
+            for (const QString& k : eKeys) {
+                if (ea->value(k) != aa->value(k)) {
+                    mismatchReason = QObject::tr("attribute value mismatch on field '%1'").arg(k);
+                    return false;
+                }
+                if (isEffectiveAttributeProtected(&expectedMeta, ea, k)
+                    != isEffectiveAttributeProtected(&actualMeta, aa, k)) {
+                    mismatchReason = QObject::tr("attribute protection mismatch on field '%1'").arg(k);
+                    return false;
+                }
+            }
+
+            const EntryAttachments* eAtt = expected.attachments();
+            const EntryAttachments* aAtt = actual.attachments();
+            QStringList eAttKeys = eAtt->keys();
+            QStringList aAttKeys = aAtt->keys();
+            std::sort(eAttKeys.begin(), eAttKeys.end());
+            std::sort(aAttKeys.begin(), aAttKeys.end());
+            if (eAttKeys != aAttKeys) {
+                mismatchReason = QStringLiteral("attachment names mismatch");
+                return false;
+            }
+            for (const QString& ak : eAttKeys) {
+                if (eAtt->value(ak) != aAtt->value(ak)) {
+                    mismatchReason = QObject::tr("attachment content mismatch for '%1'").arg(ak);
+                    return false;
+                }
+            }
+
+            if (userCustomDataMap(expected.customData(), ignoreCustomFieldOrder)
+                != userCustomDataMap(actual.customData(), ignoreCustomFieldOrder)) {
+                mismatchReason = QStringLiteral("CustomData mismatch");
+                return false;
+            }
+
+            const auto& eHist = expected.historyItems();
+            const auto& aHist = actual.historyItems();
+            if (eHist.size() != aHist.size()) {
+                mismatchReason = QObject::tr("history count mismatch (%1 vs %2)").arg(eHist.size()).arg(aHist.size());
+                return false;
+            }
+            for (int i = 0; i < eHist.size(); ++i) {
+                QString subReason;
+                if (!entriesMatchExact(*eHist.at(i),
+                                       *aHist.at(i),
+                                       expectedMeta,
+                                       actualMeta,
+                                       /*ignoreUuid=*/true,
+                                       /*ignoreTimeLocation=*/false,
+                                       /*ignoreCustomFieldOrder=*/false,
+                                       subReason)) {
+                    mismatchReason = QObject::tr("history item %1: %2").arg(i).arg(subReason);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        struct ExpectedRecreateState
+        {
+            QUuid expectedTemplateUuid;
+            QString targetTemplateName;
+            QMap<QString, QPair<QString, bool>> expectedAttributes; // key -> {value, protected}
+            bool expectCustomIconUuid = false;
+            QUuid expectedIconUuid;
+            int expectedIconNumber = 0;
+        };
+
+        bool computeExpectedRecreateState(const Entry& srcOrig,
+                                          const Metadata& srcMeta,
+                                          const Metadata& tgtMeta,
+                                          const ResolvedTargetTemplate& resolvedTmpl,
+                                          const QUuid& resolvedTemplateUuid,
+                                          const MigrationOperation& op,
+                                          ExpectedRecreateState& out,
+                                          QString& outErrCode,
+                                          QString& outErrMsg)
+        {
+            const EntryAttributes* origAttrs = srcOrig.attributes();
+            out.expectedTemplateUuid = resolvedTemplateUuid;
+            out.targetTemplateName = resolvedTmpl.name;
+
+            QHash<QString, const VaultSession::TemplateField*> schemaMap;
+            QSet<QString> dividerKeys;
+            for (const auto& sf : resolvedTmpl.schema) {
+                if (sf.type == VaultSession::FieldType::Divider) {
+                    dividerKeys.insert(sf.key);
+                } else if (!schemaMap.contains(sf.key)) {
+                    schemaMap.insert(sf.key, &sf);
+                }
+            }
+
+            QSet<QString> mappedSources;
+            QSet<QString> mappedDestinations;
+            QMap<QString, QPair<QString, bool>> mappedValues; // dest -> {value, protected}
+
+            for (const auto& m : op.fieldMappings) {
+                if (!EntryAttributes::isDefaultAttribute(m.source) && !isCustomField(m.source)) {
+                    outErrCode = QStringLiteral("invalid_mapping_source");
+                    outErrMsg = QObject::tr("Source field '%1' is reserved or unsupported.").arg(m.source);
+                    return false;
+                }
+                if (m.destination.trimmed().isEmpty()
+                    || (!EntryAttributes::isDefaultAttribute(m.destination) && !isCustomField(m.destination))
+                    || dividerKeys.contains(m.destination)) {
+                    outErrCode = QStringLiteral("invalid_mapping_destination");
+                    outErrMsg =
+                        QObject::tr("Destination field '%1' is reserved, empty, or a divider.").arg(m.destination);
+                    return false;
+                }
+                if (mappedSources.contains(m.source)) {
+                    outErrCode = QStringLiteral("duplicate_mapping_source");
+                    outErrMsg = QObject::tr("Duplicate mapping source '%1'.").arg(m.source);
+                    return false;
+                }
+                if (mappedDestinations.contains(m.destination)) {
+                    outErrCode = QStringLiteral("duplicate_mapping_destination");
+                    outErrMsg = QObject::tr("Duplicate mapping destination '%1'.").arg(m.destination);
+                    return false;
+                }
+                if (!origAttrs->hasKey(m.source)) {
+                    if (m.optional) {
+                        continue;
+                    }
+                    outErrCode = QStringLiteral("invalid_mapping_source");
+                    outErrMsg = QObject::tr("Source field '%1' does not exist on entry %2.")
+                                    .arg(m.source, formatUuid(srcOrig.uuid()));
+                    return false;
+                }
+
+                const bool srcProt = isEffectiveAttributeProtected(&srcMeta, origAttrs, m.source);
+                bool dstProt = srcProt;
+                if (EntryAttributes::isDefaultAttribute(m.destination)) {
+                    const bool dstDefaultProt = isStandardFieldProtectedDefault(&tgtMeta, schemaMap, m.destination);
+                    if (srcProt && !dstDefaultProt) {
+                        outErrCode = QStringLiteral("protection_downgrade_rejected");
+                        outErrMsg = QObject::tr("Cannot map protected field '%1' to unprotected standard field '%2'.")
+                                        .arg(m.source, m.destination);
+                        return false;
+                    }
+                    dstProt = dstDefaultProt || srcProt;
+                } else {
+                    const auto* sf = schemaMap.value(m.destination, nullptr);
+                    dstProt = srcProt || (sf && sf->protectedValue);
+                }
+
+                mappedSources.insert(m.source);
+                mappedDestinations.insert(m.destination);
+                mappedValues.insert(m.destination, {origAttrs->value(m.source), dstProt});
+            }
+
+            // Standard fields: ensure populated unmapped fields aren't overwritten and empty unmapped don't inherit
+            // defaultUserName
+            for (const QString& stdKey : EntryAttributes::DefaultAttributes) {
+                const bool hasMappedIn = mappedDestinations.contains(stdKey);
+                const bool stdMappedOut = mappedSources.contains(stdKey);
+                const QString origVal = origAttrs->value(stdKey);
+                const bool origProt = isEffectiveAttributeProtected(&srcMeta, origAttrs, stdKey);
+                const bool tgtDefaultProt = isStandardFieldProtectedDefault(&tgtMeta, schemaMap, stdKey);
+
+                if (!stdMappedOut && !origVal.isEmpty()) {
+                    if (hasMappedIn) {
+                        outErrCode = QStringLiteral("destination_collision_with_populated_field");
+                        outErrMsg = QObject::tr("Mapping overwrites populated standard field '%1' on entry %2.")
+                                        .arg(stdKey, formatUuid(srcOrig.uuid()));
+                        return false;
+                    }
+                    if (origProt && !tgtDefaultProt && !origAttrs->isProtected(stdKey)) {
+                        outErrCode = QStringLiteral("protection_downgrade_rejected");
+                        outErrMsg = QObject::tr("Standard field '%1' would lose memory protection.").arg(stdKey);
+                        return false;
+                    }
+                    out.expectedAttributes.insert(stdKey, {origVal, origProt || tgtDefaultProt});
+                } else if (hasMappedIn) {
+                    out.expectedAttributes.insert(stdKey, mappedValues.value(stdKey));
+                } else {
+                    const auto* sf = schemaMap.value(stdKey, nullptr);
+                    const QString defVal = (sf && !sf->defaultValue.isEmpty()) ? sf->defaultValue : QString();
+                    out.expectedAttributes.insert(stdKey, {defVal, tgtDefaultProt});
+                }
+            }
+
+            // Custom visible fields: preserve unmapped, check collisions
+            for (const QString& key : origAttrs->customKeys()) {
+                if (!isCustomField(key) || mappedSources.contains(key)) {
+                    continue;
+                }
+                if (mappedDestinations.contains(key)) {
+                    outErrCode = QStringLiteral("destination_collision");
+                    outErrMsg =
+                        QObject::tr("Mapping destination '%1' collides with unmapped custom field '%1'.").arg(key);
+                    return false;
+                }
+                const auto* sf = schemaMap.value(key, nullptr);
+                if (sf && !sf->defaultValue.isEmpty() && sf->defaultValue != origAttrs->value(key)) {
+                    outErrCode = QStringLiteral("destination_collision_with_template_default");
+                    outErrMsg =
+                        QObject::tr("Unmapped custom field '%1' collides with template default value.").arg(key);
+                    return false;
+                }
+                const bool prot = origAttrs->isProtected(key) || (sf && sf->protectedValue);
+                out.expectedAttributes.insert(key, {origAttrs->value(key), prot});
+            }
+
+            // Apply mapped custom destinations
+            for (auto it = mappedValues.constBegin(); it != mappedValues.constEnd(); ++it) {
+                if (!EntryAttributes::isDefaultAttribute(it.key())) {
+                    out.expectedAttributes.insert(it.key(), it.value());
+                }
+            }
+
+            // Apply unpopulated template custom defaults
+            for (const auto& sf : resolvedTmpl.schema) {
+                if (!sf.custom || sf.type == VaultSession::FieldType::Divider || sf.defaultValue.isEmpty()) {
+                    continue;
+                }
+                if (!out.expectedAttributes.contains(sf.key)) {
+                    out.expectedAttributes.insert(sf.key, {sf.defaultValue, sf.protectedValue});
+                }
+            }
+
+            // Copy TOTP, KP2A_URL*, and _EXEC_CMD metadata attributes unchanged
+            for (const QString& key : origAttrs->keys()) {
+                if (isTotpAttribute(key) || isAdditionalUrlAttribute(key)
+                    || key == EntryAttributes::RememberCmdExecAttr) {
+                    out.expectedAttributes.insert(key, {origAttrs->value(key), origAttrs->isProtected(key)});
+                }
+            }
+
+            out.expectedAttributes.insert(TemplateUuidKey, {formatUuidHex(resolvedTemplateUuid), false});
+
+            // Verify {S:<FieldName>} custom placeholders on all transferred strings remain resolvable
+            auto checkPlaceholders = [&](const QString& text) -> QString {
+                for (const QString& refKey : sortedCustomPlaceholders(text)) {
+                    if (!out.expectedAttributes.contains(refKey)) {
+                        return refKey;
+                    }
+                }
+                return {};
+            };
+
+            QString broken = checkPlaceholders(srcOrig.defaultAutoTypeSequence());
+            if (broken.isEmpty()) {
+                broken = checkPlaceholders(srcOrig.overrideUrl());
+            }
+            if (broken.isEmpty()) {
+                for (const auto& assoc : srcOrig.autoTypeAssociations()->getAll()) {
+                    broken = checkPlaceholders(assoc.sequence);
+                    if (!broken.isEmpty()) {
+                        break;
+                    }
+                }
+            }
+            if (broken.isEmpty()) {
+                for (auto it = out.expectedAttributes.constBegin(); it != out.expectedAttributes.constEnd(); ++it) {
+                    broken = checkPlaceholders(it.value().first);
+                    if (!broken.isEmpty()) {
+                        break;
+                    }
+                }
+            }
+            if (!broken.isEmpty()) {
+                outErrCode = QStringLiteral("placeholder_reference_broken");
+                outErrMsg = QObject::tr("Placeholder '{S:%1}' would break because destination entry lacks field '%1'.")
+                                .arg(broken);
+                return false;
+            }
+
+            return true;
+        }
+
+        struct BatchExecutionOutput
+        {
+            bool ok = false;
+            QString inputFingerprint;
+            QString outputFingerprint;
+            QList<ValidationIssue> errors;
+            QList<ValidationIssue> warnings;
+            QJsonArray operationsReport;
+            QJsonArray uuidMappings;
+            QJsonObject summary;
+        };
+
+        BatchExecutionOutput executeBatchOnWorkingDb(const QSharedPointer<Database>& workingDb,
+                                                     const MigrationPlan& plan,
+                                                     const QList<ValidationIssue>& initialErrors)
+        {
+            BatchExecutionOutput out;
+            out.errors = initialErrors;
+            out.inputFingerprint = computeDatabaseFingerprint(*workingDb);
+
+            if (out.inputFingerprint != plan.sourceFingerprint) {
+                addIssue(out.errors,
+                         QStringLiteral("stale_source_fingerprint"),
+                         QObject::tr("Plan source_fingerprint does not match the source database state."));
+            }
+
+            if (appliedPlansFromMetadata(workingDb->metadata()).contains(plan.planId)) {
+                addIssue(out.errors,
+                         QStringLiteral("duplicate_plan_id"),
+                         QObject::tr("Plan '%1' has already been applied to this database.").arg(plan.planId));
+            }
+
+            VaultSession session;
+            QString adoptErr;
+            if (!session.adoptDatabase(workingDb, &adoptErr)) {
+                addIssue(out.errors, QStringLiteral("database_adopt_failed"), adoptErr);
+                return out;
+            }
+
+            const VaultIndex initialIdx = VaultIndex::build(workingDb);
+            QHash<QString, QUuid> materializedBuiltins;
+            for (auto it = initialIdx.builtinIdByMaterializedUuid.constBegin();
+                 it != initialIdx.builtinIdByMaterializedUuid.constEnd();
+                 ++it) {
+                materializedBuiltins.insert(it.value(), it.key());
+            }
+
+            QHash<QUuid, QPair<QStringList, QUuid>> archiveTargetCache;
+            int renameCount = 0;
+            int recreateCount = 0;
+            int skipCount = 0;
+            int noopCount = 0;
+
+            for (const MigrationOperation& op : plan.operations) {
+                QJsonObject opRep;
+                opRep.insert(QStringLiteral("operation_index"), op.expandedOperationIndex);
+                opRep.insert(QStringLiteral("authored_operation_index"), op.authoredOperationIndex);
+                opRep.insert(QStringLiteral("entry_uuid"), formatUuid(op.entryUuid));
+
+                const Entry* initialEntry = initialIdx.entryByUuid.value(op.entryUuid, nullptr);
+                if (!initialEntry) {
+                    opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                    opRep.insert(QStringLiteral("error_code"), QStringLiteral("entry_not_found"));
+                    addIssue(out.errors,
+                             QStringLiteral("entry_not_found"),
+                             QObject::tr("Entry %1 does not exist in source database.").arg(formatUuid(op.entryUuid)),
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             op.entryUuid);
+                    out.operationsReport.append(opRep);
+                    continue;
+                }
+
+                const EntryStatus status = initialIdx.statusByEntry.value(initialEntry);
+                if (status != EntryStatus::Candidate) {
+                    opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                    opRep.insert(QStringLiteral("error_code"), QStringLiteral("ineligible_entry_status"));
+                    addIssue(out.errors,
+                             QStringLiteral("ineligible_entry_status"),
+                             QObject::tr("Entry %1 has status '%2' and cannot be migrated.")
+                                 .arg(formatUuid(op.entryUuid), entryStatusString(status)),
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             op.entryUuid);
+                    out.operationsReport.append(opRep);
+                    continue;
+                }
+
+                Entry* liveEntry = workingDb->rootGroup()->findEntryByUuid(op.entryUuid);
+                if (!liveEntry) {
+                    addIssue(out.errors,
+                             QStringLiteral("entry_not_found"),
+                             QObject::tr("Entry %1 disappeared during batch.").arg(formatUuid(op.entryUuid)),
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             op.entryUuid);
+                    continue;
+                }
+
+                if (op.type == OpType::Skip) {
+                    opRep.insert(QStringLiteral("op"), QStringLiteral("skip"));
+                    opRep.insert(QStringLiteral("status"), QStringLiteral("skipped"));
+                    if (!op.reason.isEmpty()) {
+                        opRep.insert(QStringLiteral("reason"), op.reason);
+                    }
+                    ++skipCount;
+                    out.operationsReport.append(opRep);
+                    continue;
+                }
+
+                if (op.type == OpType::RenameField) {
+                    opRep.insert(QStringLiteral("op"), QStringLiteral("rename_field"));
+                    opRep.insert(QStringLiteral("from_field"), op.fromField);
+                    opRep.insert(QStringLiteral("to_field"), op.toField);
+
+                    const EntryAttributes* attrs = liveEntry->attributes();
+                    if (!attrs->hasKey(op.fromField)) {
+                        if (op.optionalRename) {
+                            opRep.insert(QStringLiteral("status"), QStringLiteral("noop_optional"));
+                            opRep.insert(QStringLiteral("applied"), false);
+                            ++noopCount;
+                            out.operationsReport.append(opRep);
+                            continue;
+                        }
+                        opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                        opRep.insert(QStringLiteral("error_code"), QStringLiteral("missing_source_field"));
+                        addIssue(out.errors,
+                                 QStringLiteral("missing_source_field"),
+                                 QObject::tr("Field '%1' does not exist on entry %2.")
+                                     .arg(op.fromField, formatUuid(op.entryUuid)),
+                                 op.expandedOperationIndex,
+                                 op.authoredOperationIndex,
+                                 op.entryUuid,
+                                 op.fromField);
+                        out.operationsReport.append(opRep);
+                        continue;
+                    }
+
+                    const ResolvedEntityType et = resolveEntityType(initialIdx, *liveEntry, RedactionMap{});
+                    if (!canRenameCustomField(attrs, et.templateDef, et.schema, op.fromField)) {
+                        opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                        opRep.insert(QStringLiteral("error_code"), QStringLiteral("cannot_rename_field"));
+                        addIssue(
+                            out.errors,
+                            QStringLiteral("cannot_rename_field"),
+                            QObject::tr("Field '%1' on entry %2 is reserved or template-defined and cannot be renamed.")
+                                .arg(op.fromField, formatUuid(op.entryUuid)),
+                            op.expandedOperationIndex,
+                            op.authoredOperationIndex,
+                            op.entryUuid,
+                            op.fromField);
+                        out.operationsReport.append(opRep);
+                        continue;
+                    }
+
+                    if (op.toField.trimmed().isEmpty() || op.toField == op.fromField || !isCustomField(op.toField)) {
+                        opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                        opRep.insert(QStringLiteral("error_code"), QStringLiteral("invalid_destination_field_name"));
+                        addIssue(out.errors,
+                                 QStringLiteral("invalid_destination_field_name"),
+                                 QObject::tr("Destination field name '%1' is invalid or reserved.").arg(op.toField),
+                                 op.expandedOperationIndex,
+                                 op.authoredOperationIndex,
+                                 op.entryUuid,
+                                 op.toField);
+                        out.operationsReport.append(opRep);
+                        continue;
+                    }
+
+                    bool isDividerTarget = false;
+                    for (const auto& sf : et.schema) {
+                        if (sf.type == VaultSession::FieldType::Divider && sf.key == op.toField) {
+                            isDividerTarget = true;
+                            break;
+                        }
+                    }
+                    if (isDividerTarget) {
+                        opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                        opRep.insert(QStringLiteral("error_code"), QStringLiteral("destination_is_template_divider"));
+                        addIssue(out.errors,
+                                 QStringLiteral("destination_is_template_divider"),
+                                 QObject::tr("Destination field '%1' conflicts with a template divider key.")
+                                     .arg(op.toField),
+                                 op.expandedOperationIndex,
+                                 op.authoredOperationIndex,
+                                 op.entryUuid,
+                                 op.toField);
+                        out.operationsReport.append(opRep);
+                        continue;
+                    }
+
+                    if (attrs->hasKey(op.toField)) {
+                        opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                        opRep.insert(QStringLiteral("error_code"), QStringLiteral("field_collision"));
+                        addIssue(out.errors,
+                                 QStringLiteral("field_collision"),
+                                 QObject::tr("Destination field '%1' already exists on entry %2.")
+                                     .arg(op.toField, formatUuid(op.entryUuid)),
+                                 op.expandedOperationIndex,
+                                 op.authoredOperationIndex,
+                                 op.entryUuid,
+                                 op.toField);
+                        out.operationsReport.append(opRep);
+                        continue;
+                    }
+
+                    if (entryReferencesCustomField(*liveEntry, op.fromField)) {
+                        opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                        opRep.insert(QStringLiteral("error_code"), QStringLiteral("placeholder_reference_broken"));
+                        addIssue(out.errors,
+                                 QStringLiteral("placeholder_reference_broken"),
+                                 QObject::tr("Renaming '%1' would break an '{S:%1}' placeholder reference on entry %2.")
+                                     .arg(op.fromField, formatUuid(op.entryUuid)),
+                                 op.expandedOperationIndex,
+                                 op.authoredOperationIndex,
+                                 op.entryUuid,
+                                 op.fromField);
+                        out.operationsReport.append(opRep);
+                        continue;
+                    }
+
+                    const bool isProt = attrs->isProtected(op.fromField);
+                    QStringList orderedKeys =
+                        orderedCustomFields(attrs->customKeys(), liveEntry->customData()->value(CustomFieldOrderKey));
+                    VaultSession::EntryEdit edit;
+                    edit.rememberCustomFieldOrder = liveEntry->customData()->contains(CustomFieldOrderKey);
+                    for (const QString& key : orderedKeys) {
+                        if (!isCustomField(key)) {
+                            continue;
+                        }
+                        if (key == op.fromField) {
+                            edit.customFields.append({op.fromField, op.toField, std::nullopt, isProt});
+                        } else {
+                            edit.customFields.append({key, key, std::nullopt, attrs->isProtected(key)});
+                        }
+                    }
+
+                    QString updateErr;
+                    if (!session.updateEntry(liveEntry->uuid(), edit, &updateErr)) {
+                        opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                        opRep.insert(QStringLiteral("error_code"), QStringLiteral("rename_failed"));
+                        addIssue(out.errors,
+                                 QStringLiteral("rename_failed"),
+                                 updateErr,
+                                 op.expandedOperationIndex,
+                                 op.authoredOperationIndex,
+                                 op.entryUuid,
+                                 op.fromField);
+                        out.operationsReport.append(opRep);
+                        continue;
+                    }
+
+                    opRep.insert(QStringLiteral("status"), QStringLiteral("ok"));
+                    opRep.insert(QStringLiteral("applied"), true);
+                    opRep.insert(QStringLiteral("protected"), isProt);
+                    ++renameCount;
+                    out.operationsReport.append(opRep);
+                    continue;
+                }
+
+                // recreate_entry
+                opRep.insert(QStringLiteral("op"), QStringLiteral("recreate_entry"));
+                opRep.insert(QStringLiteral("target_template_uuid"), op.targetTemplateId);
+                if (!op.mappingPresetName.isEmpty()) {
+                    opRep.insert(QStringLiteral("mapping_preset"), op.mappingPresetName);
+                }
+
+                const QStringList blockers = collectRecreateBlockers(initialIdx, *liveEntry, status);
+                if (!blockers.isEmpty()) {
+                    opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                    opRep.insert(QStringLiteral("error_code"), blockers.first());
+                    for (const QString& bl : blockers) {
+                        addIssue(out.errors,
+                                 bl,
+                                 QObject::tr("Entry %1 has incompatible integration/reference blocker '%2'.")
+                                     .arg(formatUuid(op.entryUuid), bl),
+                                 op.expandedOperationIndex,
+                                 op.authoredOperationIndex,
+                                 op.entryUuid);
+                    }
+                    out.operationsReport.append(opRep);
+                    continue;
+                }
+
+                ResolvedTargetTemplate resolvedTmpl;
+                QString tmplErrCode;
+                QString tmplErrMsg;
+                if (!resolveTargetTemplateForBatch(session,
+                                                   *workingDb,
+                                                   initialIdx.archiveGroup,
+                                                   op.targetTemplateId,
+                                                   materializedBuiltins,
+                                                   resolvedTmpl,
+                                                   tmplErrCode,
+                                                   tmplErrMsg)) {
+                    opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                    opRep.insert(QStringLiteral("error_code"), tmplErrCode);
+                    addIssue(out.errors,
+                             tmplErrCode,
+                             tmplErrMsg,
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             op.entryUuid);
+                    out.operationsReport.append(opRep);
+                    continue;
+                }
+
+                // Materialize built-in template on demand once per batch if not already materialized
+                QUuid effectiveTemplateUuid = resolvedTmpl.existingEntryUuid;
+                if (effectiveTemplateUuid.isNull() && resolvedTmpl.isBuiltin) {
+                    QString matErr;
+                    effectiveTemplateUuid = session.materializeBuiltInTemplate(resolvedTmpl.builtinId, &matErr);
+                    if (effectiveTemplateUuid.isNull()) {
+                        opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                        opRep.insert(QStringLiteral("error_code"), QStringLiteral("template_materialization_failed"));
+                        addIssue(out.errors,
+                                 QStringLiteral("template_materialization_failed"),
+                                 matErr,
+                                 op.expandedOperationIndex,
+                                 op.authoredOperationIndex,
+                                 op.entryUuid);
+                        out.operationsReport.append(opRep);
+                        continue;
+                    }
+                    materializedBuiltins.insert(resolvedTmpl.builtinId, effectiveTemplateUuid);
+                    resolvedTmpl.existingEntryUuid = effectiveTemplateUuid;
+                }
+
+                ExpectedRecreateState expectedState;
+                QString expErrCode;
+                QString expErrMsg;
+                if (!computeExpectedRecreateState(*liveEntry,
+                                                  *workingDb->metadata(),
+                                                  *workingDb->metadata(),
+                                                  resolvedTmpl,
+                                                  effectiveTemplateUuid,
+                                                  op,
+                                                  expectedState,
+                                                  expErrCode,
+                                                  expErrMsg)) {
+                    opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                    opRep.insert(QStringLiteral("error_code"), expErrCode);
+                    addIssue(out.errors,
+                             expErrCode,
+                             expErrMsg,
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             op.entryUuid);
+                    out.operationsReport.append(opRep);
+                    continue;
+                }
+
+                // Build EntryEdit matching EntryEditorWidget/VaultSession semantics
+                const Group* origGroup = liveEntry->group();
+                if (!origGroup) {
+                    addIssue(out.errors,
+                             QStringLiteral("missing_group"),
+                             QObject::tr("Entry %1 has no group.").arg(formatUuid(op.entryUuid)),
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             op.entryUuid);
+                    continue;
+                }
+
+                VaultSession::EntryEdit edit;
+                edit.templateId = formatUuidHex(effectiveTemplateUuid);
+
+                for (const QString& stdKey : EntryAttributes::DefaultAttributes) {
+                    edit.standardFields.insert(stdKey, expectedState.expectedAttributes.value(stdKey).first);
+                }
+
+                // Order custom fields: template schema custom fields in position order, then preserved/extra in
+                // original order
+                QSet<QString> handledCustom;
+                QJsonArray appliedMappingsJson;
+                QJsonArray skippedOptJson;
+                QJsonArray preservedStdJson;
+                QJsonArray preservedCustomJson;
+                QJsonArray populatedDefaultsJson;
+
+                QSet<QString> mappedSourcesSet;
+                QSet<QString> mappedDestsSet;
+                const EntryAttributes* origAttrs = liveEntry->attributes();
+                for (const auto& m : op.fieldMappings) {
+                    if (origAttrs->hasKey(m.source)) {
+                        mappedSourcesSet.insert(m.source);
+                        mappedDestsSet.insert(m.destination);
+                        QJsonObject mo;
+                        mo.insert(QStringLiteral("source"), m.source);
+                        mo.insert(QStringLiteral("destination"), m.destination);
+                        mo.insert(QStringLiteral("protected"),
+                                  expectedState.expectedAttributes.value(m.destination).second);
+                        appliedMappingsJson.append(mo);
+                    } else if (m.optional) {
+                        skippedOptJson.append(m.source);
+                    }
+                }
+                for (const QString& stdKey : EntryAttributes::DefaultAttributes) {
+                    if (!mappedSourcesSet.contains(stdKey) && !origAttrs->value(stdKey).isEmpty()) {
+                        preservedStdJson.append(stdKey);
+                    }
+                }
+
+                for (const auto& sf : resolvedTmpl.schema) {
+                    if (!sf.custom || sf.type == VaultSession::FieldType::Divider) {
+                        continue;
+                    }
+                    if (expectedState.expectedAttributes.contains(sf.key) && !handledCustom.contains(sf.key)) {
+                        const auto& pair = expectedState.expectedAttributes.value(sf.key);
+                        edit.customFields.append({std::nullopt, sf.key, pair.first, pair.second});
+                        handledCustom.insert(sf.key);
+                        if (!mappedDestsSet.contains(sf.key) && !origAttrs->hasKey(sf.key)
+                            && !sf.defaultValue.isEmpty()) {
+                            populatedDefaultsJson.append(sf.key);
+                        }
+                    }
+                }
+
+                QStringList origCustomOrdered =
+                    orderedCustomFields(origAttrs->customKeys(), liveEntry->customData()->value(CustomFieldOrderKey));
+                for (const QString& k : origCustomOrdered) {
+                    if (!isCustomField(k) || mappedSourcesSet.contains(k) || handledCustom.contains(k)) {
+                        continue;
+                    }
+                    const auto& pair = expectedState.expectedAttributes.value(k);
+                    edit.customFields.append({std::nullopt, k, pair.first, pair.second});
+                    handledCustom.insert(k);
+                    preservedCustomJson.append(k);
+                }
+
+                // Any mapped custom destinations not in template schema
+                for (const auto& m : op.fieldMappings) {
+                    if (!EntryAttributes::isDefaultAttribute(m.destination) && origAttrs->hasKey(m.source)
+                        && !handledCustom.contains(m.destination)) {
+                        const auto& pair = expectedState.expectedAttributes.value(m.destination);
+                        edit.customFields.append({std::nullopt, m.destination, pair.first, pair.second});
+                        handledCustom.insert(m.destination);
+                    }
+                }
+
+                // Also track preserved custom fields that landed inside template schema slots
+                for (const QString& k : origCustomOrdered) {
+                    if (isCustomField(k) && !mappedSourcesSet.contains(k) && !preservedCustomJson.contains(k)
+                        && !mappedDestsSet.contains(k)) {
+                        preservedCustomJson.append(k);
+                    }
+                }
+
+                edit.rememberCustomFieldOrder =
+                    liveEntry->customData()->contains(CustomFieldOrderKey) || !edit.customFields.isEmpty();
+                edit.tags = liveEntry->tagList();
+                for (const QString& attKey : liveEntry->attachments()->keys()) {
+                    edit.attachmentsToAdd.insert(attKey, liveEntry->attachments()->value(attKey));
+                }
+                edit.expires = liveEntry->timeInfo().expires();
+                if (liveEntry->timeInfo().expires()) {
+                    edit.expiryTime = liveEntry->timeInfo().expiryTime().toUTC();
+                }
+                edit.autoTypeEnabled = liveEntry->autoTypeEnabled();
+                edit.defaultAutoTypeSequence = liveEntry->defaultAutoTypeSequence();
+                edit.updateAutoTypeAssociations = true;
+                for (const auto& assoc : liveEntry->autoTypeAssociations()->getAll()) {
+                    edit.autoTypeAssociations.append({assoc.window, assoc.sequence});
+                }
+                if (!liveEntry->iconUuid().isNull()) {
+                    edit.iconUuid = liveEntry->iconUuid();
+                } else if (liveEntry->iconNumber() != Entry::DefaultIconNumber) {
+                    edit.iconNumber = liveEntry->iconNumber();
+                }
+
+                QString createErr;
+                const QUuid repUuid = session.createEntry(origGroup->uuid(), edit, &createErr);
+                if (repUuid.isNull() || repUuid == liveEntry->uuid()) {
+                    opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                    opRep.insert(QStringLiteral("error_code"), QStringLiteral("replacement_creation_failed"));
+                    addIssue(out.errors,
+                             QStringLiteral("replacement_creation_failed"),
+                             createErr.isEmpty() ? QObject::tr("Failed to create replacement entry.") : createErr,
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             op.entryUuid);
+                    out.operationsReport.append(opRep);
+                    continue;
+                }
+
+                Entry* rep = workingDb->rootGroup()->findEntryByUuid(repUuid);
+                if (!rep) {
+                    addIssue(out.errors,
+                             QStringLiteral("replacement_creation_failed"),
+                             QObject::tr("Created replacement entry could not be located."),
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             op.entryUuid);
+                    continue;
+                }
+
+                // Transfer remaining low-level Entry fields & history without generating spurious history entries
+                rep->setUpdateTimeinfo(false);
+                if (!liveEntry->foregroundColor().isEmpty()) {
+                    rep->setForegroundColor(liveEntry->foregroundColor());
+                }
+                if (!liveEntry->backgroundColor().isEmpty()) {
+                    rep->setBackgroundColor(liveEntry->backgroundColor());
+                }
+                if (!liveEntry->overrideUrl().isEmpty()) {
+                    rep->setOverrideUrl(liveEntry->overrideUrl());
+                }
+                rep->setAutoTypeObfuscation(liveEntry->autoTypeObfuscation());
+                rep->setExcludeFromReports(liveEntry->excludeFromReports());
+
+                // Enforce expected standard attribute per-entry protection flags
+                for (const QString& stdKey : EntryAttributes::DefaultAttributes) {
+                    const bool expProt = expectedState.expectedAttributes.value(stdKey).second;
+                    if (rep->attributes()->isProtected(stdKey) != expProt) {
+                        rep->attributes()->set(stdKey, rep->attributes()->value(stdKey), expProt);
+                    }
+                }
+
+                // Transfer TOTP, KP2A_URL*, and _EXEC_CMD attributes preserving exact values & protection
+                for (const QString& attrKey : origAttrs->keys()) {
+                    if (isTotpAttribute(attrKey) || isAdditionalUrlAttribute(attrKey)
+                        || attrKey == EntryAttributes::RememberCmdExecAttr) {
+                        rep->attributes()->set(attrKey, origAttrs->value(attrKey), origAttrs->isProtected(attrKey));
+                    }
+                }
+
+                // Transfer user/browser CustomData keys
+                if (liveEntry->customData()) {
+                    for (const QString& cdKey : liveEntry->customData()->keys()) {
+                        if (cdKey != CustomFieldOrderKey && cdKey != CustomData::LastModified
+                            && cdKey != CustomData::RandomSlug) {
+                            rep->customData()->set(cdKey, liveEntry->customData()->item(cdKey));
+                        }
+                    }
+                }
+
+                // Clone full history items with updated entry UUID (required by KdbxXmlReader)
+                for (const Entry* histItem : liveEntry->historyItems()) {
+                    if (!histItem) {
+                        continue;
+                    }
+                    Entry* histClone = histItem->clone(Entry::CloneNoFlags);
+                    histClone->setUpdateTimeinfo(false);
+                    histClone->setUuid(repUuid);
+                    histClone->setUpdateTimeinfo(true);
+                    rep->addHistoryItem(histClone);
+                }
+                rep->setUpdateTimeinfo(true);
+
+                // Ensure archive folder mirroring original hierarchy and move original entry
+                const QString origGroupPath = initialIdx.groupPathByPtr.value(origGroup, QStringLiteral("/"));
+                const QUuid origGroupUuid = origGroup->uuid();
+                QStringList relPath;
+                QUuid archiveGroupUuid;
+                if (archiveTargetCache.contains(origGroupUuid)) {
+                    const auto cached = archiveTargetCache.value(origGroupUuid);
+                    relPath = cached.first;
+                    archiveGroupUuid = cached.second;
+                } else {
+                    relPath = relativeGroupPathNames(*workingDb, origGroup);
+                    QString archErr;
+                    if (!ensureArchiveTargetGroup(session, *workingDb, relPath, archiveGroupUuid, &archErr)) {
+                        delete rep;
+                        opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                        opRep.insert(QStringLiteral("error_code"), QStringLiteral("archive_creation_failed"));
+                        addIssue(out.errors,
+                                 QStringLiteral("archive_creation_failed"),
+                                 archErr,
+                                 op.expandedOperationIndex,
+                                 op.authoredOperationIndex,
+                                 op.entryUuid);
+                        out.operationsReport.append(opRep);
+                        continue;
+                    }
+                    archiveTargetCache.insert(origGroupUuid, qMakePair(relPath, archiveGroupUuid));
+                }
+
+                QString moveErr;
+                if (!session.moveEntry(liveEntry->uuid(), archiveGroupUuid, &moveErr)) {
+                    delete rep;
+                    opRep.insert(QStringLiteral("status"), QStringLiteral("error"));
+                    opRep.insert(QStringLiteral("error_code"), QStringLiteral("archive_move_failed"));
+                    addIssue(out.errors,
+                             QStringLiteral("archive_move_failed"),
+                             moveErr,
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             op.entryUuid);
+                    out.operationsReport.append(opRep);
+                    continue;
+                }
+
+                const QString archivePath = archivePathString(relPath);
+                opRep.insert(QStringLiteral("status"), QStringLiteral("ok"));
+                opRep.insert(QStringLiteral("original_entry_uuid"), formatUuid(liveEntry->uuid()));
+                opRep.insert(QStringLiteral("replacement_entry_uuid"), formatUuid(repUuid));
+                opRep.insert(QStringLiteral("resolved_template_uuid"), formatUuid(effectiveTemplateUuid));
+                opRep.insert(QStringLiteral("target_template_name"), resolvedTmpl.name);
+                opRep.insert(QStringLiteral("original_group_uuid"), formatUuid(origGroupUuid));
+                opRep.insert(QStringLiteral("original_group_path"), origGroupPath);
+                opRep.insert(QStringLiteral("archive_group_uuid"), formatUuid(archiveGroupUuid));
+                opRep.insert(QStringLiteral("archive_group_path"), archivePath);
+                opRep.insert(QStringLiteral("applied_mappings"), appliedMappingsJson);
+                opRep.insert(QStringLiteral("skipped_optional_mappings"), skippedOptJson);
+                opRep.insert(QStringLiteral("preserved_unmapped_standard_fields"), preservedStdJson);
+                opRep.insert(QStringLiteral("preserved_unmapped_custom_fields"), preservedCustomJson);
+                opRep.insert(QStringLiteral("populated_template_defaults"), populatedDefaultsJson);
+                opRep.insert(QStringLiteral("preserved_attachment_count"), liveEntry->attachments()->keys().size());
+                opRep.insert(QStringLiteral("preserved_history_count"), liveEntry->historyItems().size());
+                opRep.insert(QStringLiteral("preserved_totp"), liveEntry->hasTotp());
+                out.operationsReport.append(opRep);
+
+                QJsonObject mappingObj;
+                mappingObj.insert(QStringLiteral("original_entry_uuid"), formatUuid(liveEntry->uuid()));
+                mappingObj.insert(QStringLiteral("replacement_entry_uuid"), formatUuid(repUuid));
+                mappingObj.insert(QStringLiteral("target_template_uuid"), formatUuid(effectiveTemplateUuid));
+                mappingObj.insert(QStringLiteral("target_template_name"), resolvedTmpl.name);
+                mappingObj.insert(QStringLiteral("original_group_uuid"), formatUuid(origGroupUuid));
+                mappingObj.insert(QStringLiteral("original_group_path"), origGroupPath);
+                mappingObj.insert(QStringLiteral("archive_group_uuid"), formatUuid(archiveGroupUuid));
+                mappingObj.insert(QStringLiteral("archive_group_path"), archivePath);
+                out.uuidMappings.append(mappingObj);
+                ++recreateCount;
+            }
+
+            if (out.errors.isEmpty()) {
+                QJsonArray appliedPlansArr;
+                for (const QString& prevId : appliedPlansFromMetadata(workingDb->metadata())) {
+                    appliedPlansArr.append(prevId);
+                }
+                appliedPlansArr.append(plan.planId);
+                workingDb->metadata()->customData()->set(
+                    QLatin1String(AppliedPlansCustomDataKey),
+                    QString::fromUtf8(QJsonDocument(appliedPlansArr).toJson(QJsonDocument::Compact)));
+            }
+
+            out.outputFingerprint = computeDatabaseFingerprint(*workingDb);
+            out.ok = out.errors.isEmpty();
+
+            QJsonObject sum;
+            sum.insert(QStringLiteral("authored_operations"), plan.authoredOperationCount);
+            sum.insert(QStringLiteral("expanded_operations"), plan.operations.size());
+            sum.insert(QStringLiteral("rename_field_applied"), renameCount);
+            sum.insert(QStringLiteral("recreate_entry_applied"), recreateCount);
+            sum.insert(QStringLiteral("skip_count"), skipCount);
+            sum.insert(QStringLiteral("noop_optional_count"), noopCount);
+            sum.insert(QStringLiteral("error_count"), out.errors.size());
+            sum.insert(QStringLiteral("warning_count"), out.warnings.size());
+            out.summary = sum;
+            return out;
+        }
+    } // namespace
+
+    bool readJsonObjectFile(const QString& filePath, QJsonObject& outObj, QString* error)
+    {
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly)) {
+            if (error) {
+                *error = QObject::tr("Failed to open JSON file %1: %2").arg(filePath, file.errorString());
+            }
+            return false;
+        }
+        QJsonParseError jerr;
+        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &jerr);
+        if (jerr.error != QJsonParseError::NoError || !doc.isObject()) {
+            if (error) {
+                *error = QObject::tr("Invalid JSON object in %1: %2").arg(filePath, jerr.errorString());
+            }
+            return false;
+        }
+        outObj = doc.object();
+        return true;
+    }
+
+    bool parseMigrationPlanJson(const QJsonObject& root, MigrationPlan& outPlan, QList<ValidationIssue>& outErrors)
+    {
+        outPlan = MigrationPlan{};
+        outErrors.clear();
+
+        static const QSet<QString> topAllowed{QStringLiteral("schema_version"),
+                                              QStringLiteral("plan_id"),
+                                              QStringLiteral("source_fingerprint"),
+                                              QStringLiteral("description"),
+                                              QStringLiteral("mapping_presets"),
+                                              QStringLiteral("operations")};
+        QStringList extraTop;
+        if (!hasOnlyAllowedKeys(root, topAllowed, extraTop)) {
+            for (const QString& k : extraTop) {
+                addIssue(outErrors,
+                         QStringLiteral("unexpected_plan_property"),
+                         QObject::tr("Unexpected top-level plan property '%1'.").arg(k),
+                         -1,
+                         -1,
+                         {},
+                         k);
+            }
+        }
+
+        const QJsonValue svVal = root.value(QStringLiteral("schema_version"));
+        if (!svVal.isDouble() || std::floor(svVal.toDouble()) != svVal.toDouble()
+            || static_cast<int>(svVal.toDouble()) != SchemaVersion) {
+            addIssue(outErrors,
+                     QStringLiteral("invalid_schema_version"),
+                     QObject::tr("Plan schema_version must equal %1.").arg(SchemaVersion));
+        }
+
+        const QJsonValue pidVal = root.value(QStringLiteral("plan_id"));
+        if (!pidVal.isString() || !isValidPlanId(pidVal.toString())) {
+            addIssue(outErrors,
+                     QStringLiteral("invalid_plan_id"),
+                     QObject::tr("plan_id must match ^[A-Za-z0-9._:-]{1,128}$."));
+        } else {
+            outPlan.planId = pidVal.toString();
+        }
+
+        const QJsonValue fpVal = root.value(QStringLiteral("source_fingerprint"));
+        if (!fpVal.isString() || !isValidFingerprint(fpVal.toString())) {
+            addIssue(outErrors,
+                     QStringLiteral("invalid_source_fingerprint"),
+                     QObject::tr("source_fingerprint must be formatted as 'sha256:<64-lowercase-hex>'."));
+        } else {
+            outPlan.sourceFingerprint = fpVal.toString();
+        }
+
+        if (root.contains(QStringLiteral("description"))) {
+            if (!root.value(QStringLiteral("description")).isString()) {
+                addIssue(outErrors,
+                         QStringLiteral("invalid_plan_description"),
+                         QObject::tr("Plan description must be a string."));
+            } else {
+                outPlan.description = root.value(QStringLiteral("description")).toString();
+            }
+        }
+
+        // Parse optional reusable mapping_presets
+        if (root.contains(QStringLiteral("mapping_presets"))) {
+            const QJsonValue presetsVal = root.value(QStringLiteral("mapping_presets"));
+            if (!presetsVal.isObject()) {
+                addIssue(outErrors,
+                         QStringLiteral("invalid_mapping_presets"),
+                         QObject::tr("mapping_presets must be a JSON object."));
+            } else {
+                const QJsonObject presetsObj = presetsVal.toObject();
+                for (auto it = presetsObj.constBegin(); it != presetsObj.constEnd(); ++it) {
+                    const QString presetName = it.key();
+                    if (presetName.trimmed().isEmpty() || !it.value().isObject()) {
+                        addIssue(outErrors,
+                                 QStringLiteral("invalid_mapping_preset"),
+                                 QObject::tr("Preset '%1' must be a JSON object.").arg(presetName));
+                        continue;
+                    }
+                    const QJsonObject pObj = it.value().toObject();
+                    static const QSet<QString> pAllowed{QStringLiteral("field_mappings"),
+                                                        QStringLiteral("target_template_uuid"),
+                                                        QStringLiteral("description")};
+                    QStringList pExtra;
+                    if (!hasOnlyAllowedKeys(pObj, pAllowed, pExtra)) {
+                        addIssue(outErrors,
+                                 QStringLiteral("unexpected_plan_property"),
+                                 QObject::tr("Unexpected property '%1' in mapping_presets['%2'].")
+                                     .arg(pExtra.first(), presetName),
+                                 -1,
+                                 -1,
+                                 {},
+                                 pExtra.first());
+                        continue;
+                    }
+                    MappingPreset preset;
+                    preset.name = presetName;
+                    if (pObj.contains(QStringLiteral("target_template_uuid"))) {
+                        const auto ttv = pObj.value(QStringLiteral("target_template_uuid"));
+                        if (!ttv.isString() || ttv.toString().trimmed().isEmpty()) {
+                            addIssue(outErrors,
+                                     QStringLiteral("invalid_target_template"),
+                                     QObject::tr("Preset '%1' target_template_uuid must be a non-empty string.")
+                                         .arg(presetName));
+                            continue;
+                        }
+                        preset.targetTemplateId = ttv.toString().trimmed();
+                    }
+                    if (pObj.contains(QStringLiteral("description"))) {
+                        if (!pObj.value(QStringLiteral("description")).isString()) {
+                            addIssue(outErrors,
+                                     QStringLiteral("invalid_mapping_preset"),
+                                     QObject::tr("Preset '%1' description must be a string.").arg(presetName));
+                            continue;
+                        }
+                        preset.description = pObj.value(QStringLiteral("description")).toString();
+                    }
+                    const QJsonValue fmVal = pObj.value(QStringLiteral("field_mappings"));
+                    if (!fmVal.isArray() || fmVal.toArray().isEmpty()) {
+                        addIssue(
+                            outErrors,
+                            QStringLiteral("invalid_mapping_preset"),
+                            QObject::tr("Preset '%1' must have a non-empty 'field_mappings' array.").arg(presetName));
+                        continue;
+                    }
+                    QSet<QString> seenSrc;
+                    QSet<QString> seenDst;
+                    bool okPreset = true;
+                    for (const auto& item : fmVal.toArray()) {
+                        FieldMapping fm;
+                        if (!parseMappingItem(
+                                item, fm, outErrors, -1, QObject::tr("mapping_presets['%1']").arg(presetName))) {
+                            okPreset = false;
+                            continue;
+                        }
+                        if (seenSrc.contains(fm.source)) {
+                            addIssue(outErrors,
+                                     QStringLiteral("duplicate_mapping_source"),
+                                     QObject::tr("Duplicate source '%1' in mapping_presets['%2'].")
+                                         .arg(fm.source, presetName));
+                            okPreset = false;
+                        }
+                        if (seenDst.contains(fm.destination)) {
+                            addIssue(outErrors,
+                                     QStringLiteral("duplicate_mapping_destination"),
+                                     QObject::tr("Duplicate destination '%1' in mapping_presets['%2'].")
+                                         .arg(fm.destination, presetName));
+                            okPreset = false;
+                        }
+                        seenSrc.insert(fm.source);
+                        seenDst.insert(fm.destination);
+                        preset.fieldMappings.append(fm);
+                    }
+                    if (okPreset) {
+                        outPlan.mappingPresets.insert(presetName, preset);
+                    }
+                }
+            }
+        }
+
+        if (!root.contains(QStringLiteral("operations")) || !root.value(QStringLiteral("operations")).isArray()) {
+            addIssue(outErrors,
+                     QStringLiteral("invalid_operations_list"),
+                     QObject::tr("Plan must contain an 'operations' JSON array."));
+            return false;
+        }
+
+        const QJsonArray opsArr = root.value(QStringLiteral("operations")).toArray();
+        outPlan.authoredOperationCount = opsArr.size();
+
+        for (int authoredIdx = 0; authoredIdx < opsArr.size(); ++authoredIdx) {
+            const QJsonValue opVal = opsArr.at(authoredIdx);
+            if (!opVal.isObject()) {
+                addIssue(outErrors,
+                         QStringLiteral("invalid_operation_object"),
+                         QObject::tr("Operation %1 must be a JSON object.").arg(authoredIdx),
+                         -1,
+                         authoredIdx);
+                continue;
+            }
+            const QJsonObject opObj = opVal.toObject();
+            const QJsonValue opTypeVal = opObj.value(QStringLiteral("op"));
+            if (!opTypeVal.isString()) {
+                addIssue(outErrors,
+                         QStringLiteral("unsupported_operation_type"),
+                         QObject::tr("Operation %1 missing string 'op' field.").arg(authoredIdx),
+                         -1,
+                         authoredIdx);
+                continue;
+            }
+            const QString opTypeStr = opTypeVal.toString();
+
+            // Target entry UUID(s)
+            const bool hasSingle = opObj.contains(QStringLiteral("entry_uuid"));
+            const bool hasMulti = opObj.contains(QStringLiteral("entry_uuids"));
+            if (hasSingle == hasMulti) {
+                addIssue(outErrors,
+                         QStringLiteral("invalid_entry_targeting"),
+                         QObject::tr("Operation %1 must specify exactly one of 'entry_uuid' or 'entry_uuids'.")
+                             .arg(authoredIdx),
+                         -1,
+                         authoredIdx);
+                continue;
+            }
+
+            QList<QUuid> targetUuids;
+            bool uuidListOk = true;
+            if (hasSingle) {
+                const QJsonValue uv = opObj.value(QStringLiteral("entry_uuid"));
+                const QUuid u = uv.isString() ? parseUuidFlexible(uv.toString()) : QUuid();
+                if (u.isNull()) {
+                    addIssue(outErrors,
+                             QStringLiteral("invalid_entry_uuid"),
+                             QObject::tr("Operation %1 has invalid 'entry_uuid'.").arg(authoredIdx),
+                             -1,
+                             authoredIdx);
+                    uuidListOk = false;
+                } else {
+                    targetUuids.append(u);
+                }
+            } else {
+                const QJsonValue uvArr = opObj.value(QStringLiteral("entry_uuids"));
+                if (!uvArr.isArray() || uvArr.toArray().isEmpty()) {
+                    addIssue(outErrors,
+                             QStringLiteral("invalid_entry_targeting"),
+                             QObject::tr("Operation %1 'entry_uuids' must be a non-empty array.").arg(authoredIdx),
+                             -1,
+                             authoredIdx);
+                    uuidListOk = false;
+                } else {
+                    QSet<QUuid> seenInOp;
+                    for (const auto& item : uvArr.toArray()) {
+                        const QUuid u = item.isString() ? parseUuidFlexible(item.toString()) : QUuid();
+                        if (u.isNull()) {
+                            addIssue(outErrors,
+                                     QStringLiteral("invalid_entry_uuid"),
+                                     QObject::tr("Operation %1 contains invalid entry UUID in 'entry_uuids'.")
+                                         .arg(authoredIdx),
+                                     -1,
+                                     authoredIdx);
+                            uuidListOk = false;
+                            continue;
+                        }
+                        if (seenInOp.contains(u)) {
+                            addIssue(outErrors,
+                                     QStringLiteral("duplicate_entry_in_operation"),
+                                     QObject::tr("Operation %1 lists duplicate entry UUID %2.")
+                                         .arg(authoredIdx)
+                                         .arg(formatUuid(u)),
+                                     -1,
+                                     authoredIdx,
+                                     u);
+                            uuidListOk = false;
+                            continue;
+                        }
+                        seenInOp.insert(u);
+                        targetUuids.append(u);
+                    }
+                }
+            }
+            if (!uuidListOk) {
+                continue;
+            }
+
+            if (opTypeStr == QLatin1String("rename_field")) {
+                static const QSet<QString> allowed{QStringLiteral("op"),
+                                                   QStringLiteral("entry_uuid"),
+                                                   QStringLiteral("entry_uuids"),
+                                                   QStringLiteral("from_field"),
+                                                   QStringLiteral("to_field"),
+                                                   QStringLiteral("optional"),
+                                                   QStringLiteral("renames")};
+                QStringList extra;
+                if (!hasOnlyAllowedKeys(opObj, allowed, extra)) {
+                    addIssue(outErrors,
+                             QStringLiteral("unexpected_plan_property"),
+                             QObject::tr("Unexpected property '%1' in rename_field operation %2.")
+                                 .arg(extra.first())
+                                 .arg(authoredIdx),
+                             -1,
+                             authoredIdx,
+                             {},
+                             extra.first());
+                    continue;
+                }
+
+                const bool hasSinglePair = opObj.contains(QStringLiteral("from_field"))
+                                           || opObj.contains(QStringLiteral("to_field"))
+                                           || opObj.contains(QStringLiteral("optional"));
+                const bool hasRenames = opObj.contains(QStringLiteral("renames"));
+                if (hasSinglePair == hasRenames) {
+                    addIssue(outErrors,
+                             QStringLiteral("invalid_rename_spec"),
+                             QObject::tr(
+                                 "rename_field operation %1 must specify either 'from_field'/'to_field' or 'renames'.")
+                                 .arg(authoredIdx),
+                             -1,
+                             authoredIdx);
+                    continue;
+                }
+
+                struct RenameSpec
+                {
+                    QString from;
+                    QString to;
+                    bool optional = false;
+                };
+                QList<RenameSpec> specs;
+                bool specsOk = true;
+                if (hasSinglePair) {
+                    const auto fVal = opObj.value(QStringLiteral("from_field"));
+                    const auto tVal = opObj.value(QStringLiteral("to_field"));
+                    if (!fVal.isString() || fVal.toString().isEmpty() || !tVal.isString()
+                        || tVal.toString().trimmed().isEmpty()) {
+                        addIssue(outErrors,
+                                 QStringLiteral("invalid_rename_spec"),
+                                 QObject::tr(
+                                     "rename_field operation %1 requires non-empty string 'from_field' and 'to_field'.")
+                                     .arg(authoredIdx),
+                                 -1,
+                                 authoredIdx);
+                        specsOk = false;
+                    } else {
+                        bool opt = false;
+                        if (opObj.contains(QStringLiteral("optional"))) {
+                            if (!opObj.value(QStringLiteral("optional")).isBool()) {
+                                addIssue(outErrors,
+                                         QStringLiteral("invalid_rename_spec"),
+                                         QObject::tr("'optional' in rename_field operation %1 must be boolean.")
+                                             .arg(authoredIdx),
+                                         -1,
+                                         authoredIdx);
+                                specsOk = false;
+                            } else {
+                                opt = opObj.value(QStringLiteral("optional")).toBool();
+                            }
+                        }
+                        if (specsOk) {
+                            specs.append({fVal.toString(), tVal.toString(), opt});
+                        }
+                    }
+                } else {
+                    const auto renArr = opObj.value(QStringLiteral("renames"));
+                    if (!renArr.isArray() || renArr.toArray().isEmpty()) {
+                        addIssue(outErrors,
+                                 QStringLiteral("invalid_rename_spec"),
+                                 QObject::tr("'renames' in operation %1 must be a non-empty array.").arg(authoredIdx),
+                                 -1,
+                                 authoredIdx);
+                        specsOk = false;
+                    } else {
+                        static const QSet<QString> rAllowed{
+                            QStringLiteral("from_field"), QStringLiteral("to_field"), QStringLiteral("optional")};
+                        for (const auto& rItem : renArr.toArray()) {
+                            if (!rItem.isObject()) {
+                                addIssue(outErrors,
+                                         QStringLiteral("invalid_rename_spec"),
+                                         QObject::tr("Each element in 'renames' must be an object."),
+                                         -1,
+                                         authoredIdx);
+                                specsOk = false;
+                                continue;
+                            }
+                            const QJsonObject ro = rItem.toObject();
+                            QStringList rExtra;
+                            if (!hasOnlyAllowedKeys(ro, rAllowed, rExtra)) {
+                                addIssue(outErrors,
+                                         QStringLiteral("unexpected_plan_property"),
+                                         QObject::tr("Unexpected property '%1' in 'renames' item.").arg(rExtra.first()),
+                                         -1,
+                                         authoredIdx,
+                                         {},
+                                         rExtra.first());
+                                specsOk = false;
+                                continue;
+                            }
+                            const auto fVal = ro.value(QStringLiteral("from_field"));
+                            const auto tVal = ro.value(QStringLiteral("to_field"));
+                            if (!fVal.isString() || fVal.toString().isEmpty() || !tVal.isString()
+                                || tVal.toString().trimmed().isEmpty()) {
+                                addIssue(
+                                    outErrors,
+                                    QStringLiteral("invalid_rename_spec"),
+                                    QObject::tr("Each rename item requires non-empty 'from_field' and 'to_field'."),
+                                    -1,
+                                    authoredIdx);
+                                specsOk = false;
+                                continue;
+                            }
+                            bool opt = false;
+                            if (ro.contains(QStringLiteral("optional"))) {
+                                if (!ro.value(QStringLiteral("optional")).isBool()) {
+                                    addIssue(outErrors,
+                                             QStringLiteral("invalid_rename_spec"),
+                                             QObject::tr("'optional' in rename item must be boolean."),
+                                             -1,
+                                             authoredIdx);
+                                    specsOk = false;
+                                    continue;
+                                }
+                                opt = ro.value(QStringLiteral("optional")).toBool();
+                            }
+                            specs.append({fVal.toString(), tVal.toString(), opt});
+                        }
+                    }
+                }
+                if (!specsOk) {
+                    continue;
+                }
+
+                for (const QUuid& targetUuid : targetUuids) {
+                    for (const auto& sp : specs) {
+                        MigrationOperation exp;
+                        exp.authoredOperationIndex = authoredIdx;
+                        exp.expandedOperationIndex = outPlan.operations.size();
+                        exp.type = OpType::RenameField;
+                        exp.entryUuid = targetUuid;
+                        exp.fromField = sp.from;
+                        exp.toField = sp.to;
+                        exp.optionalRename = sp.optional;
+                        outPlan.operations.append(std::move(exp));
+                    }
+                }
+            } else if (opTypeStr == QLatin1String("recreate_entry")) {
+                static const QSet<QString> allowed{QStringLiteral("op"),
+                                                   QStringLiteral("entry_uuid"),
+                                                   QStringLiteral("entry_uuids"),
+                                                   QStringLiteral("target_template_uuid"),
+                                                   QStringLiteral("field_mappings"),
+                                                   QStringLiteral("mapping_preset")};
+                QStringList extra;
+                if (!hasOnlyAllowedKeys(opObj, allowed, extra)) {
+                    addIssue(outErrors,
+                             QStringLiteral("unexpected_plan_property"),
+                             QObject::tr("Unexpected property '%1' in recreate_entry operation %2.")
+                                 .arg(extra.first())
+                                 .arg(authoredIdx),
+                             -1,
+                             authoredIdx,
+                             {},
+                             extra.first());
+                    continue;
+                }
+
+                QString presetName;
+                MappingPreset presetObj;
+                bool hasPreset = false;
+                if (opObj.contains(QStringLiteral("mapping_preset"))) {
+                    const auto pv = opObj.value(QStringLiteral("mapping_preset"));
+                    if (!pv.isString() || !outPlan.mappingPresets.contains(pv.toString())) {
+                        addIssue(outErrors,
+                                 QStringLiteral("unknown_mapping_preset"),
+                                 QObject::tr("Operation %1 references unknown mapping_preset '%2'.")
+                                     .arg(authoredIdx)
+                                     .arg(pv.toString()),
+                                 -1,
+                                 authoredIdx);
+                        continue;
+                    }
+                    presetName = pv.toString();
+                    presetObj = outPlan.mappingPresets.value(presetName);
+                    hasPreset = true;
+                }
+
+                QList<FieldMapping> combinedMappings = presetObj.fieldMappings;
+                if (opObj.contains(QStringLiteral("field_mappings"))) {
+                    const auto fmArrVal = opObj.value(QStringLiteral("field_mappings"));
+                    if (!fmArrVal.isArray()) {
+                        addIssue(outErrors,
+                                 QStringLiteral("invalid_field_mappings"),
+                                 QObject::tr("Operation %1 'field_mappings' must be an array.").arg(authoredIdx),
+                                 -1,
+                                 authoredIdx);
+                        continue;
+                    }
+                    bool fmOk = true;
+                    for (const auto& item : fmArrVal.toArray()) {
+                        FieldMapping fm;
+                        if (!parseMappingItem(item,
+                                              fm,
+                                              outErrors,
+                                              authoredIdx,
+                                              QObject::tr("recreate_entry operation %1").arg(authoredIdx))) {
+                            fmOk = false;
+                            continue;
+                        }
+                        combinedMappings.append(fm);
+                    }
+                    if (!fmOk) {
+                        continue;
+                    }
+                } else if (!hasPreset) {
+                    addIssue(
+                        outErrors,
+                        QStringLiteral("missing_field_mappings"),
+                        QObject::tr("recreate_entry operation %1 must specify 'field_mappings' or 'mapping_preset'.")
+                            .arg(authoredIdx),
+                        -1,
+                        authoredIdx);
+                    continue;
+                }
+
+                // Enforce no duplicate sources or destinations across combined mappings
+                QSet<QString> seenSrc;
+                QSet<QString> seenDst;
+                bool dupOk = true;
+                for (const auto& fm : combinedMappings) {
+                    if (seenSrc.contains(fm.source)) {
+                        addIssue(outErrors,
+                                 QStringLiteral("duplicate_mapping_source"),
+                                 QObject::tr("Duplicate source '%1' in operation %2.").arg(fm.source).arg(authoredIdx),
+                                 -1,
+                                 authoredIdx,
+                                 {},
+                                 fm.source);
+                        dupOk = false;
+                    }
+                    if (seenDst.contains(fm.destination)) {
+                        addIssue(outErrors,
+                                 QStringLiteral("duplicate_mapping_destination"),
+                                 QObject::tr("Duplicate destination '%1' in operation %2.")
+                                     .arg(fm.destination)
+                                     .arg(authoredIdx),
+                                 -1,
+                                 authoredIdx,
+                                 {},
+                                 fm.destination);
+                        dupOk = false;
+                    }
+                    seenSrc.insert(fm.source);
+                    seenDst.insert(fm.destination);
+                }
+                if (!dupOk) {
+                    continue;
+                }
+
+                QString effectiveTemplateId;
+                if (opObj.contains(QStringLiteral("target_template_uuid"))) {
+                    const auto tv = opObj.value(QStringLiteral("target_template_uuid"));
+                    if (!tv.isString() || tv.toString().trimmed().isEmpty()) {
+                        addIssue(outErrors,
+                                 QStringLiteral("invalid_target_template"),
+                                 QObject::tr("Operation %1 target_template_uuid must be a non-empty string.")
+                                     .arg(authoredIdx),
+                                 -1,
+                                 authoredIdx);
+                        continue;
+                    }
+                    effectiveTemplateId = tv.toString().trimmed();
+                    if (hasPreset && !presetObj.targetTemplateId.isEmpty()
+                        && !templateIdsEquivalent(effectiveTemplateId, presetObj.targetTemplateId)) {
+                        addIssue(outErrors,
+                                 QStringLiteral("conflicting_target_template"),
+                                 QObject::tr("Operation %1 target_template_uuid conflicts with preset '%2'.")
+                                     .arg(authoredIdx)
+                                     .arg(presetName),
+                                 -1,
+                                 authoredIdx);
+                        continue;
+                    }
+                } else if (hasPreset && !presetObj.targetTemplateId.isEmpty()) {
+                    effectiveTemplateId = presetObj.targetTemplateId;
+                } else {
+                    addIssue(
+                        outErrors,
+                        QStringLiteral("missing_target_template"),
+                        QObject::tr(
+                            "recreate_entry operation %1 must specify 'target_template_uuid' (directly or via preset).")
+                            .arg(authoredIdx),
+                        -1,
+                        authoredIdx);
+                    continue;
+                }
+
+                for (const QUuid& targetUuid : targetUuids) {
+                    MigrationOperation exp;
+                    exp.authoredOperationIndex = authoredIdx;
+                    exp.expandedOperationIndex = outPlan.operations.size();
+                    exp.type = OpType::RecreateEntry;
+                    exp.entryUuid = targetUuid;
+                    exp.targetTemplateId = effectiveTemplateId;
+                    exp.mappingPresetName = presetName;
+                    exp.fieldMappings = combinedMappings;
+                    outPlan.operations.append(std::move(exp));
+                }
+            } else if (opTypeStr == QLatin1String("skip")) {
+                static const QSet<QString> allowed{QStringLiteral("op"),
+                                                   QStringLiteral("entry_uuid"),
+                                                   QStringLiteral("entry_uuids"),
+                                                   QStringLiteral("reason")};
+                QStringList extra;
+                if (!hasOnlyAllowedKeys(opObj, allowed, extra)) {
+                    addIssue(outErrors,
+                             QStringLiteral("unexpected_plan_property"),
+                             QObject::tr("Unexpected property '%1' in skip operation %2.")
+                                 .arg(extra.first())
+                                 .arg(authoredIdx),
+                             -1,
+                             authoredIdx,
+                             {},
+                             extra.first());
+                    continue;
+                }
+                QString reason;
+                if (opObj.contains(QStringLiteral("reason"))) {
+                    if (!opObj.value(QStringLiteral("reason")).isString()) {
+                        addIssue(outErrors,
+                                 QStringLiteral("invalid_skip_reason"),
+                                 QObject::tr("'reason' in skip operation %1 must be a string.").arg(authoredIdx),
+                                 -1,
+                                 authoredIdx);
+                        continue;
+                    }
+                    reason = opObj.value(QStringLiteral("reason")).toString();
+                }
+
+                for (const QUuid& targetUuid : targetUuids) {
+                    MigrationOperation exp;
+                    exp.authoredOperationIndex = authoredIdx;
+                    exp.expandedOperationIndex = outPlan.operations.size();
+                    exp.type = OpType::Skip;
+                    exp.entryUuid = targetUuid;
+                    exp.reason = reason;
+                    outPlan.operations.append(std::move(exp));
+                }
+            } else {
+                addIssue(outErrors,
+                         QStringLiteral("unsupported_operation_type"),
+                         QObject::tr("Unsupported operation type '%1' at index %2.").arg(opTypeStr).arg(authoredIdx),
+                         -1,
+                         authoredIdx);
+            }
+        }
+
+        // Enforce per-entry conflict rules across all expanded operations
+        QHash<QUuid, QList<const MigrationOperation*>> opsByEntry;
+        for (const auto& op : outPlan.operations) {
+            opsByEntry[op.entryUuid].append(&op);
+        }
+        for (auto it = opsByEntry.constBegin(); it != opsByEntry.constEnd(); ++it) {
+            const auto& list = it.value();
+            if (list.size() > 1) {
+                const bool allRenames = std::all_of(list.cbegin(), list.cend(), [](const MigrationOperation* o) {
+                    return o->type == OpType::RenameField;
+                });
+                if (!allRenames) {
+                    addIssue(
+                        outErrors,
+                        QStringLiteral("conflicting_entry_operations"),
+                        QObject::tr("Entry %1 is targeted by multiple operations including recreate_entry or skip.")
+                            .arg(formatUuid(it.key())),
+                        list.last()->expandedOperationIndex,
+                        list.last()->authoredOperationIndex,
+                        it.key());
+                }
+            }
+        }
+
+        return outErrors.isEmpty();
+    }
+
+    bool parseMigrationPlanFile(const QString& planPath,
+                                MigrationPlan& outPlan,
+                                QList<ValidationIssue>& outErrors,
+                                QString* ioError)
+    {
+        QJsonObject planObj;
+        if (!readJsonObjectFile(planPath, planObj, ioError)) {
+            return false;
+        }
+        return parseMigrationPlanJson(planObj, outPlan, outErrors);
+    }
+
+    CommandResult previewMigration(const QString& dbPath, const QString& planPath, const UnlockOptions& auth)
+    {
+        CommandResult res;
+        QJsonObject planObj;
+        QString ioErr;
+        if (!readJsonObjectFile(planPath, planObj, &ioErr)) {
+            res.exitCode = 2;
+            res.errorMessage = ioErr;
+            return res;
+        }
+
+        QString err;
+        QSharedPointer<const CompositeKey> key;
+        if (!buildCompositeKey(dbPath, auth, key, &err)) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+
+        const auto db = openDatabaseWithKey(dbPath, key, &err);
+        if (!db) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+
+        return previewMigrationObject(db, planObj);
+    }
+
+    CommandResult previewMigrationObject(const QSharedPointer<Database>& sourceDb, const QJsonObject& planJson)
+    {
+        CommandResult res;
+        if (!sourceDb || !sourceDb->rootGroup()) {
+            res.exitCode = 2;
+            res.errorMessage = QObject::tr("Source database is not initialized.");
+            return res;
+        }
+
+        MigrationPlan plan;
+        QList<ValidationIssue> parseErrors;
+        parseMigrationPlanJson(planJson, plan, parseErrors);
+
+        auto workingDb = cloneDatabaseInMemory(*sourceDb);
+        BatchExecutionOutput exec = executeBatchOnWorkingDb(workingDb, plan, parseErrors);
+
+        QJsonObject validationObj;
+        if (exec.ok) {
+            const CommandResult valRes = validateMigrationObjects(sourceDb, workingDb, planJson);
+            validationObj = valRes.payload;
+            if (valRes.exitCode != 0) {
+                exec.ok = false;
+                addIssue(exec.errors,
+                         QStringLiteral("in_memory_validation_failed"),
+                         QObject::tr("In-memory post-preview validation reported inconsistencies."));
+            }
+        }
+
+        QJsonObject root;
+        root.insert(QStringLiteral("schema_version"), SchemaVersion);
+        root.insert(QStringLiteral("command"), QStringLiteral("preview"));
+        root.insert(QStringLiteral("dry_run"), true);
+        root.insert(QStringLiteral("valid"), exec.ok);
+        root.insert(QStringLiteral("plan_id"), plan.planId);
+        root.insert(QStringLiteral("input_fingerprint"), exec.inputFingerprint);
+        root.insert(QStringLiteral("projected_output_fingerprint"), exec.outputFingerprint);
+        root.insert(QStringLiteral("summary"), exec.summary);
+        root.insert(QStringLiteral("errors"), issuesToJson(exec.errors));
+        root.insert(QStringLiteral("warnings"), issuesToJson(exec.warnings));
+        root.insert(QStringLiteral("uuid_mappings"), exec.uuidMappings);
+        root.insert(QStringLiteral("operations"), exec.operationsReport);
+        if (!validationObj.isEmpty()) {
+            root.insert(QStringLiteral("validation"), validationObj);
+        }
+
+        res.payload = root;
+        res.exitCode = exec.ok ? 0 : 1;
+        if (!exec.ok && !exec.errors.isEmpty()) {
+            res.errorMessage = exec.errors.first().message;
+        }
+        return res;
+    }
+
+    CommandResult applyMigration(const QString& dbPath,
+                                 const QString& planPath,
+                                 const QString& outputDbPath,
+                                 const UnlockOptions& auth)
+    {
+        CommandResult res;
+        if (outputDbPath.trimmed().isEmpty()) {
+            res.exitCode = 2;
+            res.errorMessage = QObject::tr("--output <new-database.kdbx> is required and cannot be empty.");
+            return res;
+        }
+
+        const QFileInfo srcInfo(dbPath);
+        const QFileInfo outInfo(outputDbPath);
+        if (srcInfo.canonicalFilePath().isEmpty() || !srcInfo.isFile() || !srcInfo.isReadable()) {
+            res.exitCode = 2;
+            res.errorMessage = QObject::tr("Source database %1 does not exist or is not readable.").arg(dbPath);
+            return res;
+        }
+        const QString srcAbs = srcInfo.canonicalFilePath();
+        const QString outAbs = outInfo.absoluteFilePath();
+        if (srcAbs == outAbs || outInfo.exists()) {
+            res.exitCode = 2;
+            res.errorMessage =
+                outInfo.exists()
+                    ? QObject::tr(
+                          "Refusing to overwrite existing file '%1' (never overwrite source or prior checkpoints).")
+                          .arg(outputDbPath)
+                    : QObject::tr("Output path cannot match the source database path.");
+            return res;
+        }
+        if (!outInfo.dir().exists()) {
+            res.exitCode = 2;
+            res.errorMessage =
+                QObject::tr("Output parent directory does not exist: %1").arg(outInfo.dir().absolutePath());
+            return res;
+        }
+
+        QJsonObject planObj;
+        QString ioErr;
+        if (!readJsonObjectFile(planPath, planObj, &ioErr)) {
+            res.exitCode = 2;
+            res.errorMessage = ioErr;
+            return res;
+        }
+
+        const QString inputFileSha = computeFileSha256(dbPath, &ioErr);
+        if (inputFileSha.isEmpty()) {
+            res.exitCode = 2;
+            res.errorMessage = ioErr;
+            return res;
+        }
+
+        QString err;
+        QSharedPointer<const CompositeKey> key;
+        if (!buildCompositeKey(dbPath, auth, key, &err)) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+
+        const auto workingDb = openDatabaseWithKey(dbPath, key, &err);
+        if (!workingDb) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+
+        const auto baselineDb = cloneDatabaseInMemory(*workingDb);
+
+        MigrationPlan plan;
+        QList<ValidationIssue> parseErrors;
+        parseMigrationPlanJson(planObj, plan, parseErrors);
+
+        BatchExecutionOutput exec = executeBatchOnWorkingDb(workingDb, plan, parseErrors);
+        if (!exec.ok) {
+            QJsonObject failRoot;
+            failRoot.insert(QStringLiteral("schema_version"), SchemaVersion);
+            failRoot.insert(QStringLiteral("command"), QStringLiteral("apply"));
+            failRoot.insert(QStringLiteral("committed"), false);
+            failRoot.insert(QStringLiteral("output_file_written"), false);
+            failRoot.insert(QStringLiteral("plan_id"), plan.planId);
+            failRoot.insert(QStringLiteral("input_fingerprint"), exec.inputFingerprint);
+            failRoot.insert(QStringLiteral("summary"), exec.summary);
+            failRoot.insert(QStringLiteral("errors"), issuesToJson(exec.errors));
+            failRoot.insert(QStringLiteral("warnings"), issuesToJson(exec.warnings));
+            failRoot.insert(QStringLiteral("operations"), exec.operationsReport);
+            res.payload = failRoot;
+            res.exitCode = 1;
+            res.errorMessage =
+                exec.errors.isEmpty() ? QObject::tr("Migration plan failed.") : exec.errors.first().message;
+            return res;
+        }
+
+        const QString tempDbPath =
+            outInfo.dir().filePath(outInfo.fileName() + QStringLiteral(".tmp.") + formatUuidHex(QUuid::createUuid()));
+        QScopeGuard cleanupTemp([&tempDbPath] { QFile::remove(tempDbPath); });
+
+        {
+            QFile tmpFile(tempDbPath);
+            if (!tmpFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                res.exitCode = 2;
+                res.errorMessage =
+                    QObject::tr("Failed to open staging output file %1: %2").arg(tempDbPath, tmpFile.errorString());
+                return res;
+            }
+            tmpFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+
+            KeePass2Writer writer;
+            if (!writer.writeDatabase(&tmpFile, workingDb.data()) || writer.hasError()) {
+                res.exitCode = 2;
+                res.errorMessage = QObject::tr("Failed to encrypt output database: %1").arg(writer.errorString());
+                return res;
+            }
+            if (!tmpFile.flush()) {
+                res.exitCode = 2;
+                res.errorMessage =
+                    QObject::tr("Failed to flush staging output file %1: %2").arg(tempDbPath, tmpFile.errorString());
+                return res;
+            }
+            tmpFile.close();
+            QFile::setPermissions(tempDbPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        }
+
+        // Recompute expected fingerprint after KeePass2Writer finalizes formatVersion()/KDF
+        const QString expectedOutputFp = computeDatabaseFingerprint(*workingDb);
+        const QString outputFileSha = computeFileSha256(tempDbPath, &err);
+        if (outputFileSha.isEmpty()) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+
+        // Reopen generated KDBX from disk and validate before atomic publication
+        const auto reopenedDb = openDatabaseWithKey(tempDbPath, key, &err);
+        if (!reopenedDb) {
+            res.exitCode = 1;
+            res.errorMessage =
+                QObject::tr("Generated KDBX failed reopen verification (aborting before publish): %1").arg(err);
+            return res;
+        }
+
+        const QString reopenedFp = computeDatabaseFingerprint(*reopenedDb);
+        const CommandResult valRes =
+            validateMigrationObjects(baselineDb, reopenedDb, planObj, inputFileSha, outputFileSha);
+        if (reopenedFp != expectedOutputFp || valRes.exitCode != 0) {
+            QJsonObject failRoot;
+            failRoot.insert(QStringLiteral("schema_version"), SchemaVersion);
+            failRoot.insert(QStringLiteral("command"), QStringLiteral("apply"));
+            failRoot.insert(QStringLiteral("committed"), false);
+            failRoot.insert(QStringLiteral("output_file_written"), false);
+            failRoot.insert(QStringLiteral("plan_id"), plan.planId);
+            failRoot.insert(QStringLiteral("input_fingerprint"), exec.inputFingerprint);
+            failRoot.insert(QStringLiteral("expected_output_fingerprint"), expectedOutputFp);
+            failRoot.insert(QStringLiteral("reopened_output_fingerprint"), reopenedFp);
+            failRoot.insert(QStringLiteral("validation"), valRes.payload);
+            res.payload = failRoot;
+            res.exitCode = 1;
+            res.errorMessage =
+                QObject::tr("Post-write validation failed; staging output discarded and target not published.");
+            return res;
+        }
+
+        if (!QFile::rename(tempDbPath, outAbs)) {
+            res.exitCode = 2;
+            res.errorMessage = QObject::tr("Failed to atomically publish '%1'.").arg(outAbs);
+            return res;
+        }
+        cleanupTemp.dismiss();
+        QFile::setPermissions(outAbs, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+
+        QJsonObject report;
+        report.insert(QStringLiteral("schema_version"), SchemaVersion);
+        report.insert(QStringLiteral("command"), QStringLiteral("apply"));
+        report.insert(QStringLiteral("committed"), true);
+        report.insert(QStringLiteral("output_file_written"), true);
+        report.insert(QStringLiteral("plan_id"), plan.planId);
+        report.insert(QStringLiteral("source_database"), srcAbs);
+        report.insert(QStringLiteral("output_database"), outAbs);
+        report.insert(QStringLiteral("input_fingerprint"), exec.inputFingerprint);
+        report.insert(QStringLiteral("output_fingerprint"), reopenedFp);
+        report.insert(QStringLiteral("input_file_sha256"), inputFileSha);
+        report.insert(QStringLiteral("output_file_sha256"), outputFileSha);
+        report.insert(QStringLiteral("archive_root_group"), QLatin1String(ArchiveGroupName));
+        report.insert(QStringLiteral("summary"), exec.summary);
+        report.insert(QStringLiteral("uuid_mappings"), exec.uuidMappings);
+        report.insert(QStringLiteral("operations"), exec.operationsReport);
+        report.insert(QStringLiteral("validation"), valRes.payload);
+        report.insert(QStringLiteral("warnings"), issuesToJson(exec.warnings));
+
+        res.exitCode = 0;
+        res.payload = report;
+        return res;
+    }
+
+    CommandResult validateMigration(const QString& sourceDbPath,
+                                    const QString& targetDbPath,
+                                    const QString& planPath,
+                                    const UnlockOptions& auth)
+    {
+        CommandResult res;
+        QJsonObject planObj;
+        QString err;
+        if (!readJsonObjectFile(planPath, planObj, &err)) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+
+        const QString srcFileSha = computeFileSha256(sourceDbPath, &err);
+        if (srcFileSha.isEmpty()) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+        const QString tgtFileSha = computeFileSha256(targetDbPath, &err);
+        if (tgtFileSha.isEmpty()) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+
+        QSharedPointer<const CompositeKey> key;
+        if (!buildCompositeKey(QObject::tr("%1 and %2").arg(sourceDbPath, targetDbPath), auth, key, &err)) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+
+        const auto srcDb = openDatabaseWithKey(sourceDbPath, key, &err);
+        if (!srcDb) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+        const auto tgtDb = openDatabaseWithKey(targetDbPath, key, &err);
+        if (!tgtDb) {
+            res.exitCode = 2;
+            res.errorMessage = err;
+            return res;
+        }
+
+        return validateMigrationObjects(srcDb, tgtDb, planObj, srcFileSha, tgtFileSha);
+    }
+
+    CommandResult validateMigrationObjects(const QSharedPointer<Database>& sourceDb,
+                                           const QSharedPointer<Database>& targetDb,
+                                           const QJsonObject& planJson,
+                                           const QString& sourceFileSha256,
+                                           const QString& targetFileSha256)
+    {
+        CommandResult res;
+        if (!sourceDb || !sourceDb->rootGroup() || !targetDb || !targetDb->rootGroup()) {
+            res.exitCode = 2;
+            res.errorMessage = QObject::tr("Source or target database is not initialized.");
+            return res;
+        }
+
+        MigrationPlan plan;
+        QList<ValidationIssue> violations;
+        parseMigrationPlanJson(planJson, plan, violations);
+
+        const QString srcFp = computeDatabaseFingerprint(*sourceDb);
+        const QString tgtFp = computeDatabaseFingerprint(*targetDb);
+        if (!plan.sourceFingerprint.isEmpty() && srcFp != plan.sourceFingerprint) {
+            addIssue(violations,
+                     QStringLiteral("stale_source_fingerprint"),
+                     QObject::tr("Source database fingerprint does not match plan source_fingerprint."));
+        }
+
+        const VaultIndex srcIdx = VaultIndex::build(sourceDb);
+        const VaultIndex tgtIdx = VaultIndex::build(targetDb);
+
+        // 1. Metadata & AppliedPlans verification
+        const Metadata* sMeta = sourceDb->metadata();
+        const Metadata* tMeta = targetDb->metadata();
+        QStringList expectedApplied = appliedPlansFromMetadata(sMeta);
+        if (expectedApplied.contains(plan.planId)) {
+            addIssue(violations,
+                     QStringLiteral("duplicate_plan_id"),
+                     QObject::tr("Source database already contains plan_id '%1'.").arg(plan.planId));
+        } else {
+            expectedApplied.append(plan.planId);
+        }
+        const QStringList actualApplied = appliedPlansFromMetadata(tMeta);
+        if (actualApplied != expectedApplied) {
+            addIssue(violations,
+                     QStringLiteral("applied_plans_mismatch"),
+                     QObject::tr("Target metadata AppliedPlans does not equal source AppliedPlans + [plan_id]."));
+        }
+
+        if (sMeta->name() != tMeta->name() || sMeta->description() != tMeta->description()
+            || sMeta->defaultUserName() != tMeta->defaultUserName() || sMeta->color() != tMeta->color()
+            || sMeta->protectTitle() != tMeta->protectTitle() || sMeta->protectUsername() != tMeta->protectUsername()
+            || sMeta->protectPassword() != tMeta->protectPassword() || sMeta->protectUrl() != tMeta->protectUrl()
+            || sMeta->protectNotes() != tMeta->protectNotes()
+            || sMeta->recycleBinEnabled() != tMeta->recycleBinEnabled()
+            || (sMeta->recycleBin() ? sMeta->recycleBin()->uuid() : QUuid())
+                   != (tMeta->recycleBin() ? tMeta->recycleBin()->uuid() : QUuid())
+            || sMeta->historyMaxItems() != tMeta->historyMaxItems()
+            || sMeta->historyMaxSize() != tMeta->historyMaxSize()) {
+            addIssue(violations,
+                     QStringLiteral("unexpected_metadata_change"),
+                     QObject::tr("Database metadata settings changed unexpectedly between source and target."));
+        }
+
+        if (sMeta->customIconsOrder() != tMeta->customIconsOrder()) {
+            addIssue(violations,
+                     QStringLiteral("unexpected_custom_icons_change"),
+                     QObject::tr("Custom icons list changed unexpectedly."));
+        } else {
+            for (const QUuid& iu : sMeta->customIconsOrder()) {
+                if (sMeta->customIcon(iu).data != tMeta->customIcon(iu).data) {
+                    addIssue(violations,
+                             QStringLiteral("unexpected_custom_icons_change"),
+                             QObject::tr("Custom icon payload changed unexpectedly."));
+                    break;
+                }
+            }
+        }
+
+        if (userCustomDataMap(sMeta->customData()) != userCustomDataMap(tMeta->customData())) {
+            // Check ignoring AppliedPlansCustomDataKey
+            auto sm = userCustomDataMap(sMeta->customData());
+            auto tm = userCustomDataMap(tMeta->customData());
+            sm.remove(QLatin1String(AppliedPlansCustomDataKey));
+            tm.remove(QLatin1String(AppliedPlansCustomDataKey));
+            if (sm != tm) {
+                addIssue(violations,
+                         QStringLiteral("unexpected_metadata_custom_data_change"),
+                         QObject::tr("Database metadata CustomData changed unexpectedly."));
+            }
+        }
+
+        const auto srcDel = sourceDb->deletedObjects();
+        const auto tgtDel = targetDb->deletedObjects();
+        bool sameDeletedObjects = srcDel.size() == tgtDel.size();
+        if (sameDeletedObjects) {
+            for (int di = 0; di < srcDel.size(); ++di) {
+                const auto& a = srcDel.at(di);
+                const auto& b = tgtDel.at(di);
+                if (a.uuid != b.uuid
+                    || a.deletionTime.toUTC().toSecsSinceEpoch() != b.deletionTime.toUTC().toSecsSinceEpoch()) {
+                    sameDeletedObjects = false;
+                    break;
+                }
+            }
+        }
+        if (!sameDeletedObjects) {
+            addIssue(violations,
+                     QStringLiteral("unexpected_deleted_objects"),
+                     QObject::tr("DeletedObjects list changed (entries or groups must never be deleted)."));
+        }
+
+        // Track operations per entry
+        QHash<QUuid, QList<MigrationOperation>> renamesByEntry;
+        QHash<QUuid, MigrationOperation> recreateByEntry;
+        QSet<QUuid> skipEntries;
+        QSet<QString> expectedArchiveSubpaths; // "/" + "_Migration Archive" + ...
+        QSet<QUuid> allowedNewTemplateEntryUuids;
+
+        QHash<QString, QUuid> srcMaterializedBuiltins;
+        for (auto it = srcIdx.builtinIdByMaterializedUuid.constBegin();
+             it != srcIdx.builtinIdByMaterializedUuid.constEnd();
+             ++it) {
+            srcMaterializedBuiltins.insert(it.value(), it.key());
+        }
+        QHash<QString, QUuid> tgtMaterializedBuiltins;
+        for (auto it = tgtIdx.builtinIdByMaterializedUuid.constBegin();
+             it != tgtIdx.builtinIdByMaterializedUuid.constEnd();
+             ++it) {
+            tgtMaterializedBuiltins.insert(it.value(), it.key());
+        }
+
+        VaultSession tgtSession;
+        QString adoptErr;
+        tgtSession.adoptDatabase(targetDb, &adoptErr);
+
+        for (const auto& op : plan.operations) {
+            if (op.type == OpType::RenameField) {
+                renamesByEntry[op.entryUuid].append(op);
+            } else if (op.type == OpType::RecreateEntry) {
+                recreateByEntry.insert(op.entryUuid, op);
+                if (const Entry* se = srcIdx.entryByUuid.value(op.entryUuid, nullptr)) {
+                    expectedArchiveSubpaths.insert(archivePathString(relativeGroupPathNames(*sourceDb, se->group())));
+                }
+                if (op.targetTemplateId.startsWith(QLatin1String("builtin:"))
+                    && !srcMaterializedBuiltins.contains(op.targetTemplateId)
+                    && tgtMaterializedBuiltins.contains(op.targetTemplateId)) {
+                    allowedNewTemplateEntryUuids.insert(tgtMaterializedBuiltins.value(op.targetTemplateId));
+                }
+            } else if (op.type == OpType::Skip) {
+                skipEntries.insert(op.entryUuid);
+            }
+        }
+
+        // 2. Verify all source groups preserved + only expected archive/templates new groups exist
+        for (const Group* sg : srcIdx.groupsDfs) {
+            const Group* tg = tgtIdx.groupByUuid.value(sg->uuid(), nullptr);
+            if (!tg) {
+                addIssue(violations,
+                         QStringLiteral("missing_source_group"),
+                         QObject::tr("Source group %1 is missing in target database.").arg(formatUuid(sg->uuid())));
+                continue;
+            }
+            const QUuid sParent = sg->parentGroup() ? sg->parentGroup()->uuid() : QUuid();
+            const QUuid tParent = tg->parentGroup() ? tg->parentGroup()->uuid() : QUuid();
+            if (sParent != tParent || sg->name() != tg->name() || sg->notes() != tg->notes() || sg->tags() != tg->tags()
+                || sg->iconNumber() != tg->iconNumber() || sg->iconUuid() != tg->iconUuid()
+                || sg->autoTypeEnabled() != tg->autoTypeEnabled() || sg->searchingEnabled() != tg->searchingEnabled()
+                || sg->defaultAutoTypeSequence() != tg->defaultAutoTypeSequence()
+                || userCustomDataMap(sg->customData()) != userCustomDataMap(tg->customData())) {
+                addIssue(violations,
+                         QStringLiteral("unexpected_group_modification"),
+                         QObject::tr("Group %1 was modified unexpectedly.").arg(formatUuid(sg->uuid())));
+            }
+        }
+
+        QSet<QUuid> allowedNewTemplatesUuids;
+        if (tMeta->entryTemplatesGroup() && !srcIdx.groupByUuid.contains(tMeta->entryTemplatesGroup()->uuid())
+            && !allowedNewTemplateEntryUuids.isEmpty()) {
+            allowedNewTemplatesUuids.insert(tMeta->entryTemplatesGroup()->uuid());
+        }
+
+        for (const Group* tg : tgtIdx.groupsDfs) {
+            if (srcIdx.groupByUuid.contains(tg->uuid())) {
+                continue;
+            }
+            if (allowedNewTemplatesUuids.contains(tg->uuid())) {
+                continue;
+            }
+            const QString tPath = tgtIdx.groupPathByPtr.value(tg);
+            if (!tgtIdx.archiveGroup || !isInSubtree(tg, tgtIdx.archiveGroup)) {
+                addIssue(violations,
+                         QStringLiteral("unexpected_new_group"),
+                         QObject::tr("Unexpected new group %1 ('%2') outside _Migration Archive.")
+                             .arg(formatUuid(tg->uuid()), tg->name()));
+                continue;
+            }
+            // Verify archive group settings and that it lies on a path needed by recreate_entry
+            if (tg->searchingEnabled() != Group::Disable || tg->autoTypeEnabled() != Group::Disable || !tg->customData()
+                || tg->customData()->value(BrowserHideEntryKey) != TrueValue) {
+                addIssue(
+                    violations,
+                    QStringLiteral("invalid_archive_group_settings"),
+                    QObject::tr("Archive group '%1' must disable search, disable Auto-Type, and hide browser entries.")
+                        .arg(tPath));
+            }
+            bool neededPrefix = false;
+            for (const QString& reqArch : expectedArchiveSubpaths) {
+                if (reqArch == tPath || reqArch.startsWith(tPath + QLatin1Char('/'))) {
+                    neededPrefix = true;
+                    break;
+                }
+            }
+            if (!neededPrefix) {
+                addIssue(violations,
+                         QStringLiteral("unexpected_archive_group"),
+                         QObject::tr("Archive group '%1' was created without a matching recreate_entry operation.")
+                             .arg(tPath));
+            }
+        }
+
+        // 3. Verify every source entry and match recreate_entry replacements
+        QSet<QUuid> claimedNewEntries;
+        QJsonArray validatedMappingsJson;
+
+        for (const Entry* se : srcIdx.entriesDfs) {
+            const Entry* te = tgtIdx.entryByUuid.value(se->uuid(), nullptr);
+            if (!te) {
+                addIssue(violations,
+                         QStringLiteral("missing_source_entry"),
+                         QObject::tr("Source entry %1 is missing in target database.").arg(formatUuid(se->uuid())),
+                         -1,
+                         -1,
+                         se->uuid());
+                continue;
+            }
+
+            if (recreateByEntry.contains(se->uuid())) {
+                const MigrationOperation& op = recreateByEntry.value(se->uuid());
+
+                // 3a. Original entry must be archived in exact mirrored hierarchy with exact untouched data
+                const QStringList relNames = relativeGroupPathNames(*sourceDb, se->group());
+                const Group* expectedArchiveGroup = findArchiveTargetGroup(*targetDb, relNames);
+                if (!expectedArchiveGroup || te->group() != expectedArchiveGroup) {
+                    addIssue(violations,
+                             QStringLiteral("archive_location_mismatch"),
+                             QObject::tr("Original entry %1 was not moved into '%2'.")
+                                 .arg(formatUuid(se->uuid()), archivePathString(relNames)),
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             se->uuid());
+                }
+                QString archDiff;
+                if (!entriesMatchExact(*se,
+                                       *te,
+                                       *sMeta,
+                                       *tMeta,
+                                       /*ignoreUuid=*/false,
+                                       /*ignoreTimeLocation=*/true,
+                                       /*ignoreCustomFieldOrder=*/false,
+                                       archDiff)) {
+                    addIssue(violations,
+                             QStringLiteral("archived_entry_modified"),
+                             QObject::tr("Archived original entry %1 was modified: %2.")
+                                 .arg(formatUuid(se->uuid()), archDiff),
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             se->uuid());
+                }
+
+                // 3b. Resolve expected template in target DB and expected replacement state
+                ResolvedTargetTemplate tgtTmpl;
+                QString tc, tm;
+                if (!resolveTargetTemplateForBatch(tgtSession,
+                                                   *targetDb,
+                                                   tgtIdx.archiveGroup,
+                                                   op.targetTemplateId,
+                                                   tgtMaterializedBuiltins,
+                                                   tgtTmpl,
+                                                   tc,
+                                                   tm)
+                    || tgtTmpl.existingEntryUuid.isNull()) {
+                    addIssue(violations,
+                             QStringLiteral("missing_target_template"),
+                             QObject::tr("Target template '%1' was not materialized in target database.")
+                                 .arg(op.targetTemplateId),
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             se->uuid());
+                    continue;
+                }
+
+                ExpectedRecreateState expState;
+                QString ec, em;
+                if (!computeExpectedRecreateState(
+                        *se, *sMeta, *tMeta, tgtTmpl, tgtTmpl.existingEntryUuid, op, expState, ec, em)) {
+                    addIssue(violations, ec, em, op.expandedOperationIndex, op.authoredOperationIndex, se->uuid());
+                    continue;
+                }
+
+                const Group* tgtOrigGroup =
+                    se->group() ? tgtIdx.groupByUuid.value(se->group()->uuid(), nullptr) : nullptr;
+                const Entry* matchedRep = nullptr;
+                QString closestFailure = QStringLiteral("no replacement candidate found in original group");
+
+                if (tgtOrigGroup) {
+                    for (const Entry* cand : tgtOrigGroup->entries()) {
+                        if (!cand || srcIdx.entryByUuid.contains(cand->uuid())
+                            || claimedNewEntries.contains(cand->uuid())
+                            || tgtIdx.statusByEntry.value(cand) == EntryStatus::TemplateDefinition) {
+                            continue;
+                        }
+                        // Check template link
+                        if (parseUuidFlexible(cand->attributes()->value(TemplateUuidKey))
+                            != expState.expectedTemplateUuid) {
+                            closestFailure = QStringLiteral("candidate has wrong _etm_template_uuid");
+                            continue;
+                        }
+                        // Check exact attributes + effective protection
+                        const EntryAttributes* ca = cand->attributes();
+                        QStringList cKeys = ca->keys();
+                        QStringList eKeys = expState.expectedAttributes.keys();
+                        std::sort(cKeys.begin(), cKeys.end());
+                        std::sort(eKeys.begin(), eKeys.end());
+                        if (cKeys != eKeys) {
+                            closestFailure = QStringLiteral("replacement attribute keys differ from expected plan");
+                            continue;
+                        }
+                        bool attrOk = true;
+                        for (const QString& k : eKeys) {
+                            const auto& expPair = expState.expectedAttributes.value(k);
+                            if (ca->value(k) != expPair.first) {
+                                closestFailure = QObject::tr("replacement value mismatch on field '%1'").arg(k);
+                                attrOk = false;
+                                break;
+                            }
+                            if (isEffectiveAttributeProtected(tMeta, ca, k) != expPair.second) {
+                                closestFailure = QObject::tr("replacement protection mismatch on field '%1'").arg(k);
+                                attrOk = false;
+                                break;
+                            }
+                        }
+                        if (!attrOk) {
+                            continue;
+                        }
+                        // Attachments
+                        QStringList sAtt = se->attachments()->keys();
+                        QStringList cAtt = cand->attachments()->keys();
+                        std::sort(sAtt.begin(), sAtt.end());
+                        std::sort(cAtt.begin(), cAtt.end());
+                        if (sAtt != cAtt) {
+                            closestFailure = QStringLiteral("replacement attachments differ");
+                            continue;
+                        }
+                        bool attDataOk = true;
+                        for (const QString& ak : sAtt) {
+                            if (se->attachments()->value(ak) != cand->attachments()->value(ak)) {
+                                closestFailure = QObject::tr("replacement attachment content differs for '%1'").arg(ak);
+                                attDataOk = false;
+                                break;
+                            }
+                        }
+                        if (!attDataOk) {
+                            continue;
+                        }
+                        if ((!se->iconUuid().isNull() && cand->iconUuid() != se->iconUuid())
+                            || (se->iconUuid().isNull() && se->iconNumber() != Entry::DefaultIconNumber
+                                && cand->iconNumber() != se->iconNumber())) {
+                            closestFailure = QStringLiteral("replacement icon differs");
+                            continue;
+                        }
+                        // Auto-Type, tags, colors, override, expires, CustomData
+                        if (se->autoTypeEnabled() != cand->autoTypeEnabled()
+                            || se->autoTypeObfuscation() != cand->autoTypeObfuscation()
+                            || se->defaultAutoTypeSequence() != cand->defaultAutoTypeSequence()
+                            || *se->autoTypeAssociations() != *cand->autoTypeAssociations()
+                            || se->tags() != cand->tags() || se->foregroundColor() != cand->foregroundColor()
+                            || se->backgroundColor() != cand->backgroundColor()
+                            || se->overrideUrl() != cand->overrideUrl()
+                            || se->excludeFromReports() != cand->excludeFromReports()
+                            || se->timeInfo().expires() != cand->timeInfo().expires()
+                            || (se->timeInfo().expires()
+                                && se->timeInfo().expiryTime().toUTC().toSecsSinceEpoch()
+                                       != cand->timeInfo().expiryTime().toUTC().toSecsSinceEpoch())
+                            || userCustomDataMap(se->customData(), true)
+                                   != userCustomDataMap(cand->customData(), true)) {
+                            closestFailure = QStringLiteral("replacement metadata/Auto-Type/tags/CustomData differs");
+                            continue;
+                        }
+                        // History items
+                        const auto& sHist = se->historyItems();
+                        const auto& cHist = cand->historyItems();
+                        if (sHist.size() != cHist.size()) {
+                            closestFailure = QStringLiteral("replacement history count differs");
+                            continue;
+                        }
+                        bool histOk = true;
+                        for (int hi = 0; hi < sHist.size(); ++hi) {
+                            if (cHist.at(hi)->uuid() != cand->uuid()) {
+                                closestFailure = QStringLiteral("replacement history item UUID differs from owner");
+                                histOk = false;
+                                break;
+                            }
+                            QString hReason;
+                            if (!entriesMatchExact(
+                                    *sHist.at(hi), *cHist.at(hi), *sMeta, *tMeta, true, false, false, hReason)) {
+                                closestFailure = QObject::tr("replacement history item %1: %2").arg(hi).arg(hReason);
+                                histOk = false;
+                                break;
+                            }
+                        }
+                        if (!histOk) {
+                            continue;
+                        }
+                        matchedRep = cand;
+                        break;
+                    }
+                }
+
+                if (!matchedRep) {
+                    addIssue(violations,
+                             QStringLiteral("missing_or_mismatched_replacement"),
+                             QObject::tr("Could not verify replacement entry for %1: %2.")
+                                 .arg(formatUuid(se->uuid()), closestFailure),
+                             op.expandedOperationIndex,
+                             op.authoredOperationIndex,
+                             se->uuid());
+                } else {
+                    claimedNewEntries.insert(matchedRep->uuid());
+                    QJsonObject mo;
+                    mo.insert(QStringLiteral("original_entry_uuid"), formatUuid(se->uuid()));
+                    mo.insert(QStringLiteral("replacement_entry_uuid"), formatUuid(matchedRep->uuid()));
+                    mo.insert(QStringLiteral("resolved_template_uuid"), formatUuid(expState.expectedTemplateUuid));
+                    validatedMappingsJson.append(mo);
+                }
+            } else if (renamesByEntry.contains(se->uuid())) {
+                const auto& ops = renamesByEntry.value(se->uuid());
+                if (se->group()->uuid() != (te->group() ? te->group()->uuid() : QUuid())) {
+                    addIssue(violations,
+                             QStringLiteral("unexpected_group_move"),
+                             QObject::tr("Renamed entry %1 moved to a different group.").arg(formatUuid(se->uuid())),
+                             -1,
+                             -1,
+                             se->uuid());
+                }
+
+                // Simulate expected attribute map across sequential renames
+                QMap<QString, QPair<QString, bool>> expAttrs;
+                for (const QString& k : se->attributes()->keys()) {
+                    expAttrs.insert(
+                        k, {se->attributes()->value(k), isEffectiveAttributeProtected(sMeta, se->attributes(), k)});
+                }
+                int appliedRenames = 0;
+                for (const auto& rop : ops) {
+                    if (!expAttrs.contains(rop.fromField)) {
+                        if (rop.optionalRename) {
+                            continue;
+                        }
+                        addIssue(violations,
+                                 QStringLiteral("missing_source_field"),
+                                 QObject::tr("Field '%1' missing for rename on entry %2.")
+                                     .arg(rop.fromField, formatUuid(se->uuid())),
+                                 rop.expandedOperationIndex,
+                                 rop.authoredOperationIndex,
+                                 se->uuid(),
+                                 rop.fromField);
+                        break;
+                    }
+                    if (expAttrs.contains(rop.toField)) {
+                        addIssue(violations,
+                                 QStringLiteral("field_collision"),
+                                 QObject::tr("Field collision on '%1' for entry %2.")
+                                     .arg(rop.toField, formatUuid(se->uuid())),
+                                 rop.expandedOperationIndex,
+                                 rop.authoredOperationIndex,
+                                 se->uuid(),
+                                 rop.toField);
+                        break;
+                    }
+                    const auto valProt = expAttrs.take(rop.fromField);
+                    expAttrs.insert(rop.toField, valProt);
+                    ++appliedRenames;
+                }
+
+                // Verify target attributes & protection match simulated result (including immutable _etm_template_uuid)
+                const EntryAttributes* ta = te->attributes();
+                QStringList tKeys = ta->keys();
+                QStringList eKeys = expAttrs.keys();
+                std::sort(tKeys.begin(), tKeys.end());
+                std::sort(eKeys.begin(), eKeys.end());
+                if (tKeys != eKeys) {
+                    addIssue(violations,
+                             QStringLiteral("renamed_entry_attributes_mismatch"),
+                             QObject::tr("Entry %1 attributes after rename do not match expected keys.")
+                                 .arg(formatUuid(se->uuid())),
+                             -1,
+                             -1,
+                             se->uuid());
+                } else {
+                    for (const QString& k : eKeys) {
+                        const auto& expP = expAttrs.value(k);
+                        if (ta->value(k) != expP.first) {
+                            addIssue(violations,
+                                     QStringLiteral("renamed_entry_value_changed"),
+                                     QObject::tr("Entry %1 field '%2' value changed unexpectedly.")
+                                         .arg(formatUuid(se->uuid()), k),
+                                     -1,
+                                     -1,
+                                     se->uuid(),
+                                     k);
+                        }
+                        if (isEffectiveAttributeProtected(tMeta, ta, k) != expP.second) {
+                            addIssue(violations,
+                                     QStringLiteral("renamed_entry_protection_changed"),
+                                     QObject::tr("Entry %1 field '%2' protection status changed unexpectedly.")
+                                         .arg(formatUuid(se->uuid()), k),
+                                     -1,
+                                     -1,
+                                     se->uuid(),
+                                     k);
+                        }
+                    }
+                }
+
+                // Verify attachments, AutoType, tags, colors, CustomData, history preserved
+                if (*se->attachments() != *te->attachments() || se->autoTypeEnabled() != te->autoTypeEnabled()
+                    || se->autoTypeObfuscation() != te->autoTypeObfuscation()
+                    || se->defaultAutoTypeSequence() != te->defaultAutoTypeSequence()
+                    || *se->autoTypeAssociations() != *te->autoTypeAssociations() || se->tags() != te->tags()
+                    || se->foregroundColor() != te->foregroundColor() || se->backgroundColor() != te->backgroundColor()
+                    || se->overrideUrl() != te->overrideUrl()
+                    || userCustomDataMap(se->customData(), true) != userCustomDataMap(te->customData(), true)) {
+                    addIssue(violations,
+                             QStringLiteral("renamed_entry_metadata_changed"),
+                             QObject::tr("Entry %1 attachments or non-field metadata changed unexpectedly.")
+                                 .arg(formatUuid(se->uuid())),
+                             -1,
+                             -1,
+                             se->uuid());
+                }
+
+                const auto& sHist = se->historyItems();
+                const auto& tHist = te->historyItems();
+                if (appliedRenames > 0 && tMeta->historyMaxItems() != 0 && tHist.size() < sHist.size()) {
+                    addIssue(violations,
+                             QStringLiteral("history_lost_on_rename"),
+                             QObject::tr("Entry %1 lost history items during rename.").arg(formatUuid(se->uuid())),
+                             -1,
+                             -1,
+                             se->uuid());
+                }
+                if (appliedRenames == 0 && tHist.size() != sHist.size()) {
+                    addIssue(violations,
+                             QStringLiteral("unexpected_history_change"),
+                             QObject::tr("Entry %1 history changed despite no-op optional rename.")
+                                 .arg(formatUuid(se->uuid())),
+                             -1,
+                             -1,
+                             se->uuid());
+                }
+            } else {
+                // Untouched or explicitly skipped entry: must remain 100% identical in the exact same group
+                const QUuid sGrp = se->group() ? se->group()->uuid() : QUuid();
+                const QUuid tGrp = te->group() ? te->group()->uuid() : QUuid();
+                if (sGrp != tGrp) {
+                    addIssue(
+                        violations,
+                        QStringLiteral("unexpected_entry_move"),
+                        QObject::tr("Untouched/skipped entry %1 moved between groups.").arg(formatUuid(se->uuid())),
+                        -1,
+                        -1,
+                        se->uuid());
+                }
+                QString diffReason;
+                if (!entriesMatchExact(*se, *te, *sMeta, *tMeta, false, false, false, diffReason)) {
+                    addIssue(violations,
+                             QStringLiteral("unexpected_entry_modification"),
+                             QObject::tr("Untouched/skipped entry %1 was modified: %2.")
+                                 .arg(formatUuid(se->uuid()), diffReason),
+                             -1,
+                             -1,
+                             se->uuid());
+                }
+            }
+        }
+
+        // 4. Verify NO unexpected new entries exist in target database
+        for (const Entry* te : tgtIdx.entriesDfs) {
+            if (srcIdx.entryByUuid.contains(te->uuid()) || claimedNewEntries.contains(te->uuid())) {
+                continue;
+            }
+            if (allowedNewTemplateEntryUuids.contains(te->uuid())) {
+                continue;
+            }
+            addIssue(violations,
+                     QStringLiteral("unexpected_new_entry"),
+                     QObject::tr("Unexpected new entry %1 appeared in target database.").arg(formatUuid(te->uuid())),
+                     -1,
+                     -1,
+                     te->uuid());
+        }
+
+        const bool valid = violations.isEmpty();
+        QJsonObject root;
+        root.insert(QStringLiteral("schema_version"), SchemaVersion);
+        root.insert(QStringLiteral("command"), QStringLiteral("validate"));
+        root.insert(QStringLiteral("valid"), valid);
+        root.insert(QStringLiteral("plan_id"), plan.planId);
+        root.insert(QStringLiteral("source_fingerprint"), srcFp);
+        root.insert(QStringLiteral("target_fingerprint"), tgtFp);
+        if (!sourceFileSha256.isEmpty()) {
+            root.insert(QStringLiteral("source_file_sha256"), sourceFileSha256);
+        }
+        if (!targetFileSha256.isEmpty()) {
+            root.insert(QStringLiteral("target_file_sha256"), targetFileSha256);
+        }
+        root.insert(QStringLiteral("source_entry_count"), srcIdx.entriesDfs.size());
+        root.insert(QStringLiteral("target_entry_count"), tgtIdx.entriesDfs.size());
+        root.insert(QStringLiteral("validated_recreate_mappings"), validatedMappingsJson);
+        root.insert(QStringLiteral("violation_count"), violations.size());
+        root.insert(QStringLiteral("violations"), issuesToJson(violations));
+
+        res.payload = root;
+        res.exitCode = valid ? 0 : 1;
+        if (!valid) {
+            res.errorMessage = violations.first().message;
+        }
         return res;
     }
 } // namespace Migration

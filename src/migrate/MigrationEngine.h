@@ -20,6 +20,7 @@
 
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QSharedPointer>
 #include <QString>
 #include <QStringList>
@@ -58,6 +59,64 @@ namespace Migration
         TemplateDefinition
     };
 
+    enum class OpType
+    {
+        RenameField,
+        RecreateEntry,
+        Skip
+    };
+
+    struct FieldMapping
+    {
+        QString source;
+        QString destination;
+        bool optional = false;
+    };
+
+    struct MappingPreset
+    {
+        QString name;
+        QString targetTemplateId;
+        QString description;
+        QList<FieldMapping> fieldMappings;
+    };
+
+    struct MigrationOperation
+    {
+        int authoredOperationIndex = -1;
+        int expandedOperationIndex = -1;
+        OpType type = OpType::Skip;
+        QUuid entryUuid;
+        QString fromField;
+        QString toField;
+        bool optionalRename = false;
+        QString targetTemplateId;
+        QString mappingPresetName;
+        QList<FieldMapping> fieldMappings;
+        QString reason;
+    };
+
+    struct MigrationPlan
+    {
+        int schemaVersion = SchemaVersion;
+        QString planId;
+        QString sourceFingerprint;
+        QString description;
+        int authoredOperationCount = 0;
+        QMap<QString, MappingPreset> mappingPresets;
+        QList<MigrationOperation> operations;
+    };
+
+    struct ValidationIssue
+    {
+        QString code;
+        QString message;
+        int operationIndex = -1;
+        int authoredOperationIndex = -1;
+        QUuid entryUuid;
+        QString field;
+    };
+
     struct CommandResult
     {
         int exitCode = 0;
@@ -72,6 +131,13 @@ namespace Migration
     QString computeDatabaseFingerprint(const Database& db);
     QString computeFileSha256(const QString& filePath, QString* error = nullptr);
     bool writeJsonFileAtomic0600(const QString& filePath, const QJsonObject& json, QString* error = nullptr);
+    bool readJsonObjectFile(const QString& filePath, QJsonObject& outObj, QString* error = nullptr);
+
+    bool parseMigrationPlanJson(const QJsonObject& root, MigrationPlan& outPlan, QList<ValidationIssue>& outErrors);
+    bool parseMigrationPlanFile(const QString& planPath,
+                                MigrationPlan& outPlan,
+                                QList<ValidationIssue>& outErrors,
+                                QString* ioError = nullptr);
 
     bool buildCompositeKey(const QString& dbDisplayName,
                            const UnlockOptions& auth,
@@ -95,6 +161,24 @@ namespace Migration
 
     CommandResult exportTemplates(const QString& dbPath, const UnlockOptions& auth, bool builtinOnly, bool redacted);
     CommandResult exportTemplatesObject(const QSharedPointer<Database>& db, bool builtinOnly, bool redacted);
+
+    CommandResult previewMigration(const QString& dbPath, const QString& planPath, const UnlockOptions& auth);
+    CommandResult previewMigrationObject(const QSharedPointer<Database>& sourceDb, const QJsonObject& planJson);
+
+    CommandResult applyMigration(const QString& dbPath,
+                                 const QString& planPath,
+                                 const QString& outputDbPath,
+                                 const UnlockOptions& auth);
+
+    CommandResult validateMigration(const QString& sourceDbPath,
+                                    const QString& targetDbPath,
+                                    const QString& planPath,
+                                    const UnlockOptions& auth);
+    CommandResult validateMigrationObjects(const QSharedPointer<Database>& sourceDb,
+                                           const QSharedPointer<Database>& targetDb,
+                                           const QJsonObject& planJson,
+                                           const QString& sourceFileSha256 = {},
+                                           const QString& targetFileSha256 = {});
 } // namespace Migration
 
 #endif // KEEPASSXC_MIGRATIONENGINE_H

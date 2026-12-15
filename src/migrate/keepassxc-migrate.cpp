@@ -320,6 +320,194 @@ namespace
         const auto res = Migration::exportTemplates(dbPath, auth, builtinOnly, parser.isSet(redactedOpt));
         return emitResult(res, parser.value(outputOpt));
     }
+
+    int runPreview(const QStringList& subArgs)
+    {
+        QCommandLineParser parser;
+        parser.setApplicationDescription(
+            QObject::tr("Dry-run validate a migration plan without modifying any database."));
+        parser.addPositionalArgument(QStringLiteral("database"), QObject::tr("Path to input KDBX database."));
+        addCommonAuthOptions(parser);
+        const QCommandLineOption planOpt(QStringLiteral("plan"),
+                                         QObject::tr("Path to JSON migration plan file (required)."),
+                                         QStringLiteral("path"));
+        const QCommandLineOption outputOpt({QStringLiteral("o"), QStringLiteral("output")},
+                                           QObject::tr("Write JSON preview output atomically (0600) to <path>."),
+                                           QStringLiteral("path"));
+        parser.addOption(planOpt);
+        parser.addOption(outputOpt);
+        parser.addHelpOption();
+
+        if (!parser.parse(subArgs)) {
+            Utils::STDERR << parser.errorText() << Qt::endl;
+            return 2;
+        }
+        if (parser.isSet(QStringLiteral("help"))) {
+            Utils::STDOUT << parser.helpText() << Qt::flush;
+            return 0;
+        }
+        const QStringList pos = parser.positionalArguments();
+        if (pos.size() != 1) {
+            Utils::STDERR << QObject::tr("preview requires exactly one <database> positional argument.") << Qt::endl;
+            return 2;
+        }
+        const QString planPath = parser.value(planOpt);
+        if (!parser.isSet(planOpt) || planPath.trimmed().isEmpty()) {
+            Utils::STDERR << QObject::tr("preview requires --plan <path>.") << Qt::endl;
+            return 2;
+        }
+
+        Migration::UnlockOptions auth;
+        QString err;
+        if (!extractAuthOptions(parser, auth, &err)) {
+            Utils::STDERR << err << Qt::endl;
+            return 2;
+        }
+
+        const auto res = Migration::previewMigration(pos.at(0), planPath, auth);
+        return emitResult(res, parser.value(outputOpt));
+    }
+
+    int runApply(const QStringList& subArgs)
+    {
+        QCommandLineParser parser;
+        parser.setApplicationDescription(
+            QObject::tr("Execute a validated batch migration plan and write a new encrypted KDBX file."));
+        parser.addPositionalArgument(QStringLiteral("database"), QObject::tr("Path to input KDBX database."));
+        addCommonAuthOptions(parser);
+        const QCommandLineOption planOpt(QStringLiteral("plan"),
+                                         QObject::tr("Path to JSON migration plan file (required)."),
+                                         QStringLiteral("path"));
+        const QCommandLineOption outputOpt({QStringLiteral("o"), QStringLiteral("output")},
+                                           QObject::tr("Path to new encrypted output KDBX file (required)."),
+                                           QStringLiteral("new-kdbx-path"));
+        const QCommandLineOption reportOpt(
+            QStringLiteral("report"),
+            QObject::tr("Write JSON execution report atomically (0600) to <path> on commit."),
+            QStringLiteral("json-path"));
+        parser.addOption(planOpt);
+        parser.addOption(outputOpt);
+        parser.addOption(reportOpt);
+        parser.addHelpOption();
+
+        if (!parser.parse(subArgs)) {
+            Utils::STDERR << parser.errorText() << Qt::endl;
+            return 2;
+        }
+        if (parser.isSet(QStringLiteral("help"))) {
+            Utils::STDOUT << parser.helpText() << Qt::flush;
+            return 0;
+        }
+        const QStringList pos = parser.positionalArguments();
+        if (pos.size() != 1) {
+            Utils::STDERR << QObject::tr("apply requires exactly one <database> positional argument.") << Qt::endl;
+            return 2;
+        }
+        const QString planPath = parser.value(planOpt);
+        if (!parser.isSet(planOpt) || planPath.trimmed().isEmpty()) {
+            Utils::STDERR << QObject::tr("apply requires --plan <path>.") << Qt::endl;
+            return 2;
+        }
+        const QString outputDbPath = parser.value(outputOpt);
+        if (!parser.isSet(outputOpt) || outputDbPath.trimmed().isEmpty()) {
+            Utils::STDERR << QObject::tr("apply requires -o/--output <new-kdbx-path>.") << Qt::endl;
+            return 2;
+        }
+
+        Migration::UnlockOptions auth;
+        QString err;
+        if (!extractAuthOptions(parser, auth, &err)) {
+            Utils::STDERR << err << Qt::endl;
+            return 2;
+        }
+
+        const auto res = Migration::applyMigration(pos.at(0), planPath, outputDbPath, auth);
+        const QString reportPath = (res.exitCode == 0) ? parser.value(reportOpt) : QString();
+        return emitResult(res, reportPath);
+    }
+
+    int runValidate(const QStringList& subArgs)
+    {
+        QCommandLineParser parser;
+        parser.setApplicationDescription(
+            QObject::tr("Programmatically compare source database, target database, and migration plan."));
+        parser.addPositionalArgument(QStringLiteral("source-database"),
+                                     QObject::tr("Path to source KDBX (or pass --source and --target)."),
+                                     QStringLiteral("[source-database]"));
+        parser.addPositionalArgument(QStringLiteral("target-database"),
+                                     QObject::tr("Path to target KDBX (or pass --source and --target)."),
+                                     QStringLiteral("[target-database]"));
+        addCommonAuthOptions(parser);
+        const QCommandLineOption sourceOpt(
+            QStringLiteral("source"), QObject::tr("Path to source KDBX database."), QStringLiteral("path"));
+        const QCommandLineOption targetOpt(
+            QStringLiteral("target"), QObject::tr("Path to target KDBX database."), QStringLiteral("path"));
+        const QCommandLineOption planOpt(QStringLiteral("plan"),
+                                         QObject::tr("Path to JSON migration plan file (required)."),
+                                         QStringLiteral("path"));
+        const QCommandLineOption outputOpt({QStringLiteral("o"), QStringLiteral("output")},
+                                           QObject::tr("Write JSON validation report atomically (0600) to <path>."),
+                                           QStringLiteral("path"));
+        parser.addOption(sourceOpt);
+        parser.addOption(targetOpt);
+        parser.addOption(planOpt);
+        parser.addOption(outputOpt);
+        parser.addHelpOption();
+
+        if (!parser.parse(subArgs)) {
+            Utils::STDERR << parser.errorText() << Qt::endl;
+            return 2;
+        }
+        if (parser.isSet(QStringLiteral("help"))) {
+            Utils::STDOUT << parser.helpText() << Qt::flush;
+            return 0;
+        }
+
+        const QStringList pos = parser.positionalArguments();
+        const bool hasSourceOpt = parser.isSet(sourceOpt);
+        const bool hasTargetOpt = parser.isSet(targetOpt);
+        QString sourcePath;
+        QString targetPath;
+        if (hasSourceOpt || hasTargetOpt) {
+            if (!hasSourceOpt || !hasTargetOpt || !pos.isEmpty()) {
+                Utils::STDERR << QObject::tr(
+                    "validate accepts either --source <src> --target <dst> "
+                    "or two positional <source-database> <target-database> arguments, not mixed.")
+                              << Qt::endl;
+                return 2;
+            }
+            sourcePath = parser.value(sourceOpt);
+            targetPath = parser.value(targetOpt);
+        } else if (pos.size() == 2) {
+            sourcePath = pos.at(0);
+            targetPath = pos.at(1);
+        } else {
+            Utils::STDERR << QObject::tr("validate requires --source <src> --target <dst> "
+                                         "or two positional <source-database> <target-database> arguments.")
+                          << Qt::endl;
+            return 2;
+        }
+        if (sourcePath.trimmed().isEmpty() || targetPath.trimmed().isEmpty()) {
+            Utils::STDERR << QObject::tr("validate source and target database paths must be non-empty.") << Qt::endl;
+            return 2;
+        }
+
+        const QString planPath = parser.value(planOpt);
+        if (!parser.isSet(planOpt) || planPath.trimmed().isEmpty()) {
+            Utils::STDERR << QObject::tr("validate requires --plan <path>.") << Qt::endl;
+            return 2;
+        }
+
+        Migration::UnlockOptions auth;
+        QString err;
+        if (!extractAuthOptions(parser, auth, &err)) {
+            Utils::STDERR << err << Qt::endl;
+            return 2;
+        }
+
+        const auto res = Migration::validateMigration(sourcePath, targetPath, planPath, auth);
+        return emitResult(res, parser.value(outputOpt));
+    }
 } // namespace
 
 int main(int argc, char** argv)
@@ -382,9 +570,14 @@ int main(int argc, char** argv)
     if (first == QLatin1String("templates")) {
         return runTemplates(subArgs);
     }
-    if (first == QLatin1String("preview") || first == QLatin1String("apply") || first == QLatin1String("validate")) {
-        Utils::STDERR << QObject::tr("Command '%1' is not implemented yet in this checkpoint.").arg(first) << Qt::endl;
-        return 2;
+    if (first == QLatin1String("preview")) {
+        return runPreview(subArgs);
+    }
+    if (first == QLatin1String("apply")) {
+        return runApply(subArgs);
+    }
+    if (first == QLatin1String("validate")) {
+        return runValidate(subArgs);
     }
 
     Utils::STDERR << QObject::tr("Unknown command '%1'.").arg(first) << Qt::endl;
