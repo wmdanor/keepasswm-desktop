@@ -945,6 +945,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     updateThemeMenu();
     refreshRecentDatabases();
     updateSession(false);
+    connect(osUtils, &OSUtilsBase::statusbarThemeChanged, this, &ModernWindow::updateTrayIcon);
     updateTrayIcon();
     const auto savedGeometry = config()->get(Config::GUI_MainWindowGeometry).toByteArray();
     if (!savedGeometry.isEmpty()) {

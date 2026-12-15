@@ -4691,6 +4691,7 @@ void TestModernGui::testSecurityPlainTextLockAndLockedShortcuts()
 void TestModernGui::testBrowserReliabilityTrayCloseAndTemplateListLayout()
 {
     const auto origShowTray = config()->get(Config::GUI_ShowTrayIcon);
+    const auto origTrayAppearance = config()->get(Config::GUI_TrayIconAppearance);
     const auto origMinClose = config()->get(Config::GUI_MinimizeOnClose);
     const auto origMinTray = config()->get(Config::GUI_MinimizeToTray);
     const bool origQuitOnLastClosed = QApplication::quitOnLastWindowClosed();
@@ -4699,6 +4700,7 @@ void TestModernGui::testBrowserReliabilityTrayCloseAndTemplateListLayout()
 #endif
     const auto restoreConfig = qScopeGuard([&] {
         config()->set(Config::GUI_ShowTrayIcon, origShowTray);
+        config()->set(Config::GUI_TrayIconAppearance, origTrayAppearance);
         config()->set(Config::GUI_MinimizeOnClose, origMinClose);
         config()->set(Config::GUI_MinimizeToTray, origMinTray);
         QMetaObject::invokeMethod(m_window.get(), "updateTrayIcon", Qt::DirectConnection);
@@ -4834,6 +4836,67 @@ void TestModernGui::testBrowserReliabilityTrayCloseAndTemplateListLayout()
 
     auto* trayIcon = m_window->findChild<QSystemTrayIcon*>();
     QVERIFY(trayIcon);
+    const auto analyzeTrayImage = [](const QImage& raw) {
+        const QImage img = raw.convertToFormat(QImage::Format_ARGB32);
+        int visiblePixels = 0;
+        quint64 opaqueLumaSum = 0;
+        int opaquePixels = 0;
+        for (int y = 0; y < img.height(); ++y) {
+            const auto* row = reinterpret_cast<const QRgb*>(img.constScanLine(y));
+            for (int x = 0; x < img.width(); ++x) {
+                const int alpha = qAlpha(row[x]);
+                if (alpha > 0) {
+                    ++visiblePixels;
+                }
+                if (alpha >= 128) {
+                    opaqueLumaSum += qGray(qRed(row[x]), qGreen(row[x]), qBlue(row[x]));
+                    ++opaquePixels;
+                }
+            }
+        }
+        const int avgLuma = opaquePixels > 0 ? int(opaqueLumaSum / quint64(opaquePixels)) : -1;
+        return QPair<int, int>(visiblePixels, avgLuma);
+    };
+    for (const bool unlockedState : {false, true}) {
+        int lightAvgLuma = -1;
+        int darkAvgLuma = -1;
+        for (const QString& appearance :
+             {QStringLiteral("monochrome-light"), QStringLiteral("monochrome-dark"), QStringLiteral("colorful")}) {
+            config()->set(Config::GUI_TrayIconAppearance, appearance);
+            const QIcon ti = icons()->trayIcon(unlockedState);
+            QVERIFY2(!ti.isNull(), qPrintable(QStringLiteral("Null tray icon for %1").arg(appearance)));
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
+            QVERIFY2(ti.name().isEmpty(),
+                     qPrintable(QStringLiteral("Tray icon %1 must be nameless so StatusNotifierItem uses IconPixmap")
+                                    .arg(appearance)));
+            QCOMPARE(ti.isMask(), appearance != QLatin1String("colorful"));
+            const auto sizes = ti.availableSizes();
+            QVERIFY(sizes.contains(QSize(22, 22)));
+            QVERIFY(sizes.contains(QSize(32, 32)));
+            QVERIFY(sizes.contains(QSize(64, 64)));
+#endif
+            const auto stats22 = analyzeTrayImage(ti.pixmap(22, 22).toImage());
+            const auto stats32 = analyzeTrayImage(ti.pixmap(32, 32).toImage());
+            QVERIFY2(stats22.first > 0, qPrintable(QStringLiteral("Empty 22x22 tray icon for %1").arg(appearance)));
+            QVERIFY2(stats32.first > 0, qPrintable(QStringLiteral("Empty 32x32 tray icon for %1").arg(appearance)));
+            if (appearance == QLatin1String("monochrome-light")) {
+                lightAvgLuma = stats32.second;
+            } else if (appearance == QLatin1String("monochrome-dark")) {
+                darkAvgLuma = stats32.second;
+            }
+            QVERIFY(QMetaObject::invokeMethod(m_window.get(), "updateTrayIcon", Qt::DirectConnection));
+            QVERIFY(!trayIcon->icon().isNull());
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
+            QVERIFY(trayIcon->icon().name().isEmpty());
+#endif
+        }
+        QVERIFY2(lightAvgLuma > 200, qPrintable(QStringLiteral("Unexpected light tray luma: %1").arg(lightAvgLuma)));
+        QVERIFY2(darkAvgLuma >= 0 && darkAvgLuma < 55,
+                 qPrintable(QStringLiteral("Unexpected dark tray luma: %1").arg(darkAvgLuma)));
+    }
+    config()->set(Config::GUI_TrayIconAppearance, origTrayAppearance);
+    QVERIFY(QMetaObject::invokeMethod(m_window.get(), "updateTrayIcon", Qt::DirectConnection));
+
     if (trayIcon->isVisible()) {
         QVERIFY(!QApplication::quitOnLastWindowClosed());
         QVERIFY(!m_window->close());
