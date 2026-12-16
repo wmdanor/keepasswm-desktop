@@ -334,6 +334,7 @@ private slots:
     void testQuickFilterChipsFavoritesAndContextAwareNew();
     void testLightModeMonochromeBuiltInIconTinting();
     void testSidebarSymmetryAndPaneMargins();
+    void testAsyncSortFilterAndRapidCancellationOnLargeVault();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -6331,6 +6332,122 @@ void TestModernGui::testSidebarSymmetryAndPaneMargins()
 
     editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+}
+
+void TestModernGui::testAsyncSortFilterAndRapidCancellationOnLargeVault()
+{
+    const auto path = m_dir.filePath(QStringLiteral("large-async.kdbx"));
+    QUuid targetEntryId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        const QDateTime baseTime(QDate(2026, 6, 1), QTime(12, 0, 0), Qt::UTC);
+
+        auto* group = new Group();
+        group->setUuid(QUuid::createUuid());
+        group->setName(QStringLiteral("Scale"));
+        group->setParent(db.rootGroup());
+
+        for (int i = 0; i < 500; ++i) {
+            auto* entry = new Entry();
+            entry->setUuid(QUuid::createUuid());
+            const int scrambled = (i * 137) % 500;
+            entry->setTitle(QStringLiteral("Large Entry %1").arg(scrambled, 3, 10, QLatin1Char('0')));
+            entry->setUsername(QStringLiteral("user_%1").arg(scrambled));
+            entry->setPassword(QStringLiteral("Str0ng!Large#%1").arg(scrambled));
+            TimeInfo ti = entry->timeInfo();
+            ti.setCreationTime(baseTime.addSecs(-scrambled * 60));
+            ti.setLastModificationTime(baseTime.addSecs(-(499 - scrambled) * 60));
+            entry->setTimeInfo(ti);
+            entry->setGroup(group);
+            if (scrambled == 255) {
+                targetEntryId = entry->uuid();
+            }
+        }
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
+    auto* search = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    auto* clearFilters = m_window->findChild<QPushButton*>(QStringLiteral("clearFiltersButton"));
+    auto* countLabel = m_window->findChild<QLabel*>(QStringLiteral("entriesCountLabel"));
+    QVERIFY(pages && entries && sortCombo && search && clearFilters && countLabel);
+
+    QVERIFY(entries->uniformItemSizes());
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_COMPARE(entries->count(), 500);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 000"));
+    QCOMPARE(entries->item(499)->text(), QStringLiteral("Large Entry 499"));
+    QVERIFY(countLabel->text().contains(QStringLiteral("500")));
+
+    // Select a specific entry and confirm it remains selected across rapid back-to-back sort changes
+    QListWidgetItem* selectedItem = nullptr;
+    for (int i = 0; i < entries->count(); ++i) {
+        if (entries->item(i)->data(Qt::UserRole).toUuid() == targetEntryId) {
+            selectedItem = entries->item(i);
+            break;
+        }
+    }
+    QVERIFY(selectedItem);
+    entries->setCurrentItem(selectedItem);
+    QTRY_VERIFY(entries->currentItem() && entries->currentItem()->data(Qt::UserRole).toUuid() == targetEntryId);
+
+    const int ascIdx = sortCombo->findData(static_cast<int>(VaultSession::SortOrder::TitleAsc));
+    const int descIdx = sortCombo->findData(static_cast<int>(VaultSession::SortOrder::TitleDesc));
+    const int modIdx = sortCombo->findData(static_cast<int>(VaultSession::SortOrder::ModifiedDesc));
+    QVERIFY(ascIdx >= 0 && descIdx >= 0 && modIdx >= 0);
+
+    // Fire rapid sort changes without draining the event loop between them
+    sortCombo->setCurrentIndex(descIdx);
+    sortCombo->setCurrentIndex(modIdx);
+    sortCombo->setCurrentIndex(ascIdx);
+    sortCombo->setCurrentIndex(descIdx);
+
+    QTRY_COMPARE(entries->count(), 500);
+    QTRY_COMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 499"));
+    QCOMPARE(entries->item(499)->text(), QStringLiteral("Large Entry 000"));
+    QVERIFY(entries->currentItem());
+    QCOMPARE(entries->currentItem()->data(Qt::UserRole).toUuid(), targetEntryId);
+
+    // Search filter and clear on 500-entry collection
+    search->setText(QStringLiteral("\"Large Entry 25\""));
+    QTest::keyClick(search, Qt::Key_Return);
+    QTRY_COMPARE(entries->count(), 10);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 259"));
+
+    clearFilters->click();
+    QTRY_COMPARE(entries->count(), 500);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 499"));
+
+    // Compact mode updates delegate height and pre-scaled icon pixmaps across 500 rows
+    auto* themeMenu = m_window->findChild<QMenu*>(QStringLiteral("themeMenu"));
+    QVERIFY(themeMenu);
+    auto* compactAction = themeMenu->findChild<QAction*>(QStringLiteral("actionCompactMode"));
+    auto* delegate = qobject_cast<EntryListDelegate*>(entries->itemDelegate());
+    QVERIFY(compactAction && delegate);
+    QVERIFY(!delegate->compactMode());
+
+    const auto normalPix = entries->item(0)->data(ModernTheme::IconPixmapRole).value<QPixmap>();
+    QVERIFY(!normalPix.isNull() && normalPix.width() <= 20 && normalPix.height() <= 20);
+
+    compactAction->trigger();
+    QTRY_VERIFY(delegate->compactMode());
+    const auto compactPix = entries->item(0)->data(ModernTheme::IconPixmapRole).value<QPixmap>();
+    QVERIFY(!compactPix.isNull() && compactPix.width() <= 16 && compactPix.height() <= 16);
+
+    compactAction->trigger();
+    QTRY_VERIFY(!delegate->compactMode());
+
+    // Triggering async sort right before lock cancels pending work cleanly without crashing
+    sortCombo->setCurrentIndex(ascIdx);
+    lockWindow();
+    QApplication::processEvents();
+    QCOMPARE(entries->count(), 0);
 }
 
 #include "TestModernGui.moc"

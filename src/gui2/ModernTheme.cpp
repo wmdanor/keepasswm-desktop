@@ -1483,7 +1483,10 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
     const auto pixmap = index.data(ModernTheme::IconPixmapRole).value<QPixmap>();
     if (!pixmap.isNull()) {
         const int pixmapSize = m_compact ? 16 : 20;
-        const auto scaled = pixmap.scaled(pixmapSize, pixmapSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        const bool exactFit = (pixmap.width() == pixmapSize && pixmap.height() <= pixmapSize)
+                              || (pixmap.height() == pixmapSize && pixmap.width() <= pixmapSize);
+        const auto scaled =
+            exactFit ? pixmap : pixmap.scaled(pixmapSize, pixmapSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         const QPoint topLeft(tileRect.center().x() - scaled.width() / 2, tileRect.center().y() - scaled.height() / 2);
         painter->drawPixmap(topLeft, scaled);
     }
