@@ -79,6 +79,7 @@
 
 #include <QAbstractButton>
 #include <QAction>
+#include <QBuffer>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -330,6 +331,7 @@ private slots:
     void testCustomFieldsAndRecentListsDelegateLayout();
     void testRedesignedTypeTemplateSidebarAndWatchtower();
     void testQuickFilterChipsFavoritesAndContextAwareNew();
+    void testLightModeMonochromeBuiltInIconTinting();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -6068,6 +6070,171 @@ void TestModernGui::testQuickFilterChipsFavoritesAndContextAwareNew()
     QCOMPARE(tmplCombo->currentText(), QStringLiteral("Wi-Fi Network"));
     editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+}
+
+void TestModernGui::testLightModeMonochromeBuiltInIconTinting()
+{
+    auto* actionLight = m_window->findChild<QAction*>(QStringLiteral("actionThemeLight"));
+    auto* actionDark = m_window->findChild<QAction*>(QStringLiteral("actionThemeDark"));
+    QVERIFY(actionLight && actionDark);
+    const auto restoreLight = qScopeGuard([actionLight] {
+        actionLight->trigger();
+        QApplication::processEvents();
+    });
+
+    actionLight->trigger();
+    QApplication::processEvents();
+
+    const auto path = m_dir.filePath(QStringLiteral("icon-tinting.kdbx"));
+    Database db;
+    QVERIFY(db.setKey(m_key));
+    db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+
+    const auto customUuid = QUuid::createUuid();
+    QImage customImg(32, 32, QImage::Format_ARGB32);
+    customImg.fill(QColor(0, 210, 90));
+    QByteArray customPng;
+    QBuffer pngBuffer(&customPng);
+    QVERIFY(pngBuffer.open(QIODevice::WriteOnly));
+    QVERIFY(customImg.save(&pngBuffer, "PNG"));
+    db.metadata()->addCustomIcon(customUuid, customPng, QStringLiteral("green"));
+
+    auto* builtInEntry = new Entry();
+    builtInEntry->setUuid(QUuid::createUuid());
+    builtInEntry->setTitle(QStringLiteral("A BuiltIn Card"));
+    builtInEntry->setIcon(66);
+    builtInEntry->setGroup(db.rootGroup());
+
+    auto* customEntry = new Entry();
+    customEntry->setUuid(QUuid::createUuid());
+    customEntry->setTitle(QStringLiteral("B Custom Icon"));
+    customEntry->setIcon(customUuid);
+    customEntry->setGroup(db.rootGroup());
+
+    QString error;
+    QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    QVERIFY(entries && groups);
+    QTRY_COMPARE(entries->count(), 2);
+
+    // 1. Light mode: built-in entry icon is tinted monochrome to labelText; custom icon keeps vivid green
+    const auto lightColors = ModernTheme::colors(QApplication::palette());
+    QVERIFY(!lightColors.dark);
+
+    const auto title0 = entries->item(0)->data(ModernTheme::TitleRole).toString();
+    QCOMPARE(title0, QStringLiteral("A BuiltIn Card"));
+    const QImage builtInLightImg = entries->item(0)
+                                       ->data(ModernTheme::IconPixmapRole)
+                                       .value<QPixmap>()
+                                       .toImage()
+                                       .convertToFormat(QImage::Format_ARGB32);
+    QVERIFY(!builtInLightImg.isNull());
+    int lightOpaqueCount = 0;
+    for (int y = 0; y < builtInLightImg.height(); ++y) {
+        for (int x = 0; x < builtInLightImg.width(); ++x) {
+            const QRgb px = builtInLightImg.pixel(x, y);
+            if (qAlpha(px) >= 200) {
+                ++lightOpaqueCount;
+                const auto msg = QStringLiteral("fmt=%1 x=%2 y=%3 rgba=(%4,%5,%6,%7) expected=(%8,%9,%10)")
+                                     .arg(builtInLightImg.format())
+                                     .arg(x)
+                                     .arg(y)
+                                     .arg(qRed(px))
+                                     .arg(qGreen(px))
+                                     .arg(qBlue(px))
+                                     .arg(qAlpha(px))
+                                     .arg(lightColors.labelText.red())
+                                     .arg(lightColors.labelText.green())
+                                     .arg(lightColors.labelText.blue());
+                QVERIFY2(qAbs(qRed(px) - lightColors.labelText.red()) <= 3, qPrintable(msg));
+                QVERIFY2(qAbs(qGreen(px) - lightColors.labelText.green()) <= 3, qPrintable(msg));
+                QVERIFY2(qAbs(qBlue(px) - lightColors.labelText.blue()) <= 3, qPrintable(msg));
+            }
+        }
+    }
+    QVERIFY(lightOpaqueCount > 0);
+
+    const QImage customLightImg = entries->item(1)
+                                      ->data(ModernTheme::IconPixmapRole)
+                                      .value<QPixmap>()
+                                      .toImage()
+                                      .convertToFormat(QImage::Format_ARGB32);
+    bool sawGreenLight = false;
+    for (int y = 0; y < customLightImg.height(); ++y) {
+        for (int x = 0; x < customLightImg.width(); ++x) {
+            const QRgb px = customLightImg.pixel(x, y);
+            if (qAlpha(px) >= 200 && qGreen(px) > 150 && qRed(px) < 40) {
+                sawGreenLight = true;
+                break;
+            }
+        }
+    }
+    QVERIFY(sawGreenLight);
+
+    // Sidebar built-in Logins icon provides crisp Selected pixmap matching accentText in Light mode
+    auto* loginsSidebar = findSidebarItem(groups, QStringLiteral("Logins"));
+    QVERIFY(loginsSidebar);
+    const QImage selectedSidebarImg =
+        loginsSidebar->icon(0).pixmap(QSize(16, 16), QIcon::Selected).toImage().convertToFormat(QImage::Format_ARGB32);
+    bool sawAccentSelected = false;
+    for (int y = 0; y < selectedSidebarImg.height(); ++y) {
+        for (int x = 0; x < selectedSidebarImg.width(); ++x) {
+            const QRgb px = selectedSidebarImg.pixel(x, y);
+            if (qAlpha(px) >= 200 && qAbs(qRed(px) - lightColors.accentText.red()) <= 3
+                && qAbs(qGreen(px) - lightColors.accentText.green()) <= 3
+                && qAbs(qBlue(px) - lightColors.accentText.blue()) <= 3) {
+                sawAccentSelected = true;
+                break;
+            }
+        }
+    }
+    QVERIFY(sawAccentSelected);
+
+    // 2. Dark mode: built-in entry icon is NOT monochrome-tinted; custom icon remains green
+    actionDark->trigger();
+    QApplication::processEvents();
+    const auto darkColors = ModernTheme::colors(QApplication::palette());
+    QVERIFY(darkColors.dark);
+
+    const QImage builtInDarkImg = entries->item(0)
+                                      ->data(ModernTheme::IconPixmapRole)
+                                      .value<QPixmap>()
+                                      .toImage()
+                                      .convertToFormat(QImage::Format_ARGB32);
+    bool sawNonTintedColor = false;
+    for (int y = 0; y < builtInDarkImg.height(); ++y) {
+        for (int x = 0; x < builtInDarkImg.width(); ++x) {
+            const QRgb px = builtInDarkImg.pixel(x, y);
+            if (qAlpha(px) >= 200
+                && (qAbs(qRed(px) - darkColors.labelText.red()) > 8
+                    || qAbs(qGreen(px) - darkColors.labelText.green()) > 8
+                    || qAbs(qBlue(px) - darkColors.labelText.blue()) > 8)) {
+                sawNonTintedColor = true;
+                break;
+            }
+        }
+    }
+    QVERIFY(sawNonTintedColor);
+
+    const QImage customDarkImg = entries->item(1)
+                                     ->data(ModernTheme::IconPixmapRole)
+                                     .value<QPixmap>()
+                                     .toImage()
+                                     .convertToFormat(QImage::Format_ARGB32);
+    bool sawGreenDark = false;
+    for (int y = 0; y < customDarkImg.height(); ++y) {
+        for (int x = 0; x < customDarkImg.width(); ++x) {
+            const QRgb px = customDarkImg.pixel(x, y);
+            if (qAlpha(px) >= 200 && qGreen(px) > 150 && qRed(px) < 40) {
+                sawGreenDark = true;
+                break;
+            }
+        }
+    }
+    QVERIFY(sawGreenDark);
 }
 
 #include "TestModernGui.moc"

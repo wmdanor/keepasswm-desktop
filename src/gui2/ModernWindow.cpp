@@ -468,6 +468,36 @@ namespace
                                 a.alphaF() * t + b.alphaF() * (1.0 - t));
     }
 
+    QPixmap tintPixmapMonochrome(const QPixmap& src, const QColor& color)
+    {
+        if (src.isNull()) {
+            return {};
+        }
+        QPixmap tinted(src.size());
+        tinted.setDevicePixelRatio(src.devicePixelRatio());
+        tinted.fill(Qt::transparent);
+        QPainter painter(&tinted);
+        painter.drawPixmap(0, 0, src);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        painter.fillRect(tinted.rect(), color);
+        return tinted;
+    }
+
+    QIcon makeSidebarIcon(const QUuid& iconUuid, const QPixmap& normalPixmap, bool hasOverlayBadge)
+    {
+        QIcon icon(normalPixmap);
+        if (iconUuid.isNull() && !hasOverlayBadge && !normalPixmap.isNull()) {
+            const auto colors = ModernTheme::colors(QApplication::palette());
+            if (!colors.dark) {
+                const auto selectedPixmap = tintPixmapMonochrome(normalPixmap, colors.accentText);
+                if (!selectedPixmap.isNull()) {
+                    icon.addPixmap(selectedPixmap, QIcon::Selected);
+                }
+            }
+        }
+        return icon;
+    }
+
     class RecentDatabaseListDelegate final : public QStyledItemDelegate
     {
     public:
@@ -2301,11 +2331,13 @@ QPixmap ModernWindow::resolveIcon(int iconNumber, const QUuid& iconUuid, bool ex
     if (!m_session.isUnlocked()) {
         return {};
     }
-    const auto cacheKey = QStringLiteral("%1|%2|%3|%4")
+    const auto colors = ModernTheme::colors(QApplication::palette());
+    const auto cacheKey = QStringLiteral("%1|%2|%3|%4|%5")
                               .arg(iconNumber)
                               .arg(iconUuid.toString(QUuid::WithoutBraces))
                               .arg(expired ? 1 : 0)
-                              .arg(static_cast<int>(size));
+                              .arg(static_cast<int>(size))
+                              .arg(colors.dark ? 1 : 0);
     const auto cached = m_resolvedIconCache.constFind(cacheKey);
     if (cached != m_resolvedIconCache.cend()) {
         return *cached;
@@ -2328,7 +2360,10 @@ QPixmap ModernWindow::resolveIcon(int iconNumber, const QUuid& iconUuid, bool ex
         }
     }
     if (resolved.isNull()) {
-        const auto builtin = databaseIcons()->icon(iconNumber, size);
+        auto builtin = databaseIcons()->icon(iconNumber, size);
+        if (!colors.dark) {
+            builtin = tintPixmapMonochrome(builtin, colors.labelText);
+        }
         resolved = expired ? databaseIcons()->applyBadge(builtin, DatabaseIcons::Badges::Expired) : builtin;
     }
     m_resolvedIconCache.insert(cacheKey, resolved);
@@ -4446,7 +4481,7 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
     addSection(tr("Item Types & Templates"));
     addSmartItem(tr("Logins"),
                  VaultSession::SmartFilter::Logins,
-                 QIcon(resolveIcon(0, {}, false, IconSize::Default)),
+                 makeSidebarIcon({}, resolveIcon(0, {}, false, IconSize::Default), false),
                  stats.loginEntries);
     addSmartItem(tr("Two-Factor (2FA)"),
                  VaultSession::SmartFilter::WithTotp,
@@ -4460,7 +4495,9 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
     const auto availableTemplates = m_session.templates();
     for (const auto& tmpl : availableTemplates) {
         auto* item = new QTreeWidgetItem(QStringList{tmpl.name});
-        item->setIcon(0, QIcon(resolveIcon(tmpl.iconNumber, tmpl.iconUuid, false, IconSize::Default)));
+        item->setIcon(0,
+                      makeSidebarIcon(
+                          tmpl.iconUuid, resolveIcon(tmpl.iconNumber, tmpl.iconUuid, false, IconSize::Default), false));
         item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Template));
         item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::Template));
         item->setData(0, ModernTheme::TemplateIdRole, tmpl.id);
@@ -4498,16 +4535,18 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
 
         auto* item = new QTreeWidgetItem(QStringList{group.name});
         auto iconPixmap = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
+        bool hasOverlayBadge = false;
         if (const auto* rawGroup = legacyDb ? legacyDb->rootGroup()->findGroupByUuid(group.id) : nullptr) {
             if (KeeShare::isShared(rawGroup)) {
                 iconPixmap = KeeShare::indicatorBadge(rawGroup, iconPixmap);
+                hasOverlayBadge = true;
                 const auto shareLabel = KeeShare::sharingLabel(rawGroup);
                 if (!shareLabel.isEmpty()) {
                     item->setToolTip(0, shareLabel);
                 }
             }
         }
-        item->setIcon(0, QIcon(iconPixmap));
+        item->setIcon(0, makeSidebarIcon(group.iconUuid, iconPixmap, hasOverlayBadge));
         item->setData(0, Qt::UserRole, group.id);
         item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Group));
         item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::None));
@@ -4589,7 +4628,7 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
     for (const auto& group : recycledGroups) {
         auto* item = new QTreeWidgetItem(QStringList{group.name});
         auto iconPixmap = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
-        item->setIcon(0, QIcon(iconPixmap));
+        item->setIcon(0, makeSidebarIcon(group.iconUuid, iconPixmap, false));
         item->setData(0, Qt::UserRole, group.id);
         item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Group));
         item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::None));

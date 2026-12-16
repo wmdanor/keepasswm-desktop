@@ -428,6 +428,23 @@ namespace ModernTheme
                 color: %4;
                 border: 1px solid %9;
             }
+            QPushButton[role="dangerAction"] {
+                background: %13;
+                color: %11;
+                border: 1px solid %13;
+                border-radius: 6px;
+                padding: 4px 10px;
+                font-weight: 600;
+            }
+            QPushButton[role="dangerAction"]:hover {
+                background: %13;
+                border: 1px solid %11;
+            }
+            QPushButton[role="dangerAction"]:disabled {
+                background: transparent;
+                color: %4;
+                border: 1px solid %9;
+            }
             QPushButton[role="filterChip"] {
                 background: %10;
                 color: %3;
