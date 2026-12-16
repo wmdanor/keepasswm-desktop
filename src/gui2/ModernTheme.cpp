@@ -203,7 +203,7 @@ namespace ModernTheme
                 background: %6;
                 border: 1px solid %7;
                 border-radius: 10px;
-                padding: 6px 4px;
+                padding: 6px;
                 outline: 0;
             }
             QFrame#customFieldsListFrame, QFrame#recentDatabasesFrame {
@@ -453,6 +453,7 @@ namespace ModernTheme
                 padding: 3px 11px;
                 min-height: 20px;
                 font-size: 8.5pt;
+                font-weight: 600;
             }
             QPushButton[role="filterChip"]:hover {
                 background: %14;
@@ -481,7 +482,7 @@ namespace ModernTheme
                 border-bottom-left-radius: 6px;
                 border-top-right-radius: 0px;
                 border-bottom-right-radius: 0px;
-                padding: 5px 10px 5px 12px;
+                padding: 4px 10px 4px 12px;
                 font-weight: 600;
             }
             QPushButton[role="splitPrimaryLeft"]:hover {
@@ -504,7 +505,7 @@ namespace ModernTheme
                 border-bottom-left-radius: 0px;
                 border-top-right-radius: 6px;
                 border-bottom-right-radius: 6px;
-                padding: 5px 0px;
+                padding: 4px 0px;
                 font-weight: 600;
             }
             QPushButton[role="splitPrimaryRight"]:hover {
@@ -1306,7 +1307,7 @@ void SidebarDelegate::paint(QPainter* painter, const QStyleOptionViewItem& optio
             painter->drawRoundedRect(headerRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
         }
 
-        const auto contentRect = option.rect.adjusted(8, 6, -10, -2);
+        const auto contentRect = option.rect.adjusted(10, 6, -10, -2);
         int leftOffset = contentRect.left();
         int rightLimit = contentRect.right();
 
@@ -1365,7 +1366,7 @@ void SidebarDelegate::paint(QPainter* painter, const QStyleOptionViewItem& optio
         painter->drawRoundedRect(pillRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
     }
 
-    const auto contentRect = pillRect.adjusted(6, 0, -8, 0);
+    const auto contentRect = pillRect.adjusted(8, 0, -8, 0);
     int leftOffset = contentRect.left();
 
     const auto icon = index.data(Qt::DecorationRole).value<QIcon>();

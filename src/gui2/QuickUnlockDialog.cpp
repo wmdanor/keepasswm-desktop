@@ -69,7 +69,7 @@ QuickUnlockDialog::QuickUnlockDialog(bool allowScreenCapture, QWidget* parent)
     auto* card = new QFrame(this);
     card->setObjectName(QStringLiteral("quickUnlockCard"));
     auto* cardLayout = new QVBoxLayout(card);
-    cardLayout->setContentsMargins(18, 16, 18, 16);
+    cardLayout->setContentsMargins(16, 14, 16, 14);
     cardLayout->setSpacing(10);
 
     // Header row: vault lock icon + title / db name + Open App button

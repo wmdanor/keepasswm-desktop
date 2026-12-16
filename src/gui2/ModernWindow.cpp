@@ -753,7 +753,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_body = new QWidget(this);
     m_body->setObjectName(QStringLiteral("modernBody"));
     auto* layout = new QVBoxLayout(m_body);
-    layout->setContentsMargins(16, 12, 16, 14);
+    layout->setContentsMargins(16, 12, 16, 10);
     layout->setSpacing(10);
 
     auto* toolbar = new QHBoxLayout;
@@ -2588,11 +2588,11 @@ QWidget* ModernWindow::createVaultPage()
     m_splitter->setObjectName(QStringLiteral("modernSplitter"));
     auto* navigation = new QWidget(m_splitter);
     auto* navLayout = new QVBoxLayout(navigation);
-    navLayout->setContentsMargins(0, 0, 6, 0);
-    navLayout->setSpacing(6);
+    navLayout->setContentsMargins(0, 0, 4, 0);
+    navLayout->setSpacing(8);
 
     auto* navHeader = new QHBoxLayout;
-    navHeader->setSpacing(6);
+    navHeader->setSpacing(8);
     navHeader->addWidget(label(tr("Vault"), navigation, QStringLiteral("paneTitle")), 1);
     m_newGroupButton = new QPushButton(tr("+ Group"), navigation);
     m_newGroupButton->setObjectName(QStringLiteral("newGroupButton"));
@@ -2608,7 +2608,7 @@ QWidget* ModernWindow::createVaultPage()
     m_groups->setTextElideMode(Qt::ElideRight);
     m_groups->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_groups->setContextMenuPolicy(Qt::CustomContextMenu);
-    m_groups->setRootIsDecorated(true);
+    m_groups->setRootIsDecorated(false);
     m_groups->setIndentation(14);
     m_groups->setMouseTracking(true);
     m_groups->setItemDelegate(new SidebarDelegate(m_groups));
@@ -2633,7 +2633,7 @@ QWidget* ModernWindow::createVaultPage()
 
     auto* listPane = new QWidget(m_splitter);
     auto* listLayout = new QVBoxLayout(listPane);
-    listLayout->setContentsMargins(6, 0, 6, 0);
+    listLayout->setContentsMargins(4, 0, 4, 0);
     listLayout->setSpacing(8);
 
     auto* listHeader = new QHBoxLayout;
@@ -5484,7 +5484,7 @@ void ModernWindow::updateDetail()
     panel->setObjectName(QStringLiteral("entryDetails"));
     panel->setMinimumWidth(0);
     auto* layout = new QVBoxLayout(panel);
-    layout->setContentsMargins(18, 8, 12, 16);
+    layout->setContentsMargins(4, 0, 2, 12);
     layout->setSpacing(12);
 
     const auto selectedIds = selectedEntryIds();
@@ -6682,7 +6682,7 @@ void ModernWindow::updateDetail()
         auto* emptyCard = new QFrame(panel);
         emptyCard->setObjectName(QStringLiteral("fieldCard"));
         auto* emptyLayout = new QVBoxLayout(emptyCard);
-        emptyLayout->setContentsMargins(20, 20, 20, 20);
+        emptyLayout->setContentsMargins(18, 16, 18, 16);
         emptyLayout->setSpacing(10);
 
         const bool hasFilters =
@@ -7781,7 +7781,7 @@ void ModernWindow::showTotpQrDialog(const QUuid& id)
     m_totpQrDialog = dlg;
 
     auto* root = new QVBoxLayout(dlg);
-    root->setContentsMargins(18, 16, 18, 16);
+    root->setContentsMargins(16, 16, 16, 16);
     root->setSpacing(12);
 
     const auto titleField =
@@ -7893,7 +7893,7 @@ void ModernWindow::createGroupInteractive(const QUuid& parentGroupId)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(12);
     layout->addWidget(label(tr("New Group"), &dlg, QStringLiteral("entryTitle")));
 
@@ -8030,7 +8030,7 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(12);
     layout->addWidget(label(tr("Edit Group"), &dlg, QStringLiteral("entryTitle")));
 
@@ -8441,7 +8441,7 @@ void ModernWindow::moveGroupInteractive(const QUuid& groupId)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(12);
     layout->addWidget(label(tr("Move \"%1\"").arg(group.name), &dlg, QStringLiteral("entryTitle")));
 
@@ -9057,7 +9057,7 @@ void ModernWindow::previewAttachment(const QUuid& id, const QString& key)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(10);
     layout->addWidget(wrapLabel(key, &dlg, QStringLiteral("paneTitle")));
 
@@ -9134,7 +9134,7 @@ void ModernWindow::viewHistorySnapshot(const QUuid& id, int historyIndex)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(10);
 
     layout->addWidget(wrapLabel(entryDisplayTitle(snapshot), &dlg, QStringLiteral("entryTitle")));

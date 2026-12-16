@@ -94,6 +94,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLayout>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
@@ -332,6 +333,7 @@ private slots:
     void testRedesignedTypeTemplateSidebarAndWatchtower();
     void testQuickFilterChipsFavoritesAndContextAwareNew();
     void testLightModeMonochromeBuiltInIconTinting();
+    void testSidebarSymmetryAndPaneMargins();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -6235,6 +6237,100 @@ void TestModernGui::testLightModeMonochromeBuiltInIconTinting()
         }
     }
     QVERIFY(sawGreenDark);
+}
+
+void TestModernGui::testSidebarSymmetryAndPaneMargins()
+{
+    const auto path = m_dir.filePath(QStringLiteral("layout-symmetry.kdbx"));
+    Database db;
+    QVERIFY(db.setKey(m_key));
+    db.rootGroup()->setName(QStringLiteral("Root"));
+
+    auto* work = new Group();
+    work->setUuid(QUuid::createUuid());
+    work->setName(QStringLiteral("Work"));
+    work->setParent(db.rootGroup());
+
+    auto* nested = new Group();
+    nested->setUuid(QUuid::createUuid());
+    nested->setName(QStringLiteral("Nested"));
+    nested->setParent(work);
+
+    auto* entry = new Entry();
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle(QStringLiteral("Symmetric Entry"));
+    entry->setUsername(QStringLiteral("user@example.com"));
+    entry->setPassword(QStringLiteral("Sup3rS3cur3P@ss!"));
+    entry->setTags(QStringLiteral("Favorite, alpha, dev"));
+    entry->setGroup(nested);
+
+    QString error;
+    QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    m_window->resize(1140, 720);
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QApplication::processEvents();
+
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* detailViewport = m_window->findChild<QWidget*>(QStringLiteral("detailViewport"));
+    auto* detailPanel = m_window->findChild<QWidget*>(QStringLiteral("entryDetails"));
+    QVERIFY(groups && entries && detailViewport && detailPanel && detailPanel->layout());
+    QTRY_COMPARE(entries->count(), 1);
+
+    // 1. Sidebar has no 14px empty root branch gutter, while nested folders stay indented
+    QVERIFY(!groups->rootIsDecorated());
+    auto* allItems = findSidebarItem(groups, QStringLiteral("All Items"));
+    QVERIFY(allItems);
+    QCOMPARE(groups->visualItemRect(allItems).left(), 0);
+
+    auto* foldersHeader = findSidebarItem(groups, QStringLiteral("Folders"));
+    QVERIFY(foldersHeader);
+    QTest::mouseClick(
+        groups->viewport(), Qt::LeftButton, Qt::NoModifier, groups->visualItemRect(foldersHeader).center());
+    QApplication::processEvents();
+    auto* workItem = findSidebarItem(groups, QStringLiteral("Work"));
+    auto* nestedItem = findSidebarItem(groups, QStringLiteral("Nested"));
+    QVERIFY(workItem && nestedItem);
+    groups->expandItem(workItem);
+    QApplication::processEvents();
+    QVERIFY(groups->visualItemRect(nestedItem).left() > groups->visualItemRect(workItem).left());
+
+    // 2. Inter-pane visual gaps (Left<->Middle and Middle<->Right) match within <= 2px
+    const int leftPaneRight = groups->mapTo(m_window.get(), QPoint(groups->width(), 0)).x();
+    const int middlePaneLeft = entries->mapTo(m_window.get(), QPoint(0, 0)).x();
+    const int middlePaneRight = entries->mapTo(m_window.get(), QPoint(entries->width(), 0)).x();
+    const int detailContentLeft =
+        detailPanel->mapTo(m_window.get(), QPoint(detailPanel->layout()->contentsMargins().left(), 0)).x();
+    const int gapLeftMiddle = middlePaneLeft - leftPaneRight;
+    const int gapMiddleRight = detailContentLeft - middlePaneRight;
+    QVERIFY2(qAbs(gapLeftMiddle - gapMiddleRight) <= 2,
+             qPrintable(QStringLiteral("gapLeftMiddle=%1 gapMiddleRight=%2").arg(gapLeftMiddle).arg(gapMiddleRight)));
+
+    // 3. Checked filterChip ("Favorite") has enough width for bold text (no "avorit" clipping)
+    auto* editBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editBtn);
+    editBtn->click();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QTRY_VERIFY((editor = m_window->findChild<EntryEditorWidget*>()) != nullptr);
+    QApplication::processEvents();
+
+    QPushButton* favoriteChip = nullptr;
+    for (auto* btn : editor->findChildren<QPushButton*>()) {
+        if (btn->property("role").toString() == QLatin1String("filterChip")
+            && btn->text() == QLatin1String("Favorite")) {
+            favoriteChip = btn;
+            break;
+        }
+    }
+    QVERIFY(favoriteChip);
+    QVERIFY(favoriteChip->isChecked());
+    const int boldWidth = QFontMetrics(favoriteChip->font()).horizontalAdvance(QStringLiteral("Favorite"));
+    QVERIFY2(favoriteChip->width() >= boldWidth + 16,
+             qPrintable(QStringLiteral("chipWidth=%1 boldTextWidth=%2").arg(favoriteChip->width()).arg(boldWidth)));
+
+    editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
 }
 
 #include "TestModernGui.moc"
