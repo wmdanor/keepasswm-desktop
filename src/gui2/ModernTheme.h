@@ -56,15 +56,24 @@ namespace ModernTheme
         CountRole,
         SmartFilterRole,
         TagNameRole,
-        RecycledRole
+        RecycledRole,
+        TemplateIdRole,
+        CollapsibleRole,
+        ExpandedRole,
+        FolderSectionItemRole,
+        DangerCountRole,
+        WarnCountRole,
+        ActionIdRole
     };
 
     enum class SidebarKind
     {
         SectionHeader,
         SmartFilter,
+        Template,
         Group,
-        Tag
+        Tag,
+        Action
     };
 
     enum EntryListRole

@@ -102,6 +102,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -385,8 +386,11 @@ namespace
         return false;
     }
 
-    QTreeWidgetItem*
-    findSidebarTarget(QTreeWidget* tree, VaultSession::SmartFilter smart, const QUuid& groupId, const QString& tag)
+    QTreeWidgetItem* findSidebarTarget(QTreeWidget* tree,
+                                       VaultSession::SmartFilter smart,
+                                       const QUuid& groupId,
+                                       const QString& tag,
+                                       const QString& templateId = {})
     {
         for (int i = 0; i < tree->topLevelItemCount(); ++i) {
             QList<QTreeWidgetItem*> stack{tree->topLevelItem(i)};
@@ -394,7 +398,7 @@ namespace
                 auto* current = stack.takeLast();
                 const auto kind =
                     static_cast<ModernTheme::SidebarKind>(current->data(0, ModernTheme::KindRole).toInt());
-                if (kind != ModernTheme::SidebarKind::SectionHeader) {
+                if (kind != ModernTheme::SidebarKind::SectionHeader && kind != ModernTheme::SidebarKind::Action) {
                     const auto itemSmart =
                         static_cast<VaultSession::SmartFilter>(current->data(0, ModernTheme::SmartFilterRole).toInt());
                     if (smart == VaultSession::SmartFilter::None) {
@@ -405,6 +409,11 @@ namespace
                     } else if (smart == VaultSession::SmartFilter::Tag) {
                         if (kind == ModernTheme::SidebarKind::Tag
                             && current->data(0, ModernTheme::TagNameRole).toString() == tag) {
+                            return current;
+                        }
+                    } else if (smart == VaultSession::SmartFilter::Template) {
+                        if (kind == ModernTheme::SidebarKind::Template && !templateId.isEmpty()
+                            && current->data(0, ModernTheme::TemplateIdRole).toString() == templateId) {
                             return current;
                         }
                     } else if (itemSmart == smart) {
@@ -575,10 +584,17 @@ namespace
         }
     };
 
+    enum class SidebarDropTarget
+    {
+        Group,
+        RecycleBin,
+        Favorites
+    };
+
     class GroupDropTreeWidget final : public QTreeWidget
     {
     public:
-        using DropCallback = std::function<void(const QUuid&, const QUuid&, bool)>;
+        using DropCallback = std::function<void(const QUuid&, SidebarDropTarget, const QUuid&)>;
 
         explicit GroupDropTreeWidget(QWidget* parent = nullptr)
             : QTreeWidget(parent)
@@ -646,15 +662,22 @@ namespace
             }
             const auto smart =
                 static_cast<VaultSession::SmartFilter>(target->data(0, ModernTheme::SmartFilterRole).toInt());
-            const bool toBin = (smart == VaultSession::SmartFilter::RecycleBin);
-            const auto targetGroupId = toBin ? QUuid() : target->data(0, Qt::UserRole).toUuid();
+            SidebarDropTarget dropTarget = SidebarDropTarget::Group;
+            QUuid targetGroupId;
+            if (smart == VaultSession::SmartFilter::RecycleBin) {
+                dropTarget = SidebarDropTarget::RecycleBin;
+            } else if (smart == VaultSession::SmartFilter::Favorites) {
+                dropTarget = SidebarDropTarget::Favorites;
+            } else {
+                targetGroupId = target->data(0, Qt::UserRole).toUuid();
+            }
             event->acceptProposedAction();
             if (m_onDrop) {
                 QPointer<QTreeWidget> guard(this);
                 auto cb = m_onDrop;
-                QTimer::singleShot(0, this, [guard, cb, entryId, targetGroupId, toBin]() {
+                QTimer::singleShot(0, this, [guard, cb, entryId, dropTarget, targetGroupId]() {
                     if (guard) {
-                        cb(entryId, targetGroupId, toBin);
+                        cb(entryId, dropTarget, targetGroupId);
                     }
                 });
             }
@@ -674,7 +697,7 @@ namespace
             if (kind == ModernTheme::SidebarKind::SmartFilter) {
                 const auto smart =
                     static_cast<VaultSession::SmartFilter>(item->data(0, ModernTheme::SmartFilterRole).toInt());
-                return smart == VaultSession::SmartFilter::RecycleBin;
+                return smart == VaultSession::SmartFilter::RecycleBin || smart == VaultSession::SmartFilter::Favorites;
             }
             return false;
         }
@@ -2559,14 +2582,21 @@ QWidget* ModernWindow::createVaultPage()
     m_groups->setIndentation(14);
     m_groups->setMouseTracking(true);
     m_groups->setItemDelegate(new SidebarDelegate(m_groups));
-    dropGroups->setDropCallback([this](const QUuid& entryId, const QUuid& targetGroupId, bool toBin) {
+    m_groups->viewport()->installEventFilter(this);
+    dropGroups->setDropCallback([this](const QUuid& entryId, SidebarDropTarget target, const QUuid& targetGroupId) {
         if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
             return;
         }
-        if (toBin) {
+        switch (target) {
+        case SidebarDropTarget::RecycleBin:
             deleteOrRecycleEntry(entryId);
-        } else {
+            break;
+        case SidebarDropTarget::Favorites:
+            setEntriesFavorite({entryId}, true);
+            break;
+        case SidebarDropTarget::Group:
             moveEntryToGroup(entryId, targetGroupId);
+            break;
         }
     });
     navLayout->addWidget(m_groups, 1);
@@ -2689,6 +2719,7 @@ QWidget* ModernWindow::createVaultPage()
     }
 
     connect(m_groups, &QTreeWidget::currentItemChanged, this, &ModernWindow::onGroupChanged);
+    connect(m_groups, &QTreeWidget::itemClicked, this, &ModernWindow::onSidebarItemClicked);
     connect(m_groups, &QWidget::customContextMenuRequested, this, &ModernWindow::showGroupContextMenu);
     connect(m_newGroupButton, &QPushButton::clicked, this, [this] { createGroupInteractive(); });
     connect(m_search, &QLineEdit::textChanged, this, [this](const QString& text) {
@@ -3436,6 +3467,9 @@ void ModernWindow::lock()
     m_externalMutationTimer.stop();
     m_searchDebounceTimer.stop();
     m_syncAgeTimer.stop();
+    m_rootPopCandidate = nullptr;
+    m_activeTemplateId.clear();
+    m_foldersExpanded = false;
     m_lastSyncError.clear();
     m_lastSyncErrorProfile.clear();
     hideSyncBanner();
@@ -4338,10 +4372,15 @@ void ModernWindow::updateSaveAction()
 
 void ModernWindow::refreshGroups(const QUuid& selectGroupId)
 {
+    m_rootPopCandidate = nullptr;
     if (!selectGroupId.isNull()) {
         m_activeSmartFilter = VaultSession::SmartFilter::None;
         m_currentGroupId = selectGroupId;
         m_activeTag.clear();
+        m_activeTemplateId.clear();
+        m_foldersExpanded = true;
+    } else if (m_activeSmartFilter == VaultSession::SmartFilter::None && !m_currentGroupId.isNull()) {
+        m_foldersExpanded = true;
     }
 
     const QSignalBlocker blocker(m_groups);
@@ -4349,25 +4388,26 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
     const auto restoreGroupUpdates = qScopeGuard([this] { m_groups->setUpdatesEnabled(true); });
     m_groups->clear();
 
-    const auto addSection = [&](const QString& title) {
+    const auto addSection = [&](const QString& title, bool collapsible = false, bool expanded = false) {
         auto* header = new QTreeWidgetItem(QStringList{title});
         header->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::SectionHeader));
-        header->setFlags(Qt::NoItemFlags);
+        header->setData(0, ModernTheme::CollapsibleRole, collapsible);
+        header->setData(0, ModernTheme::ExpandedRole, expanded);
+        header->setFlags(collapsible ? Qt::ItemIsEnabled : Qt::NoItemFlags);
         m_groups->addTopLevelItem(header);
+        return header;
     };
 
-    const auto addSmartItem =
-        [&](const QString& title, VaultSession::SmartFilter smart, const QString& iconName, int count) {
-            auto* item = new QTreeWidgetItem(QStringList{title});
-            item->setIcon(0, icons()->icon(iconName));
-            item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::SmartFilter));
-            item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(smart));
-            item->setData(0, ModernTheme::CountRole, count);
-            m_groups->addTopLevelItem(item);
-            return item;
-        };
+    const auto addSmartItem = [&](const QString& title, VaultSession::SmartFilter smart, const QIcon& icon, int count) {
+        auto* item = new QTreeWidgetItem(QStringList{title});
+        item->setIcon(0, icon);
+        item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::SmartFilter));
+        item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(smart));
+        item->setData(0, ModernTheme::CountRole, count);
+        m_groups->addTopLevelItem(item);
+        return item;
+    };
 
-    addSection(tr("Filters"));
     bool weakCountComplete = true;
     const auto stats = m_session.summaryFast(&weakCountComplete);
     const auto allGroups = m_session.groups();
@@ -4379,28 +4419,73 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
         }
     }
 
-    addSmartItem(
-        tr("All Items"), VaultSession::SmartFilter::AllItems, QStringLiteral("database-search"), stats.totalEntries);
-    addSmartItem(
-        tr("One-time passwords"), VaultSession::SmartFilter::WithTotp, QStringLiteral("totp"), stats.totpEntries);
-    addSmartItem(tr("Weak passwords"), VaultSession::SmartFilter::Weak, QStringLiteral("health"), stats.weakEntries);
-    if (stats.expiredEntries > 0) {
-        addSmartItem(
-            tr("Expired"), VaultSession::SmartFilter::Expired, QStringLiteral("entry-expire"), stats.expiredEntries);
-    }
-    QTreeWidgetItem* recycleBinItem = nullptr;
-    if (m_session.recycleBinEnabled() || stats.recycledEntries > 0 || hasRecycledGroups) {
-        recycleBinItem = addSmartItem(
-            tr("Recycle Bin"), VaultSession::SmartFilter::RecycleBin, QStringLiteral("trash"), stats.recycledEntries);
+    const bool isDark = ModernTheme::colors(QApplication::palette()).dark;
+    const auto favIcon = stats.favoriteEntries > 0
+                             ? QIcon(QStringLiteral(":/modern/icons/star-filled.svg"))
+                             : QIcon(isDark ? QStringLiteral(":/modern/icons/star-outline-dark.svg")
+                                            : QStringLiteral(":/modern/icons/star-outline-light.svg"));
+
+    // 1. Top items
+    addSmartItem(tr("All Items"),
+                 VaultSession::SmartFilter::AllItems,
+                 icons()->icon(QStringLiteral("database-search")),
+                 stats.totalEntries);
+    addSmartItem(tr("Favorites"), VaultSession::SmartFilter::Favorites, favIcon, stats.favoriteEntries);
+
+    // 2. Item Types & Templates
+    addSection(tr("Item Types & Templates"));
+    addSmartItem(tr("Logins"),
+                 VaultSession::SmartFilter::Logins,
+                 QIcon(resolveIcon(0, {}, false, IconSize::Default)),
+                 stats.loginEntries);
+    addSmartItem(tr("Two-Factor (2FA)"),
+                 VaultSession::SmartFilter::WithTotp,
+                 icons()->icon(QStringLiteral("totp")),
+                 stats.totpEntries);
+    addSmartItem(tr("Passkeys"),
+                 VaultSession::SmartFilter::Passkeys,
+                 icons()->icon(QStringLiteral("passkey")),
+                 stats.passkeyEntries);
+
+    const auto availableTemplates = m_session.templates();
+    for (const auto& tmpl : availableTemplates) {
+        auto* item = new QTreeWidgetItem(QStringList{tmpl.name});
+        item->setIcon(0, QIcon(resolveIcon(tmpl.iconNumber, tmpl.iconUuid, false, IconSize::Default)));
+        item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Template));
+        item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::Template));
+        item->setData(0, ModernTheme::TemplateIdRole, tmpl.id);
+        item->setData(0, ModernTheme::CountRole, stats.templateCounts.value(tmpl.id, 0));
+        m_groups->addTopLevelItem(item);
     }
 
-    addSection(tr("Groups"));
+    auto* manageTemplatesItem = new QTreeWidgetItem(QStringList{tr("Manage Templates…")});
+    manageTemplatesItem->setIcon(0, icons()->icon(QStringLiteral("entry-edit")));
+    manageTemplatesItem->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Action));
+    manageTemplatesItem->setData(0, ModernTheme::ActionIdRole, QStringLiteral("manage_templates"));
+    manageTemplatesItem->setFlags(Qt::ItemIsEnabled);
+    m_groups->addTopLevelItem(manageTemplatesItem);
+
+    // 3. Collapsible Folders (system Templates group and Recycle Bin hidden)
+    auto* foldersHeader = addSection(tr("Folders"), true, m_foldersExpanded);
     const auto legacyDb = m_session.legacyDatabase();
     QHash<QUuid, QTreeWidgetItem*> items;
+    QSet<QUuid> skippedSystemGroups;
+    QList<VaultSession::GroupItem> recycledGroups;
+    int visibleUserFolders = 0;
+
     for (const auto& group : allGroups) {
         if (group.isRecycleBin) {
             continue;
         }
+        if (group.isRecycled) {
+            recycledGroups.append(group);
+            continue;
+        }
+        if (group.isTemplatesGroup || skippedSystemGroups.contains(group.parent)) {
+            skippedSystemGroups.insert(group.id);
+            continue;
+        }
+
         auto* item = new QTreeWidgetItem(QStringList{group.name});
         auto iconPixmap = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
         if (const auto* rawGroup = legacyDb ? legacyDb->rootGroup()->findGroupByUuid(group.id) : nullptr) {
@@ -4417,24 +4502,32 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
         item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Group));
         item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::None));
         item->setData(0, ModernTheme::CountRole, group.entryCount);
-        item->setData(0, ModernTheme::RecycledRole, group.isRecycled);
-        if (group.isRecycled) {
-            if (auto* parent = items.value(group.parent)) {
-                parent->addChild(item);
-            } else if (recycleBinItem) {
-                recycleBinItem->addChild(item);
-            } else {
-                m_groups->addTopLevelItem(item);
-            }
-        } else if (auto* parent = items.value(group.parent)) {
+        item->setData(0, ModernTheme::RecycledRole, false);
+
+        if (auto* parent = items.value(group.parent)) {
             parent->addChild(item);
         } else {
+            item->setData(0, ModernTheme::FolderSectionItemRole, true);
             m_groups->addTopLevelItem(item);
+            item->setHidden(!m_foldersExpanded);
+        }
+        if (!group.isRoot) {
+            ++visibleUserFolders;
         }
         items.insert(group.id, item);
     }
-    m_groups->expandToDepth(1);
+    foldersHeader->setData(0, ModernTheme::CountRole, visibleUserFolders);
 
+    auto* newFolderItem = new QTreeWidgetItem(QStringList{tr("+ New Folder…")});
+    newFolderItem->setIcon(0, icons()->icon(QStringLiteral("group-new")));
+    newFolderItem->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Action));
+    newFolderItem->setData(0, ModernTheme::ActionIdRole, QStringLiteral("new_folder"));
+    newFolderItem->setData(0, ModernTheme::FolderSectionItemRole, true);
+    newFolderItem->setFlags(Qt::ItemIsEnabled);
+    m_groups->addTopLevelItem(newFolderItem);
+    newFolderItem->setHidden(!m_foldersExpanded);
+
+    // 4. Tags (Favorite already excluded in VaultSession::tagItems)
     const auto tagList = m_session.tagItems();
     if (!tagList.isEmpty()) {
         addSection(tr("Tags"));
@@ -4449,20 +4542,113 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
         }
     }
 
-    auto* target = findSidebarTarget(m_groups, m_activeSmartFilter, m_currentGroupId, m_activeTag);
+    // 5. Watchtower & Trash
+    addSection(tr("Watchtower & Trash"));
+    auto* weakItem = addSmartItem(tr("Weak Passwords"),
+                                  VaultSession::SmartFilter::Weak,
+                                  icons()->icon(QStringLiteral("health")),
+                                  stats.weakEntries);
+    weakItem->setData(0, ModernTheme::WarnCountRole, true);
+
+    auto* reusedItem = addSmartItem(tr("Reused Passwords"),
+                                    VaultSession::SmartFilter::Reused,
+                                    icons()->icon(QStringLiteral("entry-clone")),
+                                    stats.reusedEntries);
+    reusedItem->setData(0, ModernTheme::DangerCountRole, true);
+
+    auto* expiredItem = addSmartItem(tr("Expired"),
+                                     VaultSession::SmartFilter::Expired,
+                                     icons()->icon(QStringLiteral("entry-expire")),
+                                     stats.expiredEntries);
+    expiredItem->setData(0, ModernTheme::DangerCountRole, true);
+
+    auto* expiringSoonItem = addSmartItem(tr("Expiring Within 30 Days"),
+                                          VaultSession::SmartFilter::ExpiringSoon,
+                                          icons()->icon(QStringLiteral("dialog-warning")),
+                                          stats.expiringSoonEntries);
+    expiringSoonItem->setData(0, ModernTheme::WarnCountRole, true);
+
+    QTreeWidgetItem* recycleBinItem = nullptr;
+    if (m_session.recycleBinEnabled() || stats.recycledEntries > 0 || hasRecycledGroups) {
+        recycleBinItem = addSmartItem(tr("Recycle Bin"),
+                                      VaultSession::SmartFilter::RecycleBin,
+                                      icons()->icon(QStringLiteral("trash")),
+                                      stats.recycledEntries);
+    }
+
+    for (const auto& group : recycledGroups) {
+        auto* item = new QTreeWidgetItem(QStringList{group.name});
+        auto iconPixmap = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
+        item->setIcon(0, QIcon(iconPixmap));
+        item->setData(0, Qt::UserRole, group.id);
+        item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Group));
+        item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::None));
+        item->setData(0, ModernTheme::CountRole, group.entryCount);
+        item->setData(0, ModernTheme::RecycledRole, true);
+        if (auto* parent = items.value(group.parent)) {
+            parent->addChild(item);
+        } else if (recycleBinItem) {
+            recycleBinItem->addChild(item);
+        } else {
+            m_groups->addTopLevelItem(item);
+        }
+        items.insert(group.id, item);
+    }
+
+    m_groups->expandToDepth(1);
+
+    auto* target = findSidebarTarget(m_groups, m_activeSmartFilter, m_currentGroupId, m_activeTag, m_activeTemplateId);
     if (!target) {
         m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
         m_currentGroupId = QUuid();
         m_activeTag.clear();
+        m_activeTemplateId.clear();
         target = findSidebarTarget(m_groups, m_activeSmartFilter, {}, {});
     }
     if (target) {
+        if (static_cast<ModernTheme::SidebarKind>(target->data(0, ModernTheme::KindRole).toInt())
+                == ModernTheme::SidebarKind::Group
+            && !target->data(0, ModernTheme::RecycledRole).toBool() && !m_foldersExpanded) {
+            setFoldersSectionExpanded(true);
+        }
+        for (auto* p = target->parent(); p; p = p->parent()) {
+            m_groups->expandItem(p);
+        }
         m_groups->setCurrentItem(target);
     }
     updateSearchPlaceholder();
     if (!weakCountComplete) {
         scheduleAsyncWeakPasswordScan();
     }
+}
+
+void ModernWindow::setFoldersSectionExpanded(bool expanded)
+{
+    m_foldersExpanded = expanded;
+    if (!m_groups) {
+        return;
+    }
+    const QSignalBlocker blocker(m_groups);
+    m_groups->setUpdatesEnabled(false);
+    const auto restoreUpdates = qScopeGuard([this] { m_groups->setUpdatesEnabled(true); });
+    for (int i = 0; i < m_groups->topLevelItemCount(); ++i) {
+        auto* item = m_groups->topLevelItem(i);
+        if (!item) {
+            continue;
+        }
+        const auto kind = static_cast<ModernTheme::SidebarKind>(item->data(0, ModernTheme::KindRole).toInt());
+        if (kind == ModernTheme::SidebarKind::SectionHeader && item->data(0, ModernTheme::CollapsibleRole).toBool()) {
+            item->setData(0, ModernTheme::ExpandedRole, expanded);
+        }
+        if (item->data(0, ModernTheme::FolderSectionItemRole).toBool()) {
+            item->setHidden(!expanded);
+            if (expanded && kind == ModernTheme::SidebarKind::Group) {
+                m_groups->expandItem(item);
+            }
+        }
+    }
+    m_groups->doItemsLayout();
+    m_groups->viewport()->update();
 }
 
 void ModernWindow::scheduleAsyncWeakPasswordScan()
@@ -4505,28 +4691,76 @@ void ModernWindow::scheduleAsyncWeakPasswordScan()
         });
 }
 
-void ModernWindow::selectSidebarItem(VaultSession::SmartFilter smart, const QUuid& groupId, const QString& tag)
+void ModernWindow::selectSidebarItem(VaultSession::SmartFilter smart,
+                                     const QUuid& groupId,
+                                     const QString& tag,
+                                     const QString& templateId)
 {
     m_activeSmartFilter = smart;
     m_currentGroupId = (smart == VaultSession::SmartFilter::None) ? groupId : QUuid();
     m_activeTag = (smart == VaultSession::SmartFilter::Tag) ? tag : QString();
-    if (auto* target = findSidebarTarget(m_groups, m_activeSmartFilter, m_currentGroupId, m_activeTag)) {
+    m_activeTemplateId = (smart == VaultSession::SmartFilter::Template) ? templateId : QString();
+    if (auto* target =
+            findSidebarTarget(m_groups, m_activeSmartFilter, m_currentGroupId, m_activeTag, m_activeTemplateId)) {
+        if (static_cast<ModernTheme::SidebarKind>(target->data(0, ModernTheme::KindRole).toInt())
+                == ModernTheme::SidebarKind::Group
+            && !target->data(0, ModernTheme::RecycledRole).toBool() && !m_foldersExpanded) {
+            setFoldersSectionExpanded(true);
+        }
         const QSignalBlocker block(m_groups);
         m_groups->setCurrentItem(target);
     }
     updateSearchPlaceholder();
 }
 
-void ModernWindow::onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous)
+void ModernWindow::onSidebarItemClicked(QTreeWidgetItem* item, int /*column*/)
 {
-    if (current
-        && static_cast<ModernTheme::SidebarKind>(current->data(0, ModernTheme::KindRole).toInt())
-               == ModernTheme::SidebarKind::SectionHeader) {
-        if (previous) {
-            const QSignalBlocker blocker(m_groups);
-            m_groups->setCurrentItem(previous);
+    auto* rootPopItem = std::exchange(m_rootPopCandidate, nullptr);
+    if (!item || !m_session.isUnlocked() || m_session.isBusy()) {
+        return;
+    }
+
+    const auto kind = static_cast<ModernTheme::SidebarKind>(item->data(0, ModernTheme::KindRole).toInt());
+    if (kind == ModernTheme::SidebarKind::SectionHeader) {
+        if (item->data(0, ModernTheme::CollapsibleRole).toBool()) {
+            setFoldersSectionExpanded(!m_foldersExpanded);
         }
         return;
+    }
+    if (kind == ModernTheme::SidebarKind::Action) {
+        const auto actionId = item->data(0, ModernTheme::ActionIdRole).toString();
+        if (actionId == QLatin1String("manage_templates")) {
+            openTemplateManager();
+        } else if (actionId == QLatin1String("new_folder")) {
+            createGroupInteractive();
+        }
+        return;
+    }
+
+    if (item == rootPopItem && !m_editor) {
+        if (m_search) {
+            const QSignalBlocker blockSearch(m_search);
+            m_searchDebounceTimer.stop();
+            m_search->clear();
+        }
+        updateEntries();
+        if (m_entries) {
+            m_entries->scrollToTop();
+        }
+    }
+}
+
+void ModernWindow::onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous)
+{
+    if (current) {
+        const auto kind = static_cast<ModernTheme::SidebarKind>(current->data(0, ModernTheme::KindRole).toInt());
+        if (kind == ModernTheme::SidebarKind::SectionHeader || kind == ModernTheme::SidebarKind::Action) {
+            if (previous) {
+                const QSignalBlocker blocker(m_groups);
+                m_groups->setCurrentItem(previous);
+            }
+            return;
+        }
     }
 
     const auto nextSmart =
@@ -4534,20 +4768,22 @@ void ModernWindow::onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* pre
                 : VaultSession::SmartFilter::AllItems;
     const auto nextGroupId = current ? current->data(0, Qt::UserRole).toUuid() : QUuid();
     const auto nextTag = current ? current->data(0, ModernTheme::TagNameRole).toString() : QString();
+    const auto nextTemplateId = current ? current->data(0, ModernTheme::TemplateIdRole).toString() : QString();
 
     const auto prevSmart = m_activeSmartFilter;
     const auto prevGroupId = m_currentGroupId;
     const auto prevTag = m_activeTag;
+    const auto prevTemplateId = m_activeTemplateId;
 
     if (m_editor) {
         if (!confirmDiscardDraft()) {
             const QSignalBlocker blocker(m_groups);
-            if (auto* prevItem = findSidebarTarget(m_groups, prevSmart, prevGroupId, prevTag)) {
+            if (auto* prevItem = findSidebarTarget(m_groups, prevSmart, prevGroupId, prevTag, prevTemplateId)) {
                 m_groups->setCurrentItem(prevItem);
             }
             return;
         }
-        if (auto* nextItem = findSidebarTarget(m_groups, nextSmart, nextGroupId, nextTag)) {
+        if (auto* nextItem = findSidebarTarget(m_groups, nextSmart, nextGroupId, nextTag, nextTemplateId)) {
             const QSignalBlocker blocker(m_groups);
             m_groups->setCurrentItem(nextItem);
         }
@@ -4563,8 +4799,42 @@ void ModernWindow::onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* pre
     m_activeTag = (m_activeSmartFilter == VaultSession::SmartFilter::Tag && selected)
                       ? selected->data(0, ModernTheme::TagNameRole).toString()
                       : QString();
+    m_activeTemplateId = (m_activeSmartFilter == VaultSession::SmartFilter::Template && selected)
+                             ? selected->data(0, ModernTheme::TemplateIdRole).toString()
+                             : QString();
+    if (m_activeSmartFilter == VaultSession::SmartFilter::None && !m_currentGroupId.isNull() && !m_foldersExpanded
+        && selected && !selected->data(0, ModernTheme::RecycledRole).toBool()) {
+        setFoldersSectionExpanded(true);
+    }
     updateSearchPlaceholder();
     updateEntries();
+}
+
+void ModernWindow::setEntriesFavorite(const QList<QUuid>& entryIds, bool favorite)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || entryIds.isEmpty()) {
+        return;
+    }
+    QString error;
+    if (!m_session.setFavorites(entryIds, favorite, &error)) {
+        if (!error.isEmpty()) {
+            statusBar()->showMessage(error, 5000);
+        }
+        return;
+    }
+    refreshGroups();
+    updateEntries(m_currentEntryId);
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+    if (entryIds.size() == 1) {
+        statusBar()->showMessage(favorite ? tr("Added to Favorites.") : tr("Removed from Favorites."), 3000);
+    } else {
+        statusBar()->showMessage(favorite ? tr("Added %n item(s) to Favorites.", "", entryIds.size())
+                                          : tr("Removed %n item(s) from Favorites.", "", entryIds.size()),
+                                 3000);
+    }
 }
 
 void ModernWindow::onEntryChanged(QListWidgetItem* current, QListWidgetItem* previous)
@@ -4636,14 +4906,36 @@ void ModernWindow::updateSearchPlaceholder()
     case VaultSession::SmartFilter::AllItems:
         m_search->setPlaceholderText(tr("Search all items…"));
         break;
+    case VaultSession::SmartFilter::Favorites:
+        m_search->setPlaceholderText(tr("Search Favorites…"));
+        break;
+    case VaultSession::SmartFilter::Logins:
+        m_search->setPlaceholderText(tr("Search logins…"));
+        break;
     case VaultSession::SmartFilter::WithTotp:
         m_search->setPlaceholderText(tr("Search 2FA items…"));
+        break;
+    case VaultSession::SmartFilter::Passkeys:
+        m_search->setPlaceholderText(tr("Search passkeys…"));
+        break;
+    case VaultSession::SmartFilter::Template:
+        if (const auto* item = m_groups ? m_groups->currentItem() : nullptr) {
+            m_search->setPlaceholderText(tr("Search %1…").arg(item->text(0)));
+        } else {
+            m_search->setPlaceholderText(tr("Search template items…"));
+        }
         break;
     case VaultSession::SmartFilter::Weak:
         m_search->setPlaceholderText(tr("Search weak passwords…"));
         break;
+    case VaultSession::SmartFilter::Reused:
+        m_search->setPlaceholderText(tr("Search reused passwords…"));
+        break;
     case VaultSession::SmartFilter::Expired:
         m_search->setPlaceholderText(tr("Search expired items…"));
+        break;
+    case VaultSession::SmartFilter::ExpiringSoon:
+        m_search->setPlaceholderText(tr("Search expiring items…"));
         break;
     case VaultSession::SmartFilter::RecycleBin:
         m_search->setPlaceholderText(tr("Search Recycle Bin…"));
@@ -4851,9 +5143,12 @@ void ModernWindow::updateSession(bool unlocked)
         m_sortCombo->setCurrentIndex(0);
         m_entries->clear();
     }
+    m_rootPopCandidate = nullptr;
     m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
     m_currentGroupId = QUuid();
     m_activeTag.clear();
+    m_activeTemplateId.clear();
+    m_foldersExpanded = false;
     m_currentEntryId = QUuid();
     m_customIconCache.clear();
     m_resolvedIconCache.clear();
@@ -4920,6 +5215,7 @@ void ModernWindow::updateEntries(const QUuid& selectEntryId)
             filter.smart = m_activeSmartFilter;
             filter.groupId = m_currentGroupId;
             filter.tag = m_activeTag;
+            filter.templateId = m_activeTemplateId;
             filter.query = m_search->text();
             filter.onlyWithTotp = m_filterTotpButton->isChecked();
             filter.onlyWithUrl = m_filterUrlButton->isChecked();
@@ -6397,11 +6693,19 @@ bool ModernWindow::commitEdit()
         applySshDraft(createdId);
 #endif
         cancelEdit(true);
-        if (m_activeSmartFilter != VaultSession::SmartFilter::AllItems
-            && (m_activeSmartFilter != VaultSession::SmartFilter::None || m_currentGroupId != targetGroup)) {
+        const bool staysInFolder =
+            m_activeSmartFilter == VaultSession::SmartFilter::None && m_currentGroupId == targetGroup;
+        const bool hasTemplate = edit.templateId.has_value() && !edit.templateId->isEmpty();
+        const bool staysInTemplate = m_activeSmartFilter == VaultSession::SmartFilter::Template
+                                     && !m_activeTemplateId.isEmpty() && hasTemplate
+                                     && *edit.templateId == m_activeTemplateId;
+        const bool staysInLogins = m_activeSmartFilter == VaultSession::SmartFilter::Logins && !hasTemplate;
+        if (m_activeSmartFilter != VaultSession::SmartFilter::AllItems && !staysInFolder && !staysInTemplate
+            && !staysInLogins) {
             m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
             m_currentGroupId = QUuid();
             m_activeTag.clear();
+            m_activeTemplateId.clear();
         }
         if (!m_search->text().isEmpty() || m_filterTotpButton->isChecked() || m_filterUrlButton->isChecked()) {
             const QSignalBlocker blockSearch(m_search);
@@ -8777,6 +9081,25 @@ void ModernWindow::changeEvent(QEvent* event)
 
 bool ModernWindow::eventFilter(QObject* obj, QEvent* event)
 {
+    if (m_groups && obj == m_groups->viewport() && event && event->type() == QEvent::MouseButtonPress) {
+        auto* mouseEvent = static_cast<QMouseEvent*>(event);
+        if (mouseEvent->button() == Qt::LeftButton) {
+            auto* pressed = m_groups->itemAt(mouseEvent->pos());
+            if (pressed && pressed == m_groups->currentItem()) {
+                const auto kind =
+                    static_cast<ModernTheme::SidebarKind>(pressed->data(0, ModernTheme::KindRole).toInt());
+                if (kind != ModernTheme::SidebarKind::SectionHeader && kind != ModernTheme::SidebarKind::Action) {
+                    m_rootPopCandidate = pressed;
+                } else {
+                    m_rootPopCandidate = nullptr;
+                }
+            } else {
+                m_rootPopCandidate = nullptr;
+            }
+        } else {
+            m_rootPopCandidate = nullptr;
+        }
+    }
     if (obj == m_syncBanner && event && m_syncBannerAutoHideMs > 0) {
         if (event->type() == QEvent::Enter) {
             m_syncBannerTimer.stop();

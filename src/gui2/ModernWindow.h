@@ -192,8 +192,14 @@ private:
 
     void refreshGroups(const QUuid& selectGroupId = {});
     void scheduleAsyncWeakPasswordScan();
-    void selectSidebarItem(VaultSession::SmartFilter smart, const QUuid& groupId = {}, const QString& tag = {});
+    void selectSidebarItem(VaultSession::SmartFilter smart,
+                           const QUuid& groupId = {},
+                           const QString& tag = {},
+                           const QString& templateId = {});
+    void setFoldersSectionExpanded(bool expanded);
+    void onSidebarItemClicked(QTreeWidgetItem* item, int column);
     void onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous);
+    void setEntriesFavorite(const QList<QUuid>& entryIds, bool favorite);
     void onEntryChanged(QListWidgetItem* current, QListWidgetItem* previous);
     void onEntrySelectionChanged();
     QList<QUuid> selectedEntryIds() const;
@@ -269,6 +275,9 @@ private:
     VaultSession::SmartFilter m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
     QUuid m_currentGroupId;
     QString m_activeTag;
+    QString m_activeTemplateId;
+    bool m_foldersExpanded = false;
+    QTreeWidgetItem* m_rootPopCandidate = nullptr;
     QUuid m_currentEntryId;
     QUuid m_editingEntryId;
     QUuid m_editingTargetGroupId;
