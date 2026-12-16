@@ -23,6 +23,7 @@
 #include <QPixmap>
 
 #include <algorithm>
+#include <cmath>
 
 static void ensureModernResources()
 {
@@ -427,12 +428,29 @@ namespace ModernTheme
                 color: %4;
                 border: 1px solid %9;
             }
+            QPushButton[role="dangerAction"] {
+                background: %13;
+                color: %11;
+                border: 1px solid %13;
+                border-radius: 6px;
+                padding: 4px 10px;
+                font-weight: 600;
+            }
+            QPushButton[role="dangerAction"]:hover {
+                background: %13;
+                border: 1px solid %11;
+            }
+            QPushButton[role="dangerAction"]:disabled {
+                background: transparent;
+                color: %4;
+                border: 1px solid %9;
+            }
             QPushButton[role="filterChip"] {
                 background: %10;
                 color: %3;
                 border: 1px solid %7;
                 border-radius: 6px;
-                padding: 3px 10px;
+                padding: 3px 11px;
                 min-height: 20px;
                 font-size: 8.5pt;
             }
@@ -445,6 +463,70 @@ namespace ModernTheme
                 color: %15;
                 border: 1px solid %12;
                 font-weight: 600;
+            }
+            QScrollArea#quickFilterChipScroll, QWidget#quickFilterChipContainer {
+                background: transparent;
+                border: none;
+            }
+            QFrame#newEntrySplitGroup {
+                background: transparent;
+                border: none;
+            }
+            QPushButton[role="splitPrimaryLeft"] {
+                background: %12;
+                color: %15;
+                border: 1px solid %12;
+                border-right: none;
+                border-top-left-radius: 6px;
+                border-bottom-left-radius: 6px;
+                border-top-right-radius: 0px;
+                border-bottom-right-radius: 0px;
+                padding: 5px 10px 5px 12px;
+                font-weight: 600;
+            }
+            QPushButton[role="splitPrimaryLeft"]:hover {
+                background: %16;
+                border: 1px solid %16;
+                border-right: none;
+            }
+            QPushButton[role="splitPrimaryLeft"]:disabled {
+                background: %10;
+                color: %4;
+                border: 1px solid %9;
+                border-right: none;
+            }
+            QPushButton[role="splitPrimaryRight"] {
+                background: %12;
+                color: %15;
+                border: 1px solid %12;
+                border-left: 1px solid rgba(255, 255, 255, 0.28);
+                border-top-left-radius: 0px;
+                border-bottom-left-radius: 0px;
+                border-top-right-radius: 6px;
+                border-bottom-right-radius: 6px;
+                padding: 5px 0px;
+                font-weight: 600;
+            }
+            QPushButton[role="splitPrimaryRight"]:hover {
+                background: %16;
+                border: 1px solid %16;
+                border-left: 1px solid rgba(255, 255, 255, 0.36);
+            }
+            QPushButton[role="splitPrimaryRight"]:disabled {
+                background: %10;
+                color: %4;
+                border: 1px solid %9;
+            }
+            QPushButton#viewFavoriteButton {
+                padding: 4px 8px;
+            }
+            QPushButton#viewFavoriteButton[favorite="true"] {
+                background: %17;
+                border: 1px solid %18;
+            }
+            QPushButton#viewFavoriteButton[favorite="true"]:hover {
+                background: %17;
+                border: 1px solid %18;
             }
             QProgressBar#totpProgressBar, QProgressBar#strengthProgressBar, QProgressBar#unlockProgressBar,
             QProgressBar#quickUnlockProgressBar {
@@ -522,7 +604,9 @@ namespace ModernTheme
                                       rgbaCss(c.dangerText, c.dark ? 0.18 : 0.10),
                                       c.hoverBg.name(),
                                       c.accentText.name(),
-                                      (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name());
+                                      (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name(),
+                                      rgbaCss(QColor(QStringLiteral("#f59e0b")), c.dark ? 0.18 : 0.14),
+                                      c.dark ? QStringLiteral("#f59e0b") : QStringLiteral("#d97706"));
 
         const auto controlsCss =
             QStringLiteral(R"(
@@ -685,6 +769,17 @@ namespace ModernTheme
                 width: 10px;
                 height: 10px;
                 right: 6px;
+            }
+            QPushButton[role="splitPrimaryRight"][hasMenu="true"] {
+                padding: 5px 0px;
+            }
+            QPushButton[role="splitPrimaryRight"]::menu-indicator {
+                image: url(:/modern/icons/chevron-down-white.svg);
+                subcontrol-origin: padding;
+                subcontrol-position: center;
+                width: 10px;
+                height: 10px;
+                right: 0px;
             }
         )")
                 .arg(chevronDown,
@@ -1198,24 +1293,68 @@ void SidebarDelegate::paint(QPainter* painter, const QStyleOptionViewItem& optio
 
     const auto c = ModernTheme::colors(option.palette);
     const auto kind = static_cast<ModernTheme::SidebarKind>(index.data(ModernTheme::KindRole).toInt());
+    const bool selected = option.state.testFlag(QStyle::State_Selected);
+    const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
 
     if (kind == ModernTheme::SidebarKind::SectionHeader) {
+        const bool collapsible = index.data(ModernTheme::CollapsibleRole).toBool();
+        const bool expanded = index.data(ModernTheme::ExpandedRole).toBool();
+        const auto headerRect = option.rect.adjusted(2, 4, -2, -1);
+        if (collapsible && hovered) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(c.hoverBg);
+            painter->drawRoundedRect(headerRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+        }
+
+        const auto contentRect = option.rect.adjusted(8, 6, -10, -2);
+        int leftOffset = contentRect.left();
+        int rightLimit = contentRect.right();
+
+        if (collapsible) {
+            const int cy = contentRect.center().y();
+            const int cx = leftOffset + 4;
+            QPolygonF chevron;
+            if (expanded) {
+                chevron << QPointF(cx - 3.5, cy - 2.0) << QPointF(cx + 3.5, cy - 2.0) << QPointF(cx, cy + 2.5);
+            } else {
+                chevron << QPointF(cx - 2.0, cy - 3.5) << QPointF(cx + 2.5, cy) << QPointF(cx - 2.0, cy + 3.5);
+            }
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(hovered ? c.primaryText : c.infoText);
+            painter->drawPolygon(chevron);
+            leftOffset += 13;
+
+            const auto countVar = index.data(ModernTheme::CountRole);
+            if (countVar.isValid() && countVar.toInt() > 0) {
+                const auto countText = QString::number(countVar.toInt());
+                auto countFont = option.font;
+                countFont.setPointSizeF(std::max(8.0, countFont.pointSizeF() - 1.0));
+                painter->setFont(countFont);
+                const int countWidth = QFontMetrics(countFont).horizontalAdvance(countText);
+                const QRect countRect(rightLimit - countWidth, contentRect.top(), countWidth, contentRect.height());
+                painter->setPen(c.infoText);
+                painter->drawText(countRect, Qt::AlignRight | Qt::AlignVCenter, countText);
+                rightLimit -= countWidth + 6;
+            }
+        }
+
         auto font = option.font;
         font.setPointSizeF(std::max(8.0, font.pointSizeF() - 1.0));
         font.setBold(true);
         painter->setFont(font);
-        painter->setPen(c.infoText);
-        const auto rect = option.rect.adjusted(8, 8, -8, -2);
-        painter->drawText(rect, Qt::AlignLeft | Qt::AlignBottom, index.data(Qt::DisplayRole).toString().toUpper());
+        painter->setPen((collapsible && hovered) ? c.primaryText : c.infoText);
+        const QRect textRect(leftOffset, contentRect.top(), std::max(0, rightLimit - leftOffset), contentRect.height());
+        const auto elided = QFontMetrics(font).elidedText(
+            index.data(Qt::DisplayRole).toString().toUpper(), Qt::ElideRight, textRect.width());
+        painter->drawText(textRect, Qt::AlignLeft | (collapsible ? Qt::AlignVCenter : Qt::AlignBottom), elided);
         painter->restore();
         return;
     }
 
-    const bool selected = option.state.testFlag(QStyle::State_Selected);
-    const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
     const auto pillRect = option.rect.adjusted(2, 1, -2, -1);
+    const bool isAction = (kind == ModernTheme::SidebarKind::Action);
 
-    if (selected) {
+    if (selected && !isAction) {
         const auto fill = option.state.testFlag(QStyle::State_Active) ? c.accent : blend(c.accent, c.paneBg, 0.72);
         painter->setPen(Qt::NoPen);
         painter->setBrush(fill);
@@ -1234,31 +1373,52 @@ void SidebarDelegate::paint(QPainter* painter, const QStyleOptionViewItem& optio
         const QSize iconSize(16, 16);
         const QRect iconRect(
             leftOffset, contentRect.center().y() - iconSize.height() / 2, iconSize.width(), iconSize.height());
-        icon.paint(painter, iconRect, Qt::AlignCenter, selected ? QIcon::Selected : QIcon::Normal);
+        icon.paint(painter, iconRect, Qt::AlignCenter, (selected && !isAction) ? QIcon::Selected : QIcon::Normal);
         leftOffset += iconSize.width() + 7;
     }
 
     int rightLimit = contentRect.right();
     const auto countVar = index.data(ModernTheme::CountRole);
-    if (countVar.isValid()) {
-        const auto countText = QString::number(countVar.toInt());
+    if (!isAction && countVar.isValid()) {
+        const int count = countVar.toInt();
+        const auto countText = QString::number(count);
         auto countFont = option.font;
         countFont.setPointSizeF(std::max(8.0, countFont.pointSizeF() - 0.8));
+        const bool dangerCount = index.data(ModernTheme::DangerCountRole).toBool() && count > 0;
+        const bool warnCount = index.data(ModernTheme::WarnCountRole).toBool() && count > 0;
+        if (!selected && (dangerCount || warnCount)) {
+            countFont.setWeight(QFont::DemiBold);
+        }
         painter->setFont(countFont);
         const QFontMetrics countFm(countFont);
         const int countWidth = countFm.horizontalAdvance(countText);
         const QRect countRect(rightLimit - countWidth, contentRect.top(), countWidth, contentRect.height());
-        painter->setPen(selected ? blend(c.accentText, c.accent, 0.82) : c.infoText);
+        if (selected) {
+            painter->setPen(blend(c.accentText, c.accent, 0.82));
+        } else if (dangerCount) {
+            painter->setPen(c.dangerText);
+        } else if (warnCount) {
+            painter->setPen(c.strengthWeak);
+        } else {
+            painter->setPen(c.infoText);
+        }
         painter->drawText(countRect, Qt::AlignRight | Qt::AlignVCenter, countText);
         rightLimit -= countWidth + 8;
     }
 
     auto textFont = option.font;
-    if (selected) {
+    if (isAction) {
+        textFont.setPointSizeF(std::max(8.5, textFont.pointSizeF() - 0.3));
+        textFont.setWeight(QFont::Medium);
+    } else if (selected) {
         textFont.setWeight(QFont::DemiBold);
     }
     painter->setFont(textFont);
-    painter->setPen(selected ? c.accentText : c.primaryText);
+    if (isAction) {
+        painter->setPen(hovered ? c.accent : c.labelText);
+    } else {
+        painter->setPen(selected ? c.accentText : c.primaryText);
+    }
     const QRect textRect(leftOffset, contentRect.top(), std::max(0, rightLimit - leftOffset), contentRect.height());
     const auto elided =
         QFontMetrics(textFont).elidedText(index.data(Qt::DisplayRole).toString(), Qt::ElideRight, textRect.width());
@@ -1270,7 +1430,8 @@ void SidebarDelegate::paint(QPainter* painter, const QStyleOptionViewItem& optio
 QSize SidebarDelegate::sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const
 {
     const auto kind = static_cast<ModernTheme::SidebarKind>(index.data(ModernTheme::KindRole).toInt());
-    const int height = (kind == ModernTheme::SidebarKind::SectionHeader) ? 26 : 30;
+    const bool collapsible = index.data(ModernTheme::CollapsibleRole).toBool();
+    const int height = (kind == ModernTheme::SidebarKind::SectionHeader) ? (collapsible ? 28 : 26) : 30;
     return QSize(option.rect.width(), height);
 }
 
@@ -1326,8 +1487,27 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
         painter->drawPixmap(topLeft, scaled);
     }
 
-    // Right-aligned compact badges (2FA, Expired)
+    // Right-aligned compact badges (Favorite star, EXP, 2FA)
     int rightEdge = contentRect.right();
+    if (index.data(ModernTheme::IsFavoriteRole).toBool()) {
+        constexpr double pi = 3.14159265358979323846;
+        const qreal rOuter = m_compact ? 5.2 : 6.0;
+        const qreal rInner = rOuter * 0.44;
+        const qreal cx = rightEdge - rOuter - 1.0;
+        const qreal cy = contentRect.center().y();
+        QPolygonF star;
+        star.reserve(10);
+        for (int i = 0; i < 10; ++i) {
+            const qreal angle = -pi / 2.0 + i * (pi / 5.0);
+            const qreal r = (i % 2 == 0) ? rOuter : rInner;
+            star << QPointF(cx + r * std::cos(angle), cy + r * std::sin(angle));
+        }
+        painter->setPen(selected ? blend(c.accentText, c.accent, 0.20) : QColor(QStringLiteral("#d97706")));
+        painter->setBrush(selected ? c.accentText : QColor(QStringLiteral("#f59e0b")));
+        painter->drawPolygon(star);
+        rightEdge -= qRound(rOuter * 2.0) + 6;
+    }
+
     auto badgeFont = option.font;
     badgeFont.setPointSizeF(std::max(7.5, badgeFont.pointSizeF() - 1.5));
     badgeFont.setWeight(QFont::DemiBold);

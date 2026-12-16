@@ -51,6 +51,7 @@ class QCheckBox;
 class QComboBox;
 class QDialog;
 class QFrame;
+class QHBoxLayout;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -192,8 +193,14 @@ private:
 
     void refreshGroups(const QUuid& selectGroupId = {});
     void scheduleAsyncWeakPasswordScan();
-    void selectSidebarItem(VaultSession::SmartFilter smart, const QUuid& groupId = {}, const QString& tag = {});
+    void selectSidebarItem(VaultSession::SmartFilter smart,
+                           const QUuid& groupId = {},
+                           const QString& tag = {},
+                           const QString& templateId = {});
+    void setFoldersSectionExpanded(bool expanded);
+    void onSidebarItemClicked(QTreeWidgetItem* item, int column);
     void onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous);
+    void setEntriesFavorite(const QList<QUuid>& entryIds, bool favorite);
     void onEntryChanged(QListWidgetItem* current, QListWidgetItem* previous);
     void onEntrySelectionChanged();
     QList<QUuid> selectedEntryIds() const;
@@ -203,6 +210,19 @@ private:
     void copyEntryPasswordTotp(const QUuid& id);
     bool isTextInputFocused() const;
     bool canTriggerEntryShortcut() const;
+    enum class QuickFilterKind
+    {
+        All,
+        Favorites,
+        Logins,
+        Totp,
+        Passkeys,
+        Template
+    };
+
+    void rebuildQuickFilterChips();
+    void setQuickFilter(QuickFilterKind kind, const QString& templateId = {});
+    void updateNewEntryButtonContext();
     void updateEntries(const QUuid& selectEntryId = {});
     void updateDetail();
     void updateLiveTotp();
@@ -269,6 +289,9 @@ private:
     VaultSession::SmartFilter m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
     QUuid m_currentGroupId;
     QString m_activeTag;
+    QString m_activeTemplateId;
+    bool m_foldersExpanded = false;
+    QTreeWidgetItem* m_rootPopCandidate = nullptr;
     QUuid m_currentEntryId;
     QUuid m_editingEntryId;
     QUuid m_editingTargetGroupId;
@@ -405,6 +428,7 @@ private:
     QPushButton* m_lockButton = nullptr;
     QPushButton* m_saveButton = nullptr;
     QPushButton* m_newGroupButton = nullptr;
+    QFrame* m_newEntrySplitGroup = nullptr;
     QPushButton* m_newEntryButton = nullptr;
     QPushButton* m_newTemplateButton = nullptr;
     QMenu* m_newTemplateMenu = nullptr;
@@ -414,8 +438,11 @@ private:
     QAction* m_searchAction = nullptr;
     QToolButton* m_searchHelpButton = nullptr;
     QFrame* m_searchHelpPopup = nullptr;
-    QPushButton* m_filterTotpButton = nullptr;
-    QPushButton* m_filterUrlButton = nullptr;
+    QuickFilterKind m_quickFilter = QuickFilterKind::All;
+    QString m_quickFilterTemplateId;
+    QScrollArea* m_quickFilterScroll = nullptr;
+    QWidget* m_quickFilterContainer = nullptr;
+    QHBoxLayout* m_quickFilterLayout = nullptr;
     QPushButton* m_clearFiltersButton = nullptr;
     QComboBox* m_sortCombo = nullptr;
     QLabel* m_entriesCountLabel = nullptr;

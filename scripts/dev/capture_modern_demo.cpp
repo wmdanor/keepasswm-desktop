@@ -3,6 +3,7 @@
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Entry.h"
+#include "core/EntryAttributes.h"
 #include "core/Group.h"
 #include "core/Metadata.h"
 #include "core/Tools.h"
@@ -244,10 +245,13 @@ namespace
         github->setPassword(QStringLiteral("v9!K2#mQ7@pL4$xR8zT1wB5^yH3&cJ6*pD0(fG9)sA2_xE7+nM4=uK8/rV5?bC3~"));
         github->setUrl(QStringLiteral("https://github.com/example/demo"));
         github->setNotes(QStringLiteral("Disposable demo entry for KeePassXC Modern."));
-        github->setTags(QStringLiteral("work, dev, 2fa"));
+        github->setTags(QStringLiteral("Favorite, work, dev, 2fa"));
         github->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
         github->attributes()->set(QStringLiteral("Recovery PIN"), QStringLiteral("482910"), true);
         github->attributes()->set(QStringLiteral("SSH Key"), QStringLiteral("ed25519-demo"), false);
+        github->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("github.com"));
+        github->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("dev@example.com"));
+        github->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("pk_demo_gh_01"), true);
         github->attachments()->set(QStringLiteral("recovery-codes.txt"),
                                    QByteArrayLiteral("1142-8839\n5520-7741\n9031-2248\n"));
         github->setGroup(work);
@@ -278,6 +282,34 @@ namespace
         legacy->setPassword(QStringLiteral("password123"));
         legacy->setTags(QStringLiteral("work, legacy"));
         legacy->setGroup(work);
+
+        auto* stagingSftp = new Entry();
+        stagingSftp->setUuid(QUuid::createUuid());
+        stagingSftp->setTitle(QStringLiteral("Staging SFTP"));
+        stagingSftp->setIcon(1);
+        stagingSftp->setUsername(QStringLiteral("sftp-stage"));
+        stagingSftp->setPassword(QStringLiteral("password123"));
+        stagingSftp->setTags(QStringLiteral("work, legacy"));
+        stagingSftp->setGroup(work);
+
+        auto* expiredVpn = new Entry();
+        expiredVpn->setUuid(QUuid::createUuid());
+        expiredVpn->setTitle(QStringLiteral("Office VPN (Old)"));
+        expiredVpn->setIcon(3);
+        expiredVpn->setUsername(QStringLiteral("alex.demo"));
+        expiredVpn->setPassword(QStringLiteral("VpnToken!847291"));
+        expiredVpn->setExpires(true);
+        expiredVpn->setExpiryTime(QDateTime::currentDateTimeUtc().addDays(-5));
+        expiredVpn->setGroup(work);
+
+        auto* wifiEntry = new Entry();
+        wifiEntry->setUuid(QUuid::createUuid());
+        wifiEntry->setTitle(QStringLiteral("Home Wi-Fi"));
+        wifiEntry->setIcon(1);
+        wifiEntry->setPassword(QStringLiteral("StudioMesh!2026"));
+        wifiEntry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:wifi"));
+        wifiEntry->attributes()->set(QStringLiteral("SSID"), QStringLiteral("Studio-5G"), false);
+        wifiEntry->setGroup(personal);
 
         auto* email = new Entry();
         email->setUuid(QUuid::createUuid());
@@ -522,6 +554,19 @@ int main(int argc, char* argv[])
         window.openDatabase(vaultPath, QStringLiteral("disposable"));
         selectDemoEntry();
         rec.snap(&window, outDir + QStringLiteral("/modern_02_vault_light.png"));
+        if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
+            if (auto* foldersHdr = findGroupByName(groups, QStringLiteral("Folders"))) {
+                groups->scrollToItem(foldersHdr);
+                const QRect hdrRect = groups->visualItemRect(foldersHdr);
+                if (!hdrRect.isEmpty()) {
+                    QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier, hdrRect.center());
+                    pumpUi(80);
+                    rec.snap(&window, outDir + QStringLiteral("/modern_02b_folders_expanded_light.png"));
+                    QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier, hdrRect.center());
+                    pumpUi(60);
+                }
+            }
+        }
         if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
             if (auto* menu = syncBtn->menu()) {
                 menu->popup(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())));
@@ -555,7 +600,7 @@ int main(int argc, char* argv[])
 
         // Showcase live sidebar filtering in walkthrough video
         if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
-            if (auto* totpFilter = findGroupByName(groups, QStringLiteral("One-time passwords"))) {
+            if (auto* totpFilter = findGroupByName(groups, QStringLiteral("Two-Factor (2FA)"))) {
                 groups->setCurrentItem(totpFilter);
                 rec.record(&window, 5);
             }

@@ -132,6 +132,11 @@ public:
         QDateTime creationTime;
         QDateTime lastModificationTime;
         QString templateName = {};
+        QString templateId = {};
+        QString subtitle = {};
+        bool isFavorite = false;
+        bool hasPasskey = false;
+        bool expiringSoon = false;
     };
 
     enum class FieldType
@@ -327,6 +332,8 @@ public:
         bool browserOnlyHttpAuth = false;
         bool browserNotHttpAuth = false;
         QStringList browserAdditionalUrls;
+        bool isFavorite = false;
+        bool expiringSoon = false;
     };
 
     struct TagItem
@@ -338,19 +345,31 @@ public:
     struct VaultSummary
     {
         int totalEntries = 0;
+        int favoriteEntries = 0;
+        int loginEntries = 0;
         int totpEntries = 0;
+        int passkeyEntries = 0;
         int weakEntries = 0;
+        int reusedEntries = 0;
         int expiredEntries = 0;
+        int expiringSoonEntries = 0;
         int recycledEntries = 0;
+        QHash<QString, int> templateCounts;
     };
 
     enum class SmartFilter
     {
         None,
         AllItems,
+        Favorites,
+        Logins,
         WithTotp,
+        Passkeys,
+        Template,
         Weak,
+        Reused,
         Expired,
+        ExpiringSoon,
         Tag,
         RecycleBin
     };
@@ -381,6 +400,7 @@ public:
         bool onlyWithTotp = false;
         bool onlyWithUrl = false;
         SortOrder sort = SortOrder::Default;
+        QString templateId = {};
     };
 
     struct CustomFieldEdit
@@ -538,6 +558,9 @@ public:
     QUuid cloneEntry(const QUuid& entry, const CloneOptions& options, QString* error);
     bool moveEntryOrder(const QUuid& entryId, bool moveUp, QString* error);
     bool setTagForEntries(const QList<QUuid>& entryIds, const QString& tag, bool enabled, QString* error);
+    static QString favoriteTagName();
+    bool setFavorite(const QUuid& entryId, bool favorite, QString* error = nullptr);
+    bool setFavorites(const QList<QUuid>& entryIds, bool favorite, QString* error = nullptr);
     int referenceCount(const QUuid& entry) const;
     bool recycleEntry(const QUuid& entry, QString* error);
     bool restoreEntry(const QUuid& entry, QString* error);

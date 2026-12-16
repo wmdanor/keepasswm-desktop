@@ -79,6 +79,7 @@
 
 #include <QAbstractButton>
 #include <QAction>
+#include <QBuffer>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -328,6 +329,9 @@ private slots:
     void testLockClosesAndScrubsAllOpenModalVaultDialogs();
     void testAutoTypeLockedQuickUnlockDialog();
     void testCustomFieldsAndRecentListsDelegateLayout();
+    void testRedesignedTypeTemplateSidebarAndWatchtower();
+    void testQuickFilterChipsFavoritesAndContextAwareNew();
+    void testLightModeMonochromeBuiltInIconTinting();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -789,11 +793,15 @@ void TestModernGui::testSidebarFiltersQuickFiltersAndSort()
     m_window->openDatabase(path, QStringLiteral("disposable"));
     auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
-    auto* filterTotp = m_window->findChild<QPushButton*>(QStringLiteral("filterTotpButton"));
-    auto* filterUrl = m_window->findChild<QPushButton*>(QStringLiteral("filterUrlButton"));
+    auto* chipScroll = m_window->findChild<QScrollArea*>(QStringLiteral("quickFilterChipScroll"));
+    auto* chipAll = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_all"));
+    auto* chipLogins = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_logins"));
+    auto* chipTotp = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_totp"));
     auto* clearFilters = m_window->findChild<QPushButton*>(QStringLiteral("clearFiltersButton"));
     auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
-    QVERIFY(groups && entries && filterTotp && filterUrl && clearFilters && sortCombo);
+    QVERIFY(groups && entries && chipScroll && chipAll && chipLogins && chipTotp && clearFilters && sortCombo);
+    QVERIFY(chipScroll->isVisibleTo(m_window.get()));
+    QVERIFY(chipAll->isChecked());
 
     // Default All Items sorted A-Z
     QCOMPARE(entries->count(), 3);
@@ -801,15 +809,16 @@ void TestModernGui::testSidebarFiltersQuickFiltersAndSort()
     QCOMPARE(entries->item(1)->text(), QStringLiteral("Beta Legacy"));
     QCOMPARE(entries->item(2)->text(), QStringLiteral("Zeta Vault"));
 
-    // Sidebar smart filter: One-time passwords
-    auto* totpSidebar = findSidebarItem(groups, QStringLiteral("One-time passwords"));
+    // Sidebar smart filter: Two-Factor (2FA) hides quick filter chip bar
+    auto* totpSidebar = findSidebarItem(groups, QStringLiteral("Two-Factor (2FA)"));
     QVERIFY(totpSidebar);
     groups->setCurrentItem(totpSidebar);
     QTRY_COMPARE(entries->count(), 1);
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Zeta Vault"));
+    QVERIFY(!chipScroll->isVisibleTo(m_window.get()));
 
-    // Sidebar smart filter: Weak passwords
-    auto* weakSidebar = findSidebarItem(groups, QStringLiteral("Weak passwords"));
+    // Sidebar smart filter: Weak Passwords
+    auto* weakSidebar = findSidebarItem(groups, QStringLiteral("Weak Passwords"));
     QVERIFY(weakSidebar);
     groups->setCurrentItem(weakSidebar);
     QTRY_COMPARE(entries->count(), 1);
@@ -822,25 +831,28 @@ void TestModernGui::testSidebarFiltersQuickFiltersAndSort()
     QTRY_COMPARE(entries->count(), 1);
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Zeta Vault"));
 
-    // Back to All Items
+    // Back to All Items reveals quick filter chip bar again
     auto* allItems = findSidebarItem(groups, QStringLiteral("All Items"));
     QVERIFY(allItems);
     groups->setCurrentItem(allItems);
     QTRY_COMPARE(entries->count(), 3);
+    QVERIFY(chipScroll->isVisibleTo(m_window.get()));
 
-    // Quick filter chips
-    filterUrl->click();
-    QTRY_COMPARE(entries->count(), 2);
-    QVERIFY(clearFilters->isVisible());
-
-    filterTotp->click();
+    // Quick filter chips (single-select)
+    chipTotp = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_totp"));
+    chipAll = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_all"));
+    QVERIFY(chipTotp && chipAll);
+    chipTotp->click();
     QTRY_COMPARE(entries->count(), 1);
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Zeta Vault"));
+    QVERIFY(chipTotp->isChecked());
+    QVERIFY(!chipAll->isChecked());
+    QVERIFY(clearFilters->isVisible());
 
     clearFilters->click();
     QTRY_COMPARE(entries->count(), 3);
-    QVERIFY(!filterUrl->isChecked());
-    QVERIFY(!filterTotp->isChecked());
+    QVERIFY(!chipTotp->isChecked());
+    QVERIFY(chipAll->isChecked());
     QVERIFY(!clearFilters->isVisible());
 
     // Sort descending (Z-A)
@@ -1787,7 +1799,9 @@ void TestModernGui::testMetadataIconsExpiryAndTotpQr()
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
     QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("expiredPill")) == nullptr);
     QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewExpiryPill")) == nullptr);
-    QVERIFY(findSidebarItem(groups, QStringLiteral("Expired")) == nullptr);
+    auto* expiredAfterClear = findSidebarItem(groups, QStringLiteral("Expired"));
+    QVERIFY(expiredAfterClear != nullptr);
+    QCOMPARE(expiredAfterClear->data(0, ModernTheme::CountRole).toInt(), 0);
 
     // 3. TOTP otpauth:// Paste URI + native QR dialog + lock cleanup
     const auto otpUri = QStringLiteral(
@@ -3220,6 +3234,15 @@ void TestModernGui::testGroupAdvancedDialogAndActions()
     QTRY_COMPARE(pages->currentIndex(), 1);
 
     auto openContextMenuForGroup = [&](const QString& groupName) -> QMenu* {
+        auto* foldersHeader = findSidebarItem(groups, QStringLiteral("Folders"));
+        if (foldersHeader && !foldersHeader->data(0, ModernTheme::ExpandedRole).toBool()) {
+            groups->scrollToItem(foldersHeader);
+            const QRect hdrRect = groups->visualItemRect(foldersHeader);
+            if (!hdrRect.isEmpty()) {
+                QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier, hdrRect.center());
+                QApplication::processEvents();
+            }
+        }
         groups->expandAll();
         auto* item = findSidebarItem(groups, groupName);
         if (!item) {
@@ -4345,42 +4368,55 @@ void TestModernGui::testTemplateCreateEditCustomizeAndSaveFromEntry()
     QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
     QVERIFY(templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplate_Saved Service Template")) != nullptr);
 
-    // 5. Inspect template definition entry in the Templates group -> Edit template & Edit fields work
+    // 5. Raw Templates system group is hidden from sidebar; template lives under Item Types & Templates and Manage
+    // Templates… opens TemplateManager
     auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
     QVERIFY(groups);
-    bool selectedTemplatesGroup = false;
-    QList<QTreeWidgetItem*> stack;
-    for (int i = 0; i < groups->topLevelItemCount(); ++i) {
-        stack.append(groups->topLevelItem(i));
-    }
-    while (!stack.isEmpty()) {
-        auto* item = stack.takeFirst();
-        if (item->text(0) == QStringLiteral("Templates")) {
-            groups->setCurrentItem(item);
-            selectedTemplatesGroup = true;
-            break;
-        }
-        for (int i = 0; i < item->childCount(); ++i) {
-            stack.append(item->child(i));
-        }
-    }
-    QVERIFY(selectedTemplatesGroup);
-    QTRY_VERIFY(entries->count() >= 3);
-    entries->clearSelection();
-    entries->setCurrentRow(0, QItemSelectionModel::ClearAndSelect);
-    QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton")) != nullptr);
-    auto* viewEditBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
-    auto* editFieldsBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditTemplateFieldsButton"));
-    QVERIFY(viewEditBtn && editFieldsBtn);
-    QCOMPARE(viewEditBtn->text(), QStringLiteral("Edit template"));
-    QCOMPARE(editFieldsBtn->text(), QStringLiteral("Edit fields"));
+    QVERIFY(findSidebarItem(groups, QStringLiteral("Templates")) == nullptr);
+    auto* savedTmplSidebar = findSidebarItem(groups, QStringLiteral("Saved Service Template"));
+    QVERIFY(savedTmplSidebar != nullptr);
+    QCOMPARE(savedTmplSidebar->data(0, ModernTheme::KindRole).toInt(),
+             static_cast<int>(ModernTheme::SidebarKind::Template));
 
-    handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
-        auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
-        QVERIFY(saveBtn);
-        ed->reject();
+    auto* manageSidebarItem = findSidebarItem(groups, QStringLiteral("Manage Templates…"));
+    QVERIFY(manageSidebarItem != nullptr);
+    QCOMPARE(manageSidebarItem->data(0, ModernTheme::KindRole).toInt(),
+             static_cast<int>(ModernTheme::SidebarKind::Action));
+
+    bool openedManagerFromSidebar = false;
+    handleModalDialogByName(QStringLiteral("templateManagerDialog"), [&openedManagerFromSidebar](QDialog* mgr) {
+        openedManagerFromSidebar = true;
+        const auto ensureClosed = qScopeGuard([mgr] {
+            if (mgr->isVisible()) {
+                mgr->reject();
+            }
+        });
+        auto* list = mgr->findChild<QListWidget*>(QStringLiteral("templateManagerList"));
+        auto* editBtn = mgr->findChild<QPushButton*>(QStringLiteral("templateManagerEditButton"));
+        auto* closeBtn = mgr->findChild<QPushButton*>(QStringLiteral("templateManagerCloseButton"));
+        QVERIFY(list && editBtn && closeBtn);
+        bool foundSaved = false;
+        for (int i = 0; i < list->count(); ++i) {
+            if (list->item(i)->text().contains(QStringLiteral("Saved Service Template"))) {
+                list->setCurrentRow(i);
+                foundSaved = true;
+                break;
+            }
+        }
+        QVERIFY(foundSaved);
+        handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
+            auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+            QVERIFY(saveBtn);
+            ed->reject();
+        });
+        editBtn->click();
+        closeBtn->click();
     });
-    editFieldsBtn->click();
+    groups->scrollToItem(manageSidebarItem);
+    const QRect manageRect = groups->visualItemRect(manageSidebarItem);
+    QVERIFY(!manageRect.isEmpty());
+    QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier, manageRect.center());
+    QTRY_VERIFY(openedManagerFromSidebar);
 }
 
 void TestModernGui::testRemoteSyncStateUnitAndCorruptConfig()
@@ -5613,6 +5649,592 @@ void TestModernGui::testCustomFieldsAndRecentListsDelegateLayout()
     QVERIFY2(r0.bottom() < r1.top(),
              qPrintable(
                  QStringLiteral("Overlap between recent db row 0 (%1) and row 1 (%2)").arg(r0.bottom()).arg(r1.top())));
+}
+
+void TestModernGui::testRedesignedTypeTemplateSidebarAndWatchtower()
+{
+    ClockResetGuard resetClock;
+    const auto fixedNow = QDateTime(QDate(2026, 6, 15), QTime(12, 0, 0), Qt::UTC);
+    MockClock::setup(new MockClock(fixedNow));
+
+    const auto path = m_dir.filePath(QStringLiteral("redesign-sidebar.kdbx"));
+    Database db;
+    QVERIFY(db.setKey(m_key));
+    db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+
+    auto* work = new Group();
+    work->setUuid(QUuid::createUuid());
+    work->setName(QStringLiteral("Work"));
+    work->setParent(db.rootGroup());
+
+    auto* bin = new Group();
+    bin->setUuid(QUuid::createUuid());
+    bin->setName(QStringLiteral("Recycle Bin"));
+    bin->setParent(db.rootGroup());
+    db.metadata()->setRecycleBinEnabled(true);
+    db.metadata()->setRecycleBin(bin);
+
+    auto* templatesGroup = new Group();
+    templatesGroup->setUuid(QUuid::createUuid());
+    templatesGroup->setName(QStringLiteral("Templates"));
+    templatesGroup->setParent(db.rootGroup());
+    db.metadata()->setEntryTemplatesGroup(templatesGroup);
+
+    auto* customTemplate = new Entry();
+    customTemplate->setUuid(QUuid::createUuid());
+    customTemplate->setTitle(QStringLiteral("Server Node"));
+    customTemplate->setGroup(templatesGroup);
+
+    auto* cardTemplate = new Entry();
+    cardTemplate->setUuid(QUuid::createUuid());
+    cardTemplate->setTitle(QStringLiteral("Credit Card"));
+    cardTemplate->setGroup(templatesGroup);
+
+    auto* loginFav = new Entry();
+    loginFav->setUuid(QUuid::createUuid());
+    loginFav->setTitle(QStringLiteral("Pinned Login"));
+    loginFav->setUsername(QStringLiteral("fav@example.com"));
+    loginFav->setPassword(QStringLiteral("Strong!Pass#123456"));
+    loginFav->setTags(QStringLiteral("Favorite, dev"));
+    loginFav->setGroup(work);
+
+    auto* reusedA = new Entry();
+    reusedA->setUuid(QUuid::createUuid());
+    reusedA->setTitle(QStringLiteral("Shared Pass A"));
+    reusedA->setUsername(QStringLiteral("a@example.com"));
+    reusedA->setPassword(QStringLiteral("ReusedPass!987654"));
+    reusedA->setGroup(work);
+
+    auto* reusedB = new Entry();
+    reusedB->setUuid(QUuid::createUuid());
+    reusedB->setTitle(QStringLiteral("Shared Pass B"));
+    reusedB->setUsername(QStringLiteral("b@example.com"));
+    reusedB->setPassword(QStringLiteral("ReusedPass!987654"));
+    reusedB->setGroup(work);
+
+    auto* totpLogin = new Entry();
+    totpLogin->setUuid(QUuid::createUuid());
+    totpLogin->setTitle(QStringLiteral("TOTP Login"));
+    totpLogin->setUsername(QStringLiteral("totp@example.com"));
+    totpLogin->setPassword(QStringLiteral("TotpPass!987654"));
+    totpLogin->setTotp(Totp::createSettings(QStringLiteral("JBSWY3DPEHPK3PXP")));
+    totpLogin->setGroup(work);
+
+    auto* passkeyEntry = new Entry();
+    passkeyEntry->setUuid(QUuid::createUuid());
+    passkeyEntry->setTitle(QStringLiteral("Passkey Account"));
+    passkeyEntry->setUsername(QStringLiteral("pk@example.com"));
+    passkeyEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("example.org"));
+    passkeyEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("pk@example.com"));
+    passkeyEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("cred-1"), true);
+    passkeyEntry->setGroup(work);
+
+    auto* cardEntry = new Entry();
+    cardEntry->setUuid(QUuid::createUuid());
+    cardEntry->setTitle(QStringLiteral("Corporate Card"));
+    cardEntry->setPassword(QStringLiteral("CardSecret!88888"));
+    cardEntry->attributes()->set(QStringLiteral("_etm_template_uuid"),
+                                 Tools::uuidToHex(cardTemplate->uuid()).toUpper());
+    cardEntry->setGroup(work);
+
+    auto* wifiEntry = new Entry();
+    wifiEntry->setUuid(QUuid::createUuid());
+    wifiEntry->setTitle(QStringLiteral("Studio Wi-Fi"));
+    wifiEntry->setPassword(QStringLiteral("WifiSecret!77777"));
+    wifiEntry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:wifi"));
+    wifiEntry->setGroup(work);
+
+    auto* expiringEntry = new Entry();
+    expiringEntry->setUuid(QUuid::createUuid());
+    expiringEntry->setTitle(QStringLiteral("Expiring Token"));
+    expiringEntry->setPassword(QStringLiteral("ExpiringPass!6543"));
+    TimeInfo expSoonTime;
+    expSoonTime.setExpires(true);
+    expSoonTime.setExpiryTime(fixedNow.addDays(10));
+    expiringEntry->setTimeInfo(expSoonTime);
+    expiringEntry->setGroup(work);
+
+    auto* expiredWeak = new Entry();
+    expiredWeak->setUuid(QUuid::createUuid());
+    expiredWeak->setTitle(QStringLiteral("Old Weak Account"));
+    expiredWeak->setPassword(QStringLiteral("password123"));
+    TimeInfo expiredTime;
+    expiredTime.setExpires(true);
+    expiredTime.setExpiryTime(fixedNow.addDays(-3));
+    expiredWeak->setTimeInfo(expiredTime);
+    expiredWeak->setGroup(work);
+
+    auto* recycled = new Entry();
+    recycled->setUuid(QUuid::createUuid());
+    recycled->setTitle(QStringLiteral("Deleted Account"));
+    recycled->setPassword(QStringLiteral("DeletedSecret!111"));
+    recycled->setGroup(bin);
+
+    QString error;
+    QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* search = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    QVERIFY(groups && entries && search);
+
+    // 1. Verify section hierarchy & visibility
+    QVERIFY(findSidebarItem(groups, QStringLiteral("Templates")) == nullptr);
+    QVERIFY(findSidebarItem(groups, QStringLiteral("Favorite")) == nullptr);
+    QVERIFY(findSidebarItem(groups, QStringLiteral("dev")) != nullptr);
+
+    auto* favItem = findSidebarItem(groups, QStringLiteral("Favorites"));
+    auto* loginsItem = findSidebarItem(groups, QStringLiteral("Logins"));
+    auto* totpItem = findSidebarItem(groups, QStringLiteral("Two-Factor (2FA)"));
+    auto* passkeysItem = findSidebarItem(groups, QStringLiteral("Passkeys"));
+    auto* creditCardItem = findSidebarItem(groups, QStringLiteral("Credit Card"));
+    auto* bankAccountItem = findSidebarItem(groups, QStringLiteral("Bank Account"));
+    auto* wifiItem = findSidebarItem(groups, QStringLiteral("Wi-Fi Network"));
+    auto* customTmplItem = findSidebarItem(groups, QStringLiteral("Server Node"));
+    auto* manageTmplItem = findSidebarItem(groups, QStringLiteral("Manage Templates…"));
+    auto* weakItem = findSidebarItem(groups, QStringLiteral("Weak Passwords"));
+    auto* reusedItem = findSidebarItem(groups, QStringLiteral("Reused Passwords"));
+    auto* expiredItem = findSidebarItem(groups, QStringLiteral("Expired"));
+    auto* expiringSoonItem = findSidebarItem(groups, QStringLiteral("Expiring Within 30 Days"));
+    auto* foldersHeader = findSidebarItem(groups, QStringLiteral("Folders"));
+    auto* rootFolderItem = findSidebarItem(groups, QStringLiteral("VaultRoot"));
+    auto* newFolderAction = findSidebarItem(groups, QStringLiteral("+ New Folder…"));
+    QVERIFY(favItem && loginsItem && totpItem && passkeysItem && creditCardItem && bankAccountItem && wifiItem
+            && customTmplItem && manageTmplItem && weakItem && reusedItem && expiredItem && expiringSoonItem
+            && foldersHeader && rootFolderItem && newFolderAction);
+
+    QCOMPARE(favItem->data(0, ModernTheme::CountRole).toInt(), 1);
+    QCOMPARE(creditCardItem->data(0, ModernTheme::CountRole).toInt(), 1);
+    QCOMPARE(bankAccountItem->data(0, ModernTheme::CountRole).toInt(), 0);
+    QCOMPARE(wifiItem->data(0, ModernTheme::CountRole).toInt(), 1);
+    QCOMPARE(passkeysItem->data(0, ModernTheme::CountRole).toInt(), 1);
+    QCOMPARE(reusedItem->data(0, ModernTheme::CountRole).toInt(), 2);
+    QCOMPARE(expiredItem->data(0, ModernTheme::CountRole).toInt(), 1);
+    QCOMPARE(expiringSoonItem->data(0, ModernTheme::CountRole).toInt(), 1);
+
+    // 2. Collapsible Folders: collapsed by default, clicking Folders header toggles visibility
+    QVERIFY(!foldersHeader->data(0, ModernTheme::ExpandedRole).toBool());
+    QVERIFY(rootFolderItem->isHidden());
+    QVERIFY(newFolderAction->isHidden());
+
+    groups->scrollToItem(foldersHeader);
+    QTest::mouseClick(
+        groups->viewport(), Qt::LeftButton, Qt::NoModifier, groups->visualItemRect(foldersHeader).center());
+    QApplication::processEvents();
+    QVERIFY(foldersHeader->data(0, ModernTheme::ExpandedRole).toBool());
+    QVERIFY(!rootFolderItem->isHidden());
+    QVERIFY(!newFolderAction->isHidden());
+    QVERIFY(findSidebarItem(groups, QStringLiteral("Work")) != nullptr);
+
+    QTest::mouseClick(
+        groups->viewport(), Qt::LeftButton, Qt::NoModifier, groups->visualItemRect(foldersHeader).center());
+    QApplication::processEvents();
+    QVERIFY(!foldersHeader->data(0, ModernTheme::ExpandedRole).toBool());
+    QVERIFY(rootFolderItem->isHidden());
+
+    // 3. Filtering via new sidebar categories
+    groups->setCurrentItem(favItem);
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Pinned Login"));
+
+    groups->setCurrentItem(wifiItem);
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Studio Wi-Fi"));
+
+    groups->setCurrentItem(passkeysItem);
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Passkey Account"));
+
+    groups->setCurrentItem(reusedItem);
+    QTRY_COMPARE(entries->count(), 2);
+
+    groups->setCurrentItem(expiringSoonItem);
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Expiring Token"));
+
+    // 4. Root-pop on re-clicking already selected Logins category clears active search
+    groups->scrollToItem(loginsItem);
+    QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier, groups->visualItemRect(loginsItem).center());
+    QTRY_COMPARE(entries->count(), 7);
+    search->setText(QStringLiteral("Pinned"));
+    QTRY_COMPARE(entries->count(), 1);
+
+    groups->scrollToItem(loginsItem);
+    QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier, groups->visualItemRect(loginsItem).center());
+    QTRY_VERIFY(search->text().isEmpty());
+    QTRY_COMPARE(entries->count(), 7);
+}
+
+void TestModernGui::testQuickFilterChipsFavoritesAndContextAwareNew()
+{
+    const auto path = m_dir.filePath(QStringLiteral("redesign-m3.kdbx"));
+    Database db;
+    QVERIFY(db.setKey(m_key));
+    db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+
+    auto* work = new Group();
+    work->setUuid(QUuid::createUuid());
+    work->setName(QStringLiteral("Work"));
+    work->setParent(db.rootGroup());
+
+    auto* loginEntry = new Entry();
+    loginEntry->setUuid(QUuid::createUuid());
+    loginEntry->setTitle(QStringLiteral("Alpha Login"));
+    loginEntry->setUsername(QStringLiteral("alpha@example.com"));
+    loginEntry->setPassword(QStringLiteral("AlphaSecret!1234"));
+    loginEntry->setTags(QStringLiteral("work"));
+    loginEntry->setGroup(work);
+
+    auto* totpEntry = new Entry();
+    totpEntry->setUuid(QUuid::createUuid());
+    totpEntry->setTitle(QStringLiteral("Beta TOTP"));
+    totpEntry->setUsername(QStringLiteral("beta@example.com"));
+    totpEntry->setPassword(QStringLiteral("BetaSecret!1234"));
+    totpEntry->setTotp(Totp::createSettings(QStringLiteral("JBSWY3DPEHPK3PXP")));
+    totpEntry->setGroup(work);
+
+    auto* passkeyEntry = new Entry();
+    passkeyEntry->setUuid(QUuid::createUuid());
+    passkeyEntry->setTitle(QStringLiteral("Gamma Passkey"));
+    passkeyEntry->setUsername(QStringLiteral("gamma@example.com"));
+    passkeyEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("passkey.test"));
+    passkeyEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("gamma@example.com"));
+    passkeyEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("cred-m3"), true);
+    passkeyEntry->setGroup(work);
+
+    auto* wifiEntry = new Entry();
+    wifiEntry->setUuid(QUuid::createUuid());
+    wifiEntry->setTitle(QStringLiteral("Studio Wi-Fi"));
+    wifiEntry->setPassword(QStringLiteral("WifiPass!998877"));
+    wifiEntry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:wifi"));
+    wifiEntry->setGroup(work);
+
+    QString error;
+    QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* chipScroll = m_window->findChild<QScrollArea*>(QStringLiteral("quickFilterChipScroll"));
+    auto* splitGroup = m_window->findChild<QFrame*>(QStringLiteral("newEntrySplitGroup"));
+    auto* newBtn = m_window->findChild<QPushButton*>(QStringLiteral("newEntryButton"));
+    auto* newTmplBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+    QVERIFY(groups && entries && chipScroll && splitGroup && newBtn && newTmplBtn);
+    QCOMPARE(newBtn->parentWidget(), splitGroup);
+    QCOMPARE(newTmplBtn->parentWidget(), splitGroup);
+    QVERIFY(chipScroll->isVisibleTo(m_window.get()));
+
+    // 1. Quick Filter Chip Bar includes active templates only and supports single-select + deselect to All
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_all")) != nullptr);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_favorites")) != nullptr);
+    auto* chipLogins = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_logins"));
+    auto* chipTotp = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_totp"));
+    auto* chipPasskeys = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_passkeys"));
+    auto* chipWifi = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_template_builtin:wifi"));
+    QVERIFY(chipLogins && chipTotp && chipPasskeys && chipWifi);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_template_builtin:credit-card")) == nullptr);
+
+    QCOMPARE(entries->count(), 4);
+    chipTotp->click();
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Beta TOTP"));
+    QVERIFY(chipTotp->isChecked());
+
+    chipPasskeys->click();
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Gamma Passkey"));
+    QVERIFY(!chipTotp->isChecked());
+    QVERIFY(chipPasskeys->isChecked());
+
+    chipLogins->click();
+    QTRY_COMPARE(entries->count(), 3);
+    chipLogins->click(); // clicking active chip resets to All
+    QTRY_COMPARE(entries->count(), 4);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_all"))->isChecked());
+
+    // Chip bar hides outside All Items and shows again under All Items
+    auto* loginsSidebar = findSidebarItem(groups, QStringLiteral("Logins"));
+    auto* allSidebar = findSidebarItem(groups, QStringLiteral("All Items"));
+    QVERIFY(loginsSidebar && allSidebar);
+    groups->setCurrentItem(loginsSidebar);
+    QTRY_COMPARE(entries->count(), 3);
+    QVERIFY(!chipScroll->isVisibleTo(m_window.get()));
+    groups->setCurrentItem(allSidebar);
+    QTRY_COMPARE(entries->count(), 4);
+    QVERIFY(chipScroll->isVisibleTo(m_window.get()));
+
+    // 2. 1-click Star toggle in detail header + context menu + IsFavoriteRole + Tags exclusion
+    entries->setCurrentRow(0, QItemSelectionModel::ClearAndSelect);
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Alpha Login"));
+    auto* favBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewFavoriteButton"));
+    QVERIFY(favBtn && !favBtn->isChecked());
+    favBtn->click();
+    QApplication::processEvents();
+
+    auto* favSidebar = findSidebarItem(groups, QStringLiteral("Favorites"));
+    QVERIFY(favSidebar);
+    QCOMPARE(favSidebar->data(0, ModernTheme::CountRole).toInt(), 1);
+    QVERIFY(findSidebarItem(groups, QStringLiteral("Favorite")) == nullptr);
+
+    QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewFavoriteButton"))->isChecked());
+    QCOMPARE(entries->item(0)->data(ModernTheme::IsFavoriteRole).toBool(), true);
+
+    const QRect item0Rect = entries->visualItemRect(entries->item(0));
+    QVERIFY(!item0Rect.isEmpty());
+    emit entries->customContextMenuRequested(item0Rect.center());
+    QPointer<QMenu> ctxMenu = entries->findChild<QMenu*>(QStringLiteral("entryContextMenu"));
+    QVERIFY(ctxMenu);
+    auto* favCtxAct = ctxMenu->findChild<QAction*>(QStringLiteral("actionToggleFavorite"));
+    auto* tagsMenu = ctxMenu->findChild<QMenu*>(QStringLiteral("menuEntryTags"));
+    QVERIFY(favCtxAct && tagsMenu);
+    QCOMPARE(favCtxAct->text(), QStringLiteral("Remove from Favorites"));
+    QVERIFY(tagsMenu->findChild<QAction*>(QStringLiteral("actionTag_Favorite")) == nullptr);
+    QVERIFY(tagsMenu->findChild<QAction*>(QStringLiteral("actionTag_work")) != nullptr);
+    ctxMenu->close();
+    QApplication::processEvents();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    // Batch context menu Favorites toggle
+    entries->clearSelection();
+    entries->item(0)->setSelected(true);
+    entries->item(1)->setSelected(true);
+    entries->setCurrentItem(entries->item(0), QItemSelectionModel::Current);
+    QCOMPARE(entries->selectedItems().size(), 2);
+    emit entries->customContextMenuRequested(entries->visualItemRect(entries->item(0)).center());
+    ctxMenu = entries->findChild<QMenu*>(QStringLiteral("entryContextMenu"));
+    QVERIFY(ctxMenu);
+    favCtxAct = ctxMenu->findChild<QAction*>(QStringLiteral("actionToggleFavorite"));
+    QVERIFY(favCtxAct);
+    QCOMPARE(favCtxAct->text(), QStringLiteral("Add 2 entry(s) to Favorites"));
+    favCtxAct->trigger();
+    QApplication::processEvents();
+    favSidebar = findSidebarItem(groups, QStringLiteral("Favorites"));
+    QCOMPARE(favSidebar->data(0, ModernTheme::CountRole).toInt(), 2);
+
+    // 3. Context-aware + New split button uses active template (and materializes 0-count built-in cleanly)
+    auto* cardSidebar = findSidebarItem(groups, QStringLiteral("Credit Card"));
+    QVERIFY(cardSidebar);
+    groups->setCurrentItem(cardSidebar);
+    QTRY_COMPARE(entries->count(), 0);
+
+    newBtn->click();
+    QApplication::processEvents();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* tmplCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+    auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(tmplCombo && titleEdit && saveBtn);
+    QCOMPARE(tmplCombo->currentText(), QStringLiteral("Credit Card"));
+    titleEdit->setText(QStringLiteral("My Amex Card"));
+    saveBtn->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    // Remains in Credit Card filter with materialized count == 1
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("My Amex Card"));
+    cardSidebar = findSidebarItem(groups, QStringLiteral("Credit Card"));
+    QVERIFY(cardSidebar);
+    QCOMPARE(cardSidebar->data(0, ModernTheme::CountRole).toInt(), 1);
+
+    // Clicking "Login (Standard)" from split dropdown still creates standard Login
+    QVERIFY(newTmplBtn->menu());
+    QMetaObject::invokeMethod(newTmplBtn->menu(), "aboutToShow", Qt::DirectConnection);
+    auto* stdLoginAct = newTmplBtn->menu()->findChild<QAction*>(QStringLiteral("actionNewTemplate_default"));
+    QVERIFY(stdLoginAct);
+    QCOMPARE(stdLoginAct->text(), QStringLiteral("Login (Standard)"));
+    stdLoginAct->trigger();
+    QApplication::processEvents();
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    tmplCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    QVERIFY(tmplCombo);
+    QVERIFY(tmplCombo->currentData().toString().isEmpty());
+    editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    // Selecting Wi-Fi quick chip under All Items also primes + New with Wi-Fi Network template
+    allSidebar = findSidebarItem(groups, QStringLiteral("All Items"));
+    QVERIFY(allSidebar);
+    groups->setCurrentItem(allSidebar);
+    QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_template_builtin:wifi")) != nullptr);
+    m_window->findChild<QPushButton*>(QStringLiteral("quickChip_template_builtin:wifi"))->click();
+    QTRY_COMPARE(entries->count(), 1);
+    newBtn->click();
+    QApplication::processEvents();
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    tmplCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    QVERIFY(tmplCombo);
+    QCOMPARE(tmplCombo->currentText(), QStringLiteral("Wi-Fi Network"));
+    editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+}
+
+void TestModernGui::testLightModeMonochromeBuiltInIconTinting()
+{
+    auto* actionLight = m_window->findChild<QAction*>(QStringLiteral("actionThemeLight"));
+    auto* actionDark = m_window->findChild<QAction*>(QStringLiteral("actionThemeDark"));
+    QVERIFY(actionLight && actionDark);
+    const auto restoreLight = qScopeGuard([actionLight] {
+        actionLight->trigger();
+        QApplication::processEvents();
+    });
+
+    actionLight->trigger();
+    QApplication::processEvents();
+
+    const auto path = m_dir.filePath(QStringLiteral("icon-tinting.kdbx"));
+    Database db;
+    QVERIFY(db.setKey(m_key));
+    db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+
+    const auto customUuid = QUuid::createUuid();
+    QImage customImg(32, 32, QImage::Format_ARGB32);
+    customImg.fill(QColor(0, 210, 90));
+    QByteArray customPng;
+    QBuffer pngBuffer(&customPng);
+    QVERIFY(pngBuffer.open(QIODevice::WriteOnly));
+    QVERIFY(customImg.save(&pngBuffer, "PNG"));
+    db.metadata()->addCustomIcon(customUuid, customPng, QStringLiteral("green"));
+
+    auto* builtInEntry = new Entry();
+    builtInEntry->setUuid(QUuid::createUuid());
+    builtInEntry->setTitle(QStringLiteral("A BuiltIn Card"));
+    builtInEntry->setIcon(66);
+    builtInEntry->setGroup(db.rootGroup());
+
+    auto* customEntry = new Entry();
+    customEntry->setUuid(QUuid::createUuid());
+    customEntry->setTitle(QStringLiteral("B Custom Icon"));
+    customEntry->setIcon(customUuid);
+    customEntry->setGroup(db.rootGroup());
+
+    QString error;
+    QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    QVERIFY(entries && groups);
+    QTRY_COMPARE(entries->count(), 2);
+
+    // 1. Light mode: built-in entry icon is tinted monochrome to labelText; custom icon keeps vivid green
+    const auto lightColors = ModernTheme::colors(QApplication::palette());
+    QVERIFY(!lightColors.dark);
+
+    const auto title0 = entries->item(0)->data(ModernTheme::TitleRole).toString();
+    QCOMPARE(title0, QStringLiteral("A BuiltIn Card"));
+    const QImage builtInLightImg = entries->item(0)
+                                       ->data(ModernTheme::IconPixmapRole)
+                                       .value<QPixmap>()
+                                       .toImage()
+                                       .convertToFormat(QImage::Format_ARGB32);
+    QVERIFY(!builtInLightImg.isNull());
+    int lightOpaqueCount = 0;
+    for (int y = 0; y < builtInLightImg.height(); ++y) {
+        for (int x = 0; x < builtInLightImg.width(); ++x) {
+            const QRgb px = builtInLightImg.pixel(x, y);
+            if (qAlpha(px) >= 200) {
+                ++lightOpaqueCount;
+                const auto msg = QStringLiteral("fmt=%1 x=%2 y=%3 rgba=(%4,%5,%6,%7) expected=(%8,%9,%10)")
+                                     .arg(builtInLightImg.format())
+                                     .arg(x)
+                                     .arg(y)
+                                     .arg(qRed(px))
+                                     .arg(qGreen(px))
+                                     .arg(qBlue(px))
+                                     .arg(qAlpha(px))
+                                     .arg(lightColors.labelText.red())
+                                     .arg(lightColors.labelText.green())
+                                     .arg(lightColors.labelText.blue());
+                QVERIFY2(qAbs(qRed(px) - lightColors.labelText.red()) <= 3, qPrintable(msg));
+                QVERIFY2(qAbs(qGreen(px) - lightColors.labelText.green()) <= 3, qPrintable(msg));
+                QVERIFY2(qAbs(qBlue(px) - lightColors.labelText.blue()) <= 3, qPrintable(msg));
+            }
+        }
+    }
+    QVERIFY(lightOpaqueCount > 0);
+
+    const QImage customLightImg = entries->item(1)
+                                      ->data(ModernTheme::IconPixmapRole)
+                                      .value<QPixmap>()
+                                      .toImage()
+                                      .convertToFormat(QImage::Format_ARGB32);
+    bool sawGreenLight = false;
+    for (int y = 0; y < customLightImg.height(); ++y) {
+        for (int x = 0; x < customLightImg.width(); ++x) {
+            const QRgb px = customLightImg.pixel(x, y);
+            if (qAlpha(px) >= 200 && qGreen(px) > 150 && qRed(px) < 40) {
+                sawGreenLight = true;
+                break;
+            }
+        }
+    }
+    QVERIFY(sawGreenLight);
+
+    // Sidebar built-in Logins icon provides crisp Selected pixmap matching accentText in Light mode
+    auto* loginsSidebar = findSidebarItem(groups, QStringLiteral("Logins"));
+    QVERIFY(loginsSidebar);
+    const QImage selectedSidebarImg =
+        loginsSidebar->icon(0).pixmap(QSize(16, 16), QIcon::Selected).toImage().convertToFormat(QImage::Format_ARGB32);
+    bool sawAccentSelected = false;
+    for (int y = 0; y < selectedSidebarImg.height(); ++y) {
+        for (int x = 0; x < selectedSidebarImg.width(); ++x) {
+            const QRgb px = selectedSidebarImg.pixel(x, y);
+            if (qAlpha(px) >= 200 && qAbs(qRed(px) - lightColors.accentText.red()) <= 3
+                && qAbs(qGreen(px) - lightColors.accentText.green()) <= 3
+                && qAbs(qBlue(px) - lightColors.accentText.blue()) <= 3) {
+                sawAccentSelected = true;
+                break;
+            }
+        }
+    }
+    QVERIFY(sawAccentSelected);
+
+    // 2. Dark mode: built-in entry icon is NOT monochrome-tinted; custom icon remains green
+    actionDark->trigger();
+    QApplication::processEvents();
+    const auto darkColors = ModernTheme::colors(QApplication::palette());
+    QVERIFY(darkColors.dark);
+
+    const QImage builtInDarkImg = entries->item(0)
+                                      ->data(ModernTheme::IconPixmapRole)
+                                      .value<QPixmap>()
+                                      .toImage()
+                                      .convertToFormat(QImage::Format_ARGB32);
+    bool sawNonTintedColor = false;
+    for (int y = 0; y < builtInDarkImg.height(); ++y) {
+        for (int x = 0; x < builtInDarkImg.width(); ++x) {
+            const QRgb px = builtInDarkImg.pixel(x, y);
+            if (qAlpha(px) >= 200
+                && (qAbs(qRed(px) - darkColors.labelText.red()) > 8
+                    || qAbs(qGreen(px) - darkColors.labelText.green()) > 8
+                    || qAbs(qBlue(px) - darkColors.labelText.blue()) > 8)) {
+                sawNonTintedColor = true;
+                break;
+            }
+        }
+    }
+    QVERIFY(sawNonTintedColor);
+
+    const QImage customDarkImg = entries->item(1)
+                                     ->data(ModernTheme::IconPixmapRole)
+                                     .value<QPixmap>()
+                                     .toImage()
+                                     .convertToFormat(QImage::Format_ARGB32);
+    bool sawGreenDark = false;
+    for (int y = 0; y < customDarkImg.height(); ++y) {
+        for (int x = 0; x < customDarkImg.width(); ++x) {
+            const QRgb px = customDarkImg.pixel(x, y);
+            if (qAlpha(px) >= 200 && qGreen(px) > 150 && qRed(px) < 40) {
+                sawGreenDark = true;
+                break;
+            }
+        }
+    }
+    QVERIFY(sawGreenDark);
 }
 
 #include "TestModernGui.moc"
