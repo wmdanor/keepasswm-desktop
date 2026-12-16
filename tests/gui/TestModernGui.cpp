@@ -329,6 +329,7 @@ private slots:
     void testAutoTypeLockedQuickUnlockDialog();
     void testCustomFieldsAndRecentListsDelegateLayout();
     void testRedesignedTypeTemplateSidebarAndWatchtower();
+    void testQuickFilterChipsFavoritesAndContextAwareNew();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -790,11 +791,15 @@ void TestModernGui::testSidebarFiltersQuickFiltersAndSort()
     m_window->openDatabase(path, QStringLiteral("disposable"));
     auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
-    auto* filterTotp = m_window->findChild<QPushButton*>(QStringLiteral("filterTotpButton"));
-    auto* filterUrl = m_window->findChild<QPushButton*>(QStringLiteral("filterUrlButton"));
+    auto* chipScroll = m_window->findChild<QScrollArea*>(QStringLiteral("quickFilterChipScroll"));
+    auto* chipAll = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_all"));
+    auto* chipLogins = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_logins"));
+    auto* chipTotp = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_totp"));
     auto* clearFilters = m_window->findChild<QPushButton*>(QStringLiteral("clearFiltersButton"));
     auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
-    QVERIFY(groups && entries && filterTotp && filterUrl && clearFilters && sortCombo);
+    QVERIFY(groups && entries && chipScroll && chipAll && chipLogins && chipTotp && clearFilters && sortCombo);
+    QVERIFY(chipScroll->isVisibleTo(m_window.get()));
+    QVERIFY(chipAll->isChecked());
 
     // Default All Items sorted A-Z
     QCOMPARE(entries->count(), 3);
@@ -802,12 +807,13 @@ void TestModernGui::testSidebarFiltersQuickFiltersAndSort()
     QCOMPARE(entries->item(1)->text(), QStringLiteral("Beta Legacy"));
     QCOMPARE(entries->item(2)->text(), QStringLiteral("Zeta Vault"));
 
-    // Sidebar smart filter: Two-Factor (2FA)
+    // Sidebar smart filter: Two-Factor (2FA) hides quick filter chip bar
     auto* totpSidebar = findSidebarItem(groups, QStringLiteral("Two-Factor (2FA)"));
     QVERIFY(totpSidebar);
     groups->setCurrentItem(totpSidebar);
     QTRY_COMPARE(entries->count(), 1);
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Zeta Vault"));
+    QVERIFY(!chipScroll->isVisibleTo(m_window.get()));
 
     // Sidebar smart filter: Weak Passwords
     auto* weakSidebar = findSidebarItem(groups, QStringLiteral("Weak Passwords"));
@@ -823,25 +829,28 @@ void TestModernGui::testSidebarFiltersQuickFiltersAndSort()
     QTRY_COMPARE(entries->count(), 1);
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Zeta Vault"));
 
-    // Back to All Items
+    // Back to All Items reveals quick filter chip bar again
     auto* allItems = findSidebarItem(groups, QStringLiteral("All Items"));
     QVERIFY(allItems);
     groups->setCurrentItem(allItems);
     QTRY_COMPARE(entries->count(), 3);
+    QVERIFY(chipScroll->isVisibleTo(m_window.get()));
 
-    // Quick filter chips
-    filterUrl->click();
-    QTRY_COMPARE(entries->count(), 2);
-    QVERIFY(clearFilters->isVisible());
-
-    filterTotp->click();
+    // Quick filter chips (single-select)
+    chipTotp = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_totp"));
+    chipAll = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_all"));
+    QVERIFY(chipTotp && chipAll);
+    chipTotp->click();
     QTRY_COMPARE(entries->count(), 1);
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Zeta Vault"));
+    QVERIFY(chipTotp->isChecked());
+    QVERIFY(!chipAll->isChecked());
+    QVERIFY(clearFilters->isVisible());
 
     clearFilters->click();
     QTRY_COMPARE(entries->count(), 3);
-    QVERIFY(!filterUrl->isChecked());
-    QVERIFY(!filterTotp->isChecked());
+    QVERIFY(!chipTotp->isChecked());
+    QVERIFY(chipAll->isChecked());
     QVERIFY(!clearFilters->isVisible());
 
     // Sort descending (Z-A)
@@ -5853,6 +5862,212 @@ void TestModernGui::testRedesignedTypeTemplateSidebarAndWatchtower()
     QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier, groups->visualItemRect(loginsItem).center());
     QTRY_VERIFY(search->text().isEmpty());
     QTRY_COMPARE(entries->count(), 7);
+}
+
+void TestModernGui::testQuickFilterChipsFavoritesAndContextAwareNew()
+{
+    const auto path = m_dir.filePath(QStringLiteral("redesign-m3.kdbx"));
+    Database db;
+    QVERIFY(db.setKey(m_key));
+    db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+
+    auto* work = new Group();
+    work->setUuid(QUuid::createUuid());
+    work->setName(QStringLiteral("Work"));
+    work->setParent(db.rootGroup());
+
+    auto* loginEntry = new Entry();
+    loginEntry->setUuid(QUuid::createUuid());
+    loginEntry->setTitle(QStringLiteral("Alpha Login"));
+    loginEntry->setUsername(QStringLiteral("alpha@example.com"));
+    loginEntry->setPassword(QStringLiteral("AlphaSecret!1234"));
+    loginEntry->setTags(QStringLiteral("work"));
+    loginEntry->setGroup(work);
+
+    auto* totpEntry = new Entry();
+    totpEntry->setUuid(QUuid::createUuid());
+    totpEntry->setTitle(QStringLiteral("Beta TOTP"));
+    totpEntry->setUsername(QStringLiteral("beta@example.com"));
+    totpEntry->setPassword(QStringLiteral("BetaSecret!1234"));
+    totpEntry->setTotp(Totp::createSettings(QStringLiteral("JBSWY3DPEHPK3PXP")));
+    totpEntry->setGroup(work);
+
+    auto* passkeyEntry = new Entry();
+    passkeyEntry->setUuid(QUuid::createUuid());
+    passkeyEntry->setTitle(QStringLiteral("Gamma Passkey"));
+    passkeyEntry->setUsername(QStringLiteral("gamma@example.com"));
+    passkeyEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("passkey.test"));
+    passkeyEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("gamma@example.com"));
+    passkeyEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("cred-m3"), true);
+    passkeyEntry->setGroup(work);
+
+    auto* wifiEntry = new Entry();
+    wifiEntry->setUuid(QUuid::createUuid());
+    wifiEntry->setTitle(QStringLiteral("Studio Wi-Fi"));
+    wifiEntry->setPassword(QStringLiteral("WifiPass!998877"));
+    wifiEntry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:wifi"));
+    wifiEntry->setGroup(work);
+
+    QString error;
+    QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* chipScroll = m_window->findChild<QScrollArea*>(QStringLiteral("quickFilterChipScroll"));
+    auto* splitGroup = m_window->findChild<QFrame*>(QStringLiteral("newEntrySplitGroup"));
+    auto* newBtn = m_window->findChild<QPushButton*>(QStringLiteral("newEntryButton"));
+    auto* newTmplBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+    QVERIFY(groups && entries && chipScroll && splitGroup && newBtn && newTmplBtn);
+    QCOMPARE(newBtn->parentWidget(), splitGroup);
+    QCOMPARE(newTmplBtn->parentWidget(), splitGroup);
+    QVERIFY(chipScroll->isVisibleTo(m_window.get()));
+
+    // 1. Quick Filter Chip Bar includes active templates only and supports single-select + deselect to All
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_all")) != nullptr);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_favorites")) != nullptr);
+    auto* chipLogins = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_logins"));
+    auto* chipTotp = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_totp"));
+    auto* chipPasskeys = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_passkeys"));
+    auto* chipWifi = m_window->findChild<QPushButton*>(QStringLiteral("quickChip_template_builtin:wifi"));
+    QVERIFY(chipLogins && chipTotp && chipPasskeys && chipWifi);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_template_builtin:credit-card")) == nullptr);
+
+    QCOMPARE(entries->count(), 4);
+    chipTotp->click();
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Beta TOTP"));
+    QVERIFY(chipTotp->isChecked());
+
+    chipPasskeys->click();
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("Gamma Passkey"));
+    QVERIFY(!chipTotp->isChecked());
+    QVERIFY(chipPasskeys->isChecked());
+
+    chipLogins->click();
+    QTRY_COMPARE(entries->count(), 3);
+    chipLogins->click(); // clicking active chip resets to All
+    QTRY_COMPARE(entries->count(), 4);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_all"))->isChecked());
+
+    // Chip bar hides outside All Items and shows again under All Items
+    auto* loginsSidebar = findSidebarItem(groups, QStringLiteral("Logins"));
+    auto* allSidebar = findSidebarItem(groups, QStringLiteral("All Items"));
+    QVERIFY(loginsSidebar && allSidebar);
+    groups->setCurrentItem(loginsSidebar);
+    QTRY_COMPARE(entries->count(), 3);
+    QVERIFY(!chipScroll->isVisibleTo(m_window.get()));
+    groups->setCurrentItem(allSidebar);
+    QTRY_COMPARE(entries->count(), 4);
+    QVERIFY(chipScroll->isVisibleTo(m_window.get()));
+
+    // 2. 1-click Star toggle in detail header + context menu + IsFavoriteRole + Tags exclusion
+    entries->setCurrentRow(0, QItemSelectionModel::ClearAndSelect);
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Alpha Login"));
+    auto* favBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewFavoriteButton"));
+    QVERIFY(favBtn && !favBtn->isChecked());
+    favBtn->click();
+    QApplication::processEvents();
+
+    auto* favSidebar = findSidebarItem(groups, QStringLiteral("Favorites"));
+    QVERIFY(favSidebar);
+    QCOMPARE(favSidebar->data(0, ModernTheme::CountRole).toInt(), 1);
+    QVERIFY(findSidebarItem(groups, QStringLiteral("Favorite")) == nullptr);
+
+    QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewFavoriteButton"))->isChecked());
+    QCOMPARE(entries->item(0)->data(ModernTheme::IsFavoriteRole).toBool(), true);
+
+    const QRect item0Rect = entries->visualItemRect(entries->item(0));
+    QVERIFY(!item0Rect.isEmpty());
+    emit entries->customContextMenuRequested(item0Rect.center());
+    QPointer<QMenu> ctxMenu = entries->findChild<QMenu*>(QStringLiteral("entryContextMenu"));
+    QVERIFY(ctxMenu);
+    auto* favCtxAct = ctxMenu->findChild<QAction*>(QStringLiteral("actionToggleFavorite"));
+    auto* tagsMenu = ctxMenu->findChild<QMenu*>(QStringLiteral("menuEntryTags"));
+    QVERIFY(favCtxAct && tagsMenu);
+    QCOMPARE(favCtxAct->text(), QStringLiteral("Remove from Favorites"));
+    QVERIFY(tagsMenu->findChild<QAction*>(QStringLiteral("actionTag_Favorite")) == nullptr);
+    QVERIFY(tagsMenu->findChild<QAction*>(QStringLiteral("actionTag_work")) != nullptr);
+    ctxMenu->close();
+    QApplication::processEvents();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    // Batch context menu Favorites toggle
+    entries->clearSelection();
+    entries->item(0)->setSelected(true);
+    entries->item(1)->setSelected(true);
+    entries->setCurrentItem(entries->item(0), QItemSelectionModel::Current);
+    QCOMPARE(entries->selectedItems().size(), 2);
+    emit entries->customContextMenuRequested(entries->visualItemRect(entries->item(0)).center());
+    ctxMenu = entries->findChild<QMenu*>(QStringLiteral("entryContextMenu"));
+    QVERIFY(ctxMenu);
+    favCtxAct = ctxMenu->findChild<QAction*>(QStringLiteral("actionToggleFavorite"));
+    QVERIFY(favCtxAct);
+    QCOMPARE(favCtxAct->text(), QStringLiteral("Add 2 entry(s) to Favorites"));
+    favCtxAct->trigger();
+    QApplication::processEvents();
+    favSidebar = findSidebarItem(groups, QStringLiteral("Favorites"));
+    QCOMPARE(favSidebar->data(0, ModernTheme::CountRole).toInt(), 2);
+
+    // 3. Context-aware + New split button uses active template (and materializes 0-count built-in cleanly)
+    auto* cardSidebar = findSidebarItem(groups, QStringLiteral("Credit Card"));
+    QVERIFY(cardSidebar);
+    groups->setCurrentItem(cardSidebar);
+    QTRY_COMPARE(entries->count(), 0);
+
+    newBtn->click();
+    QApplication::processEvents();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* tmplCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+    auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(tmplCombo && titleEdit && saveBtn);
+    QCOMPARE(tmplCombo->currentText(), QStringLiteral("Credit Card"));
+    titleEdit->setText(QStringLiteral("My Amex Card"));
+    saveBtn->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    // Remains in Credit Card filter with materialized count == 1
+    QTRY_COMPARE(entries->count(), 1);
+    QCOMPARE(entries->item(0)->text(), QStringLiteral("My Amex Card"));
+    cardSidebar = findSidebarItem(groups, QStringLiteral("Credit Card"));
+    QVERIFY(cardSidebar);
+    QCOMPARE(cardSidebar->data(0, ModernTheme::CountRole).toInt(), 1);
+
+    // Clicking "Login (Standard)" from split dropdown still creates standard Login
+    QVERIFY(newTmplBtn->menu());
+    QMetaObject::invokeMethod(newTmplBtn->menu(), "aboutToShow", Qt::DirectConnection);
+    auto* stdLoginAct = newTmplBtn->menu()->findChild<QAction*>(QStringLiteral("actionNewTemplate_default"));
+    QVERIFY(stdLoginAct);
+    QCOMPARE(stdLoginAct->text(), QStringLiteral("Login (Standard)"));
+    stdLoginAct->trigger();
+    QApplication::processEvents();
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    tmplCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    QVERIFY(tmplCombo);
+    QVERIFY(tmplCombo->currentData().toString().isEmpty());
+    editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    // Selecting Wi-Fi quick chip under All Items also primes + New with Wi-Fi Network template
+    allSidebar = findSidebarItem(groups, QStringLiteral("All Items"));
+    QVERIFY(allSidebar);
+    groups->setCurrentItem(allSidebar);
+    QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("quickChip_template_builtin:wifi")) != nullptr);
+    m_window->findChild<QPushButton*>(QStringLiteral("quickChip_template_builtin:wifi"))->click();
+    QTRY_COMPARE(entries->count(), 1);
+    newBtn->click();
+    QApplication::processEvents();
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    tmplCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    QVERIFY(tmplCombo);
+    QCOMPARE(tmplCombo->currentText(), QStringLiteral("Wi-Fi Network"));
+    editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
 }
 
 #include "TestModernGui.moc"

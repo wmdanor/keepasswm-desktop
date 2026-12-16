@@ -82,7 +82,8 @@ namespace ModernTheme
         SubtitleRole,
         HasTotpRole,
         ExpiredRole,
-        IconPixmapRole
+        IconPixmapRole,
+        IsFavoriteRole
     };
 
     inline constexpr int RadiusContainer = 10;

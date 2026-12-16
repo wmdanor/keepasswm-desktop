@@ -114,6 +114,7 @@
 #include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSizePolicy>
@@ -134,6 +135,7 @@
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <QWidgetAction>
 #include <QWindow>
 
@@ -1355,8 +1357,10 @@ void ModernWindow::rebuildNewTemplateMenu()
         return;
     }
 
-    auto* defaultAction = m_newTemplateMenu->addAction(
-        icons()->icon(QStringLiteral("entry-new")), tr("Login (Default)"), this, &ModernWindow::startNewEntry);
+    auto* defaultAction =
+        m_newTemplateMenu->addAction(icons()->icon(QStringLiteral("entry-new")), tr("Login (Standard)"), this, [this] {
+            startNewEntryWithTemplate(QString());
+        });
     defaultAction->setObjectName(QStringLiteral("actionNewTemplate_default"));
 
     const auto available = m_session.templates();
@@ -2246,17 +2250,8 @@ void ModernWindow::updateActionIcons()
     if (m_lockButton) {
         m_lockButton->setIcon(icons()->icon(QStringLiteral("database-lock")));
     }
-    if (m_newEntryButton) {
-        m_newEntryButton->setIcon(icons()->icon(QStringLiteral("entry-new")));
-    }
     if (m_searchAction) {
         m_searchAction->setIcon(icons()->icon(QStringLiteral("system-search")));
-    }
-    if (m_filterTotpButton) {
-        m_filterTotpButton->setIcon(icons()->icon(QStringLiteral("totp")));
-    }
-    if (m_filterUrlButton) {
-        m_filterUrlButton->setIcon(icons()->icon(QStringLiteral("web")));
     }
     if (m_openAction) {
         m_openAction->setIcon(icons()->icon(QStringLiteral("document-open")));
@@ -2614,19 +2609,30 @@ QWidget* ModernWindow::createVaultPage()
     m_entriesCountLabel->setWordWrap(false);
     listHeader->addWidget(m_entriesCountLabel, 1);
 
-    m_newEntryButton = new QPushButton(tr("New"), listPane);
-    m_newEntryButton->setObjectName(QStringLiteral("newEntryButton"));
-    m_newEntryButton->setProperty("role", QStringLiteral("primaryAction"));
-    listHeader->addWidget(m_newEntryButton);
+    m_newEntrySplitGroup = new QFrame(listPane);
+    m_newEntrySplitGroup->setObjectName(QStringLiteral("newEntrySplitGroup"));
+    auto* splitLayout = new QHBoxLayout(m_newEntrySplitGroup);
+    splitLayout->setContentsMargins(0, 0, 0, 0);
+    splitLayout->setSpacing(0);
 
-    m_newTemplateButton = new QPushButton(tr("Template"), listPane);
+    m_newEntryButton = new QPushButton(tr("+ New"), m_newEntrySplitGroup);
+    m_newEntryButton->setObjectName(QStringLiteral("newEntryButton"));
+    m_newEntryButton->setProperty("role", QStringLiteral("splitPrimaryLeft"));
+
+    m_newTemplateButton = new QPushButton(QString(), m_newEntrySplitGroup);
     m_newTemplateButton->setObjectName(QStringLiteral("newTemplateButton"));
-    m_newTemplateButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_newTemplateButton->setProperty("role", QStringLiteral("splitPrimaryRight"));
     m_newTemplateButton->setProperty("hasMenu", true);
+    m_newTemplateButton->setFixedWidth(26);
+    m_newTemplateButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     m_newTemplateButton->setToolTip(tr("New entry from template"));
+    m_newTemplateButton->setAccessibleName(tr("New entry from template"));
     buildNewTemplateMenu();
     m_newTemplateButton->setMenu(m_newTemplateMenu);
-    listHeader->addWidget(m_newTemplateButton);
+
+    splitLayout->addWidget(m_newEntryButton);
+    splitLayout->addWidget(m_newTemplateButton);
+    listHeader->addWidget(m_newEntrySplitGroup);
     listLayout->addLayout(listHeader);
 
     m_search = new QLineEdit(listPane);
@@ -2649,18 +2655,28 @@ QWidget* ModernWindow::createVaultPage()
     searchRow->addWidget(m_searchHelpButton);
     listLayout->addLayout(searchRow);
 
-    auto* filterRow = new QHBoxLayout;
-    filterRow->setSpacing(6);
-    m_filterTotpButton = new QPushButton(tr("2FA"), listPane);
-    m_filterTotpButton->setObjectName(QStringLiteral("filterTotpButton"));
-    m_filterTotpButton->setCheckable(true);
-    m_filterTotpButton->setProperty("role", QStringLiteral("filterChip"));
+    m_quickFilterScroll = new QScrollArea(listPane);
+    m_quickFilterScroll->setObjectName(QStringLiteral("quickFilterChipScroll"));
+    m_quickFilterScroll->setFrameShape(QFrame::NoFrame);
+    m_quickFilterScroll->setWidgetResizable(true);
+    m_quickFilterScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_quickFilterScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_quickFilterScroll->setFixedHeight(32);
 
-    m_filterUrlButton = new QPushButton(tr("Has URL"), listPane);
-    m_filterUrlButton->setObjectName(QStringLiteral("filterUrlButton"));
-    m_filterUrlButton->setCheckable(true);
-    m_filterUrlButton->setProperty("role", QStringLiteral("filterChip"));
+    m_quickFilterContainer = new QWidget(m_quickFilterScroll);
+    m_quickFilterContainer->setObjectName(QStringLiteral("quickFilterChipContainer"));
+    m_quickFilterLayout = new QHBoxLayout(m_quickFilterContainer);
+    m_quickFilterLayout->setContentsMargins(0, 2, 0, 2);
+    m_quickFilterLayout->setSpacing(6);
+    m_quickFilterLayout->addStretch(1);
+    m_quickFilterScroll->setWidget(m_quickFilterContainer);
+    if (m_quickFilterScroll->viewport()) {
+        m_quickFilterScroll->viewport()->installEventFilter(this);
+    }
+    listLayout->addWidget(m_quickFilterScroll);
 
+    auto* sortRow = new QHBoxLayout;
+    sortRow->setSpacing(6);
     m_clearFiltersButton = new QPushButton(tr("Reset"), listPane);
     m_clearFiltersButton->setObjectName(QStringLiteral("clearFiltersButton"));
     m_clearFiltersButton->setProperty("role", QStringLiteral("filterChip"));
@@ -2675,12 +2691,10 @@ QWidget* ModernWindow::createVaultPage()
     m_sortCombo->addItem(tr("Created"), static_cast<int>(VaultSession::SortOrder::CreatedDesc));
     m_sortCombo->addItem(tr("Group order"), static_cast<int>(VaultSession::SortOrder::GroupOrder));
 
-    filterRow->addWidget(m_filterTotpButton);
-    filterRow->addWidget(m_filterUrlButton);
-    filterRow->addWidget(m_clearFiltersButton);
-    filterRow->addStretch();
-    filterRow->addWidget(m_sortCombo);
-    listLayout->addLayout(filterRow);
+    sortRow->addWidget(m_clearFiltersButton);
+    sortRow->addStretch();
+    sortRow->addWidget(m_sortCombo);
+    listLayout->addLayout(sortRow);
 
     m_entries = new EntryDragListWidget(listPane);
     m_entries->setObjectName(QStringLiteral("entryList"));
@@ -2734,17 +2748,11 @@ QWidget* ModernWindow::createVaultPage()
         m_searchDebounceTimer.stop();
         updateEntries();
     });
-    connect(m_filterTotpButton, &QPushButton::toggled, this, [this] { updateEntries(); });
-    connect(m_filterUrlButton, &QPushButton::toggled, this, [this] { updateEntries(); });
     connect(m_clearFiltersButton, &QPushButton::clicked, this, [this] {
         const QSignalBlocker blockSearch(m_search);
-        const QSignalBlocker blockTotp(m_filterTotpButton);
-        const QSignalBlocker blockUrl(m_filterUrlButton);
         m_searchDebounceTimer.stop();
         m_search->clear();
-        m_filterTotpButton->setChecked(false);
-        m_filterUrlButton->setChecked(false);
-        updateEntries();
+        setQuickFilter(QuickFilterKind::All);
     });
     connect(m_sortCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { updateEntries(); });
     connect(m_searchHelpButton, &QToolButton::clicked, this, &ModernWindow::toggleSearchHelp);
@@ -3470,6 +3478,8 @@ void ModernWindow::lock()
     m_rootPopCandidate = nullptr;
     m_activeTemplateId.clear();
     m_foldersExpanded = false;
+    m_quickFilter = QuickFilterKind::All;
+    m_quickFilterTemplateId.clear();
     m_lastSyncError.clear();
     m_lastSyncErrorProfile.clear();
     hideSyncBanner();
@@ -4617,6 +4627,8 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
         m_groups->setCurrentItem(target);
     }
     updateSearchPlaceholder();
+    rebuildQuickFilterChips();
+    updateNewEntryButtonContext();
     if (!weakCountComplete) {
         scheduleAsyncWeakPasswordScan();
     }
@@ -4710,6 +4722,10 @@ void ModernWindow::selectSidebarItem(VaultSession::SmartFilter smart,
         const QSignalBlocker block(m_groups);
         m_groups->setCurrentItem(target);
     }
+    m_quickFilter = QuickFilterKind::All;
+    m_quickFilterTemplateId.clear();
+    rebuildQuickFilterChips();
+    updateNewEntryButtonContext();
     updateSearchPlaceholder();
 }
 
@@ -4743,6 +4759,10 @@ void ModernWindow::onSidebarItemClicked(QTreeWidgetItem* item, int /*column*/)
             m_searchDebounceTimer.stop();
             m_search->clear();
         }
+        m_quickFilter = QuickFilterKind::All;
+        m_quickFilterTemplateId.clear();
+        rebuildQuickFilterChips();
+        updateNewEntryButtonContext();
         updateEntries();
         if (m_entries) {
             m_entries->scrollToTop();
@@ -4806,6 +4826,10 @@ void ModernWindow::onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* pre
         && selected && !selected->data(0, ModernTheme::RecycledRole).toBool()) {
         setFoldersSectionExpanded(true);
     }
+    m_quickFilter = QuickFilterKind::All;
+    m_quickFilterTemplateId.clear();
+    rebuildQuickFilterChips();
+    updateNewEntryButtonContext();
     updateSearchPlaceholder();
     updateEntries();
 }
@@ -4979,7 +5003,9 @@ void ModernWindow::toggleSearchHelp()
         const QList<QPair<QString, QString>> rows = {
             {QStringLiteral("title:  username:  url:  notes:"), tr("Match specific standard entry fields")},
             {QStringLiteral("tag:  group:  attr:  attach:"), tr("Match tags, group hierarchy, attributes, or files")},
-            {QStringLiteral("is:expired  is:weak  has:totp"), tr("Filter expired, weak, or 2FA entries")},
+            {QStringLiteral("is:favorite  is:totp  is:passkey"), tr("Filter favorites, 2FA, or passkey items")},
+            {QStringLiteral("is:weak  is:reused  is:expired  is:expiring"),
+             tr("Filter Watchtower security & expiry items")},
             {QStringLiteral("\"exact phrase\"  =exact  !exclude"), tr("Exact phrases, full matches, or negated terms")},
             {QStringLiteral("+case  *regex  ?single  a | b"), tr("Case-sensitive, wildcards/regex, or logical OR")},
         };
@@ -5131,15 +5157,11 @@ void ModernWindow::updateSession(bool unlocked)
     {
         const QSignalBlocker groupBlock(m_groups);
         const QSignalBlocker searchBlock(m_search);
-        const QSignalBlocker totpBlock(m_filterTotpButton);
-        const QSignalBlocker urlBlock(m_filterUrlButton);
         const QSignalBlocker sortBlock(m_sortCombo);
         const QSignalBlocker entryBlock(m_entries);
         m_groups->clear();
         m_searchDebounceTimer.stop();
         m_search->clear();
-        m_filterTotpButton->setChecked(false);
-        m_filterUrlButton->setChecked(false);
         m_sortCombo->setCurrentIndex(0);
         m_entries->clear();
     }
@@ -5149,6 +5171,8 @@ void ModernWindow::updateSession(bool unlocked)
     m_activeTag.clear();
     m_activeTemplateId.clear();
     m_foldersExpanded = false;
+    m_quickFilter = QuickFilterKind::All;
+    m_quickFilterTemplateId.clear();
     m_currentEntryId = QUuid();
     m_customIconCache.clear();
     m_resolvedIconCache.clear();
@@ -5163,8 +5187,12 @@ void ModernWindow::updateSession(bool unlocked)
         }
         refreshGroups();
         updateEntries();
-    } else if (selected) {
-        m_password->setFocus();
+    } else {
+        rebuildQuickFilterChips();
+        updateNewEntryButtonContext();
+        if (selected) {
+            m_password->setFocus();
+        }
     }
 
     connectDatabaseSignals(unlocked ? m_session.legacyDatabase() : QSharedPointer<Database>{});
@@ -5196,10 +5224,144 @@ void ModernWindow::updateSession(bool unlocked)
     m_wasUnlocked = unlocked;
 }
 
+void ModernWindow::rebuildQuickFilterChips()
+{
+    if (!m_quickFilterScroll || !m_quickFilterContainer || !m_quickFilterLayout) {
+        return;
+    }
+
+    while (auto* item = m_quickFilterLayout->takeAt(0)) {
+        if (auto* w = item->widget()) {
+            w->hide();
+            w->setParent(nullptr);
+            w->deleteLater();
+        }
+        delete item;
+    }
+
+    const bool showChips = m_session.isUnlocked() && m_activeSmartFilter == VaultSession::SmartFilter::AllItems;
+    m_quickFilterScroll->setVisible(showChips);
+    if (!showChips) {
+        m_quickFilter = QuickFilterKind::All;
+        m_quickFilterTemplateId.clear();
+        m_quickFilterLayout->addStretch(1);
+        return;
+    }
+
+    const auto stats = m_session.summaryFast();
+    const auto templates = m_session.templates();
+    bool templateStillActive = false;
+
+    const auto addChip =
+        [this](const QString& text, const QString& objectName, QuickFilterKind kind, const QString& templateId = {}) {
+            auto* chip = new QPushButton(text, m_quickFilterContainer);
+            chip->setObjectName(objectName);
+            chip->setCheckable(true);
+            chip->setProperty("role", QStringLiteral("filterChip"));
+            chip->setProperty("quickFilterKind", static_cast<int>(kind));
+            chip->setProperty("quickFilterTemplateId", templateId);
+            chip->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+            const bool active =
+                (m_quickFilter == kind) && (kind != QuickFilterKind::Template || m_quickFilterTemplateId == templateId);
+            chip->setChecked(active);
+            connect(chip, &QPushButton::clicked, this, [this, kind, templateId](bool checked) {
+                if (kind != QuickFilterKind::All && !checked) {
+                    setQuickFilter(QuickFilterKind::All);
+                } else {
+                    setQuickFilter(kind, templateId);
+                }
+            });
+            m_quickFilterLayout->addWidget(chip);
+        };
+
+    addChip(tr("All"), QStringLiteral("quickChip_all"), QuickFilterKind::All);
+    addChip(tr("Favorites"), QStringLiteral("quickChip_favorites"), QuickFilterKind::Favorites);
+    addChip(tr("Logins"), QStringLiteral("quickChip_logins"), QuickFilterKind::Logins);
+    addChip(tr("2FA"), QStringLiteral("quickChip_totp"), QuickFilterKind::Totp);
+    addChip(tr("Passkeys"), QStringLiteral("quickChip_passkeys"), QuickFilterKind::Passkeys);
+
+    for (const auto& tmpl : templates) {
+        if (stats.templateCounts.value(tmpl.id, 0) > 0) {
+            if (m_quickFilter == QuickFilterKind::Template && m_quickFilterTemplateId == tmpl.id) {
+                templateStillActive = true;
+            }
+            addChip(
+                tmpl.name, QStringLiteral("quickChip_template_%1").arg(tmpl.id), QuickFilterKind::Template, tmpl.id);
+        }
+    }
+
+    if (m_quickFilter == QuickFilterKind::Template && !templateStillActive) {
+        m_quickFilter = QuickFilterKind::All;
+        m_quickFilterTemplateId.clear();
+        if (auto* allBtn = m_quickFilterContainer->findChild<QPushButton*>(QStringLiteral("quickChip_all"))) {
+            const QSignalBlocker b(allBtn);
+            allBtn->setChecked(true);
+        }
+    }
+    m_quickFilterLayout->addStretch(1);
+}
+
+void ModernWindow::setQuickFilter(QuickFilterKind kind, const QString& templateId)
+{
+    m_quickFilter = kind;
+    m_quickFilterTemplateId = (kind == QuickFilterKind::Template) ? templateId : QString();
+    if (m_quickFilterContainer) {
+        const auto chips = m_quickFilterContainer->findChildren<QPushButton*>();
+        for (auto* chip : chips) {
+            const auto chipKind = static_cast<QuickFilterKind>(chip->property("quickFilterKind").toInt());
+            const auto chipTmpl = chip->property("quickFilterTemplateId").toString();
+            const bool active = (chipKind == m_quickFilter)
+                                && (m_quickFilter != QuickFilterKind::Template || chipTmpl == m_quickFilterTemplateId);
+            const QSignalBlocker blocker(chip);
+            chip->setChecked(active);
+        }
+    }
+    updateNewEntryButtonContext();
+    updateEntries();
+}
+
+void ModernWindow::updateNewEntryButtonContext()
+{
+    if (!m_newEntryButton) {
+        return;
+    }
+    if (!m_session.isUnlocked()) {
+        m_newEntryButton->setToolTip(tr("Create a new entry"));
+        return;
+    }
+
+    QString activeTemplateId;
+    if (m_activeSmartFilter == VaultSession::SmartFilter::Template && !m_activeTemplateId.isEmpty()) {
+        activeTemplateId = m_activeTemplateId;
+    } else if (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter == QuickFilterKind::Template
+               && !m_quickFilterTemplateId.isEmpty()) {
+        activeTemplateId = m_quickFilterTemplateId;
+    }
+
+    if (!activeTemplateId.isEmpty()) {
+        for (const auto& tmpl : m_session.templates()) {
+            if (tmpl.id == activeTemplateId) {
+                m_newEntryButton->setToolTip(tr("New %1 entry").arg(tmpl.name));
+                return;
+            }
+        }
+    }
+
+    if (m_activeSmartFilter == VaultSession::SmartFilter::None && !m_currentGroupId.isNull()) {
+        if (const auto* rawGroup = m_session.legacyGroup(m_currentGroupId); rawGroup && !rawGroup->isRecycled()) {
+            m_newEntryButton->setToolTip(tr("New Login entry in %1").arg(rawGroup->name()));
+            return;
+        }
+    }
+
+    m_newEntryButton->setToolTip(tr("New Login entry"));
+}
+
 void ModernWindow::updateEntries(const QUuid& selectEntryId)
 {
-    const bool hasActiveFilters =
-        !m_search->text().trimmed().isEmpty() || m_filterTotpButton->isChecked() || m_filterUrlButton->isChecked();
+    const bool hasQuickFilter =
+        (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter != QuickFilterKind::All);
+    const bool hasActiveFilters = !m_search->text().trimmed().isEmpty() || hasQuickFilter;
     m_clearFiltersButton->setVisible(hasActiveFilters);
 
     int matchCount = 0;
@@ -5216,9 +5378,29 @@ void ModernWindow::updateEntries(const QUuid& selectEntryId)
             filter.groupId = m_currentGroupId;
             filter.tag = m_activeTag;
             filter.templateId = m_activeTemplateId;
+            if (m_activeSmartFilter == VaultSession::SmartFilter::AllItems) {
+                switch (m_quickFilter) {
+                case QuickFilterKind::All:
+                    break;
+                case QuickFilterKind::Favorites:
+                    filter.smart = VaultSession::SmartFilter::Favorites;
+                    break;
+                case QuickFilterKind::Logins:
+                    filter.smart = VaultSession::SmartFilter::Logins;
+                    break;
+                case QuickFilterKind::Totp:
+                    filter.smart = VaultSession::SmartFilter::WithTotp;
+                    break;
+                case QuickFilterKind::Passkeys:
+                    filter.smart = VaultSession::SmartFilter::Passkeys;
+                    break;
+                case QuickFilterKind::Template:
+                    filter.smart = VaultSession::SmartFilter::Template;
+                    filter.templateId = m_quickFilterTemplateId;
+                    break;
+                }
+            }
             filter.query = m_search->text();
-            filter.onlyWithTotp = m_filterTotpButton->isChecked();
-            filter.onlyWithUrl = m_filterUrlButton->isChecked();
             filter.sort = static_cast<VaultSession::SortOrder>(m_sortCombo->currentData().toInt());
 
             const auto matches = m_session.entries(filter);
@@ -5228,9 +5410,11 @@ void ModernWindow::updateEntries(const QUuid& selectEntryId)
                 auto* item = new QListWidgetItem(displayTitle, m_entries);
                 item->setData(Qt::UserRole, entry.id);
                 item->setData(ModernTheme::TitleRole, displayTitle);
-                item->setData(ModernTheme::SubtitleRole, entryListSubtitle(entry));
+                item->setData(ModernTheme::SubtitleRole,
+                              !entry.subtitle.isEmpty() ? entry.subtitle : entryListSubtitle(entry));
                 item->setData(ModernTheme::HasTotpRole, entry.hasTotp);
                 item->setData(ModernTheme::ExpiredRole, entry.expired);
+                item->setData(ModernTheme::IsFavoriteRole, entry.isFavorite);
                 item->setData(ModernTheme::IconPixmapRole,
                               resolveIcon(entry.iconNumber, entry.iconUuid, entry.expired, IconSize::Medium));
                 if (entry.id == targetId) {
@@ -5429,6 +5613,27 @@ void ModernWindow::updateDetail()
             restoreButton->setEnabled(editable);
             header->addWidget(restoreButton, 0, Qt::AlignTop);
             connect(restoreButton, &QPushButton::clicked, this, [this, id] { restoreEntry(id); });
+        }
+
+        if (!details.isTemplateDefinition && !details.recycled) {
+            const bool isDark = ModernTheme::colors(QApplication::palette()).dark;
+            auto* favButton = new QPushButton(panel);
+            favButton->setObjectName(QStringLiteral("viewFavoriteButton"));
+            favButton->setProperty("role", QStringLiteral("subtleAction"));
+            favButton->setProperty("favorite", details.isFavorite);
+            favButton->setCheckable(true);
+            favButton->setChecked(details.isFavorite);
+            favButton->setIcon(QIcon(details.isFavorite
+                                         ? QStringLiteral(":/modern/icons/star-filled.svg")
+                                         : (isDark ? QStringLiteral(":/modern/icons/star-outline-dark.svg")
+                                                   : QStringLiteral(":/modern/icons/star-outline-light.svg"))));
+            favButton->setToolTip(details.isFavorite ? tr("Remove from Favorites") : tr("Add to Favorites"));
+            favButton->setAccessibleName(favButton->toolTip());
+            favButton->setEnabled(editable);
+            header->addWidget(favButton, 0, Qt::AlignTop);
+            connect(favButton, &QPushButton::clicked, this, [this, id, fav = details.isFavorite] {
+                setEntriesFavorite({id}, !fav);
+            });
         }
 
         if (!details.isTemplateDefinition && !details.recycled && autoType()->isAvailable()) {
@@ -6442,7 +6647,8 @@ void ModernWindow::updateDetail()
         emptyLayout->setSpacing(10);
 
         const bool hasFilters =
-            !m_search->text().trimmed().isEmpty() || m_filterTotpButton->isChecked() || m_filterUrlButton->isChecked();
+            !m_search->text().trimmed().isEmpty()
+            || (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter != QuickFilterKind::All);
         emptyLayout->addWidget(wrapLabel(
             hasFilters ? tr("No matching entries") : tr("Select an entry"), emptyCard, QStringLiteral("paneTitle")));
         emptyLayout->addWidget(wrapLabel(hasFilters
@@ -6489,6 +6695,15 @@ void ModernWindow::updateLiveTotp()
 
 void ModernWindow::startNewEntry()
 {
+    if (m_activeSmartFilter == VaultSession::SmartFilter::Template && !m_activeTemplateId.isEmpty()) {
+        startNewEntryWithTemplate(m_activeTemplateId);
+        return;
+    }
+    if (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter == QuickFilterKind::Template
+        && !m_quickFilterTemplateId.isEmpty()) {
+        startNewEntryWithTemplate(m_quickFilterTemplateId);
+        return;
+    }
     startNewEntryWithTemplate(QString());
 }
 
@@ -6541,8 +6756,7 @@ void ModernWindow::startNewEntryWithTemplate(const QString& templateId)
     connect(editor, &EntryEditorWidget::iconPickRequested, this, &ModernWindow::openEditorIconPicker);
 
     m_search->setEnabled(false);
-    m_filterTotpButton->setEnabled(false);
-    m_filterUrlButton->setEnabled(false);
+    m_quickFilterScroll->setEnabled(false);
     m_clearFiltersButton->setEnabled(false);
     m_sortCombo->setEnabled(false);
     m_detailStack->setCurrentWidget(m_editorContainer);
@@ -6608,8 +6822,7 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
     connect(editor, &EntryEditorWidget::iconPickRequested, this, &ModernWindow::openEditorIconPicker);
 
     m_search->setEnabled(false);
-    m_filterTotpButton->setEnabled(false);
-    m_filterUrlButton->setEnabled(false);
+    m_quickFilterScroll->setEnabled(false);
     m_clearFiltersButton->setEnabled(false);
     m_sortCombo->setEnabled(false);
     m_detailStack->setCurrentWidget(m_editorContainer);
@@ -6696,10 +6909,28 @@ bool ModernWindow::commitEdit()
         const bool staysInFolder =
             m_activeSmartFilter == VaultSession::SmartFilter::None && m_currentGroupId == targetGroup;
         const bool hasTemplate = edit.templateId.has_value() && !edit.templateId->isEmpty();
-        const bool staysInTemplate = m_activeSmartFilter == VaultSession::SmartFilter::Template
-                                     && !m_activeTemplateId.isEmpty() && hasTemplate
-                                     && *edit.templateId == m_activeTemplateId;
+        QString resolvedCreatedTemplateId;
+        if (hasTemplate) {
+            const auto createdDetails = m_session.details(createdId);
+            if (!createdDetails.templateName.isEmpty()) {
+                for (const auto& tmpl : m_session.templates()) {
+                    if (tmpl.name.compare(createdDetails.templateName, Qt::CaseInsensitive) == 0) {
+                        resolvedCreatedTemplateId = tmpl.id;
+                        break;
+                    }
+                }
+            }
+            if (resolvedCreatedTemplateId.isEmpty()) {
+                resolvedCreatedTemplateId = *edit.templateId;
+            }
+        }
+        const bool staysInTemplate =
+            m_activeSmartFilter == VaultSession::SmartFilter::Template && !m_activeTemplateId.isEmpty() && hasTemplate
+            && (*edit.templateId == m_activeTemplateId || resolvedCreatedTemplateId == m_activeTemplateId);
         const bool staysInLogins = m_activeSmartFilter == VaultSession::SmartFilter::Logins && !hasTemplate;
+        if (staysInTemplate && !resolvedCreatedTemplateId.isEmpty()) {
+            m_activeTemplateId = resolvedCreatedTemplateId;
+        }
         if (m_activeSmartFilter != VaultSession::SmartFilter::AllItems && !staysInFolder && !staysInTemplate
             && !staysInLogins) {
             m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
@@ -6707,14 +6938,22 @@ bool ModernWindow::commitEdit()
             m_activeTag.clear();
             m_activeTemplateId.clear();
         }
-        if (!m_search->text().isEmpty() || m_filterTotpButton->isChecked() || m_filterUrlButton->isChecked()) {
+        if (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter != QuickFilterKind::All) {
+            if (m_quickFilter == QuickFilterKind::Template && hasTemplate
+                && (*edit.templateId == m_quickFilterTemplateId
+                    || resolvedCreatedTemplateId == m_quickFilterTemplateId)) {
+                if (!resolvedCreatedTemplateId.isEmpty()) {
+                    m_quickFilterTemplateId = resolvedCreatedTemplateId;
+                }
+            } else if (m_quickFilter != QuickFilterKind::Logins || hasTemplate) {
+                m_quickFilter = QuickFilterKind::All;
+                m_quickFilterTemplateId.clear();
+            }
+        }
+        if (!m_search->text().isEmpty()) {
             const QSignalBlocker blockSearch(m_search);
-            const QSignalBlocker blockTotp(m_filterTotpButton);
-            const QSignalBlocker blockUrl(m_filterUrlButton);
             m_searchDebounceTimer.stop();
             m_search->clear();
-            m_filterTotpButton->setChecked(false);
-            m_filterUrlButton->setChecked(false);
         }
         refreshGroups();
         updateEntries(createdId);
@@ -6747,8 +6986,7 @@ void ModernWindow::cancelEdit(bool force)
 {
     const auto restoreListControls = [this] {
         m_search->setEnabled(true);
-        m_filterTotpButton->setEnabled(true);
-        m_filterUrlButton->setEnabled(true);
+        m_quickFilterScroll->setEnabled(true);
         m_clearFiltersButton->setEnabled(true);
         m_sortCombo->setEnabled(true);
     };
@@ -7217,11 +7455,22 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
         const auto editable = m_session.canEdit();
         bool allRecycled = true;
         bool anyRecycled = false;
+        bool allFavorite = !selectedIds.isEmpty();
         for (const auto& entryId : selectedIds) {
             const auto* raw = m_session.legacyEntry(entryId);
             const bool rec = raw && raw->isRecycled();
             allRecycled &= rec;
             anyRecycled |= rec;
+            bool hasFav = false;
+            if (raw) {
+                for (const auto& tag : raw->tagList()) {
+                    if (tag.compare(VaultSession::favoriteTagName(), Qt::CaseInsensitive) == 0) {
+                        hasFav = true;
+                        break;
+                    }
+                }
+            }
+            allFavorite &= hasFav;
         }
 
         auto* menu = new QMenu(m_entries);
@@ -7231,6 +7480,19 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
         auto* headerAction = menu->addAction(tr("%n entries selected", "", selectedIds.size()));
         headerAction->setEnabled(false);
         menu->addSeparator();
+
+        const bool isDark = ModernTheme::colors(QApplication::palette()).dark;
+        auto* favAction =
+            menu->addAction(QIcon(allFavorite ? (isDark ? QStringLiteral(":/modern/icons/star-outline-dark.svg")
+                                                        : QStringLiteral(":/modern/icons/star-outline-light.svg"))
+                                              : QStringLiteral(":/modern/icons/star-filled.svg")),
+                            allFavorite ? tr("Remove %n entry(s) from Favorites", "", selectedIds.size())
+                                        : tr("Add %n entry(s) to Favorites", "", selectedIds.size()));
+        favAction->setObjectName(QStringLiteral("actionToggleFavorite"));
+        favAction->setEnabled(editable && !anyRecycled);
+        connect(favAction, &QAction::triggered, this, [this, selectedIds, nextFav = !allFavorite] {
+            setEntriesFavorite(selectedIds, nextFav);
+        });
 
         auto* moveMenu = menu->addMenu(icons()->icon(QStringLiteral("folder")),
                                        tr("Move %n entry(s) to Group", "", selectedIds.size()));
@@ -7329,6 +7591,20 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     }
 
     menu->addSeparator();
+    if (!details.isTemplateDefinition && !details.recycled) {
+        const bool isDark = ModernTheme::colors(QApplication::palette()).dark;
+        auto* favAction = menu->addAction(QIcon(details.isFavorite
+                                                    ? (isDark ? QStringLiteral(":/modern/icons/star-outline-dark.svg")
+                                                              : QStringLiteral(":/modern/icons/star-outline-light.svg"))
+                                                    : QStringLiteral(":/modern/icons/star-filled.svg")),
+                                          details.isFavorite ? tr("Remove from Favorites") : tr("Add to Favorites"));
+        favAction->setObjectName(QStringLiteral("actionToggleFavorite"));
+        favAction->setEnabled(editable);
+        connect(favAction, &QAction::triggered, this, [this, id, nextFav = !details.isFavorite] {
+            setEntriesFavorite({id}, nextFav);
+        });
+    }
+
     auto* editAction = menu->addAction(icons()->icon(QStringLiteral("entry-edit")), tr("Edit"));
     editAction->setEnabled(editable);
     connect(editAction, &QAction::triggered, this, [this, id] { startEditEntry(id, false); });
@@ -9081,6 +9357,16 @@ void ModernWindow::changeEvent(QEvent* event)
 
 bool ModernWindow::eventFilter(QObject* obj, QEvent* event)
 {
+    if (m_quickFilterScroll && obj == m_quickFilterScroll->viewport() && event && event->type() == QEvent::Wheel) {
+        auto* wheel = static_cast<QWheelEvent*>(event);
+        if (auto* hbar = m_quickFilterScroll->horizontalScrollBar()) {
+            const int delta = wheel->angleDelta().x() != 0 ? wheel->angleDelta().x() : wheel->angleDelta().y();
+            if (delta != 0) {
+                hbar->setValue(hbar->value() - delta / 2);
+                return true;
+            }
+        }
+    }
     if (m_groups && obj == m_groups->viewport() && event && event->type() == QEvent::MouseButtonPress) {
         auto* mouseEvent = static_cast<QMouseEvent*>(event);
         if (mouseEvent->button() == Qt::LeftButton) {
@@ -9540,9 +9826,9 @@ void ModernWindow::cloneEntryInteractive(const QUuid& id)
 bool ModernWindow::canReorderInCurrentView() const
 {
     if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_editor
-        || m_activeSmartFilter != VaultSession::SmartFilter::None || !m_activeTag.isEmpty() || m_currentGroupId.isNull()
-        || !m_search || !m_search->text().trimmed().isEmpty() || (m_filterTotpButton && m_filterTotpButton->isChecked())
-        || (m_filterUrlButton && m_filterUrlButton->isChecked())) {
+        || m_activeSmartFilter != VaultSession::SmartFilter::None || !m_activeTag.isEmpty()
+        || !m_activeTemplateId.isEmpty() || m_currentGroupId.isNull() || !m_search
+        || !m_search->text().trimmed().isEmpty() || m_quickFilter != QuickFilterKind::All) {
         return false;
     }
     const auto db = m_session.legacyDatabase();
@@ -9580,6 +9866,12 @@ void ModernWindow::populateTagsMenu(QMenu* menu, const QList<QUuid>& entryIds)
     }
 
     auto allTags = m_session.tags();
+    allTags.erase(std::remove_if(allTags.begin(),
+                                 allTags.end(),
+                                 [](const QString& tag) {
+                                     return tag.compare(VaultSession::favoriteTagName(), Qt::CaseInsensitive) == 0;
+                                 }),
+                  allTags.end());
     std::sort(allTags.begin(), allTags.end(), [](const QString& a, const QString& b) {
         return QString::compare(a, b, Qt::CaseInsensitive) < 0;
     });

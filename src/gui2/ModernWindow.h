@@ -51,6 +51,7 @@ class QCheckBox;
 class QComboBox;
 class QDialog;
 class QFrame;
+class QHBoxLayout;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -209,6 +210,19 @@ private:
     void copyEntryPasswordTotp(const QUuid& id);
     bool isTextInputFocused() const;
     bool canTriggerEntryShortcut() const;
+    enum class QuickFilterKind
+    {
+        All,
+        Favorites,
+        Logins,
+        Totp,
+        Passkeys,
+        Template
+    };
+
+    void rebuildQuickFilterChips();
+    void setQuickFilter(QuickFilterKind kind, const QString& templateId = {});
+    void updateNewEntryButtonContext();
     void updateEntries(const QUuid& selectEntryId = {});
     void updateDetail();
     void updateLiveTotp();
@@ -414,6 +428,7 @@ private:
     QPushButton* m_lockButton = nullptr;
     QPushButton* m_saveButton = nullptr;
     QPushButton* m_newGroupButton = nullptr;
+    QFrame* m_newEntrySplitGroup = nullptr;
     QPushButton* m_newEntryButton = nullptr;
     QPushButton* m_newTemplateButton = nullptr;
     QMenu* m_newTemplateMenu = nullptr;
@@ -423,8 +438,11 @@ private:
     QAction* m_searchAction = nullptr;
     QToolButton* m_searchHelpButton = nullptr;
     QFrame* m_searchHelpPopup = nullptr;
-    QPushButton* m_filterTotpButton = nullptr;
-    QPushButton* m_filterUrlButton = nullptr;
+    QuickFilterKind m_quickFilter = QuickFilterKind::All;
+    QString m_quickFilterTemplateId;
+    QScrollArea* m_quickFilterScroll = nullptr;
+    QWidget* m_quickFilterContainer = nullptr;
+    QHBoxLayout* m_quickFilterLayout = nullptr;
     QPushButton* m_clearFiltersButton = nullptr;
     QComboBox* m_sortCombo = nullptr;
     QLabel* m_entriesCountLabel = nullptr;

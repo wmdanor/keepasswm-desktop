@@ -23,6 +23,7 @@
 #include <QPixmap>
 
 #include <algorithm>
+#include <cmath>
 
 static void ensureModernResources()
 {
@@ -432,7 +433,7 @@ namespace ModernTheme
                 color: %3;
                 border: 1px solid %7;
                 border-radius: 6px;
-                padding: 3px 10px;
+                padding: 3px 11px;
                 min-height: 20px;
                 font-size: 8.5pt;
             }
@@ -445,6 +446,70 @@ namespace ModernTheme
                 color: %15;
                 border: 1px solid %12;
                 font-weight: 600;
+            }
+            QScrollArea#quickFilterChipScroll, QWidget#quickFilterChipContainer {
+                background: transparent;
+                border: none;
+            }
+            QFrame#newEntrySplitGroup {
+                background: transparent;
+                border: none;
+            }
+            QPushButton[role="splitPrimaryLeft"] {
+                background: %12;
+                color: %15;
+                border: 1px solid %12;
+                border-right: none;
+                border-top-left-radius: 6px;
+                border-bottom-left-radius: 6px;
+                border-top-right-radius: 0px;
+                border-bottom-right-radius: 0px;
+                padding: 5px 10px 5px 12px;
+                font-weight: 600;
+            }
+            QPushButton[role="splitPrimaryLeft"]:hover {
+                background: %16;
+                border: 1px solid %16;
+                border-right: none;
+            }
+            QPushButton[role="splitPrimaryLeft"]:disabled {
+                background: %10;
+                color: %4;
+                border: 1px solid %9;
+                border-right: none;
+            }
+            QPushButton[role="splitPrimaryRight"] {
+                background: %12;
+                color: %15;
+                border: 1px solid %12;
+                border-left: 1px solid rgba(255, 255, 255, 0.28);
+                border-top-left-radius: 0px;
+                border-bottom-left-radius: 0px;
+                border-top-right-radius: 6px;
+                border-bottom-right-radius: 6px;
+                padding: 5px 0px;
+                font-weight: 600;
+            }
+            QPushButton[role="splitPrimaryRight"]:hover {
+                background: %16;
+                border: 1px solid %16;
+                border-left: 1px solid rgba(255, 255, 255, 0.36);
+            }
+            QPushButton[role="splitPrimaryRight"]:disabled {
+                background: %10;
+                color: %4;
+                border: 1px solid %9;
+            }
+            QPushButton#viewFavoriteButton {
+                padding: 4px 8px;
+            }
+            QPushButton#viewFavoriteButton[favorite="true"] {
+                background: %17;
+                border: 1px solid %18;
+            }
+            QPushButton#viewFavoriteButton[favorite="true"]:hover {
+                background: %17;
+                border: 1px solid %18;
             }
             QProgressBar#totpProgressBar, QProgressBar#strengthProgressBar, QProgressBar#unlockProgressBar,
             QProgressBar#quickUnlockProgressBar {
@@ -522,7 +587,9 @@ namespace ModernTheme
                                       rgbaCss(c.dangerText, c.dark ? 0.18 : 0.10),
                                       c.hoverBg.name(),
                                       c.accentText.name(),
-                                      (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name());
+                                      (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name(),
+                                      rgbaCss(QColor(QStringLiteral("#f59e0b")), c.dark ? 0.18 : 0.14),
+                                      c.dark ? QStringLiteral("#f59e0b") : QStringLiteral("#d97706"));
 
         const auto controlsCss =
             QStringLiteral(R"(
@@ -685,6 +752,17 @@ namespace ModernTheme
                 width: 10px;
                 height: 10px;
                 right: 6px;
+            }
+            QPushButton[role="splitPrimaryRight"][hasMenu="true"] {
+                padding: 5px 0px;
+            }
+            QPushButton[role="splitPrimaryRight"]::menu-indicator {
+                image: url(:/modern/icons/chevron-down-white.svg);
+                subcontrol-origin: padding;
+                subcontrol-position: center;
+                width: 10px;
+                height: 10px;
+                right: 0px;
             }
         )")
                 .arg(chevronDown,
@@ -1392,8 +1470,27 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
         painter->drawPixmap(topLeft, scaled);
     }
 
-    // Right-aligned compact badges (2FA, Expired)
+    // Right-aligned compact badges (Favorite star, EXP, 2FA)
     int rightEdge = contentRect.right();
+    if (index.data(ModernTheme::IsFavoriteRole).toBool()) {
+        constexpr double pi = 3.14159265358979323846;
+        const qreal rOuter = m_compact ? 5.2 : 6.0;
+        const qreal rInner = rOuter * 0.44;
+        const qreal cx = rightEdge - rOuter - 1.0;
+        const qreal cy = contentRect.center().y();
+        QPolygonF star;
+        star.reserve(10);
+        for (int i = 0; i < 10; ++i) {
+            const qreal angle = -pi / 2.0 + i * (pi / 5.0);
+            const qreal r = (i % 2 == 0) ? rOuter : rInner;
+            star << QPointF(cx + r * std::cos(angle), cy + r * std::sin(angle));
+        }
+        painter->setPen(selected ? blend(c.accentText, c.accent, 0.20) : QColor(QStringLiteral("#d97706")));
+        painter->setBrush(selected ? c.accentText : QColor(QStringLiteral("#f59e0b")));
+        painter->drawPolygon(star);
+        rightEdge -= qRound(rOuter * 2.0) + 6;
+    }
+
     auto badgeFont = option.font;
     badgeFont.setPointSizeF(std::max(7.5, badgeFont.pointSizeF() - 1.5));
     badgeFont.setWeight(QFont::DemiBold);
