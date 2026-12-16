@@ -89,6 +89,7 @@ private slots:
     void testSecurityAndTemplateValidationRegressions();
     void testSaveBackupPreservesBlockHashWatcherAndSubsequentSave();
     void testCrossPlatformFiltersSummaryFavoritesAndSubtitles();
+    void testSnapshotQueryParityAndLargeVaultPerformance();
 
 private:
     QTemporaryDir m_dir;
@@ -2936,6 +2937,328 @@ void TestVaultSession::testCrossPlatformFiltersSummaryFavoritesAndSubtitles()
     QCOMPARE(sumAfter.templateCounts.value(Tools::uuidToHex(matWifi).toUpper()), 1);
     tmplFilter.templateId = Tools::uuidToHex(matWifi).toUpper();
     QCOMPARE(session.entries(tmplFilter).first().id, kp2aWifiId);
+}
+
+void TestVaultSession::testSnapshotQueryParityAndLargeVaultPerformance()
+{
+    ClockResetGuard clockGuard;
+    const QDateTime fixedNow(QDate(2026, 6, 1), QTime(12, 0, 0), Qt::UTC);
+    auto* clock = new MockClock(fixedNow);
+    MockClock::setup(clock);
+
+    auto db = QSharedPointer<Database>::create();
+    QVERIFY(db->setKey(m_key));
+    db->metadata()->setRecycleBinEnabled(true);
+
+    auto* workGroup = new Group;
+    workGroup->setUuid(QUuid::createUuid());
+    workGroup->setName(QStringLiteral("Work"));
+    workGroup->setParent(db->rootGroup());
+
+    auto* personalGroup = new Group;
+    personalGroup->setUuid(QUuid::createUuid());
+    personalGroup->setName(QStringLiteral("Personal"));
+    personalGroup->setParent(db->rootGroup());
+
+    auto* tmplGroup = new Group;
+    tmplGroup->setUuid(QUuid::createUuid());
+    tmplGroup->setName(QStringLiteral("Templates"));
+    tmplGroup->setParent(db->rootGroup());
+    db->metadata()->setEntryTemplatesGroup(tmplGroup);
+
+    auto* customTmpl = new Entry;
+    customTmpl->setUuid(QUuid::createUuid());
+    customTmpl->setTitle(QStringLiteral("Server Credential"));
+    customTmpl->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+    customTmpl->attributes()->set(QStringLiteral("_etm_position_Host"), QStringLiteral("0"));
+    customTmpl->attributes()->set(QStringLiteral("_etm_title_Host"), QStringLiteral("Host"));
+    customTmpl->attributes()->set(QStringLiteral("_etm_type_Host"), QStringLiteral("Inline"));
+    customTmpl->setGroup(tmplGroup);
+    const QUuid customTmplId = customTmpl->uuid();
+
+    QUuid favoriteTargetId;
+    QUuid updateTargetId;
+    QUuid recycleTargetId;
+    QString searchUserToken;
+
+    for (int i = 0; i < 500; ++i) {
+        auto* e = new Entry;
+        e->setUuid(QUuid::createUuid());
+        const int scrambled = (i * 137) % 500;
+        e->setTitle(QStringLiteral("Vault Entry %1").arg(scrambled, 3, 10, QLatin1Char('0')));
+        e->setUsername(QStringLiteral("user_%1").arg(i));
+        e->setUrl(i % 2 == 0 ? QStringLiteral("https://svc%1.example.org/login").arg(i) : QString());
+
+        TimeInfo ti = e->timeInfo();
+        ti.setCreationTime(fixedNow.addSecs(-i * 120));
+        ti.setLastModificationTime(fixedNow.addSecs(-(499 - i) * 90));
+        e->setTimeInfo(ti);
+
+        if (i >= 65 && i < 80) {
+            e->setPassword(QStringLiteral("SharedLargeSecret!42"));
+        } else if (i >= 80 && i < 95) {
+            e->setPassword(QStringLiteral("1234"));
+        } else {
+            e->setPassword(QStringLiteral("Str0ng!Vault#%1#Zz").arg(i));
+        }
+
+        if (i < 25) {
+            e->addTag(QStringLiteral("favorite"));
+        }
+        if (i >= 25 && i < 50) {
+            e->setTotp(Totp::createSettings(QStringLiteral("JBSWY3DPEHPK3PXP")));
+            if (searchUserToken.isEmpty()) {
+                searchUserToken = e->username();
+            }
+        }
+        if (i >= 50 && i < 65) {
+            e->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, e->username());
+            e->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("passkey.example.org"));
+            e->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("cred-%1").arg(i));
+            e->attributes()->set(EntryAttributes::KPEX_PASSKEY_PRIVATE_KEY_PEM, QStringLiteral("pem-data"), true);
+        }
+        if (i >= 95 && i < 110) {
+            e->attributes()->set(QStringLiteral("_etm_template_uuid"), Tools::uuidToHex(customTmplId).toUpper());
+        } else if (i >= 110 && i < 120) {
+            e->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:wifi"));
+            e->attributes()->set(QStringLiteral("SSID"), QStringLiteral("Net-%1").arg(i), false);
+        }
+        if (i >= 120 && i < 130) {
+            e->addTag(QStringLiteral("dev"));
+            if (i < 125) {
+                e->addTag(QStringLiteral("ops"));
+            }
+        }
+        if (i >= 130 && i < 135) {
+            e->setExpires(true);
+            e->setExpiryTime(fixedNow.addDays(-2));
+        } else if (i >= 135 && i < 140) {
+            e->setExpires(true);
+            e->setExpiryTime(fixedNow.addDays(10));
+        } else if (i >= 140 && i < 145) {
+            e->setExpires(true);
+            e->setExpiryTime(fixedNow.addDays(40));
+        }
+
+        e->setGroup((i % 2 == 0) ? workGroup : personalGroup);
+        if (i == 400) {
+            favoriteTargetId = e->uuid();
+            updateTargetId = e->uuid();
+            recycleTargetId = e->uuid();
+        }
+    }
+
+    for (int r = 0; r < 3; ++r) {
+        auto* recEntry = new Entry;
+        recEntry->setUuid(QUuid::createUuid());
+        recEntry->setTitle(QStringLiteral("Recycled %1").arg(r));
+        recEntry->setPassword(QStringLiteral("RecycledSecret!%1").arg(r));
+        recEntry->setGroup(workGroup);
+        db->recycleEntry(recEntry);
+    }
+
+    db->updateTagList();
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.adoptDatabase(db, &error), qPrintable(error));
+
+    const auto snap1 = session.snapshot();
+    const auto snap2 = session.snapshot();
+    QVERIFY(snap1);
+    QCOMPARE(snap1.data(), snap2.data());
+    QCOMPARE(snap1->baseSummary.totalEntries, 500);
+    QCOMPARE(snap1->baseSummary.recycledEntries, 3);
+    QCOMPARE(snap1->baseSummary.favoriteEntries, 25);
+    QCOMPARE(snap1->baseSummary.totpEntries, 25);
+    QCOMPARE(snap1->baseSummary.passkeyEntries, 15);
+    QCOMPARE(snap1->baseSummary.reusedEntries, 30);
+    QCOMPARE(snap1->baseSummary.expiredEntries, 5);
+    QCOMPARE(snap1->baseSummary.expiringSoonEntries, 5);
+
+    bool weakComplete = true;
+    const auto fastBefore = session.summaryFast(&weakComplete);
+    QVERIFY(!weakComplete);
+    QCOMPARE(fastBefore.totalEntries, 500);
+    QCOMPARE(session.templates().size(), snap1->templates.size());
+    QCOMPARE(session.tagItems().size(), snap1->tagItems.size());
+
+    auto healthTasks = session.uncachedPasswordTasks();
+    QCOMPARE(healthTasks.size(), 500);
+    session.applyPasswordHealthResults(VaultSession::evaluatePasswordBatch(std::move(healthTasks)));
+
+    const auto snapHealth = session.snapshot();
+    QVERIFY(snapHealth);
+    QVERIFY(snapHealth.data() != snap1.data());
+    QVERIFY(snapHealth->weakCountComplete);
+    const auto fastAfter = session.summaryFast(&weakComplete);
+    QVERIFY(weakComplete);
+    QVERIFY(fastAfter.weakEntries >= 15);
+
+    const auto checkParity = [&](const VaultSession::EntryFilter& filter,
+                                 QList<VaultSession::EntryItem>* out = nullptr) {
+        const auto viaEntries = session.entries(filter);
+        std::optional<QSet<QUuid>> textMatches;
+        if (!VaultSession::extractTextSearchQuery(filter.query).isEmpty()) {
+            textMatches = session.searchCandidateIds(filter);
+        }
+        const auto viaSnapshot =
+            VaultSession::querySnapshot(snapHealth, filter, textMatches, Clock::currentDateTimeUtc());
+        QCOMPARE(viaSnapshot.size(), viaEntries.size());
+        for (int idx = 0; idx < viaEntries.size(); ++idx) {
+            QCOMPARE(viaSnapshot.at(idx).id, viaEntries.at(idx).id);
+            QCOMPARE(viaSnapshot.at(idx).title, viaEntries.at(idx).title);
+            QCOMPARE(viaSnapshot.at(idx).expired, viaEntries.at(idx).expired);
+            QCOMPARE(viaSnapshot.at(idx).expiringSoon, viaEntries.at(idx).expiringSoon);
+        }
+        if (out) {
+            *out = viaSnapshot;
+        }
+    };
+
+    const QList<VaultSession::SmartFilter> smartFilters = {
+        VaultSession::SmartFilter::AllItems,
+        VaultSession::SmartFilter::Favorites,
+        VaultSession::SmartFilter::Logins,
+        VaultSession::SmartFilter::WithTotp,
+        VaultSession::SmartFilter::Passkeys,
+        VaultSession::SmartFilter::Weak,
+        VaultSession::SmartFilter::Reused,
+        VaultSession::SmartFilter::Expired,
+        VaultSession::SmartFilter::ExpiringSoon,
+        VaultSession::SmartFilter::RecycleBin,
+    };
+    for (const auto smart : smartFilters) {
+        VaultSession::EntryFilter f;
+        f.smart = smart;
+        checkParity(f);
+    }
+
+    QList<VaultSession::EntryItem> items;
+    {
+        VaultSession::EntryFilter f;
+        f.smart = VaultSession::SmartFilter::Template;
+        f.templateId = customTmplId.toString();
+        checkParity(f, &items);
+        QCOMPARE(items.size(), 15);
+
+        f.templateId = QStringLiteral("builtin:wifi");
+        checkParity(f, &items);
+        QCOMPARE(items.size(), 10);
+    }
+    {
+        VaultSession::EntryFilter f;
+        f.smart = VaultSession::SmartFilter::Tag;
+        f.tag = QStringLiteral("dev");
+        checkParity(f, &items);
+        QCOMPARE(items.size(), 10);
+    }
+    {
+        VaultSession::EntryFilter f;
+        f.smart = VaultSession::SmartFilter::None;
+        f.groupId = workGroup->uuid();
+        checkParity(f, &items);
+        QCOMPARE(items.size(), 250);
+
+        f.groupId = personalGroup->uuid();
+        checkParity(f, &items);
+        QCOMPARE(items.size(), 250);
+    }
+
+    const QList<VaultSession::SortOrder> sortOrders = {
+        VaultSession::SortOrder::Default,
+        VaultSession::SortOrder::GroupOrder,
+        VaultSession::SortOrder::TitleAsc,
+        VaultSession::SortOrder::TitleDesc,
+        VaultSession::SortOrder::ModifiedDesc,
+        VaultSession::SortOrder::CreatedDesc,
+    };
+    for (const auto sortOrder : sortOrders) {
+        VaultSession::EntryFilter f;
+        f.smart = VaultSession::SmartFilter::AllItems;
+        f.sort = sortOrder;
+        checkParity(f, &items);
+        QCOMPARE(items.size(), 500);
+        if (sortOrder == VaultSession::SortOrder::TitleAsc) {
+            QCOMPARE(items.first().title, QStringLiteral("Vault Entry 000"));
+            QCOMPARE(items.last().title, QStringLiteral("Vault Entry 499"));
+        } else if (sortOrder == VaultSession::SortOrder::TitleDesc) {
+            QCOMPARE(items.first().title, QStringLiteral("Vault Entry 499"));
+            QCOMPARE(items.last().title, QStringLiteral("Vault Entry 000"));
+        }
+    }
+
+    const QStringList predicateQueries = {
+        QStringLiteral("is:favorite"),
+        QStringLiteral("is:2fa"),
+        QStringLiteral("is:passkey"),
+        QStringLiteral("is:weak"),
+        QStringLiteral("is:reused"),
+        QStringLiteral("is:expiring"),
+        QStringLiteral("is:2fa user:%1").arg(searchUserToken),
+        QStringLiteral("svc150"),
+    };
+    for (const auto& query : predicateQueries) {
+        VaultSession::EntryFilter f;
+        f.smart = VaultSession::SmartFilter::AllItems;
+        f.query = query;
+        checkParity(f, &items);
+        QVERIFY(!items.isEmpty());
+    }
+
+    // Clock advance updates expiry counts and filters WITHOUT needing snapshot rebuild
+    clock->advanceDay(20);
+    QCOMPARE(session.snapshot().data(), snapHealth.data());
+    const auto summaryLater = session.summaryFast();
+    QCOMPARE(summaryLater.expiredEntries, 10);
+    QCOMPARE(summaryLater.expiringSoonEntries, 5);
+    {
+        VaultSession::EntryFilter f;
+        f.smart = VaultSession::SmartFilter::Expired;
+        QCOMPARE(session.entries(f).size(), 10);
+        f.smart = VaultSession::SmartFilter::ExpiringSoon;
+        QCOMPARE(session.entries(f).size(), 5);
+    }
+
+    // Synchronous snapshot invalidation across mutators
+    QVERIFY2(session.setFavorite(favoriteTargetId, true, &error), qPrintable(error));
+    const auto snapAfterFav = session.snapshot();
+    QVERIFY(snapAfterFav && snapAfterFav.data() != snapHealth.data());
+    QCOMPARE(session.summaryFast().favoriteEntries, 26);
+
+    VaultSession::EntryEdit edit;
+    edit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Renamed Entry 400"));
+    QVERIFY2(session.updateEntry(updateTargetId, edit, &error), qPrintable(error));
+    const auto snapAfterUpdate = session.snapshot();
+    QVERIFY(snapAfterUpdate && snapAfterUpdate.data() != snapAfterFav.data());
+
+    QVERIFY2(session.recycleEntry(recycleTargetId, &error), qPrintable(error));
+    const auto snapAfterRecycle = session.snapshot();
+    QVERIFY(snapAfterRecycle && snapAfterRecycle.data() != snapAfterUpdate.data());
+    QCOMPARE(session.summaryFast().totalEntries, 499);
+    QCOMPARE(session.summaryFast().recycledEntries, 4);
+
+    // Direct legacyDatabase() mutation + tagListUpdated / databaseSaved invalidates snapshot cleanly
+    {
+        auto* directEntry = new Entry;
+        directEntry->setUuid(QUuid::createUuid());
+        directEntry->setTitle(QStringLiteral("Direct Merge Entry"));
+        directEntry->setPassword(QStringLiteral("DirectMerge!99"));
+        directEntry->setGroup(session.legacyDatabase()->rootGroup());
+        session.legacyDatabase()->updateTagList();
+        const auto snapAfterDirectTag = session.snapshot();
+        QVERIFY(snapAfterDirectTag && snapAfterDirectTag.data() != snapAfterRecycle.data());
+        QCOMPARE(session.summaryFast().totalEntries, 500);
+
+        directEntry->setTitle(QStringLiteral("Direct Saved Entry"));
+        session.legacyDatabase()->markAsModified();
+        session.legacyDatabase()->markAsClean();
+        const auto snapAfterClean = session.snapshot();
+        QVERIFY(snapAfterClean && snapAfterClean.data() != snapAfterDirectTag.data());
+    }
+
+    session.lock();
+    QVERIFY(!session.snapshot());
 }
 
 #include "TestVaultSession.moc"

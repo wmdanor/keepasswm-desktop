@@ -24,6 +24,7 @@
 #include <QMap>
 #include <QObject>
 #include <QPair>
+#include <QSet>
 #include <QSharedPointer>
 #include <QStringList>
 #include <QUrl>
@@ -403,6 +404,37 @@ public:
         QString templateId = {};
     };
 
+    struct EntryIndexRecord
+    {
+        EntryItem item;
+        QUuid groupId;
+        bool isRegular = false;
+        bool isLogin = false;
+        bool isRecycled = false;
+        bool hasExpiry = false;
+        QDateTime expiryTimeUtc;
+        bool isWeakCached = false;
+        bool isWeak = false;
+        bool isReused = false;
+        QString templateCanonicalId;
+        QString templateNameLower;
+        QString titleFolded;
+    };
+
+    struct VaultSnapshot
+    {
+        QVector<EntryIndexRecord> records;
+        VaultSummary baseSummary;
+        bool weakCountComplete = true;
+        QList<TagItem> tagItems;
+        QList<TemplateInfo> templates;
+        QHash<QString, QString> templateCanonicalByIdUpper;
+        QHash<QString, QString> templateCanonicalByNameLower;
+        QHash<QString, QString> builtInIdToCanonicalId;
+        QHash<QUuid, int> recordIndexById;
+        QUuid recycleBinId;
+    };
+
     struct CustomFieldEdit
     {
         std::optional<QString> originalKey;
@@ -531,6 +563,14 @@ public:
 
     QList<EntryItem> entries(const QUuid& group, const QString& query = {}) const;
     QList<EntryItem> entries(const EntryFilter& filter) const;
+    QSharedPointer<const VaultSnapshot> snapshot() const;
+    void invalidateSnapshot();
+    static QString extractTextSearchQuery(const QString& rawQuery);
+    QSet<QUuid> searchCandidateIds(const EntryFilter& filter) const;
+    static QList<EntryItem> querySnapshot(const QSharedPointer<const VaultSnapshot>& snapshot,
+                                          const EntryFilter& filter,
+                                          const std::optional<QSet<QUuid>>& textSearchMatches = std::nullopt,
+                                          const QDateTime& nowUtc = {});
     EntryDetails details(const QUuid& entry) const;
     QByteArray customIconData(const QUuid& iconUuid) const;
     QList<CustomIconItem> customIcons() const;
@@ -606,11 +646,15 @@ signals:
     void databaseReplaced();
 
 private:
+    QSharedPointer<const VaultSnapshot> buildSnapshot() const;
+    void connectDatabaseSnapshotSignals();
     PasswordStrength
     cachedStrengthForEntry(const Entry& entry, bool computeIfMissing = true, bool* cacheHit = nullptr) const;
 
     QSharedPointer<Database> m_database;
     mutable QHash<QUuid, QPair<QByteArray, PasswordStrength>> m_strengthCache;
+    mutable QSharedPointer<const VaultSnapshot> m_snapshotCache;
+    QVector<QMetaObject::Connection> m_dbSnapshotConns;
     bool m_busy = false;
     bool m_lockPending = false;
 };
