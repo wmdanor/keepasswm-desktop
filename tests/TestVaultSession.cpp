@@ -88,6 +88,7 @@ private slots:
     void testCreateUpdateMaterializeAndSaveEntryAsTemplate();
     void testSecurityAndTemplateValidationRegressions();
     void testSaveBackupPreservesBlockHashWatcherAndSubsequentSave();
+    void testCrossPlatformFiltersSummaryFavoritesAndSubtitles();
 
 private:
     QTemporaryDir m_dir;
@@ -2644,6 +2645,297 @@ void TestVaultSession::testSaveBackupPreservesBlockHashWatcherAndSubsequentSave(
     }
     QTRY_VERIFY(fileChangedSpy.count() >= 1);
     QCOMPARE(fileChangedSpy.first().at(0).toBool(), false);
+}
+
+void TestVaultSession::testCrossPlatformFiltersSummaryFavoritesAndSubtitles()
+{
+    ClockResetGuard clockGuard;
+    const QDateTime fixedNow(QDate(2026, 6, 1), QTime(12, 0, 0), Qt::UTC);
+    MockClock::setup(new MockClock(fixedNow));
+
+    const auto path = m_dir.filePath(QStringLiteral("cross-platform-filters.kdbx"));
+    QUuid rootId;
+    QUuid loginFavId;
+    QUuid loginReuseAId;
+    QUuid loginReuseBId;
+    QUuid refPassId;
+    QUuid kp2aWifiId;
+    QUuid cardEntryId;
+    QUuid bankEntryId;
+    QUuid idEntryId;
+    QUuid protectedCardId;
+    QUuid passkeyId;
+    QUuid expiringSoonId;
+    QUuid expiringLaterId;
+    QUuid expiredId;
+    QUuid vaultTmplId;
+
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        rootId = db.rootGroup()->uuid();
+
+        auto* tmplGroup = new Group;
+        tmplGroup->setUuid(QUuid::createUuid());
+        tmplGroup->setName(QStringLiteral("Templates"));
+        tmplGroup->setParent(db.rootGroup());
+        db.metadata()->setEntryTemplatesGroup(tmplGroup);
+
+        auto* customTmpl = new Entry;
+        customTmpl->setUuid(QUuid::createUuid());
+        customTmpl->setTitle(QStringLiteral("Server Credential"));
+        customTmpl->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+        customTmpl->attributes()->set(QStringLiteral("_etm_position_Hostname"), QStringLiteral("0"));
+        customTmpl->attributes()->set(QStringLiteral("_etm_title_Hostname"), QStringLiteral("Hostname"));
+        customTmpl->attributes()->set(QStringLiteral("_etm_type_Hostname"), QStringLiteral("Inline"));
+        customTmpl->setGroup(tmplGroup);
+        vaultTmplId = customTmpl->uuid();
+
+        // 1. Login + Favorite + TOTP + extra tag + URL
+        auto* e1 = new Entry;
+        e1->setUuid(QUuid::createUuid());
+        e1->setTitle(QStringLiteral("Primary Portal"));
+        e1->setUsername(QStringLiteral("alice"));
+        e1->setPassword(QStringLiteral("SharedPass!123"));
+        e1->setUrl(QStringLiteral("https://portal.example.com/auth"));
+        e1->setTotp(Totp::createSettings(QStringLiteral("JBSWY3DPEHPK3PXP")));
+        e1->addTag(QStringLiteral("favorite"));
+        e1->addTag(QStringLiteral("Dev"));
+        e1->setGroup(db.rootGroup());
+        loginFavId = e1->uuid();
+
+        // 2. Login sharing exact password with Primary Portal (also tests URL host subtitle)
+        auto* e2 = new Entry;
+        e2->setUuid(QUuid::createUuid());
+        e2->setTitle(QStringLiteral("Secondary Portal"));
+        e2->setPassword(QStringLiteral("SharedPass!123"));
+        e2->setUrl(QStringLiteral("https://app.sub.example.org:8443/login"));
+        e2->setGroup(db.rootGroup());
+        loginReuseBId = e2->uuid();
+        loginReuseAId = loginFavId;
+
+        // 3. Entry using {REF:P@...} must NOT trigger reused password detection
+        auto* refEntry = new Entry;
+        refEntry->setUuid(QUuid::createUuid());
+        refEntry->setTitle(QStringLiteral("Ref Mirror"));
+        refEntry->setUsername(QStringLiteral("mirror"));
+        refEntry->setPassword(QStringLiteral("{REF:P@I:%1}").arg(Tools::uuidToHex(loginFavId).toUpper()));
+        refEntry->setGroup(db.rootGroup());
+        refPassId = refEntry->uuid();
+
+        // 4. KP2A_TemplateId pointing to unmaterialized builtin Wi-Fi template + SSID subtitle
+        auto* wifiEntry = new Entry;
+        wifiEntry->setUuid(QUuid::createUuid());
+        wifiEntry->setTitle(QStringLiteral("Office Wi-Fi"));
+        wifiEntry->setPassword(QStringLiteral("UniqueWifiPass!9"));
+        wifiEntry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:wifi"));
+        wifiEntry->attributes()->set(QStringLiteral("SSID"), QStringLiteral("CorpNet-5G"), false);
+        wifiEntry->setGroup(db.rootGroup());
+        kp2aWifiId = wifiEntry->uuid();
+
+        // 5. Materialized custom template entry (linked by braced UUID string) + Passkey
+        auto* srvEntry = new Entry;
+        srvEntry->setUuid(QUuid::createUuid());
+        srvEntry->setTitle(QStringLiteral("Prod Bastion"));
+        srvEntry->setPassword(QStringLiteral("UniqueBastionPass!8"));
+        srvEntry->attributes()->set(QStringLiteral("_etm_template_uuid"), vaultTmplId.toString());
+        srvEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("bastion@corp"));
+        srvEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("corp.example"));
+        srvEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("cred-123"));
+        srvEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_PRIVATE_KEY_PEM, QStringLiteral("pem"), true);
+        srvEntry->setGroup(db.rootGroup());
+        passkeyId = srvEntry->uuid();
+
+        // 6. Card entry (unprotected card number -> last 4 subtitle) + expiring soon (10 days)
+        auto* cardEntry = new Entry;
+        cardEntry->setUuid(QUuid::createUuid());
+        cardEntry->setTitle(QStringLiteral("Corporate Visa"));
+        cardEntry->setPassword(QStringLiteral("UniqueCardPin!7"));
+        cardEntry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("Credit Card"));
+        cardEntry->attributes()->set(QStringLiteral("Card Number"), QStringLiteral("4111 2222 3333 9876"), false);
+        cardEntry->attributes()->set(QStringLiteral("CVV"), QStringLiteral("999"), true);
+        cardEntry->setExpires(true);
+        cardEntry->setExpiryTime(fixedNow.addDays(10));
+        cardEntry->setGroup(db.rootGroup());
+        cardEntryId = cardEntry->uuid();
+        expiringSoonId = cardEntryId;
+
+        // 7. Protected card number MUST NOT appear in subtitle + expiring > 30 days
+        auto* protCard = new Entry;
+        protCard->setUuid(QUuid::createUuid());
+        protCard->setTitle(QStringLiteral("Secret Card"));
+        protCard->setPassword(QStringLiteral("UniqueProtCard!6"));
+        protCard->attributes()->set(QStringLiteral("Card Number"), QStringLiteral("5500 0000 0000 1234"), true);
+        protCard->setExpires(true);
+        protCard->setExpiryTime(fixedNow.addDays(45));
+        protCard->setGroup(db.rootGroup());
+        protectedCardId = protCard->uuid();
+        expiringLaterId = protectedCardId;
+
+        // 8. Bank entry (Bank Name subtitle) + Identity entry (Email subtitle) + already-expired entry
+        auto* bank = new Entry;
+        bank->setUuid(QUuid::createUuid());
+        bank->setTitle(QStringLiteral("Checking"));
+        bank->setPassword(QStringLiteral("UniqueBankPass!5"));
+        bank->attributes()->set(QStringLiteral("Bank Name"), QStringLiteral("First National"), false);
+        bank->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:bank-account"));
+        bank->setGroup(db.rootGroup());
+        bankEntryId = bank->uuid();
+
+        auto* ident = new Entry;
+        ident->setUuid(QUuid::createUuid());
+        ident->setTitle(QStringLiteral("Work Profile"));
+        ident->setPassword(QStringLiteral("UniqueIdPass!4"));
+        ident->attributes()->set(QStringLiteral("Email"), QStringLiteral("id@example.net"), false);
+        ident->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:identity"));
+        ident->setExpires(true);
+        ident->setExpiryTime(fixedNow.addDays(-1));
+        ident->setGroup(db.rootGroup());
+        idEntryId = ident->uuid();
+        expiredId = idEntryId;
+
+        db.updateTagList();
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    // Check summary metrics (template definitions must be excluded from active totals)
+    const auto sum = session.summary();
+    QCOMPARE(sum.totalEntries, 9);
+    QCOMPARE(sum.favoriteEntries, 1);
+    QCOMPARE(sum.totpEntries, 1);
+    QCOMPARE(sum.passkeyEntries, 1);
+    QCOMPARE(sum.reusedEntries, 2);
+    QCOMPARE(sum.expiredEntries, 1);
+    QCOMPARE(sum.expiringSoonEntries, 1);
+    // Logins = Primary Portal, Secondary Portal, Ref Mirror, Secret Card (4 untemplated active entries)
+    QCOMPARE(sum.loginEntries, 4);
+
+    const QString srvTmplHex = Tools::uuidToHex(vaultTmplId).toUpper();
+    QCOMPARE(sum.templateCounts.value(srvTmplHex), 1);
+    QCOMPARE(sum.templateCounts.value(QStringLiteral("builtin:wifi")), 1);
+    QCOMPARE(sum.templateCounts.value(QStringLiteral("builtin:credit-card")), 1);
+    QCOMPARE(sum.templateCounts.value(QStringLiteral("builtin:bank-account")), 1);
+    QCOMPARE(sum.templateCounts.value(QStringLiteral("builtin:identity")), 1);
+
+    // "Favorite" tag must not clutter tagItems()
+    const auto tags = session.tagItems();
+    QCOMPARE(tags.size(), 1);
+    QCOMPARE(tags.first().name, QStringLiteral("Dev"));
+
+    // Verify KP2A_TemplateId is hidden from visible custom fields while built-in template schema applies
+    const auto wifiDetails = session.details(kp2aWifiId);
+    QCOMPARE(wifiDetails.templateName, QStringLiteral("Wi-Fi Network"));
+    QVERIFY(wifiDetails.hasTemplateSchema);
+    QVERIFY(session.fieldValue(kp2aWifiId, QStringLiteral("KP2A_TemplateId")).isEmpty());
+    for (const auto& field : wifiDetails.fields) {
+        QVERIFY(field.key != QStringLiteral("KP2A_TemplateId"));
+    }
+
+    const auto makeSmartFilter = [](VaultSession::SmartFilter smart) {
+        VaultSession::EntryFilter f;
+        f.smart = smart;
+        return f;
+    };
+
+    // Favorites filter + search predicates + batch toggle
+    const auto favs = session.entries(makeSmartFilter(VaultSession::SmartFilter::Favorites));
+    QCOMPARE(favs.size(), 1);
+    QCOMPARE(favs.first().id, loginFavId);
+    QVERIFY(favs.first().isFavorite);
+
+    QVERIFY(session.setFavorite(bankEntryId, true, &error));
+    QCOMPARE(session.entries(makeSmartFilter(VaultSession::SmartFilter::Favorites)).size(), 2);
+    QVERIFY(session.details(bankEntryId).isFavorite);
+    QVERIFY(session.setFavorite(loginFavId, false, &error));
+    QVERIFY(!session.details(loginFavId).isFavorite);
+    QCOMPARE(session.entries(makeSmartFilter(VaultSession::SmartFilter::Favorites)).size(), 1);
+    QCOMPARE(session.tagItems().size(), 1);
+
+    // Logins filter
+    const auto logins = session.entries(makeSmartFilter(VaultSession::SmartFilter::Logins));
+    QCOMPARE(logins.size(), 4);
+    QSet<QUuid> loginIds;
+    for (const auto& item : logins) {
+        loginIds.insert(item.id);
+    }
+    QVERIFY(loginIds.contains(loginFavId));
+    QVERIFY(loginIds.contains(loginReuseBId));
+    QVERIFY(loginIds.contains(refPassId));
+    QVERIFY(loginIds.contains(protectedCardId));
+    QVERIFY(!loginIds.contains(kp2aWifiId));
+
+    // Passkeys, Reused, ExpiringSoon, and Template filters
+    const auto passkeys = session.entries(makeSmartFilter(VaultSession::SmartFilter::Passkeys));
+    QCOMPARE(passkeys.size(), 1);
+    QCOMPARE(passkeys.first().id, passkeyId);
+    QVERIFY(passkeys.first().hasPasskey);
+
+    const auto reused = session.entries(makeSmartFilter(VaultSession::SmartFilter::Reused));
+    QCOMPARE(reused.size(), 2);
+    QSet<QUuid> reusedIds;
+    for (const auto& item : reused) {
+        reusedIds.insert(item.id);
+    }
+    QVERIFY(reusedIds.contains(loginReuseAId));
+    QVERIFY(reusedIds.contains(loginReuseBId));
+    QVERIFY(!reusedIds.contains(refPassId));
+
+    const auto expSoon = session.entries(makeSmartFilter(VaultSession::SmartFilter::ExpiringSoon));
+    QCOMPARE(expSoon.size(), 1);
+    QCOMPARE(expSoon.first().id, expiringSoonId);
+    QVERIFY(expSoon.first().expiringSoon);
+    QVERIFY(session.details(expiringSoonId).expiringSoon);
+    QVERIFY(!session.details(expiringLaterId).expiringSoon);
+    QVERIFY(!session.details(expiredId).expiringSoon);
+
+    VaultSession::EntryFilter tmplFilter;
+    tmplFilter.smart = VaultSession::SmartFilter::Template;
+    tmplFilter.templateId = QStringLiteral("builtin:wifi");
+    QCOMPARE(session.entries(tmplFilter).size(), 1);
+    tmplFilter.templateId = vaultTmplId.toString();
+    QCOMPARE(session.entries(tmplFilter).size(), 1);
+
+    // Extended search predicates
+    VaultSession::EntryFilter qFilter;
+    qFilter.smart = VaultSession::SmartFilter::AllItems;
+    qFilter.query = QStringLiteral("is:favorite");
+    QCOMPARE(session.entries(qFilter).first().id, bankEntryId);
+    qFilter.query = QStringLiteral("is:fav");
+    QCOMPARE(session.entries(qFilter).first().id, bankEntryId);
+    qFilter.query = QStringLiteral("is:passkey");
+    QCOMPARE(session.entries(qFilter).first().id, passkeyId);
+    qFilter.query = QStringLiteral("is:reused");
+    QCOMPARE(session.entries(qFilter).size(), 2);
+    qFilter.query = QStringLiteral("is:expiring");
+    QCOMPARE(session.entries(qFilter).first().id, expiringSoonId);
+    qFilter.query = QStringLiteral("is:2fa user:alice");
+    QCOMPARE(session.entries(qFilter).first().id, loginFavId);
+
+    // Smart subtitles (and strict protection against leaking protected card numbers)
+    QHash<QUuid, VaultSession::EntryItem> byId;
+    for (const auto& item : session.entries(makeSmartFilter(VaultSession::SmartFilter::AllItems))) {
+        byId.insert(item.id, item);
+    }
+    QCOMPARE(byId.value(loginFavId).subtitle, QStringLiteral("alice"));
+    QCOMPARE(byId.value(loginReuseBId).subtitle, QStringLiteral("app.sub.example.org"));
+    QCOMPARE(byId.value(kp2aWifiId).subtitle, QStringLiteral("CorpNet-5G"));
+    QCOMPARE(byId.value(cardEntryId).subtitle, QStringLiteral("•••• 9876"));
+    QCOMPARE(byId.value(bankEntryId).subtitle, QStringLiteral("First National"));
+    QCOMPARE(byId.value(idEntryId).subtitle, QStringLiteral("id@example.net"));
+    QVERIFY(!byId.value(protectedCardId).subtitle.contains(QStringLiteral("1234")));
+
+    // Materializing built-in wifi merges templateCounts onto the new vault UUID cleanly
+    const QUuid matWifi = session.materializeBuiltInTemplate(QStringLiteral("builtin:wifi"), &error);
+    QVERIFY2(!matWifi.isNull(), qPrintable(error));
+    const auto sumAfter = session.summaryFast();
+    QCOMPARE(sumAfter.templateCounts.value(Tools::uuidToHex(matWifi).toUpper()), 1);
+    tmplFilter.templateId = Tools::uuidToHex(matWifi).toUpper();
+    QCOMPARE(session.entries(tmplFilter).first().id, kp2aWifiId);
 }
 
 #include "TestVaultSession.moc"

@@ -62,12 +62,14 @@
 namespace
 {
     const auto TemplateUuid = QStringLiteral("_etm_template_uuid");
+    const auto Kp2aTemplateIdKey = QStringLiteral("KP2A_TemplateId");
     const auto TemplateMarker = QStringLiteral("_etm_template");
     const auto TemplatePrefix = QStringLiteral("_etm_");
     const auto TemplatePosition = QStringLiteral("_etm_position_");
     const auto TemplateTitle = QStringLiteral("_etm_title_");
     const auto TemplateType = QStringLiteral("_etm_type_");
     const auto CustomFieldOrder = QStringLiteral("KeePassXC.CustomFieldOrder");
+    const auto FavoriteTagName = QStringLiteral("Favorite");
 
     void setError(QString* error, const QString& message)
     {
@@ -155,7 +157,7 @@ namespace
 
     bool isFieldVisible(const QString& key)
     {
-        return !key.startsWith(TemplatePrefix) && !EntryAttributes::isPasskeyAttribute(key)
+        return !key.startsWith(TemplatePrefix) && key != Kp2aTemplateIdKey && !EntryAttributes::isPasskeyAttribute(key)
                && key != EntryAttributes::RememberCmdExecAttr && !isTotpAttribute(key)
                && !isAdditionalUrlAttribute(key);
     }
@@ -232,21 +234,6 @@ namespace
                    && marker.compare(QLatin1String("false"), Qt::CaseInsensitive) != 0;
         }
         return isInSubtree(entry.group(), database.metadata()->entryTemplatesGroup());
-    }
-
-    const Entry* findTemplate(const Database& database, const Entry& entry)
-    {
-        const auto templateId = parseTemplateUuidLink(entry.attributes()->value(TemplateUuid));
-        if (templateId.isNull()) {
-            return nullptr;
-        }
-        const auto* definition = database.rootGroup()->findEntryByUuid(templateId);
-        if (definition
-            && (definition->attributes()->hasKey(TemplateMarker)
-                || isInSubtree(definition->group(), database.metadata()->entryTemplatesGroup()))) {
-            return definition;
-        }
-        return nullptr;
     }
 
     VaultSession::FieldType parseFieldType(const QString& typeString, bool isProtectedAttr, const QString& key)
@@ -627,9 +614,167 @@ namespace
         return true;
     }
 
+    const Entry* findTemplateByName(const Database& database, const QString& name)
+    {
+        for (const auto* entry : database.rootGroup()->entriesRecursive(false)) {
+            if (!entry || !isTemplateEntry(database, *entry)) {
+                continue;
+            }
+            const auto* attrs = entry->attributes();
+            if (!isMasked(attrs, EntryAttributes::TitleKey) && entry->title().compare(name, Qt::CaseInsensitive) == 0) {
+                return entry;
+            }
+        }
+        return nullptr;
+    }
+
+    std::optional<VaultSession::TemplateInfo> findBuiltInTemplate(const QString& idOrName)
+    {
+        const auto trimmed = idOrName.trimmed();
+        if (trimmed.isEmpty()) {
+            return std::nullopt;
+        }
+        for (const auto& tmpl : builtInTemplates()) {
+            if (tmpl.id.compare(trimmed, Qt::CaseInsensitive) == 0
+                || tmpl.name.compare(trimmed, Qt::CaseInsensitive) == 0) {
+                return tmpl;
+            }
+        }
+        return std::nullopt;
+    }
+
+    const Entry* findTemplate(const Database& database, const Entry& entry)
+    {
+        const auto isValidDef = [&database](const Entry* definition) {
+            return definition
+                   && (definition->attributes()->hasKey(TemplateMarker)
+                       || isInSubtree(definition->group(), database.metadata()->entryTemplatesGroup()));
+        };
+
+        const auto templateId = parseTemplateUuidLink(entry.attributes()->value(TemplateUuid));
+        if (!templateId.isNull()) {
+            if (const auto* definition = database.rootGroup()->findEntryByUuid(templateId); isValidDef(definition)) {
+                return definition;
+            }
+        }
+
+        const auto kp2aRaw = entry.attributes()->value(Kp2aTemplateIdKey).trimmed();
+        if (!kp2aRaw.isEmpty()) {
+            const auto kp2aUuid = parseTemplateUuidLink(kp2aRaw);
+            if (!kp2aUuid.isNull()) {
+                if (const auto* definition = database.rootGroup()->findEntryByUuid(kp2aUuid); isValidDef(definition)) {
+                    return definition;
+                }
+            }
+            if (const auto builtIn = findBuiltInTemplate(kp2aRaw)) {
+                if (const auto* materialized = findTemplateByName(database, builtIn->name)) {
+                    return materialized;
+                }
+            }
+            if (const auto* byName = findTemplateByName(database, kp2aRaw)) {
+                return byName;
+            }
+        }
+        return nullptr;
+    }
+
+    bool isFavoriteTag(const QString& tag)
+    {
+        return tag.trimmed().compare(FavoriteTagName, Qt::CaseInsensitive) == 0;
+    }
+
+    bool isFavoriteEntry(const Entry& entry)
+    {
+        const auto tags = entry.tagList();
+        return std::any_of(tags.cbegin(), tags.cend(), [](const QString& tag) { return isFavoriteTag(tag); });
+    }
+
+    bool isExpiringSoonEntry(const Entry& entry, const QDateTime& nowUtc)
+    {
+        if (!entry.timeInfo().expires()) {
+            return false;
+        }
+        const auto expiryUtc = entry.timeInfo().expiryTime().toUTC();
+        return expiryUtc > nowUtc && expiryUtc <= nowUtc.addDays(30);
+    }
+
+    QString resolveEntryTemplateInfo(const Database& database, const Entry& entry, QString* outTemplateName = nullptr)
+    {
+        if (const auto* definition = findTemplate(database, entry)) {
+            if (outTemplateName && !isMasked(definition->attributes(), EntryAttributes::TitleKey)) {
+                *outTemplateName = definition->title();
+            }
+            return Tools::uuidToHex(definition->uuid()).toUpper();
+        }
+
+        const auto kp2aRaw = entry.attributes()->value(Kp2aTemplateIdKey).trimmed();
+        if (!kp2aRaw.isEmpty()) {
+            if (const auto builtIn = findBuiltInTemplate(kp2aRaw)) {
+                if (outTemplateName) {
+                    *outTemplateName = builtIn->name;
+                }
+                return builtIn->id;
+            }
+        }
+        if (outTemplateName) {
+            outTemplateName->clear();
+        }
+        return {};
+    }
+
     bool isRegularEntry(const Database& database, const Entry& entry)
     {
-        return !entry.isRecycled() && !isInSubtree(entry.group(), database.metadata()->entryTemplatesGroup());
+        return !entry.isRecycled() && !isTemplateEntry(database, entry);
+    }
+
+    bool isLoginEntry(const Database& database, const Entry& entry)
+    {
+        if (!isRegularEntry(database, entry)) {
+            return false;
+        }
+        QString tmplName;
+        return resolveEntryTemplateInfo(database, entry, &tmplName).isEmpty() && tmplName.isEmpty();
+    }
+
+    bool matchesTemplateFilter(const Database& database, const Entry& entry, const QString& templateIdOrName)
+    {
+        const auto target = templateIdOrName.trimmed();
+        if (target.isEmpty()) {
+            return true;
+        }
+
+        QString entryTmplName;
+        const QString entryTmplId = resolveEntryTemplateInfo(database, entry, &entryTmplName);
+        if (entryTmplId.isEmpty() && entryTmplName.isEmpty()) {
+            return false;
+        }
+        if (!entryTmplId.isEmpty() && entryTmplId.compare(target, Qt::CaseInsensitive) == 0) {
+            return true;
+        }
+        if (!entryTmplName.isEmpty() && entryTmplName.compare(target, Qt::CaseInsensitive) == 0) {
+            return true;
+        }
+
+        const auto targetUuid = parseTemplateUuidLink(target);
+        if (!targetUuid.isNull()) {
+            const auto targetHex = Tools::uuidToHex(targetUuid).toUpper();
+            if (!entryTmplId.isEmpty() && entryTmplId.compare(targetHex, Qt::CaseInsensitive) == 0) {
+                return true;
+            }
+            if (const auto* targetDef = database.rootGroup()->findEntryByUuid(targetUuid);
+                targetDef && !isMasked(targetDef->attributes(), EntryAttributes::TitleKey)) {
+                if (!entryTmplName.isEmpty() && entryTmplName.compare(targetDef->title(), Qt::CaseInsensitive) == 0) {
+                    return true;
+                }
+            }
+        }
+
+        if (const auto builtIn = findBuiltInTemplate(target)) {
+            if (!entryTmplName.isEmpty() && entryTmplName.compare(builtIn->name, Qt::CaseInsensitive) == 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     VaultSession::GroupItem buildGroupItem(const Database& db, const Group* group)
@@ -722,6 +867,36 @@ namespace
         return digest;
     }
 
+    QByteArray rawPasswordDigestForReuse(const Entry& entry)
+    {
+        const auto rawPassword = entry.password();
+        if (rawPassword.isEmpty() || rawPassword.startsWith(QLatin1String("{REF:"), Qt::CaseInsensitive)) {
+            return {};
+        }
+        return passwordDigest(rawPassword);
+    }
+
+    QSet<QByteArray> collectReusedPasswordDigests(const Database& database)
+    {
+        QHash<QByteArray, int> counts;
+        for (const auto* entry : database.rootGroup()->entriesRecursive(false)) {
+            if (!entry || !isRegularEntry(database, *entry)) {
+                continue;
+            }
+            const auto digest = rawPasswordDigestForReuse(*entry);
+            if (!digest.isEmpty()) {
+                counts[digest] += 1;
+            }
+        }
+        QSet<QByteArray> reused;
+        for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
+            if (it.value() >= 2) {
+                reused.insert(it.key());
+            }
+        }
+        return reused;
+    }
+
     bool isWeakQuality(VaultSession::PasswordStrength::Quality quality)
     {
         return quality == VaultSession::PasswordStrength::Quality::Bad
@@ -729,33 +904,109 @@ namespace
                || quality == VaultSession::PasswordStrength::Quality::Weak;
     }
 
-    VaultSession::EntryItem makeEntryItem(const Database& database, const Entry& entry)
+    QString tryUnprotectedAttr(const EntryAttributes* attributes, const QString& key)
+    {
+        if (!attributes || !attributes->hasKey(key) || attributes->isProtected(key)) {
+            return {};
+        }
+        return attributes->value(key).trimmed();
+    }
+
+    QString buildSmartEntrySubtitle(const Entry& entry,
+                                    const QString& username,
+                                    const QString& url,
+                                    const QString& templateName,
+                                    const QString& groupName)
+    {
+        if (!username.trimmed().isEmpty()) {
+            return username.trimmed();
+        }
+
+        const auto* attributes = entry.attributes();
+        const bool isCardLike =
+            templateName.contains(QLatin1String("Card"), Qt::CaseInsensitive)
+            || (attributes
+                && (attributes->hasKey(QStringLiteral("Card Number")) || attributes->hasKey(QStringLiteral("CVV"))
+                    || attributes->hasKey(QStringLiteral("Cardholder"))));
+        if (isCardLike) {
+            QString cardNum = tryUnprotectedAttr(attributes, QStringLiteral("Card Number"));
+            if (cardNum.isEmpty()) {
+                cardNum = tryUnprotectedAttr(attributes, QStringLiteral("Number"));
+            }
+            if (!cardNum.isEmpty()) {
+                QString digits;
+                for (const QChar ch : cardNum) {
+                    if (ch >= QLatin1Char('0') && ch <= QLatin1Char('9')) {
+                        digits.append(ch);
+                    }
+                }
+                if (digits.size() >= 4) {
+                    return QStringLiteral("•••• %1").arg(digits.right(4));
+                }
+            }
+        }
+
+        for (const auto& bankKey : {QStringLiteral("Bank Name"), QStringLiteral("Account Holder")}) {
+            if (const auto val = tryUnprotectedAttr(attributes, bankKey); !val.isEmpty()) {
+                return val;
+            }
+        }
+        if (const auto ssid = tryUnprotectedAttr(attributes, QStringLiteral("SSID")); !ssid.isEmpty()) {
+            return ssid;
+        }
+        for (const auto& idKey : {QStringLiteral("Email"), QStringLiteral("Full Name")}) {
+            if (const auto val = tryUnprotectedAttr(attributes, idKey); !val.isEmpty()) {
+                return val;
+            }
+        }
+
+        const auto trimmedUrl = url.trimmed();
+        if (!trimmedUrl.isEmpty()) {
+            const QUrl parsed = QUrl::fromUserInput(trimmedUrl);
+            return !parsed.host().isEmpty() ? parsed.host() : trimmedUrl;
+        }
+
+        if (!templateName.isEmpty()) {
+            return templateName;
+        }
+        return groupName;
+    }
+
+    VaultSession::EntryItem makeEntryItem(const Database& database, const Entry& entry, const QDateTime& nowUtc)
     {
         const auto* attributes = entry.attributes();
         const auto title = attributes->isProtected(EntryAttributes::TitleKey) ? QString() : entry.title();
         const auto username = attributes->isProtected(EntryAttributes::UserNameKey) ? QString() : entry.username();
         const auto url = attributes->isProtected(EntryAttributes::URLKey) ? QString() : entry.url();
+        const auto groupName = entry.group() ? entry.group()->name() : QString();
+
         QString templateName;
-        if (const auto* definition = findTemplate(database, entry)) {
-            if (!isMasked(definition->attributes(), EntryAttributes::TitleKey)) {
-                templateName = definition->title();
-            }
-        }
-        return {entry.uuid(),
-                title,
-                username,
-                entry.hasValidTotp(),
-                entry.isRecycled(),
-                entry.iconNumber(),
-                entry.iconUuid(),
-                url,
-                entry.group() ? entry.group()->name() : QString(),
-                entry.tagList(),
-                entry.isExpired(),
-                !entry.attachments()->isEmpty(),
-                entry.timeInfo().creationTime().toLocalTime(),
-                entry.timeInfo().lastModificationTime().toLocalTime(),
-                templateName};
+        const QString templateId = resolveEntryTemplateInfo(database, entry, &templateName);
+        const bool recycled = entry.isRecycled();
+        const bool expired = entry.isExpired();
+
+        VaultSession::EntryItem item;
+        item.id = entry.uuid();
+        item.title = title;
+        item.username = username;
+        item.hasTotp = entry.hasValidTotp();
+        item.recycled = recycled;
+        item.iconNumber = entry.iconNumber();
+        item.iconUuid = entry.iconUuid();
+        item.url = url;
+        item.groupName = groupName;
+        item.tags = entry.tagList();
+        item.expired = expired;
+        item.hasAttachments = !entry.attachments()->isEmpty();
+        item.creationTime = entry.timeInfo().creationTime().toLocalTime();
+        item.lastModificationTime = entry.timeInfo().lastModificationTime().toLocalTime();
+        item.templateName = templateName;
+        item.templateId = templateId;
+        item.subtitle = buildSmartEntrySubtitle(entry, username, url, templateName, groupName);
+        item.isFavorite = isFavoriteEntry(entry);
+        item.hasPasskey = entry.hasPasskey();
+        item.expiringSoon = !recycled && !expired && isExpiringSoonEntry(entry, nowUtc);
+        return item;
     }
 
     bool validateAndBuildTotp(const VaultSession::TotpEdit& totpEdit,
@@ -893,20 +1144,6 @@ namespace
         std::optional<VaultSession::TemplateInfo> builtInToCreate;
         QList<VaultSession::TemplateField> schema;
     };
-
-    const Entry* findTemplateByName(const Database& database, const QString& name)
-    {
-        for (const auto* entry : database.rootGroup()->entriesRecursive(false)) {
-            if (!entry || !isTemplateEntry(database, *entry)) {
-                continue;
-            }
-            const auto* attrs = entry->attributes();
-            if (!isMasked(attrs, EntryAttributes::TitleKey) && entry->title().compare(name, Qt::CaseInsensitive) == 0) {
-                return entry;
-            }
-        }
-        return nullptr;
-    }
 
     bool resolveTemplateEdit(const Database& database,
                              const Entry* existingEntry,
@@ -1236,6 +1473,9 @@ namespace
             }
         }
         result.tags = entry.tagList();
+        result.isFavorite = isFavoriteEntry(entry);
+        result.expiringSoon =
+            !result.recycled && !result.expired && isExpiringSoonEntry(entry, Clock::currentDateTimeUtc());
         if (computeStrength) {
             result.passwordStrength = VaultSession::evaluatePassword(effectiveEntryPassword(entry));
         }
@@ -1285,6 +1525,19 @@ namespace
                 custom.begin(), custom.end(), [templateFields](const QString& first, const QString& second) {
                     return fieldPosition(templateFields, first) < fieldPosition(templateFields, second);
                 });
+        } else if (!result.isTemplateDefinition) {
+            QString builtInName;
+            const QString builtInId = resolveEntryTemplateInfo(database, entry, &builtInName);
+            if (!builtInId.isEmpty()) {
+                for (const auto& tmpl : builtInTemplates()) {
+                    if (tmpl.id.compare(builtInId, Qt::CaseInsensitive) == 0) {
+                        result.templateName = tmpl.name;
+                        result.templateSchemaFields = tmpl.fields;
+                        result.hasTemplateSchema = !tmpl.fields.isEmpty();
+                        break;
+                    }
+                }
+            }
         }
         keys.append(orderedCustomFields(custom, entry.customData()->value(CustomFieldOrder)));
 
@@ -2255,7 +2508,22 @@ VaultSession::VaultSummary VaultSession::summary() const
     if (!m_database || m_busy) {
         return result;
     }
+
+    const QDateTime nowUtc = Clock::currentDateTimeUtc();
+    const auto tmplList = templates();
+    QHash<QString, QString> canonicalByNameLower;
+    QHash<QString, QString> canonicalByIdUpper;
+    for (const auto& tmpl : tmplList) {
+        canonicalByIdUpper.insert(tmpl.id.toUpper(), tmpl.id);
+        canonicalByNameLower.insert(tmpl.name.toLower(), tmpl.id);
+        result.templateCounts.insert(tmpl.id, 0);
+    }
+
+    QHash<QByteArray, int> reuseCounts;
     for (const auto* entry : m_database->rootGroup()->entriesRecursive(false)) {
+        if (!entry) {
+            continue;
+        }
         if (entry->isRecycled()) {
             ++result.recycledEntries;
             continue;
@@ -2264,14 +2532,46 @@ VaultSession::VaultSummary VaultSession::summary() const
             continue;
         }
         ++result.totalEntries;
+        if (isFavoriteEntry(*entry)) {
+            ++result.favoriteEntries;
+        }
         if (entry->hasValidTotp()) {
             ++result.totpEntries;
+        }
+        if (entry->hasPasskey()) {
+            ++result.passkeyEntries;
         }
         if (isWeakQuality(cachedStrengthForEntry(*entry, true).quality)) {
             ++result.weakEntries;
         }
         if (entry->isExpired()) {
             ++result.expiredEntries;
+        } else if (isExpiringSoonEntry(*entry, nowUtc)) {
+            ++result.expiringSoonEntries;
+        }
+
+        QString tmplName;
+        const QString tmplId = resolveEntryTemplateInfo(*m_database, *entry, &tmplName);
+        if (tmplId.isEmpty() && tmplName.isEmpty()) {
+            ++result.loginEntries;
+        } else {
+            QString canonical = canonicalByIdUpper.value(tmplId.toUpper());
+            if (canonical.isEmpty() && !tmplName.isEmpty()) {
+                canonical = canonicalByNameLower.value(tmplName.toLower());
+            }
+            if (!canonical.isEmpty()) {
+                result.templateCounts[canonical] += 1;
+            }
+        }
+
+        const QByteArray digest = rawPasswordDigestForReuse(*entry);
+        if (!digest.isEmpty()) {
+            reuseCounts[digest] += 1;
+        }
+    }
+    for (auto it = reuseCounts.cbegin(); it != reuseCounts.cend(); ++it) {
+        if (it.value() >= 2) {
+            result.reusedEntries += it.value();
         }
     }
     return result;
@@ -2286,7 +2586,22 @@ VaultSession::VaultSummary VaultSession::summaryFast(bool* weakCountComplete) co
     if (!m_database || m_busy) {
         return result;
     }
+
+    const QDateTime nowUtc = Clock::currentDateTimeUtc();
+    const auto tmplList = templates();
+    QHash<QString, QString> canonicalByNameLower;
+    QHash<QString, QString> canonicalByIdUpper;
+    for (const auto& tmpl : tmplList) {
+        canonicalByIdUpper.insert(tmpl.id.toUpper(), tmpl.id);
+        canonicalByNameLower.insert(tmpl.name.toLower(), tmpl.id);
+        result.templateCounts.insert(tmpl.id, 0);
+    }
+
+    QHash<QByteArray, int> reuseCounts;
     for (const auto* entry : m_database->rootGroup()->entriesRecursive(false)) {
+        if (!entry) {
+            continue;
+        }
         if (entry->isRecycled()) {
             ++result.recycledEntries;
             continue;
@@ -2295,8 +2610,14 @@ VaultSession::VaultSummary VaultSession::summaryFast(bool* weakCountComplete) co
             continue;
         }
         ++result.totalEntries;
+        if (isFavoriteEntry(*entry)) {
+            ++result.favoriteEntries;
+        }
         if (entry->hasValidTotp()) {
             ++result.totpEntries;
+        }
+        if (entry->hasPasskey()) {
+            ++result.passkeyEntries;
         }
         bool hit = false;
         const auto quality = cachedStrengthForEntry(*entry, false, &hit).quality;
@@ -2308,6 +2629,32 @@ VaultSession::VaultSummary VaultSession::summaryFast(bool* weakCountComplete) co
         }
         if (entry->isExpired()) {
             ++result.expiredEntries;
+        } else if (isExpiringSoonEntry(*entry, nowUtc)) {
+            ++result.expiringSoonEntries;
+        }
+
+        QString tmplName;
+        const QString tmplId = resolveEntryTemplateInfo(*m_database, *entry, &tmplName);
+        if (tmplId.isEmpty() && tmplName.isEmpty()) {
+            ++result.loginEntries;
+        } else {
+            QString canonical = canonicalByIdUpper.value(tmplId.toUpper());
+            if (canonical.isEmpty() && !tmplName.isEmpty()) {
+                canonical = canonicalByNameLower.value(tmplName.toLower());
+            }
+            if (!canonical.isEmpty()) {
+                result.templateCounts[canonical] += 1;
+            }
+        }
+
+        const QByteArray digest = rawPasswordDigestForReuse(*entry);
+        if (!digest.isEmpty()) {
+            reuseCounts[digest] += 1;
+        }
+    }
+    for (auto it = reuseCounts.cbegin(); it != reuseCounts.cend(); ++it) {
+        if (it.value() >= 2) {
+            result.reusedEntries += it.value();
         }
     }
     return result;
@@ -2358,10 +2705,13 @@ QList<VaultSession::TagItem> VaultSession::tagItems() const
     }
     QHash<QString, int> counts;
     for (const auto* entry : m_database->rootGroup()->entriesRecursive(false)) {
-        if (!isRegularEntry(*m_database, *entry)) {
+        if (!entry || !isRegularEntry(*m_database, *entry)) {
             continue;
         }
         for (const auto& tag : entry->tagList()) {
+            if (isFavoriteTag(tag)) {
+                continue;
+            }
             counts[tag] += 1;
         }
     }
@@ -2377,7 +2727,11 @@ QList<VaultSession::TagItem> VaultSession::tagItems() const
 
 QList<VaultSession::EntryItem> VaultSession::entries(const QUuid& group, const QString& query) const
 {
-    return entries(EntryFilter{SmartFilter::None, group, {}, query, false, false, SortOrder::Default});
+    EntryFilter filter;
+    filter.smart = SmartFilter::None;
+    filter.groupId = group;
+    filter.query = query;
+    return entries(filter);
 }
 
 QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) const
@@ -2387,7 +2741,86 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
         return result;
     }
 
-    const auto queryTrimmed = filter.query.trimmed();
+    struct ExtendedQueryPredicates
+    {
+        bool favorite = false;
+        bool totp = false;
+        bool passkey = false;
+        bool weak = false;
+        bool reused = false;
+        bool expiring = false;
+        bool recycled = false;
+        QString remainingQuery;
+    };
+
+    const auto parseExtendedQuery = [](const QString& raw) {
+        ExtendedQueryPredicates pred;
+        QStringList kept;
+        QStringList rawTokens;
+        bool inQuotes = false;
+        QString current;
+        for (int i = 0; i < raw.size(); ++i) {
+            const QChar ch = raw.at(i);
+            if (ch == QLatin1Char('"') && (i == 0 || raw.at(i - 1) != QLatin1Char('\\'))) {
+                inQuotes = !inQuotes;
+                current.append(ch);
+            } else if (!inQuotes && ch.isSpace()) {
+                if (!current.isEmpty()) {
+                    rawTokens.append(current);
+                    current.clear();
+                }
+            } else {
+                current.append(ch);
+            }
+        }
+        if (!current.isEmpty()) {
+            rawTokens.append(current);
+        }
+
+        for (int i = 0; i < rawTokens.size(); ++i) {
+            const QString& tok = rawTokens.at(i);
+            const bool adjacentOr = (i > 0 && rawTokens.at(i - 1) == QLatin1String("|"))
+                                    || (i + 1 < rawTokens.size() && rawTokens.at(i + 1) == QLatin1String("|"));
+            if (!adjacentOr && !tok.startsWith(QLatin1Char('-')) && !tok.startsWith(QLatin1Char('!'))) {
+                const QString lower = tok.toLower();
+                if (lower == QLatin1String("is:favorite") || lower == QLatin1String("is:fav")) {
+                    pred.favorite = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:totp") || lower == QLatin1String("is:otp")
+                    || lower == QLatin1String("is:2fa")) {
+                    pred.totp = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:passkey")) {
+                    pred.passkey = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:weak")) {
+                    pred.weak = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:reused")) {
+                    pred.reused = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:expiring")) {
+                    pred.expiring = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:recycled")) {
+                    pred.recycled = true;
+                    continue;
+                }
+            }
+            kept.append(tok);
+        }
+        pred.remainingQuery = kept.join(QLatin1Char(' ')).trimmed();
+        return pred;
+    };
+
+    const auto pred = parseExtendedQuery(filter.query);
+    const bool hasSearchQuery = !pred.remainingQuery.isEmpty();
     EntrySearcher searcher(false, true);
     QList<Entry*> candidates;
     bool requireRegular = false;
@@ -2399,7 +2832,7 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
             return result;
         }
         const bool inBin = isInSubtree(base, m_database->metadata()->recycleBin());
-        candidates = queryTrimmed.isEmpty() ? base->entries() : searcher.search(filter.query, base, inBin);
+        candidates = !hasSearchQuery ? base->entries() : searcher.search(pred.remainingQuery, base, inBin);
         break;
     }
     case SmartFilter::RecycleBin: {
@@ -2407,20 +2840,30 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
         if (!recycleBin) {
             return result;
         }
-        candidates = queryTrimmed.isEmpty() ? recycleBin->entriesRecursive(false)
-                                            : searcher.search(filter.query, recycleBin, true);
+        candidates = !hasSearchQuery ? recycleBin->entriesRecursive(false)
+                                     : searcher.search(pred.remainingQuery, recycleBin, true);
         break;
     }
     case SmartFilter::AllItems:
+    case SmartFilter::Favorites:
+    case SmartFilter::Logins:
     case SmartFilter::WithTotp:
+    case SmartFilter::Passkeys:
+    case SmartFilter::Template:
     case SmartFilter::Weak:
+    case SmartFilter::Reused:
     case SmartFilter::Expired:
+    case SmartFilter::ExpiringSoon:
     case SmartFilter::Tag:
         requireRegular = true;
-        candidates = queryTrimmed.isEmpty() ? m_database->rootGroup()->entriesRecursive(false)
-                                            : searcher.search(filter.query, m_database->rootGroup());
+        candidates = !hasSearchQuery ? m_database->rootGroup()->entriesRecursive(false)
+                                     : searcher.search(pred.remainingQuery, m_database->rootGroup());
         break;
     }
+
+    const QDateTime nowUtc = Clock::currentDateTimeUtc();
+    const bool needReused = (filter.smart == SmartFilter::Reused) || pred.reused;
+    const QSet<QByteArray> reusedDigests = needReused ? collectReusedPasswordDigests(*m_database) : QSet<QByteArray>{};
 
     for (const auto* entry : candidates) {
         if (!entry) {
@@ -2430,8 +2873,28 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
             continue;
         }
         switch (filter.smart) {
+        case SmartFilter::Favorites:
+            if (!isFavoriteEntry(*entry)) {
+                continue;
+            }
+            break;
+        case SmartFilter::Logins:
+            if (!isLoginEntry(*m_database, *entry)) {
+                continue;
+            }
+            break;
         case SmartFilter::WithTotp:
             if (!entry->hasValidTotp()) {
+                continue;
+            }
+            break;
+        case SmartFilter::Passkeys:
+            if (!entry->hasPasskey()) {
+                continue;
+            }
+            break;
+        case SmartFilter::Template:
+            if (!matchesTemplateFilter(*m_database, *entry, filter.templateId)) {
                 continue;
             }
             break;
@@ -2440,8 +2903,20 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
                 continue;
             }
             break;
+        case SmartFilter::Reused: {
+            const QByteArray digest = rawPasswordDigestForReuse(*entry);
+            if (digest.isEmpty() || !reusedDigests.contains(digest)) {
+                continue;
+            }
+            break;
+        }
         case SmartFilter::Expired:
             if (!entry->isExpired()) {
+                continue;
+            }
+            break;
+        case SmartFilter::ExpiringSoon:
+            if (!isExpiringSoonEntry(*entry, nowUtc)) {
                 continue;
             }
             break;
@@ -2456,6 +2931,31 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
             break;
         }
 
+        if (pred.favorite && !isFavoriteEntry(*entry)) {
+            continue;
+        }
+        if (pred.totp && !entry->hasValidTotp()) {
+            continue;
+        }
+        if (pred.passkey && !entry->hasPasskey()) {
+            continue;
+        }
+        if (pred.weak && !isWeakQuality(cachedStrengthForEntry(*entry, true).quality)) {
+            continue;
+        }
+        if (pred.reused) {
+            const QByteArray digest = rawPasswordDigestForReuse(*entry);
+            if (digest.isEmpty() || !reusedDigests.contains(digest)) {
+                continue;
+            }
+        }
+        if (pred.expiring && !isExpiringSoonEntry(*entry, nowUtc)) {
+            continue;
+        }
+        if (pred.recycled && !entry->isRecycled()) {
+            continue;
+        }
+
         if (filter.onlyWithTotp && !entry->hasValidTotp()) {
             continue;
         }
@@ -2464,7 +2964,7 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
             continue;
         }
 
-        result.append(makeEntryItem(*m_database, *entry));
+        result.append(makeEntryItem(*m_database, *entry, nowUtc));
     }
 
     switch (filter.sort) {
@@ -2926,8 +3426,14 @@ bool VaultSession::updateEntry(const QUuid& id, const EntryEdit& edit, QString* 
         if (entry->attributes()->hasKey(TemplateUuid)) {
             entry->attributes()->remove(TemplateUuid);
         }
+        if (entry->attributes()->hasKey(Kp2aTemplateIdKey)) {
+            entry->attributes()->remove(Kp2aTemplateIdKey);
+        }
     } else if (resolution.hasChange && resolvedTemplate) {
         entry->attributes()->set(TemplateUuid, Tools::uuidToHex(resolvedTemplate->uuid()).toUpper());
+        if (entry->attributes()->hasKey(Kp2aTemplateIdKey)) {
+            entry->attributes()->remove(Kp2aTemplateIdKey);
+        }
     }
     if (edit.iconUuid && !edit.iconUuid->isNull()) {
         entry->setIcon(*edit.iconUuid);
@@ -3054,6 +3560,63 @@ bool VaultSession::setTagForEntries(const QList<QUuid>& entryIds, const QString&
         } else if (!enabled && hasTag) {
             entry->removeTag(trimmed);
             ++changedCount;
+        }
+    }
+
+    if (eligibleCount == 0) {
+        setError(error, tr("No eligible entries were selected."));
+        return false;
+    }
+
+    if (changedCount > 0) {
+        m_database->updateTagList();
+        m_database->markAsModified();
+    }
+    return true;
+}
+
+QString VaultSession::favoriteTagName()
+{
+    return FavoriteTagName;
+}
+
+bool VaultSession::setFavorite(const QUuid& entryId, bool favorite, QString* error)
+{
+    return setFavorites({entryId}, favorite, error);
+}
+
+bool VaultSession::setFavorites(const QList<QUuid>& entryIds, bool favorite, QString* error)
+{
+    if (!canEdit() || m_busy || !m_database) {
+        setError(error, tr("Favorites cannot be updated right now."));
+        return false;
+    }
+
+    int eligibleCount = 0;
+    int changedCount = 0;
+    for (const auto& entryId : entryIds) {
+        auto* entry = m_database->rootGroup()->findEntryByUuid(entryId);
+        if (!entry || entry->isRecycled()) {
+            continue;
+        }
+        ++eligibleCount;
+        const auto existingTags = entry->tagList();
+        if (favorite) {
+            if (!isFavoriteEntry(*entry)) {
+                entry->addTag(FavoriteTagName);
+                ++changedCount;
+            }
+        } else {
+            bool removedAny = false;
+            for (const auto& tag : existingTags) {
+                if (isFavoriteTag(tag)) {
+                    entry->removeTag(tag);
+                    removedAny = true;
+                }
+            }
+            if (removedAny) {
+                ++changedCount;
+            }
         }
     }
 
