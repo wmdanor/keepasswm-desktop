@@ -867,7 +867,8 @@ void TestModernGui::testSidebarFiltersQuickFiltersAndSort()
     const int descIdx = sortCombo->findData(static_cast<int>(VaultSession::SortOrder::TitleDesc));
     QVERIFY(descIdx >= 0);
     sortCombo->setCurrentIndex(descIdx);
-    QTRY_COMPARE(entries->item(0)->text(), QStringLiteral("Zeta Vault"));
+    QTRY_VERIFY(entries->count() == 3 && entries->item(0) && entries->item(0)->text() == QStringLiteral("Zeta Vault")
+                && entries->item(2));
     QCOMPARE(entries->item(2)->text(), QStringLiteral("Alpha Mail"));
 }
 
@@ -3649,7 +3650,8 @@ void TestModernGui::testConvenienceParityActions()
     ctxMenu->close();
 
     QTRY_COMPARE(sortCombo->currentData().toInt(), static_cast<int>(VaultSession::SortOrder::GroupOrder));
-    QTRY_COMPARE(entries->item(0)->data(Qt::UserRole).toUuid(), secondId);
+    QTRY_VERIFY(entries->count() >= 2 && entries->item(0) && entries->item(0)->data(Qt::UserRole).toUuid() == secondId
+                && entries->item(1));
     QCOMPARE(entries->item(1)->data(Qt::UserRole).toUuid(), firstId);
 
     ctxMenu = openEntryContextMenuForItem(0);
@@ -3661,7 +3663,8 @@ void TestModernGui::testConvenienceParityActions()
     moveDownAction->trigger();
     ctxMenu->close();
 
-    QTRY_COMPARE(entries->item(0)->data(Qt::UserRole).toUuid(), firstId);
+    QTRY_VERIFY(entries->count() >= 2 && entries->item(0) && entries->item(0)->data(Qt::UserRole).toUuid() == firstId
+                && entries->item(1));
     QCOMPARE(entries->item(1)->data(Qt::UserRole).toUuid(), secondId);
 
     // Clone with options dialog (enable credential referencing)
@@ -6385,7 +6388,7 @@ void TestModernGui::testAsyncSortFilterAndRapidCancellationOnLargeVault()
 
     QVERIFY(entries->uniformItemSizes());
     QTRY_COMPARE(pages->currentIndex(), 1);
-    QTRY_COMPARE(entries->count(), 500);
+    QTRY_VERIFY(entries->count() == 500 && entries->item(0) && entries->item(499));
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 000"));
     QCOMPARE(entries->item(499)->text(), QStringLiteral("Large Entry 499"));
     QVERIFY(countLabel->text().contains(QStringLiteral("500")));
@@ -6413,8 +6416,8 @@ void TestModernGui::testAsyncSortFilterAndRapidCancellationOnLargeVault()
     sortCombo->setCurrentIndex(ascIdx);
     sortCombo->setCurrentIndex(descIdx);
 
-    QTRY_COMPARE(entries->count(), 500);
-    QTRY_COMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 499"));
+    QTRY_VERIFY(entries->count() == 500 && entries->item(0)
+                && entries->item(0)->text() == QStringLiteral("Large Entry 499") && entries->item(499));
     QCOMPARE(entries->item(499)->text(), QStringLiteral("Large Entry 000"));
     QVERIFY(entries->currentItem());
     QCOMPARE(entries->currentItem()->data(Qt::UserRole).toUuid(), targetEntryId);
@@ -6422,11 +6425,11 @@ void TestModernGui::testAsyncSortFilterAndRapidCancellationOnLargeVault()
     // Search filter and clear on 500-entry collection
     search->setText(QStringLiteral("\"Large Entry 25\""));
     QTest::keyClick(search, Qt::Key_Return);
-    QTRY_COMPARE(entries->count(), 10);
+    QTRY_VERIFY(entries->count() == 10 && entries->item(0));
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 259"));
 
     clearFilters->click();
-    QTRY_COMPARE(entries->count(), 500);
+    QTRY_VERIFY(entries->count() == 500 && entries->item(0));
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 499"));
 
     // Compact mode updates delegate height and pre-scaled icon pixmaps across 500 rows
