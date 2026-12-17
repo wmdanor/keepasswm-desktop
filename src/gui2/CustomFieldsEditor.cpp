@@ -22,9 +22,11 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QFormLayout>
 #include <QFrame>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -34,6 +36,7 @@
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStyledItemDelegate>
+#include <QVBoxLayout>
 
 #include <algorithm>
 
@@ -46,6 +49,50 @@ namespace
                                 a.greenF() * t + b.greenF() * (1.0 - t),
                                 a.blueF() * t + b.blueF() * (1.0 - t),
                                 a.alphaF() * t + b.alphaF() * (1.0 - t));
+    }
+
+    QLabel* makeLabel(const QString& text, QWidget* parent, const QString& role = {})
+    {
+        auto* widget = new QLabel(text, parent);
+        widget->setTextFormat(Qt::PlainText);
+        widget->setWordWrap(true);
+        if (!role.isEmpty()) {
+            widget->setProperty("role", role);
+        }
+        return widget;
+    }
+
+    void wipeLineEdit(QLineEdit* edit)
+    {
+        if (!edit) {
+            return;
+        }
+        const QSignalBlocker block(edit);
+        const int len = edit->text().size();
+        if (len > 0) {
+            edit->setText(QString(len, QChar(0)));
+        }
+        edit->clear();
+        edit->setEchoMode(QLineEdit::Password);
+    }
+
+    void wipePlainTextEdit(QPlainTextEdit* edit)
+    {
+        if (!edit) {
+            return;
+        }
+        const QSignalBlocker block(edit);
+        const int len = edit->toPlainText().size();
+        if (len > 0) {
+            edit->setPlainText(QString(len, QChar(0)));
+        }
+        edit->clear();
+    }
+
+    QString multilineMaskText(const QString& value)
+    {
+        const int lines = value.isEmpty() ? 0 : (value.count(QLatin1Char('\n')) + 1);
+        return CustomFieldsEditor::tr("•••••••• (%n line(s))", "", lines);
     }
 
     class CustomFieldListDelegate final : public QStyledItemDelegate
@@ -101,70 +148,201 @@ namespace
     class FieldForm : public QWidget
     {
     public:
-        FieldForm(const VaultSession::Field* field, QWidget* parent)
+        FieldForm(const VaultSession::Field* field, const QString& initialSecretValue, QWidget* parent)
             : QWidget(parent)
             , m_originalKey(field ? std::optional<QString>(field->key) : std::nullopt)
-            , m_originallyProtected(field && field->protectedValue)
         {
             auto* form = new QFormLayout(this);
+            form->setContentsMargins(6, 0, 0, 0);
             form->setRowWrapPolicy(QFormLayout::WrapAllRows);
             form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+            form->setVerticalSpacing(8);
+
             m_name = new QLineEdit(field ? field->key : QString(), this);
+            m_name->setObjectName(QStringLiteral("customFieldName"));
             m_name->setReadOnly(field && !field->canRename);
-            form->addRow(CustomFieldsEditor::tr("&Name"), m_name);
+            form->addRow(makeLabel(CustomFieldsEditor::tr("Name"), this, QStringLiteral("fieldLabel")), m_name);
             if (m_name->isReadOnly()) {
-                form->addRow(new QLabel(CustomFieldsEditor::tr("The template defines this field name."), this));
+                form->addRow(makeLabel(
+                    CustomFieldsEditor::tr("The template defines this field name."), this, QStringLiteral("infoText")));
             }
 
+            const bool isProtected = field && field->protectedValue;
             m_protect = new QCheckBox(CustomFieldsEditor::tr("&Protect value"), this);
-            m_protect->setChecked(m_originallyProtected);
+            m_protect->setObjectName(QStringLiteral("customFieldProtect"));
+            m_protect->setChecked(isProtected);
             form->addRow(m_protect);
 
-            m_replace = new QCheckBox(CustomFieldsEditor::tr("&Replace existing value"), this);
-            m_replace->setVisible(m_originallyProtected);
-            form->addRow(m_replace);
-
             m_values = new QStackedWidget(this);
-            m_plain = new QPlainTextEdit(field ? field->value : QString(), m_values);
+
+            // Page 0: Multiline / plain editor (also used when a multiline protected value is revealed)
+            m_plainPage = new QWidget(m_values);
+            auto* plainLayout = new QVBoxLayout(m_plainPage);
+            plainLayout->setContentsMargins(0, 0, 0, 0);
+            plainLayout->setSpacing(6);
+
+            m_multilineHeader = new QWidget(m_plainPage);
+            auto* multiHeaderLayout = new QHBoxLayout(m_multilineHeader);
+            multiHeaderLayout->setContentsMargins(0, 0, 0, 0);
+            multiHeaderLayout->setSpacing(8);
+            multiHeaderLayout->addWidget(makeLabel(CustomFieldsEditor::tr("Protected multiline value"),
+                                                   m_multilineHeader,
+                                                   QStringLiteral("infoText")),
+                                         1);
+            m_hideMultilineSecret = new QPushButton(CustomFieldsEditor::tr("Hide"), m_multilineHeader);
+            m_hideMultilineSecret->setObjectName(QStringLiteral("customFieldHideMultilineSecret"));
+            m_hideMultilineSecret->setIcon(icons()->icon(QStringLiteral("password-show-off")));
+            m_hideMultilineSecret->setProperty("role", QStringLiteral("subtleAction"));
+            m_hideMultilineSecret->setAccessibleName(CustomFieldsEditor::tr("Hide protected value"));
+            multiHeaderLayout->addWidget(m_hideMultilineSecret);
+            m_multilineHeader->setVisible(false);
+            plainLayout->addWidget(m_multilineHeader);
+
+            m_plain = new QPlainTextEdit(m_plainPage);
+            m_plain->setObjectName(QStringLiteral("customFieldPlainValue"));
+            m_plain->setMinimumHeight(m_plain->fontMetrics().lineSpacing() * 4 + 12);
             m_plain->setAccessibleName(CustomFieldsEditor::tr("Value"));
-            auto* secretPage = new QWidget(m_values);
-            auto* secretLayout = new QVBoxLayout(secretPage);
+            plainLayout->addWidget(m_plain, 1);
+
+            // Page 1: Single-line protected editor with inline Show/Hide toggle
+            m_secretSinglePage = new QWidget(m_values);
+            auto* secretLayout = new QVBoxLayout(m_secretSinglePage);
             secretLayout->setContentsMargins(0, 0, 0, 0);
-            m_secret = new QLineEdit(secretPage);
-            m_secret->setAccessibleName(CustomFieldsEditor::tr("Protected value"));
+            secretLayout->setSpacing(0);
+            auto* secretRow = new QHBoxLayout;
+            secretRow->setContentsMargins(0, 0, 0, 0);
+            secretRow->setSpacing(6);
+
+            m_secret = new QLineEdit(m_secretSinglePage);
+            m_secret->setObjectName(QStringLiteral("customFieldSecretValue"));
+            m_secret->setMinimumWidth(80);
             m_secret->setEchoMode(QLineEdit::Password);
-            secretLayout->addWidget(m_secret);
+            m_secret->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            m_secret->setPlaceholderText(CustomFieldsEditor::tr("Enter protected value"));
+            m_secret->setAccessibleName(CustomFieldsEditor::tr("Protected value"));
+            secretRow->addWidget(m_secret, 1);
+
+            m_showSecret = new QPushButton(CustomFieldsEditor::tr("Show"), m_secretSinglePage);
+            m_showSecret->setObjectName(QStringLiteral("customFieldShowSecret"));
+            m_showSecret->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+            m_showSecret->setProperty("role", QStringLiteral("subtleAction"));
+            m_showSecret->setCheckable(true);
+            m_showSecret->setAccessibleName(CustomFieldsEditor::tr("Show protected value"));
+            secretRow->addWidget(m_showSecret);
+
+            secretLayout->addLayout(secretRow);
             secretLayout->addStretch();
-            m_values->addWidget(m_plain);
-            m_values->addWidget(secretPage);
-            m_values->setCurrentWidget(m_originallyProtected ? secretPage : m_plain);
-            m_values->setEnabled(!m_originallyProtected);
-            form->addRow(CustomFieldsEditor::tr("Value"), m_values);
+
+            // Page 2: Masked multiline protected summary with Show button
+            m_secretMultilineHiddenPage = new QWidget(m_values);
+            auto* multiHiddenLayout = new QVBoxLayout(m_secretMultilineHiddenPage);
+            multiHiddenLayout->setContentsMargins(0, 0, 0, 0);
+            multiHiddenLayout->setSpacing(0);
+            auto* multiHiddenRow = new QHBoxLayout;
+            multiHiddenRow->setContentsMargins(0, 0, 0, 0);
+            multiHiddenRow->setSpacing(8);
+
+            m_multilineMaskLabel = makeLabel({}, m_secretMultilineHiddenPage, QStringLiteral("infoText"));
+            multiHiddenRow->addWidget(m_multilineMaskLabel, 1);
+
+            m_showMultilineSecret = new QPushButton(CustomFieldsEditor::tr("Show"), m_secretMultilineHiddenPage);
+            m_showMultilineSecret->setObjectName(QStringLiteral("customFieldShowMultilineSecret"));
+            m_showMultilineSecret->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+            m_showMultilineSecret->setProperty("role", QStringLiteral("subtleAction"));
+            m_showMultilineSecret->setAccessibleName(CustomFieldsEditor::tr("Show protected value"));
+            multiHiddenRow->addWidget(m_showMultilineSecret);
+
+            multiHiddenLayout->addLayout(multiHiddenRow);
+            multiHiddenLayout->addStretch();
+
+            m_values->addWidget(m_plainPage);
+            m_values->addWidget(m_secretSinglePage);
+            m_values->addWidget(m_secretMultilineHiddenPage);
+
+            const QString initialValue =
+                !field ? QString() : (isProtected ? (field->hasValue ? initialSecretValue : QString()) : field->value);
+
+            if (!isProtected) {
+                m_plain->setPlainText(initialValue);
+                m_multilineSecret = false;
+                m_values->setCurrentWidget(m_plainPage);
+            } else if (!initialValue.contains(QLatin1Char('\n'))) {
+                m_secret->setText(initialValue);
+                m_multilineSecret = false;
+                m_values->setCurrentWidget(m_secretSinglePage);
+            } else {
+                m_plain->setPlainText(initialValue);
+                m_multilineSecret = true;
+                m_multilineMaskLabel->setText(multilineMaskText(initialValue));
+                m_values->setCurrentWidget(m_secretMultilineHiddenPage);
+            }
+
+            form->addRow(makeLabel(CustomFieldsEditor::tr("Value"), this, QStringLiteral("fieldLabel")), m_values);
             form->setFormAlignment(Qt::AlignTop);
 
-            connect(m_protect, &QCheckBox::toggled, this, [this, secretPage](bool protect) {
+            connect(m_showSecret, &QPushButton::toggled, this, [this](bool show) {
+                m_secret->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
+                m_showSecret->setText(show ? CustomFieldsEditor::tr("Hide") : CustomFieldsEditor::tr("Show"));
+                m_showSecret->setIcon(
+                    icons()->icon(show ? QStringLiteral("password-show-off") : QStringLiteral("password-show-on")));
+            });
+
+            connect(m_showMultilineSecret, &QPushButton::clicked, this, [this] {
+                m_multilineHeader->setVisible(true);
+                m_values->setCurrentWidget(m_plainPage);
+                m_plain->setFocus();
+            });
+
+            connect(m_hideMultilineSecret, &QPushButton::clicked, this, [this] {
+                m_multilineMaskLabel->setText(multilineMaskText(m_plain->toPlainText()));
+                m_multilineHeader->setVisible(false);
+                m_values->setCurrentWidget(m_secretMultilineHiddenPage);
+            });
+
+            connect(m_protect, &QCheckBox::toggled, this, [this](bool protect) {
                 const QSignalBlocker blockPlain(m_plain);
                 const QSignalBlocker blockSecret(m_secret);
+                const QSignalBlocker blockShow(m_showSecret);
+
                 if (protect) {
-                    m_secret->setText(m_plain->toPlainText());
-                    m_plain->clear();
-                    m_values->setCurrentWidget(secretPage);
+                    const QString current = m_plain->toPlainText();
+                    if (current.contains(QLatin1Char('\n'))) {
+                        m_multilineSecret = true;
+                        m_multilineMaskLabel->setText(multilineMaskText(current));
+                        m_multilineHeader->setVisible(false);
+                        m_values->setCurrentWidget(m_secretMultilineHiddenPage);
+                    } else {
+                        m_multilineSecret = false;
+                        m_secret->setText(current);
+                        m_secret->setEchoMode(QLineEdit::Password);
+                        m_showSecret->setChecked(false);
+                        m_showSecret->setText(CustomFieldsEditor::tr("Show"));
+                        m_showSecret->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+                        m_plain->clear();
+                        m_multilineHeader->setVisible(false);
+                        m_values->setCurrentWidget(m_secretSinglePage);
+                    }
                 } else {
-                    m_plain->setPlainText(m_secret->text());
-                    m_secret->clear();
-                    m_values->setCurrentWidget(m_plain);
+                    if (!m_multilineSecret) {
+                        m_plain->setPlainText(m_secret->text());
+                        wipeLineEdit(m_secret);
+                        m_showSecret->setChecked(false);
+                        m_showSecret->setText(CustomFieldsEditor::tr("Show"));
+                        m_showSecret->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+                    }
+                    m_multilineSecret = false;
+                    m_multilineHeader->setVisible(false);
+                    m_values->setCurrentWidget(m_plainPage);
                 }
             });
-            connect(m_replace, &QCheckBox::toggled, this, [this](bool replace) {
-                m_values->setEnabled(replace);
-                if (!replace) {
-                    m_plain->clear();
-                    m_secret->clear();
-                    m_draftValue.reset();
-                }
-            });
-            connect(m_plain, &QPlainTextEdit::textChanged, this, [this] { m_draftValue = m_plain->toPlainText(); });
-            connect(m_secret, &QLineEdit::textChanged, this, [this] { m_draftValue = m_secret->text(); });
+
+            connect(m_plain, &QPlainTextEdit::textChanged, this, [this] { m_valueEdited = true; });
+            connect(m_secret, &QLineEdit::textChanged, this, [this] { m_valueEdited = true; });
+        }
+
+        ~FieldForm() override
+        {
+            clearSecrets();
         }
 
         QLineEdit* nameEditor() const
@@ -175,11 +353,6 @@ namespace
         QCheckBox* protectCheckBox() const
         {
             return m_protect;
-        }
-
-        QCheckBox* replaceCheckBox() const
-        {
-            return m_replace;
         }
 
         QPlainTextEdit* plainEditor() const
@@ -194,11 +367,20 @@ namespace
 
         void clearSecrets()
         {
-            const QSignalBlocker blockPlain(m_plain);
-            const QSignalBlocker blockSecret(m_secret);
-            m_plain->clear();
-            m_secret->clear();
-            m_draftValue.reset();
+            wipeLineEdit(m_secret);
+            wipePlainTextEdit(m_plain);
+            if (m_showSecret) {
+                const QSignalBlocker block(m_showSecret);
+                m_showSecret->setChecked(false);
+                m_showSecret->setText(CustomFieldsEditor::tr("Show"));
+                m_showSecret->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+            }
+            m_multilineHeader->setVisible(false);
+            if (m_protect && m_protect->isChecked()) {
+                m_values->setCurrentWidget(m_secretSinglePage);
+            }
+            m_multilineSecret = false;
+            m_valueEdited = false;
         }
 
         VaultSession::CustomFieldEdit edit() const
@@ -208,24 +390,37 @@ namespace
             const auto name = m_name->text();
             draft.key = m_originalKey && *m_originalKey == name ? name : name.trimmed();
             draft.protect = m_protect->isChecked();
-            if (m_originallyProtected && m_replace->isChecked()) {
-                draft.value = m_draftValue.value_or(QString());
-            } else if (!m_originallyProtected) {
-                draft.value = m_draftValue;
+            if (!m_originalKey || m_valueEdited) {
+                draft.value = currentValue();
             }
             return draft;
         }
 
     private:
+        QString currentValue() const
+        {
+            if (m_protect->isChecked()) {
+                return m_multilineSecret ? m_plain->toPlainText() : m_secret->text();
+            }
+            return m_plain->toPlainText();
+        }
+
         std::optional<QString> m_originalKey;
-        bool m_originallyProtected;
-        std::optional<QString> m_draftValue;
-        QLineEdit* m_name;
-        QCheckBox* m_protect;
-        QCheckBox* m_replace;
-        QStackedWidget* m_values;
-        QPlainTextEdit* m_plain;
-        QLineEdit* m_secret;
+        bool m_multilineSecret = false;
+        bool m_valueEdited = false;
+        QLineEdit* m_name = nullptr;
+        QCheckBox* m_protect = nullptr;
+        QStackedWidget* m_values = nullptr;
+        QWidget* m_plainPage = nullptr;
+        QWidget* m_multilineHeader = nullptr;
+        QPushButton* m_hideMultilineSecret = nullptr;
+        QPlainTextEdit* m_plain = nullptr;
+        QWidget* m_secretSinglePage = nullptr;
+        QLineEdit* m_secret = nullptr;
+        QPushButton* m_showSecret = nullptr;
+        QWidget* m_secretMultilineHiddenPage = nullptr;
+        QLabel* m_multilineMaskLabel = nullptr;
+        QPushButton* m_showMultilineSecret = nullptr;
     };
 
     FieldForm* fieldForm(const QListWidgetItem* item)
@@ -234,7 +429,9 @@ namespace
     }
 } // namespace
 
-CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields, QWidget* parent)
+CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
+                                       QWidget* parent,
+                                       const QHash<QString, QString>& initialSecrets)
     : QWidget(parent)
 {
     setMinimumHeight(240);
@@ -286,8 +483,8 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
     setFocusProxy(m_fields);
     body->addWidget(listFrame, 2);
     m_forms = new QStackedWidget(this);
-    auto* empty = new QLabel(tr("Add a field to store another value on this entry."), m_forms);
-    empty->setWordWrap(true);
+    auto* empty =
+        makeLabel(tr("Add a field to store another value on this entry."), m_forms, QStringLiteral("infoText"));
     empty->setAlignment(Qt::AlignTop);
     m_forms->addWidget(empty);
     body->addWidget(m_forms, 3);
@@ -295,7 +492,7 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
 
     for (const auto& field : fields) {
         if (field.custom) {
-            appendField(&field);
+            appendField(&field, field.protectedValue ? initialSecrets.value(field.key) : QString());
         }
     }
 
@@ -308,10 +505,15 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
     updateSelection();
 }
 
-void CustomFieldsEditor::appendField(const VaultSession::Field* field)
+CustomFieldsEditor::~CustomFieldsEditor()
+{
+    clearSecrets();
+}
+
+void CustomFieldsEditor::appendField(const VaultSession::Field* field, const QString& initialSecretValue)
 {
     const auto untitled = tr("Unnamed field");
-    auto* form = new FieldForm(field, m_forms);
+    auto* form = new FieldForm(field, initialSecretValue, m_forms);
     m_forms->addWidget(form);
     const QString displayText = field && !field->label.isEmpty() ? field->label : untitled;
     auto* item = new QListWidgetItem(displayText, m_fields);
@@ -324,7 +526,6 @@ void CustomFieldsEditor::appendField(const VaultSession::Field* field)
         markDirty();
     });
     connect(form->protectCheckBox(), &QCheckBox::toggled, this, [this] { markDirty(); });
-    connect(form->replaceCheckBox(), &QCheckBox::toggled, this, [this] { markDirty(); });
     connect(form->plainEditor(), &QPlainTextEdit::textChanged, this, [this] { markDirty(); });
     connect(form->secretEditor(), &QLineEdit::textChanged, this, [this] { markDirty(); });
     if (!field) {

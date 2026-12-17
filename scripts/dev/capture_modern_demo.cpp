@@ -529,9 +529,9 @@ int main(int argc, char* argv[])
             }
             pumpUi(80);
             if (list && list->count() >= 2) {
-                list->setCurrentRow(0);
+                list->setCurrentRow(1);
                 pumpUi(40);
-                const QPoint hoverPt = list->visualItemRect(list->item(1)).center();
+                const QPoint hoverPt = list->visualItemRect(list->item(0)).center();
                 QCursor::setPos(list->viewport()->mapToGlobal(hoverPt));
                 QTest::mouseMove(list->viewport(), hoverPt);
                 list->viewport()->update();
@@ -793,9 +793,6 @@ int main(int argc, char* argv[])
             editBtn->click();
         }
         pumpUi(80);
-        if (auto* replacePw = window.findChild<QCheckBox*>(QStringLiteral("editorReplacePassword"))) {
-            replacePw->click();
-        }
         if (auto* genToggle = window.findChild<QPushButton*>(QStringLiteral("editorGenerateToggle"))) {
             genToggle->click();
         }

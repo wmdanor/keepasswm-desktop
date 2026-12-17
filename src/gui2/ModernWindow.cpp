@@ -7066,8 +7066,23 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
     m_editingTargetGroupId = details.groupId;
 
     const auto autoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
-    auto* editor = new EntryEditorWidget(
-        details, m_session.groups(), m_session.tags(), m_session.templates(), autoSave, m_editorContainer);
+    QHash<QString, QString> initialSecrets;
+    for (const auto& field : details.fields) {
+        if (field.protectedValue && field.hasValue) {
+            initialSecrets.insert(field.key, m_session.fieldValue(id, field.key));
+        }
+    }
+    auto* editor = new EntryEditorWidget(details,
+                                         m_session.groups(),
+                                         m_session.tags(),
+                                         m_session.templates(),
+                                         autoSave,
+                                         m_editorContainer,
+                                         initialSecrets);
+    for (auto it = initialSecrets.begin(); it != initialSecrets.end(); ++it) {
+        it.value().fill(QChar(0));
+    }
+    initialSecrets.clear();
     m_editor = editor;
     m_editorContainer->layout()->addWidget(editor);
     editor->setSelectedIcon(details.iconNumber,
