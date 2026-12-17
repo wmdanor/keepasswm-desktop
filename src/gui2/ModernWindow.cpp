@@ -1093,6 +1093,11 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
             m_clearSshAgentAction->setVisible(enabled);
             m_clearSshAgentAction->setEnabled(enabled);
         }
+        if (enabled && m_session.isUnlocked()) {
+            if (auto db = m_session.legacyDatabase()) {
+                sshAgent()->databaseUnlocked(db);
+            }
+        }
         if (m_session.isUnlocked() && !m_editor && !m_detailShowingMulti && !m_currentEntryId.isNull()) {
             updateDetail();
         }
@@ -7773,7 +7778,18 @@ void ModernWindow::applySshDraftAndSyncAgent(const QUuid& targetEntryId,
         m_session.invalidateSnapshot();
     }
 
-    if (!sshContentChanged || !sshAgent()->isEnabled() || !sshAgent()->isAgentRunning()) {
+    if (!sshContentChanged || !sshAgent()->isEnabled()) {
+        return;
+    }
+#ifndef Q_OS_WIN
+    if (sshAgent()->useManagedAgent() && !sshAgent()->ensureManagedAgentRunning()) {
+        if (!sshAgent()->errorString().isEmpty()) {
+            statusBar()->showMessage(sshAgent()->errorString(), 6000);
+        }
+        return;
+    }
+#endif
+    if (!sshAgent()->isAgentRunning()) {
         return;
     }
 

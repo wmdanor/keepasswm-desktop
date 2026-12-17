@@ -143,9 +143,11 @@ void AgentSettingsWidget::saveSettings()
     if (!enableChecked) {
         sshAgent()->setEnabled(false);
         sshAgent()->setUseManagedAgent(managedChecked);
-    } else {
+    } else if (!sshAgent()->isEnabled()) {
         sshAgent()->setUseManagedAgent(managedChecked);
         sshAgent()->setEnabled(true);
+    } else if (managedChecked != sshAgent()->useManagedAgent()) {
+        sshAgent()->setUseManagedAgent(managedChecked);
     }
 #endif
 }
@@ -159,5 +161,13 @@ void AgentSettingsWidget::toggleSettingsEnabled()
     m_ui->managedAgentWidget->setVisible(managed);
     m_ui->sshAuthSockOverrideLabel->setEnabled(enabled && !managed);
     m_ui->sshAuthSockOverrideEdit->setEnabled(enabled && !managed);
+
+    const QString previewSock = managed ? sshAgent()->managedSocketPath() : sshAgent()->socketPath(false);
+    m_ui->sshAuthSockLabel->setText(previewSock.isEmpty() ? tr("(empty)") : previewSock);
+    if (enabled && managed && !sshAgent()->isManagedAgentRunning()) {
+        m_ui->sshAuthSockMessageWidget->setVisible(true);
+        m_ui->sshAuthSockMessageWidget->showMessage(tr("Click OK to start the KeePassXC-managed SSH Agent."),
+                                                    MessageWidget::Information);
+    }
 #endif
 }

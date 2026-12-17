@@ -7173,6 +7173,28 @@ void TestModernGui::testManagedSshAgentSettingsAndIntegration()
     settingsWidget.saveSettings();
     QVERIFY(!sshAgent()->isManagedAgentRunning());
     QVERIFY(!QFileInfo::exists(managedSock));
+
+    // 6. Unlock while disabled, then enable managed agent in Settings: key auto-loads immediately
+    m_window->openDatabase(dbPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY((statusPill = m_window->findChild<QLabel*>(QStringLiteral("detailSshAgentStatusPill"))) != nullptr);
+    QCOMPARE(statusPill->text(), QStringLiteral("Agent disabled"));
+
+    settingsWidget.loadSettings();
+    enableCheck->setChecked(true);
+    managedCheck->setChecked(true);
+    QApplication::processEvents();
+    settingsWidget.saveSettings();
+
+    QVERIFY(sshAgent()->isManagedAgentRunning());
+    bool reloadedInAgent = false;
+    QVERIFY(sshAgent()->checkIdentity(expectedKey, reloadedInAgent) && reloadedInAgent);
+    QTRY_VERIFY((statusPill = m_window->findChild<QLabel*>(QStringLiteral("detailSshAgentStatusPill"))) != nullptr
+                && statusPill->text() == QStringLiteral("Loaded in Agent"));
+
+    enableCheck->setChecked(false);
+    settingsWidget.saveSettings();
+    QVERIFY(!sshAgent()->isManagedAgentRunning());
 #else
     QSKIP("Managed SSH Agent test requires non-Windows SSHAgent support");
 #endif

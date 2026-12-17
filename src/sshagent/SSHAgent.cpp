@@ -712,8 +712,14 @@ void SSHAgent::databaseUnlocked(const QSharedPointer<Database>& db)
             continue;
         }
 
-        // Add key to agent; ignore errors if we have previously added the key
+        // Add key to agent; skip if this agent already holds the key
         bool known_key = m_addedKeys.contains(key);
+        if (known_key) {
+            bool alreadyLoaded = false;
+            if (checkIdentity(key, alreadyLoaded) && alreadyLoaded) {
+                continue;
+            }
+        }
         if (!addIdentity(key, settings, db->uuid()) && !known_key) {
             emit error(m_error);
         }
