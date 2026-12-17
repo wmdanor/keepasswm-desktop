@@ -2784,16 +2784,19 @@ QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::snapshot() const
     return m_snapshotCache;
 }
 
+// Construct an immutable metadata-only snapshot for O(N) UI queries and safe background sorting.
 QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::buildSnapshot() const
 {
     if (!m_database || m_busy) {
         return {};
     }
 
+    // Single-pass DFS traversal preserves GroupOrder and indexes vault templates cleanly.
     const QDateTime nowUtc = Clock::currentDateTimeUtc();
     const auto allEntries = m_database->rootGroup()->entriesRecursive(false);
     const TemplateIndex tmplIndex = buildTemplateIndex(*m_database, allEntries);
 
+    // Pass 1: Hash non-reference raw passwords for reuse detection (digests stay local and are wiped below).
     QHash<QByteArray, int> reuseCounts;
     QVector<QByteArray> perEntryReuseDigest(allEntries.size());
     for (int i = 0; i < allEntries.size(); ++i) {
@@ -2808,6 +2811,7 @@ QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::buildSnapshot() 
         }
     }
 
+    // Populate immutable snapshot lookup maps and initialize zeroed per-template counters.
     auto snap = QSharedPointer<VaultSnapshot>::create();
     snap->templates = tmplIndex.templates;
     snap->templateCanonicalByIdUpper = tmplIndex.canonicalByIdUpper;
@@ -2821,6 +2825,7 @@ QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::buildSnapshot() 
     snap->records.reserve(allEntries.size());
     snap->recordIndexById.reserve(allEntries.size());
 
+    // Pass 2: Build redacted metadata records (zero secrets/TOTP seeds) and aggregate summary totals.
     QHash<QString, int> tagCounts;
     for (int i = 0; i < allEntries.size(); ++i) {
         const auto* entry = allEntries.at(i);
@@ -2855,6 +2860,7 @@ QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::buildSnapshot() 
                 ++snap->baseSummary.passkeyEntries;
             }
 
+            // Read only cached password strength scores so snapshot builds never block the UI thread.
             bool hit = false;
             const auto quality = cachedStrengthForEntry(*entry, false, &hit).quality;
             if (!hit) {
@@ -2878,6 +2884,7 @@ QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::buildSnapshot() 
                 ++snap->baseSummary.expiringSoonEntries;
             }
 
+            // Map untemplated entries to Logins; resolve custom/built-in template keys and non-favorite tags.
             if (rec.item.templateId.isEmpty() && rec.item.templateName.isEmpty()) {
                 rec.isLogin = true;
                 ++snap->baseSummary.loginEntries;
@@ -2900,11 +2907,13 @@ QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::buildSnapshot() 
             }
         }
 
+        // Wipe temporary reuse digest before moving metadata record into snapshot storage.
         perEntryReuseDigest[i].fill('\0');
         snap->recordIndexById.insert(rec.item.id, snap->records.size());
         snap->records.append(std::move(rec));
     }
 
+    // Materialize sidebar tag counts in case-insensitive alphabetical order.
     snap->tagItems.reserve(tagCounts.size());
     for (auto it = tagCounts.cbegin(); it != tagCounts.cend(); ++it) {
         snap->tagItems.append({it.key(), it.value()});
@@ -2975,6 +2984,59 @@ QSet<QUuid> VaultSession::searchCandidateIds(const EntryFilter& filter) const
     return matches;
 }
 
+namespace
+{
+    // Deterministically sort matched snapshot indices without touching live Database objects.
+    // Pre-folded titles avoid repeated UTF-8 case folding; UUIDs break ties stably.
+    void sortSnapshotIndices(QVector<int>& matchedIndices,
+                             const QVector<VaultSession::EntryIndexRecord>& recs,
+                             VaultSession::SortOrder sort)
+    {
+        switch (sort) {
+        case VaultSession::SortOrder::Default:
+        case VaultSession::SortOrder::GroupOrder:
+            break;
+        case VaultSession::SortOrder::TitleAsc:
+            std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
+                const auto& a = recs.at(ia);
+                const auto& b = recs.at(ib);
+                const int cmp = QString::compare(a.titleFolded, b.titleFolded);
+                return cmp != 0 ? cmp < 0 : a.item.id < b.item.id;
+            });
+            break;
+        case VaultSession::SortOrder::TitleDesc:
+            std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
+                const auto& a = recs.at(ia);
+                const auto& b = recs.at(ib);
+                const int cmp = QString::compare(a.titleFolded, b.titleFolded);
+                return cmp != 0 ? cmp > 0 : a.item.id < b.item.id;
+            });
+            break;
+        case VaultSession::SortOrder::ModifiedDesc:
+            std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
+                const auto& a = recs.at(ia);
+                const auto& b = recs.at(ib);
+                if (a.item.lastModificationTime != b.item.lastModificationTime) {
+                    return a.item.lastModificationTime > b.item.lastModificationTime;
+                }
+                return QString::compare(a.titleFolded, b.titleFolded) < 0;
+            });
+            break;
+        case VaultSession::SortOrder::CreatedDesc:
+            std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
+                const auto& a = recs.at(ia);
+                const auto& b = recs.at(ib);
+                if (a.item.creationTime != b.item.creationTime) {
+                    return a.item.creationTime > b.item.creationTime;
+                }
+                return QString::compare(a.titleFolded, b.titleFolded) < 0;
+            });
+            break;
+        }
+    }
+} // namespace
+
+// Pure lock-free query over an immutable VaultSnapshot; safe to execute on worker threads.
 QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<const VaultSnapshot>& snapshot,
                                                            const EntryFilter& filter,
                                                            const std::optional<QSet<QUuid>>& textSearchMatches,
@@ -2985,14 +3047,17 @@ QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<
         return result;
     }
 
+    // Parse extended `is:*` predicates; fail closed if free-text tokens exist without UI-thread search IDs.
     const auto pred = parseExtendedQuery(filter.query);
     if (!pred.remainingQuery.isEmpty() && !textSearchMatches.has_value()) {
         return result;
     }
 
+    // Evaluate expiry dynamically against caller UTC time so cached snapshots stay accurate over time.
     const QDateTime effectiveNow = nowUtc.isValid() ? nowUtc.toUTC() : Clock::currentDateTimeUtc();
     const QDateTime soonLimit = effectiveNow.addDays(30);
 
+    // Resolve template filter target to a canonical vault UUID or built-in alias before scanning records.
     QString tmplTargetCanonId;
     QString tmplTargetNameLower;
     bool matchAllTemplates = true;
@@ -3018,12 +3083,14 @@ QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<
         }
     }
 
+    // Smart views (except RecycleBin) exclude recycled entries and template definition records.
     const bool requireRegular = (filter.smart != SmartFilter::None && filter.smart != SmartFilter::RecycleBin);
     QVector<int> matchedIndices;
     matchedIndices.reserve(snapshot->records.size());
     QVector<bool> matchedExpired(snapshot->records.size(), false);
     QVector<bool> matchedExpiringSoon(snapshot->records.size(), false);
 
+    // Stage 1: Linear filter pass collecting matching record indices and dynamic expiry states.
     for (int i = 0; i < snapshot->records.size(); ++i) {
         const auto& rec = snapshot->records.at(i);
         if (requireRegular && !rec.isRegular) {
@@ -3032,6 +3099,7 @@ QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<
         if (filter.smart == SmartFilter::RecycleBin && !rec.isRecycled) {
             continue;
         }
+        // Group view switches from direct group match to UI-computed recursive EntrySearcher matches when searching.
         if (filter.smart == SmartFilter::None) {
             if (textSearchMatches.has_value()) {
                 if (!textSearchMatches->contains(rec.item.id)) {
@@ -3048,6 +3116,7 @@ QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<
         const bool expiringSoon = !rec.isRecycled && !expired && rec.hasExpiry && rec.expiryTimeUtc > effectiveNow
                                   && rec.expiryTimeUtc <= soonLimit;
 
+        // Enforce active sidebar/quick SmartFilter category constraints.
         switch (filter.smart) {
         case SmartFilter::Favorites:
             if (!rec.item.isFavorite) {
@@ -3113,6 +3182,7 @@ QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<
             break;
         }
 
+        // Enforce explicit `is:*` search predicates and caller capability flags.
         if (pred.favorite && !rec.item.isFavorite) {
             continue;
         }
@@ -3146,48 +3216,9 @@ QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<
         matchedIndices.append(i);
     }
 
+    // Stage 2: Sort filtered index subset and materialize EntryItems with fresh expiry status.
     const auto& recs = snapshot->records;
-    switch (filter.sort) {
-    case SortOrder::Default:
-    case SortOrder::GroupOrder:
-        break;
-    case SortOrder::TitleAsc:
-        std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
-            const auto& a = recs.at(ia);
-            const auto& b = recs.at(ib);
-            const int cmp = QString::compare(a.titleFolded, b.titleFolded);
-            return cmp != 0 ? cmp < 0 : a.item.id < b.item.id;
-        });
-        break;
-    case SortOrder::TitleDesc:
-        std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
-            const auto& a = recs.at(ia);
-            const auto& b = recs.at(ib);
-            const int cmp = QString::compare(a.titleFolded, b.titleFolded);
-            return cmp != 0 ? cmp > 0 : a.item.id < b.item.id;
-        });
-        break;
-    case SortOrder::ModifiedDesc:
-        std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
-            const auto& a = recs.at(ia);
-            const auto& b = recs.at(ib);
-            if (a.item.lastModificationTime != b.item.lastModificationTime) {
-                return a.item.lastModificationTime > b.item.lastModificationTime;
-            }
-            return QString::compare(a.titleFolded, b.titleFolded) < 0;
-        });
-        break;
-    case SortOrder::CreatedDesc:
-        std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
-            const auto& a = recs.at(ia);
-            const auto& b = recs.at(ib);
-            if (a.item.creationTime != b.item.creationTime) {
-                return a.item.creationTime > b.item.creationTime;
-            }
-            return QString::compare(a.titleFolded, b.titleFolded) < 0;
-        });
-        break;
-    }
+    sortSnapshotIndices(matchedIndices, recs, filter.sort);
 
     result.reserve(matchedIndices.size());
     for (const int idx : matchedIndices) {
