@@ -7200,6 +7200,35 @@ void ModernWindow::buildDetailSshKeyCard(QWidget* panel,
     layout->addWidget(sshCard);
 }
 
+namespace
+{
+    // Fetch a private-key attachment, decode UTF-8 if textual, invoke callback, and zero-fill temporary buffers.
+    template <typename Callback>
+    void withDecodedPrivateKeyAttachment(const VaultSession& session,
+                                         const QUuid& id,
+                                         const QString& attName,
+                                         Callback&& callback)
+    {
+        QByteArray raw = session.attachmentData(id, attName);
+        const auto rawGuard = qScopeGuard([&raw] {
+            if (!raw.isEmpty()) {
+                raw.fill('\0');
+            }
+            raw.clear();
+        });
+        QStringDecoder decoder(QStringDecoder::Utf8);
+        QString pem = decoder.decode(raw);
+        const auto pemGuard = qScopeGuard([&pem] {
+            if (!pem.isEmpty()) {
+                pem.fill(QChar(0));
+            }
+            pem.clear();
+        });
+        const bool isValidText = !decoder.hasError() && !raw.contains('\0') && !pem.trimmed().isEmpty();
+        callback(pem, isValidText, raw.size());
+    }
+} // namespace
+
 void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
                                              QWidget* sshCard,
                                              QVBoxLayout* body,
@@ -7209,6 +7238,7 @@ void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
                                              const QString& externalFileName)
 {
     if (!attName.isEmpty()) {
+        // Render masked private-key attachment row with Reveal, Copy, and Save actions
         auto* privHdr = new QHBoxLayout;
         privHdr->setSpacing(6);
         privHdr->addWidget(label(tr("Private Key"), sshCard, QStringLiteral("fieldLabel")));
@@ -7248,7 +7278,7 @@ void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
         body->addLayout(privRow);
         connect(savePrivBtn, &QPushButton::clicked, this, [this, id, attName] { saveAttachmentToFile(id, attName); });
 
-        // Fetch private key attachment on demand and clear temporary buffers immediately
+        // Fetch private key attachment on demand for inline reveal and wipe temporary buffers immediately
         const auto normalFont = privValue->font();
         const QPointer<QWidget> panelPtr(panel);
         connect(revealBtn,
@@ -7259,30 +7289,18 @@ void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
                         return;
                     }
                     if (show && m_session.isUnlocked() && !m_session.isBusy()) {
-                        QByteArray raw = m_session.attachmentData(id, attName);
-                        const auto rawGuard = qScopeGuard([&raw] {
-                            if (!raw.isEmpty()) {
-                                raw.fill('\0');
-                            }
-                            raw.clear();
-                        });
-                        QStringDecoder decoder(QStringDecoder::Utf8);
-                        QString pem = decoder.decode(raw);
-                        const auto pemGuard = qScopeGuard([&pem] {
-                            if (!pem.isEmpty()) {
-                                pem.fill(QChar(0));
-                            }
-                            pem.clear();
-                        });
-                        privValue->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-                        privValue->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                        if (!decoder.hasError() && !raw.contains('\0') && !pem.trimmed().isEmpty()) {
-                            privValue->setText(pem.trimmed());
-                        } else {
-                            privValue->setText(tr("Binary private key (%1 bytes)").arg(raw.size()));
-                        }
-                        revealBtn->setText(tr("Hide"));
-                        revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-off")));
+                        withDecodedPrivateKeyAttachment(
+                            m_session,
+                            id,
+                            attName,
+                            [privValue, revealBtn](const QString& pem, bool isValidText, qsizetype rawSize) {
+                                privValue->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                                privValue->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                                privValue->setText(isValidText ? pem.trimmed()
+                                                               : tr("Binary private key (%1 bytes)").arg(rawSize));
+                                revealBtn->setText(tr("Hide"));
+                                revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-off")));
+                            });
                     } else {
                         privValue->setTextInteractionFlags(Qt::NoTextInteraction);
                         privValue->setFont(normalFont);
@@ -7291,32 +7309,24 @@ void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
                         revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-on")));
                     }
                 });
+
+        // Copy UTF-8 private key to auto-clearing clipboard without retaining decrypted plaintext
         connect(copyPrivBtn, &QPushButton::clicked, this, [this, id, attName] {
             if (!m_session.isUnlocked() || m_session.isBusy()) {
                 return;
             }
-            QByteArray raw = m_session.attachmentData(id, attName);
-            const auto rawGuard = qScopeGuard([&raw] {
-                if (!raw.isEmpty()) {
-                    raw.fill('\0');
-                }
-                raw.clear();
-            });
-            QStringDecoder decoder(QStringDecoder::Utf8);
-            QString pem = decoder.decode(raw);
-            const auto pemGuard = qScopeGuard([&pem] {
-                if (!pem.isEmpty()) {
-                    pem.fill(QChar(0));
-                }
-                pem.clear();
-            });
-            if (!decoder.hasError() && !raw.contains('\0') && !pem.trimmed().isEmpty()) {
-                clipboard()->setText(pem);
-                statusBar()->showMessage(tr("Copied private key to clipboard."), 3000);
-            } else {
-                statusBar()->showMessage(tr("Private key attachment could not be copied as text."), 4000);
-            }
+            withDecodedPrivateKeyAttachment(
+                m_session, id, attName, [this](const QString& pem, bool isValidText, qsizetype) {
+                    if (isValidText) {
+                        clipboard()->setText(pem);
+                        statusBar()->showMessage(tr("Copied private key to clipboard."), 3000);
+                    } else {
+                        statusBar()->showMessage(tr("Private key attachment could not be copied as text."), 4000);
+                    }
+                });
         });
+
+        // Re-mask any revealed private key immediately when vault locking begins
         connect(this, &ModernWindow::vaultLocking, sshCard, [privValue, revealBtn, normalFont] {
             const QSignalBlocker blockReveal(revealBtn);
             revealBtn->setChecked(false);
@@ -7326,10 +7336,12 @@ void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
             privValue->setText(MaskedPlaceholder);
         });
     } else if (!externalFileName.isEmpty()) {
+        // Fallback summary when KeeAgent points to an external key file on disk
         body->addWidget(label(tr("Key Source"), sshCard, QStringLiteral("fieldLabel")));
         body->addWidget(
             wrapLabel(tr("External file · %1").arg(externalFileName), sshCard, QStringLiteral("fieldValue")));
     } else {
+        // Empty-state guidance for SSH Key entries that have no private key attached yet
         body->addWidget(
             wrapLabel(tr("No private key attached yet. Edit this entry to generate, import, or paste an SSH key."),
                       sshCard,

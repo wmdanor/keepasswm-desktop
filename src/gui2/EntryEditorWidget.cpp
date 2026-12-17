@@ -1771,10 +1771,11 @@ void EntryEditorWidget::updateLoginFieldsVisibility()
                                   || templateIncludesKey(active, EntryAttributes::UserNameKey)
                                   || templateIncludesKey(active, EntryAttributes::PasswordKey)
                                   || templateIncludesKey(active, EntryAttributes::URLKey);
-    const bool hasExtraLoginValues = (m_userName && !m_userName->text().trimmed().isEmpty())
-                                     || (m_url && !m_url->text().trimmed().isEmpty())
-                                     || (!m_isNew && m_initialTotpConfigured) || (m_addTotp && m_addTotp->isChecked())
-                                     || (m_replaceTotp && m_replaceTotp->isChecked());
+    const bool hasUserName = m_userName && !m_userName->text().trimmed().isEmpty();
+    const bool hasUrl = m_url && !m_url->text().trimmed().isEmpty();
+    const bool hasTotpAction = (m_addTotp && m_addTotp->isChecked()) || (m_replaceTotp && m_replaceTotp->isChecked());
+    const bool hasTotp = (!m_isNew && m_initialTotpConfigured) || hasTotpAction;
+    const bool hasExtraLoginValues = hasUserName || hasUrl || hasTotp;
     const bool hasEnteredLogin =
         m_hasLoginValues || hasExtraLoginValues || (m_password && !m_password->text().isEmpty()) || m_passwordChanged;
 
