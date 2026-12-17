@@ -335,6 +335,7 @@ private slots:
     void testLightModeMonochromeBuiltInIconTinting();
     void testSidebarSymmetryAndPaneMargins();
     void testAsyncSortFilterAndRapidCancellationOnLargeVault();
+    void testEditableProtectedPasswordTemplateAndCustomFields();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -6448,6 +6449,329 @@ void TestModernGui::testAsyncSortFilterAndRapidCancellationOnLargeVault()
     lockWindow();
     QApplication::processEvents();
     QCOMPARE(entries->count(), 0);
+}
+
+void TestModernGui::testEditableProtectedPasswordTemplateAndCustomFields()
+{
+    const auto path = m_dir.filePath(QStringLiteral("editable-protected-fields.kdbx"));
+    QUuid mainId;
+    QUuid notesId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* group = new Group;
+        group->setUuid(QUuid::createUuid());
+        group->setName(QStringLiteral("Secrets"));
+        group->setParent(db.rootGroup());
+
+        auto* entry = new Entry;
+        mainId = QUuid::createUuid();
+        entry->setUuid(mainId);
+        entry->setTitle(QStringLiteral("Edit Secret Test"));
+        entry->setUsername(QStringLiteral("alice"));
+        entry->setPassword(QStringLiteral("OrigPass!123"));
+        entry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:credit-card"));
+        entry->attributes()->set(QStringLiteral("Card Number"), QStringLiteral("4111 2222 3333 4444"), false);
+        entry->attributes()->set(QStringLiteral("CVV"), QStringLiteral("742"), true);
+        entry->attributes()->set(QStringLiteral("PIN"), QStringLiteral("1357"), true);
+        entry->attributes()->set(QStringLiteral("Recovery PIN"), QStringLiteral("482910"), true);
+        entry->attributes()->set(QStringLiteral("Recovery Codes"), QStringLiteral("CODE-1\nCODE-2\nCODE-3"), true);
+        entry->attributes()->set(QStringLiteral("MultiPlain"), QStringLiteral("LineA\nLineB"), false);
+        entry->setGroup(group);
+
+        auto* notesEntry = new Entry;
+        notesId = QUuid::createUuid();
+        notesEntry->setUuid(notesId);
+        notesEntry->setTitle(QStringLiteral("Protected Notes Entry"));
+        notesEntry->setPassword(QStringLiteral("NotesPass!1"));
+        notesEntry->attributes()->set(EntryAttributes::NotesKey, QStringLiteral("Secret Line 1\nSecret Line 2"), true);
+        notesEntry->setGroup(group);
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* saveDbBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(pages && entries && saveDbBtn);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_COMPARE(entries->count(), 2);
+
+    auto selectByTitle = [&](const QString& title) {
+        entries->clearSelection();
+        for (int i = 0; i < entries->count(); ++i) {
+            if (entries->item(i)->text() == title) {
+                entries->setCurrentRow(i, QItemSelectionModel::ClearAndSelect);
+                QApplication::processEvents();
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto openEditor = [&]() {
+        auto* btn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+        if (!btn) {
+            return false;
+        }
+        btn->click();
+        QApplication::processEvents();
+        return true;
+    };
+
+    QVERIFY(selectByTitle(QStringLiteral("Edit Secret Test")));
+    QVERIFY(openEditor());
+
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    QVERIFY(!editor->isDirty());
+    QVERIFY(!editor->findChild<QCheckBox*>(QStringLiteral("editorReplacePassword")));
+
+    auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+    auto* pwEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorPassword"));
+    auto* showPwBtn = editor->findChild<QPushButton*>(QStringLiteral("editorShowPassword"));
+    auto* customFields = editor->findChild<CustomFieldsEditor*>(QStringLiteral("editorCustomFields"));
+    auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(titleEdit && pwEdit && showPwBtn && customFields && saveEditor);
+
+    for (auto* cb : customFields->findChildren<QCheckBox*>()) {
+        QVERIFY(!cb->text().contains(QStringLiteral("Replace existing value")));
+    }
+
+    QVERIFY(pwEdit->isEnabled());
+    QCOMPARE(pwEdit->echoMode(), QLineEdit::Password);
+    QCOMPARE(pwEdit->text(), QStringLiteral("OrigPass!123"));
+    QVERIFY(showPwBtn->isEnabled());
+    showPwBtn->click();
+    QCOMPARE(pwEdit->echoMode(), QLineEdit::Normal);
+    QCOMPARE(pwEdit->text(), QStringLiteral("OrigPass!123"));
+    showPwBtn->click();
+    QCOMPARE(pwEdit->echoMode(), QLineEdit::Password);
+    QVERIFY(!editor->isDirty());
+
+    // 1. Edit only Title and save: all protected fields must remain completely preserved
+    titleEdit->setFocus();
+    QTest::keyClicks(titleEdit, QStringLiteral(" v1"));
+    QVERIFY(editor->isDirty());
+    saveEditor->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    saveDbBtn->click();
+    QTRY_VERIFY(!saveDbBtn->isEnabled());
+
+    {
+        Database reopened;
+        QString err;
+        QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+        const auto* saved = reopened.rootGroup()->findEntryByUuid(mainId);
+        QVERIFY(saved);
+        QCOMPARE(saved->title(), QStringLiteral("Edit Secret Test v1"));
+        QCOMPARE(saved->password(), QStringLiteral("OrigPass!123"));
+        QCOMPARE(saved->attributes()->value(QStringLiteral("CVV")), QStringLiteral("742"));
+        QCOMPARE(saved->attributes()->value(QStringLiteral("PIN")), QStringLiteral("1357"));
+        QCOMPARE(saved->attributes()->value(QStringLiteral("Recovery PIN")), QStringLiteral("482910"));
+        QCOMPARE(saved->attributes()->value(QStringLiteral("Recovery Codes")),
+                 QStringLiteral("CODE-1\nCODE-2\nCODE-3"));
+        QVERIFY(saved->attributes()->isProtected(EntryAttributes::PasswordKey));
+        QVERIFY(saved->attributes()->isProtected(QStringLiteral("CVV")));
+        QVERIFY(saved->attributes()->isProtected(QStringLiteral("PIN")));
+        QVERIFY(saved->attributes()->isProtected(QStringLiteral("Recovery PIN")));
+        QVERIFY(saved->attributes()->isProtected(QStringLiteral("Recovery Codes")));
+    }
+
+    // 2. Reopen editor and directly edit Password, protected template field, single-line & multiline custom fields
+    QVERIFY(openEditor());
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+
+    pwEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorPassword"));
+    customFields = editor->findChild<CustomFieldsEditor*>(QStringLiteral("editorCustomFields"));
+    saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    auto* cvvEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_CVV"));
+    auto* cvvShow = editor->findChild<QPushButton*>(QStringLiteral("editorTemplateShow_CVV"));
+    auto* cfList = customFields->findChild<QListWidget*>(QStringLiteral("customFieldsList"));
+    auto* cfStack = customFields->findChild<QStackedWidget*>();
+    QVERIFY(pwEdit && customFields && saveEditor && cvvEdit && cvvShow && cfList && cfStack);
+
+    // Edit Password directly in place
+    pwEdit->setFocus();
+    pwEdit->setCursorPosition(pwEdit->text().size());
+    QTest::keyClicks(pwEdit, QStringLiteral("_v2"));
+    QVERIFY(editor->isDirty());
+    QCOMPARE(pwEdit->text(), QStringLiteral("OrigPass!123_v2"));
+
+    // Verify & edit protected template field CVV directly (leave PIN untouched)
+    QVERIFY(cvvEdit->isEnabled());
+    QCOMPARE(cvvEdit->echoMode(), QLineEdit::Password);
+    QCOMPARE(cvvEdit->text(), QStringLiteral("742"));
+    QVERIFY(cvvShow->isEnabled());
+    cvvShow->click();
+    QCOMPARE(cvvEdit->echoMode(), QLineEdit::Normal);
+    cvvEdit->setFocus();
+    cvvEdit->selectAll();
+    QTest::keyClicks(cvvEdit, QStringLiteral("999"));
+
+    auto selectCustomRow = [&](const QString& key) {
+        for (int i = 0; i < cfList->count(); ++i) {
+            if (cfList->item(i)->text() == key) {
+                cfList->setCurrentRow(i);
+                QApplication::processEvents();
+                return cfStack->currentWidget();
+            }
+        }
+        return static_cast<QWidget*>(nullptr);
+    };
+
+    // Single-line protected custom field ("Recovery PIN")
+    auto* pinForm = selectCustomRow(QStringLiteral("Recovery PIN"));
+    QVERIFY(pinForm);
+    auto* pinSecret = pinForm->findChild<QLineEdit*>(QStringLiteral("customFieldSecretValue"));
+    auto* pinShow = pinForm->findChild<QPushButton*>(QStringLiteral("customFieldShowSecret"));
+    QVERIFY(pinSecret && pinShow);
+    QVERIFY(pinSecret->isEnabled());
+    QCOMPARE(pinSecret->echoMode(), QLineEdit::Password);
+    QCOMPARE(pinSecret->text(), QStringLiteral("482910"));
+    QVERIFY(pinShow->isEnabled());
+    pinShow->click();
+    QCOMPARE(pinSecret->echoMode(), QLineEdit::Normal);
+    pinSecret->setFocus();
+    pinSecret->setCursorPosition(pinSecret->text().size());
+    QTest::keyClicks(pinSecret, QStringLiteral("-X"));
+    QCOMPARE(pinSecret->text(), QStringLiteral("482910-X"));
+
+    // Multiline protected custom field ("Recovery Codes")
+    auto* codesForm = selectCustomRow(QStringLiteral("Recovery Codes"));
+    QVERIFY(codesForm);
+    auto* codesShow = codesForm->findChild<QPushButton*>(QStringLiteral("customFieldShowMultilineSecret"));
+    auto* codesPlain = codesForm->findChild<QPlainTextEdit*>(QStringLiteral("customFieldPlainValue"));
+    auto* codesHide = codesForm->findChild<QPushButton*>(QStringLiteral("customFieldHideMultilineSecret"));
+    QVERIFY(codesShow && codesPlain && codesHide);
+    QVERIFY(codesShow->isVisibleTo(codesForm) && codesShow->isEnabled());
+    codesShow->click();
+    QApplication::processEvents();
+    QVERIFY(codesPlain->isVisibleTo(codesForm));
+    QCOMPARE(codesPlain->toPlainText(), QStringLiteral("CODE-1\nCODE-2\nCODE-3"));
+    codesPlain->setPlainText(QStringLiteral("CODE-1\nCODE-2\nCODE-3\nCODE-4"));
+    codesHide->click();
+    QApplication::processEvents();
+    QVERIFY(!codesPlain->isVisibleTo(codesForm));
+    codesShow->click();
+    QApplication::processEvents();
+    QCOMPARE(codesPlain->toPlainText(), QStringLiteral("CODE-1\nCODE-2\nCODE-3\nCODE-4"));
+
+    // Protecting a multiline unprotected custom field preserves newlines
+    auto* multiForm = selectCustomRow(QStringLiteral("MultiPlain"));
+    QVERIFY(multiForm);
+    auto* multiProtect = multiForm->findChild<QCheckBox*>(QStringLiteral("customFieldProtect"));
+    auto* multiShow = multiForm->findChild<QPushButton*>(QStringLiteral("customFieldShowMultilineSecret"));
+    auto* multiPlain = multiForm->findChild<QPlainTextEdit*>(QStringLiteral("customFieldPlainValue"));
+    QVERIFY(multiProtect && multiShow && multiPlain);
+    QCOMPARE(multiPlain->toPlainText(), QStringLiteral("LineA\nLineB"));
+    multiProtect->click();
+    QApplication::processEvents();
+    QVERIFY(multiShow->isVisibleTo(multiForm));
+    multiShow->click();
+    QApplication::processEvents();
+    QCOMPARE(multiPlain->toPlainText(), QStringLiteral("LineA\nLineB"));
+
+    saveEditor->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    saveDbBtn->click();
+    QTRY_VERIFY(!saveDbBtn->isEnabled());
+
+    {
+        Database reopened;
+        QString err;
+        QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+        const auto* saved = reopened.rootGroup()->findEntryByUuid(mainId);
+        QVERIFY(saved);
+        QCOMPARE(saved->password(), QStringLiteral("OrigPass!123_v2"));
+        QCOMPARE(saved->attributes()->value(QStringLiteral("CVV")), QStringLiteral("999"));
+        QVERIFY(saved->attributes()->isProtected(QStringLiteral("CVV")));
+        QCOMPARE(saved->attributes()->value(QStringLiteral("PIN")), QStringLiteral("1357"));
+        QVERIFY(saved->attributes()->isProtected(QStringLiteral("PIN")));
+        QCOMPARE(saved->attributes()->value(QStringLiteral("Recovery PIN")), QStringLiteral("482910-X"));
+        QVERIFY(saved->attributes()->isProtected(QStringLiteral("Recovery PIN")));
+        QCOMPARE(saved->attributes()->value(QStringLiteral("Recovery Codes")),
+                 QStringLiteral("CODE-1\nCODE-2\nCODE-3\nCODE-4"));
+        QVERIFY(saved->attributes()->isProtected(QStringLiteral("Recovery Codes")));
+        QCOMPARE(saved->attributes()->value(QStringLiteral("MultiPlain")), QStringLiteral("LineA\nLineB"));
+        QVERIFY(saved->attributes()->isProtected(QStringLiteral("MultiPlain")));
+    }
+
+    // 3. Unprotecting an existing protected custom field reveals value immediately and saves unprotected
+    QVERIFY(openEditor());
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    customFields = editor->findChild<CustomFieldsEditor*>(QStringLiteral("editorCustomFields"));
+    saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(customFields && saveEditor);
+    cfList = customFields->findChild<QListWidget*>(QStringLiteral("customFieldsList"));
+    cfStack = customFields->findChild<QStackedWidget*>();
+    QVERIFY(cfList && cfStack);
+
+    pinForm = selectCustomRow(QStringLiteral("Recovery PIN"));
+    QVERIFY(pinForm);
+    auto* pinProtect = pinForm->findChild<QCheckBox*>(QStringLiteral("customFieldProtect"));
+    auto* pinPlain = pinForm->findChild<QPlainTextEdit*>(QStringLiteral("customFieldPlainValue"));
+    QVERIFY(pinProtect && pinPlain && pinProtect->isChecked());
+    pinProtect->click();
+    QApplication::processEvents();
+    QCOMPARE(pinPlain->toPlainText(), QStringLiteral("482910-X"));
+    QVERIFY(editor->isDirty());
+
+    saveEditor->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    saveDbBtn->click();
+    QTRY_VERIFY(!saveDbBtn->isEnabled());
+
+    {
+        Database reopened;
+        QString err;
+        QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+        const auto* saved = reopened.rootGroup()->findEntryByUuid(mainId);
+        QVERIFY(saved);
+        QCOMPARE(saved->attributes()->value(QStringLiteral("Recovery PIN")), QStringLiteral("482910-X"));
+        QVERIFY(!saved->attributes()->isProtected(QStringLiteral("Recovery PIN")));
+    }
+
+    // 4. Protected standard Notes field can be shown & edited directly, and Lock wipes open editor immediately
+    QVERIFY(selectByTitle(QStringLiteral("Protected Notes Entry")));
+    QVERIFY(openEditor());
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* showNotes = editor->findChild<QPushButton*>(QStringLiteral("editorShowNotes"));
+    auto* notesEdit = editor->findChild<QPlainTextEdit*>(QStringLiteral("editorNotes"));
+    saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(showNotes && notesEdit && saveEditor);
+    QVERIFY(!notesEdit->isVisibleTo(editor));
+    showNotes->click();
+    QApplication::processEvents();
+    QVERIFY(notesEdit->isVisibleTo(editor));
+    QCOMPARE(notesEdit->toPlainText(), QStringLiteral("Secret Line 1\nSecret Line 2"));
+    notesEdit->setPlainText(QStringLiteral("Secret Line 1\nSecret Line 2\nUpdated"));
+    saveEditor->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    saveDbBtn->click();
+    QTRY_VERIFY(!saveDbBtn->isEnabled());
+
+    {
+        Database reopened;
+        QString err;
+        QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+        const auto* savedNotes = reopened.rootGroup()->findEntryByUuid(notesId);
+        QVERIFY(savedNotes);
+        QCOMPARE(savedNotes->notes(), QStringLiteral("Secret Line 1\nSecret Line 2\nUpdated"));
+        QVERIFY(savedNotes->attributes()->isProtected(EntryAttributes::NotesKey));
+    }
+
+    QVERIFY(openEditor());
+    QVERIFY(m_window->findChild<EntryEditorWidget*>());
+    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QVERIFY(!m_window->findChild<EntryEditorWidget*>());
 }
 
 #include "TestModernGui.moc"

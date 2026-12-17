@@ -251,6 +251,53 @@ namespace
         }
         return EntryEditorWidget::tr("Configured (%1 digits, %2s)").arg(totp.digits).arg(totp.step);
     }
+
+    void wipeString(QString& value)
+    {
+        value.fill(QChar(0));
+        value.clear();
+    }
+
+    void wipeSecretMap(QHash<QString, QString>& map)
+    {
+        for (auto it = map.begin(); it != map.end(); ++it) {
+            wipeString(it.value());
+        }
+        map.clear();
+    }
+
+    void wipeLineEdit(QLineEdit* edit)
+    {
+        if (!edit) {
+            return;
+        }
+        const QSignalBlocker block(edit);
+        const int len = edit->text().size();
+        if (len > 0) {
+            edit->setText(QString(len, QChar(0)));
+        }
+        edit->clear();
+        edit->setEchoMode(QLineEdit::Password);
+    }
+
+    void wipePlainTextEdit(QPlainTextEdit* edit)
+    {
+        if (!edit) {
+            return;
+        }
+        const QSignalBlocker block(edit);
+        const int len = edit->toPlainText().size();
+        if (len > 0) {
+            edit->setPlainText(QString(len, QChar(0)));
+        }
+        edit->clear();
+    }
+
+    QString multilineMaskText(const QString& value)
+    {
+        const int lines = value.isEmpty() ? 0 : (value.count(QLatin1Char('\n')) + 1);
+        return EntryEditorWidget::tr("•••••••• (%n line(s))", "", lines);
+    }
 } // namespace
 
 EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
@@ -258,9 +305,11 @@ EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
                                      const QStringList& vaultTags,
                                      const QList<VaultSession::TemplateInfo>& templates,
                                      bool autoSave,
-                                     QWidget* parent)
+                                     QWidget* parent,
+                                     const QHash<QString, QString>& initialSecrets)
     : QWidget(parent)
     , m_isNew(false)
+    , m_initialSecrets(initialSecrets)
     , m_initialStrength(details.passwordStrength)
     , m_initialTags(details.tags)
 {
@@ -347,6 +396,11 @@ EntryEditorWidget::EntryEditorWidget(const QUuid& targetGroupId,
            false,
            {},
            autoSave);
+}
+
+EntryEditorWidget::~EntryEditorWidget()
+{
+    clearSecrets();
 }
 
 void EntryEditorWidget::initUi(const QString& heading,
@@ -779,7 +833,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     customCardLayout->setSpacing(8);
     customCardLayout->addWidget(makeLabel(tr("CUSTOM FIELDS"), customCard, QStringLiteral("sectionHeader")));
 
-    m_customFields = new CustomFieldsEditor(extraCustomFields, customCard);
+    m_customFields = new CustomFieldsEditor(extraCustomFields, customCard, m_initialSecrets);
     m_customFields->setObjectName(QStringLiteral("editorCustomFields"));
     customCardLayout->addWidget(m_customFields);
     body->addWidget(customCard);
@@ -1248,7 +1302,11 @@ void EntryEditorWidget::initUi(const QString& heading,
     });
     connect(m_templateCombo, &QComboBox::currentIndexChanged, this, [this] {
         for (const auto& row : m_templateRows) {
-            if (row.type == VaultSession::FieldType::Divider || row.originallyProtected) {
+            if (row.type == VaultSession::FieldType::Divider) {
+                continue;
+            }
+            const bool edited = m_editedTemplateKeys.contains(row.key);
+            if (!edited && row.isProtected) {
                 continue;
             }
             if (row.text) {
@@ -1364,7 +1422,11 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
         m_password->setMinimumWidth(80);
         m_password->setEchoMode(QLineEdit::Password);
         m_password->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        m_password->setPlaceholderText(tr("Enter password"));
         m_password->setAccessibleName(field.label);
+        if (!m_isNew && field.hasValue) {
+            m_password->setText(m_initialSecrets.value(EntryAttributes::PasswordKey));
+        }
         controls->addWidget(m_password, 1);
 
         m_showPassword = new QPushButton(tr("Show"), container);
@@ -1373,16 +1435,6 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
         m_showPassword->setProperty("role", QStringLiteral("subtleAction"));
         m_showPassword->setCheckable(true);
         controls->addWidget(m_showPassword);
-
-        if (!m_isNew && field.hasValue) {
-            m_password->setEnabled(false);
-            m_password->setPlaceholderText(tr("Existing password unchanged"));
-            m_showPassword->setEnabled(false);
-            m_replacePassword = new QCheckBox(tr("Replace"), container);
-            m_replacePassword->setObjectName(QStringLiteral("editorReplacePassword"));
-            m_replacePassword->setAccessibleName(tr("Replace %1").arg(field.label));
-            controls->addWidget(m_replacePassword);
-        }
 
         m_generateToggle = new QPushButton(tr("Generate"), container);
         m_generateToggle->setObjectName(QStringLiteral("editorGenerateToggle"));
@@ -1412,7 +1464,7 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
         form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), container);
 
         row.line = m_password;
-        row.replace = m_replacePassword;
+        row.show = m_showPassword;
         m_standardRows.append(row);
 
         connect(m_showPassword, &QPushButton::toggled, this, [this](bool show) {
@@ -1429,37 +1481,19 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
                 m_generator->setVisible(visible);
             }
         });
-        if (m_replacePassword) {
-            connect(m_replacePassword, &QCheckBox::toggled, this, [this](bool replace) {
-                m_password->setEnabled(replace);
-                m_showPassword->setEnabled(replace);
-                if (!replace) {
-                    const QSignalBlocker block(m_password);
-                    m_password->clear();
-                    m_showPassword->setChecked(false);
-                    m_passwordChanged = false;
-                } else {
-                    m_passwordChanged = true;
-                }
-                markDirty();
-                m_strengthTimer.stop();
-                updatePasswordStrengthDisplay();
-            });
-        }
-        connect(m_password, &QLineEdit::textEdited, this, [this] {
+        connect(m_password, &QLineEdit::textChanged, this, [this] {
             m_passwordChanged = true;
+            m_editedStandardKeys.insert(EntryAttributes::PasswordKey);
             markDirty();
             m_strengthTimer.start();
         });
         connect(m_generator, &PasswordGeneratorPanel::passwordAccepted, this, [this](const QString& generated) {
-            if (m_replacePassword && !m_replacePassword->isChecked()) {
-                m_replacePassword->setChecked(true);
-            }
             {
                 const QSignalBlocker block(m_password);
                 m_password->setText(generated);
             }
             m_passwordChanged = true;
+            m_editedStandardKeys.insert(EntryAttributes::PasswordKey);
             markDirty();
             m_strengthTimer.stop();
             updatePasswordStrengthDisplay();
@@ -1468,61 +1502,81 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
         return;
     }
 
-    if (field.protectedValue && !m_isNew && field.hasValue) {
-        if (field.key == EntryAttributes::NotesKey) {
+    const QString initialValue = field.protectedValue
+                                     ? ((!m_isNew && field.hasValue) ? m_initialSecrets.value(field.key) : QString())
+                                     : field.value;
+    const bool isNotes = (field.key == EntryAttributes::NotesKey);
+    const bool isMultiline = isNotes || initialValue.contains(QLatin1Char('\n'));
+    const QString fieldKey = field.key;
+
+    if (isMultiline) {
+        if (field.protectedValue && !m_isNew && field.hasValue && !initialValue.isEmpty()) {
             auto* container = new QWidget(parent);
             auto* vbox = new QVBoxLayout(container);
             vbox->setContentsMargins(0, 0, 0, 0);
-            row.replace = new QCheckBox(tr("Replace protected notes"), container);
+            vbox->setSpacing(6);
+
+            auto* controls = new QHBoxLayout;
+            controls->setSpacing(8);
+            auto* maskLabel = makeLabel(multilineMaskText(initialValue), container, QStringLiteral("infoText"));
+            controls->addWidget(maskLabel, 1);
+
+            row.show = new QPushButton(tr("Show"), container);
+            row.show->setObjectName(isNotes ? QStringLiteral("editorShowNotes")
+                                            : QStringLiteral("editorShowStandard_%1").arg(field.key));
+            row.show->setProperty("role", QStringLiteral("subtleAction"));
+            row.show->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+            row.show->setCheckable(true);
+            row.show->setAccessibleName(tr("Show %1").arg(field.label));
+            controls->addWidget(row.show);
+            vbox->addLayout(controls);
+
             row.text = new QPlainTextEdit(container);
-            row.text->setObjectName(QStringLiteral("editorNotes"));
+            row.text->setPlainText(initialValue);
+            if (isNotes) {
+                row.text->setObjectName(QStringLiteral("editorNotes"));
+            }
             row.text->setMinimumHeight(row.text->fontMetrics().lineSpacing() * 5 + 14);
-            row.text->setEnabled(false);
             row.text->setAccessibleName(field.label);
-            vbox->addWidget(row.replace);
+            row.text->setVisible(false);
             vbox->addWidget(row.text);
             form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), container);
-            connect(row.replace, &QCheckBox::toggled, row.text, [this, text = row.text](bool replace) {
-                text->setEnabled(replace);
-                if (!replace) {
-                    const QSignalBlocker block(text);
-                    text->clear();
-                }
+
+            connect(row.show,
+                    &QPushButton::toggled,
+                    row.text,
+                    [text = row.text, showBtn = row.show, maskLabel, isNotes](bool show) {
+                        text->setVisible(show);
+                        showBtn->setText(show ? tr("Hide") : tr("Show"));
+                        showBtn->setIcon(icons()->icon(show ? QStringLiteral("password-show-off")
+                                                            : QStringLiteral("password-show-on")));
+                        maskLabel->setText(show ? (isNotes ? tr("Protected notes") : tr("Protected value"))
+                                                : multilineMaskText(text->toPlainText()));
+                        if (show) {
+                            text->setFocus();
+                        }
+                    });
+            connect(row.text, &QPlainTextEdit::textChanged, this, [this, fieldKey] {
+                m_editedStandardKeys.insert(fieldKey);
                 markDirty();
             });
-            connect(row.text, &QPlainTextEdit::textChanged, this, &EntryEditorWidget::markDirty);
         } else {
-            row.line = new QLineEdit(parent);
-            row.line->setEchoMode(QLineEdit::Password);
-            row.line->setEnabled(false);
-            row.line->setAccessibleName(field.label);
-            row.replace = new QCheckBox(tr("Replace"), parent);
-            row.replace->setAccessibleName(tr("Replace %1").arg(field.label));
-            auto* controls = new QHBoxLayout;
-            controls->addWidget(row.line, 1);
-            controls->addWidget(row.replace);
-            form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), controls);
-            connect(row.replace, &QCheckBox::toggled, row.line, [this, line = row.line](bool replace) {
-                line->setEnabled(replace);
-                if (!replace) {
-                    const QSignalBlocker block(line);
-                    line->clear();
-                }
+            row.text = new QPlainTextEdit(parent);
+            row.text->setPlainText(initialValue);
+            if (isNotes) {
+                row.text->setObjectName(QStringLiteral("editorNotes"));
+            }
+            row.text->setMinimumHeight(row.text->fontMetrics().lineSpacing() * 5 + 14);
+            row.text->setAccessibleName(field.label);
+            form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), row.text);
+            connect(row.text, &QPlainTextEdit::textChanged, this, [this, fieldKey] {
+                m_editedStandardKeys.insert(fieldKey);
                 markDirty();
             });
-            connect(row.line, &QLineEdit::textEdited, this, &EntryEditorWidget::markDirty);
         }
-    } else if (field.key == EntryAttributes::NotesKey || field.value.contains(QLatin1Char('\n'))) {
-        row.text = new QPlainTextEdit(field.value, parent);
-        if (field.key == EntryAttributes::NotesKey) {
-            row.text->setObjectName(QStringLiteral("editorNotes"));
-        }
-        row.text->setMinimumHeight(row.text->fontMetrics().lineSpacing() * 5 + 14);
-        row.text->setAccessibleName(field.label);
-        form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), row.text);
-        connect(row.text, &QPlainTextEdit::textChanged, this, &EntryEditorWidget::markDirty);
     } else {
-        row.line = new QLineEdit(field.value, parent);
+        row.line = new QLineEdit(parent);
+        row.line->setText(initialValue);
         row.line->setAccessibleName(field.label);
         if (field.key == EntryAttributes::TitleKey) {
             row.line->setObjectName(QStringLiteral("editorTitle"));
@@ -1535,8 +1589,37 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
             row.line->setPlaceholderText(QStringLiteral("https://example.com"));
             m_url = row.line;
         }
-        form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), row.line);
-        connect(row.line, &QLineEdit::textEdited, this, &EntryEditorWidget::markDirty);
+
+        if (field.protectedValue) {
+            row.line->setEchoMode(QLineEdit::Password);
+            row.line->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            auto* controls = new QHBoxLayout;
+            controls->setSpacing(6);
+            controls->addWidget(row.line, 1);
+
+            row.show = new QPushButton(tr("Show"), parent);
+            row.show->setObjectName(QStringLiteral("editorShowStandard_%1").arg(field.key));
+            row.show->setProperty("role", QStringLiteral("subtleAction"));
+            row.show->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+            row.show->setCheckable(true);
+            row.show->setAccessibleName(tr("Show %1").arg(field.label));
+            controls->addWidget(row.show);
+            form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), controls);
+
+            connect(row.show, &QPushButton::toggled, row.line, [line = row.line, showBtn = row.show](bool show) {
+                line->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
+                showBtn->setText(show ? tr("Hide") : tr("Show"));
+                showBtn->setIcon(
+                    icons()->icon(show ? QStringLiteral("password-show-off") : QStringLiteral("password-show-on")));
+            });
+        } else {
+            form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), row.line);
+        }
+
+        connect(row.line, &QLineEdit::textChanged, this, [this, fieldKey] {
+            m_editedStandardKeys.insert(fieldKey);
+            markDirty();
+        });
     }
 
     m_standardRows.append(row);
@@ -1602,6 +1685,8 @@ void EntryEditorWidget::rebuildTemplateFields()
         QString initialValue;
         if (m_draftTemplateValues.contains(sf.key)) {
             initialValue = m_draftTemplateValues.value(sf.key);
+        } else if (existed && row.originallyProtected) {
+            initialValue = row.hasValue ? m_initialSecrets.value(sf.key) : QString();
         } else if (existed && !row.originallyProtected) {
             initialValue = existingIt->value;
         } else if (m_isNew && !sf.defaultValue.isEmpty()) {
@@ -1611,66 +1696,118 @@ void EntryEditorWidget::rebuildTemplateFields()
         const bool isProtected = row.originallyProtected
                                  || (sf.type == VaultSession::FieldType::ProtectedInline
                                      || sf.type == VaultSession::FieldType::ProtectedMultiline);
+        row.isProtected = isProtected;
+        const QString fieldKey = sf.key;
+
         if (isProtected) {
-            auto* controls = new QHBoxLayout;
-            row.line = new QLineEdit(m_templateFieldsHost);
-            row.line->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
-            row.line->setEchoMode(QLineEdit::Password);
-            row.line->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-            row.line->setAccessibleName(sf.label);
-            controls->addWidget(row.line, 1);
+            const bool isMultiline =
+                (sf.type == VaultSession::FieldType::ProtectedMultiline) || initialValue.contains(QLatin1Char('\n'));
+            if (isMultiline) {
+                auto* container = new QWidget(m_templateFieldsHost);
+                auto* vbox = new QVBoxLayout(container);
+                vbox->setContentsMargins(0, 0, 0, 0);
+                vbox->setSpacing(6);
 
-            row.show = new QPushButton(tr("Show"), m_templateFieldsHost);
-            row.show->setProperty("role", QStringLiteral("subtleAction"));
-            row.show->setIcon(icons()->icon(QStringLiteral("password-show-on")));
-            row.show->setCheckable(true);
-            row.show->setAccessibleName(tr("Show %1").arg(sf.label));
-            controls->addWidget(row.show);
+                const bool startMasked = !initialValue.isEmpty();
+                auto* controls = new QHBoxLayout;
+                controls->setSpacing(8);
+                auto* maskLabel =
+                    makeLabel(startMasked ? multilineMaskText(initialValue) : tr("Protected multiline value"),
+                              container,
+                              QStringLiteral("infoText"));
+                controls->addWidget(maskLabel, 1);
 
-            if (!m_isNew && row.originallyProtected && row.hasValue) {
-                row.line->setEnabled(false);
-                row.line->setPlaceholderText(tr("Existing value unchanged"));
-                row.show->setEnabled(false);
-                row.replace = new QCheckBox(tr("Replace"), m_templateFieldsHost);
-                row.replace->setAccessibleName(tr("Replace %1").arg(sf.label));
-                controls->addWidget(row.replace);
-                connect(row.replace,
-                        &QCheckBox::toggled,
-                        row.line,
-                        [this, line = row.line, showBtn = row.show](bool replace) {
-                            line->setEnabled(replace);
-                            showBtn->setEnabled(replace);
-                            if (!replace) {
-                                const QSignalBlocker block(line);
-                                line->clear();
-                                showBtn->setChecked(false);
+                row.show = new QPushButton(startMasked ? tr("Show") : tr("Hide"), container);
+                row.show->setObjectName(QStringLiteral("editorTemplateShow_%1").arg(sf.key));
+                row.show->setProperty("role", QStringLiteral("subtleAction"));
+                row.show->setIcon(icons()->icon(startMasked ? QStringLiteral("password-show-on")
+                                                            : QStringLiteral("password-show-off")));
+                row.show->setCheckable(true);
+                row.show->setChecked(!startMasked);
+                row.show->setAccessibleName(tr("Show %1").arg(sf.label));
+                controls->addWidget(row.show);
+                vbox->addLayout(controls);
+
+                row.text = new QPlainTextEdit(container);
+                row.text->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
+                row.text->setPlainText(initialValue);
+                row.text->setMinimumHeight(row.text->fontMetrics().lineSpacing() * 4 + 12);
+                row.text->setAccessibleName(sf.label);
+                row.text->setVisible(!startMasked);
+                vbox->addWidget(row.text);
+
+                connect(row.show,
+                        &QPushButton::toggled,
+                        row.text,
+                        [text = row.text, showBtn = row.show, maskLabel](bool show) {
+                            text->setVisible(show);
+                            showBtn->setText(show ? tr("Hide") : tr("Show"));
+                            showBtn->setIcon(icons()->icon(show ? QStringLiteral("password-show-off")
+                                                                : QStringLiteral("password-show-on")));
+                            maskLabel->setText(show ? tr("Protected multiline value")
+                                                    : multilineMaskText(text->toPlainText()));
+                            if (show) {
+                                text->setFocus();
                             }
-                            markDirty();
                         });
-            } else if (!initialValue.isEmpty()) {
-                row.line->setText(initialValue);
-            }
+                connect(row.text, &QPlainTextEdit::textChanged, this, [this, fieldKey] {
+                    m_editedTemplateKeys.insert(fieldKey);
+                    markDirty();
+                });
+                m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
+                                               container);
+            } else {
+                auto* controls = new QHBoxLayout;
+                controls->setSpacing(6);
+                row.line = new QLineEdit(m_templateFieldsHost);
+                row.line->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
+                row.line->setMinimumWidth(80);
+                row.line->setEchoMode(QLineEdit::Password);
+                row.line->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                row.line->setPlaceholderText(tr("Enter value"));
+                row.line->setAccessibleName(sf.label);
+                if (!initialValue.isEmpty()) {
+                    row.line->setText(initialValue);
+                }
+                controls->addWidget(row.line, 1);
 
-            connect(row.show, &QPushButton::toggled, row.line, [this, line = row.line, showBtn = row.show](bool show) {
-                line->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
-                showBtn->setText(show ? tr("Hide") : tr("Show"));
-                showBtn->setIcon(
-                    icons()->icon(show ? QStringLiteral("password-show-off") : QStringLiteral("password-show-on")));
-            });
-            connect(row.line, &QLineEdit::textEdited, this, &EntryEditorWidget::markDirty);
-            m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
-                                           controls);
+                row.show = new QPushButton(tr("Show"), m_templateFieldsHost);
+                row.show->setObjectName(QStringLiteral("editorTemplateShow_%1").arg(sf.key));
+                row.show->setProperty("role", QStringLiteral("subtleAction"));
+                row.show->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+                row.show->setCheckable(true);
+                row.show->setAccessibleName(tr("Show %1").arg(sf.label));
+                controls->addWidget(row.show);
+
+                connect(row.show, &QPushButton::toggled, row.line, [line = row.line, showBtn = row.show](bool show) {
+                    line->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
+                    showBtn->setText(show ? tr("Hide") : tr("Show"));
+                    showBtn->setIcon(
+                        icons()->icon(show ? QStringLiteral("password-show-off") : QStringLiteral("password-show-on")));
+                });
+                connect(row.line, &QLineEdit::textChanged, this, [this, fieldKey] {
+                    m_editedTemplateKeys.insert(fieldKey);
+                    markDirty();
+                });
+                m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
+                                               controls);
+            }
         } else if (sf.type == VaultSession::FieldType::Multiline || initialValue.contains(QLatin1Char('\n'))) {
-            row.text = new QPlainTextEdit(initialValue, m_templateFieldsHost);
+            row.text = new QPlainTextEdit(m_templateFieldsHost);
             row.text->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
+            row.text->setPlainText(initialValue);
             row.text->setMinimumHeight(row.text->fontMetrics().lineSpacing() * 4 + 12);
             row.text->setAccessibleName(sf.label);
             m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
                                            row.text);
-            connect(row.text, &QPlainTextEdit::textChanged, this, &EntryEditorWidget::markDirty);
+            connect(row.text, &QPlainTextEdit::textChanged, this, [this, fieldKey] {
+                m_editedTemplateKeys.insert(fieldKey);
+                markDirty();
+            });
         } else {
-            row.line = new QLineEdit(initialValue, m_templateFieldsHost);
+            row.line = new QLineEdit(m_templateFieldsHost);
             row.line->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
+            row.line->setText(initialValue);
             row.line->setAccessibleName(sf.label);
             if (sf.type == VaultSession::FieldType::Url) {
                 row.line->setPlaceholderText(QStringLiteral("https://example.com"));
@@ -1679,7 +1816,10 @@ void EntryEditorWidget::rebuildTemplateFields()
             }
             m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
                                            row.line);
-            connect(row.line, &QLineEdit::textEdited, this, &EntryEditorWidget::markDirty);
+            connect(row.line, &QLineEdit::textChanged, this, [this, fieldKey] {
+                m_editedTemplateKeys.insert(fieldKey);
+                markDirty();
+            });
         }
 
         m_templateRows.append(row);
@@ -1850,20 +1990,19 @@ VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
 
     for (const auto& row : m_standardRows) {
         if (row.key == EntryAttributes::PasswordKey) {
-            if (m_isNew) {
-                edit.standardFields.insert(row.key, m_password->text());
-            } else if (m_replacePassword ? m_replacePassword->isChecked() : m_passwordChanged) {
+            if (m_isNew || m_passwordChanged) {
                 edit.standardFields.insert(row.key, m_password->text());
             }
             continue;
         }
 
+        const bool edited = m_editedStandardKeys.contains(row.key);
         if (row.text) {
-            if (row.replace ? row.replace->isChecked() : (m_isNew || row.text->document()->isModified())) {
+            if (m_isNew || edited || row.text->document()->isModified()) {
                 edit.standardFields.insert(row.key, row.text->toPlainText());
             }
         } else if (row.line) {
-            if (row.replace ? row.replace->isChecked() : (m_isNew || row.line->isModified())) {
+            if (m_isNew || edited || row.line->isModified()) {
                 edit.standardFields.insert(row.key, row.line->text());
             }
         }
@@ -1902,28 +2041,13 @@ VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
                       || row.type == VaultSession::FieldType::ProtectedMultiline)
                      || (existed && existingIt->protectedValue);
 
-        if (row.originallyProtected && row.hasValue) {
-            if (row.replace && row.replace->isChecked()) {
-                cf.value = row.line ? row.line->text() : QString();
-            } else {
-                cf.value = std::nullopt;
-            }
-        } else if (row.text) {
-            const auto value = row.text->toPlainText();
-            if (!existed && value.isEmpty()) {
-                continue;
-            }
-            if (!existed || row.text->document()->isModified() || m_templateChanged) {
-                cf.value = value;
-            }
-        } else if (row.line) {
-            const auto value = row.line->text();
-            if (!existed && value.isEmpty()) {
-                continue;
-            }
-            if (!existed || row.line->isModified() || m_templateChanged) {
-                cf.value = value;
-            }
+        const bool edited = m_editedTemplateKeys.contains(row.key);
+        const QString value = row.text ? row.text->toPlainText() : (row.line ? row.line->text() : QString());
+        if (!existed && value.isEmpty()) {
+            continue;
+        }
+        if (!existed || edited) {
+            cf.value = value;
         }
 
         edit.customFields.append(std::move(cf));
@@ -2020,23 +2144,42 @@ void EntryEditorWidget::setError(const QString& message)
 void EntryEditorWidget::clearSecrets()
 {
     m_strengthTimer.stop();
-    if (m_password) {
-        const QSignalBlocker block(m_password);
-        m_password->clear();
-        m_password->setEchoMode(QLineEdit::Password);
+    wipeSecretMap(m_initialSecrets);
+    wipeSecretMap(m_draftTemplateValues);
+    wipeLineEdit(m_password);
+    if (m_showPassword) {
+        const QSignalBlocker block(m_showPassword);
+        m_showPassword->setChecked(false);
     }
-    if (m_totpSecret) {
-        const QSignalBlocker block(m_totpSecret);
-        m_totpSecret->clear();
-        m_totpSecret->setEchoMode(QLineEdit::Password);
+    wipeLineEdit(m_totpSecret);
+    if (m_showTotpSecret) {
+        const QSignalBlocker block(m_showTotpSecret);
+        m_showTotpSecret->setChecked(false);
+    }
+    for (const auto& row : m_standardRows) {
+        if (row.protectedValue) {
+            wipeLineEdit(row.line);
+            wipePlainTextEdit(row.text);
+            if (row.show) {
+                const QSignalBlocker block(row.show);
+                row.show->setChecked(false);
+            }
+            if (row.text) {
+                row.text->setVisible(false);
+            }
+        }
     }
     for (const auto& row : m_templateRows) {
-        const bool isProtected = row.originallyProtected || row.type == VaultSession::FieldType::ProtectedInline
-                                 || row.type == VaultSession::FieldType::ProtectedMultiline;
-        if (isProtected && row.line) {
-            const QSignalBlocker block(row.line);
-            row.line->clear();
-            row.line->setEchoMode(QLineEdit::Password);
+        if (row.isProtected) {
+            wipeLineEdit(row.line);
+            wipePlainTextEdit(row.text);
+            if (row.show) {
+                const QSignalBlocker block(row.show);
+                row.show->setChecked(false);
+            }
+            if (row.text) {
+                row.text->setVisible(false);
+            }
         }
     }
     if (m_generator) {
@@ -2052,7 +2195,7 @@ void EntryEditorWidget::updatePasswordStrengthDisplay()
     if (!m_strengthBar || !m_strengthLabel) {
         return;
     }
-    const bool useExisting = !m_isNew && m_replacePassword && !m_replacePassword->isChecked();
+    const bool useExisting = !m_isNew && !m_passwordChanged;
     const auto strength = useExisting ? m_initialStrength : VaultSession::evaluatePassword(m_password->text());
     m_strengthBar->setValue(PasswordGeneratorPanel::strengthPercent(strength));
     const auto qualityName = ModernTheme::strengthQualityName(strength.quality);

@@ -26,6 +26,7 @@
 #include <QHash>
 #include <QList>
 #include <QMap>
+#include <QSet>
 #include <QTimer>
 #include <QWidget>
 
@@ -74,7 +75,8 @@ public:
                       const QStringList& vaultTags,
                       const QList<VaultSession::TemplateInfo>& templates,
                       bool autoSave,
-                      QWidget* parent = nullptr);
+                      QWidget* parent = nullptr,
+                      const QHash<QString, QString>& initialSecrets = {});
     EntryEditorWidget(const QUuid& targetGroupId,
                       const QString& targetGroupName,
                       const QList<VaultSession::GroupItem>& groups,
@@ -84,6 +86,7 @@ public:
                       const QString& initialTemplateId,
                       bool autoSave,
                       QWidget* parent = nullptr);
+    ~EntryEditorWidget() override;
 
     bool isNewEntry() const;
     bool isDirty() const;
@@ -115,7 +118,7 @@ private:
         QString key;
         QLineEdit* line = nullptr;
         QPlainTextEdit* text = nullptr;
-        QCheckBox* replace = nullptr;
+        QPushButton* show = nullptr;
         bool protectedValue = false;
         bool hasValue = false;
     };
@@ -126,9 +129,9 @@ private:
         VaultSession::FieldType type = VaultSession::FieldType::Inline;
         QLineEdit* line = nullptr;
         QPlainTextEdit* text = nullptr;
-        QCheckBox* replace = nullptr;
         QPushButton* show = nullptr;
         bool originallyProtected = false;
+        bool isProtected = false;
         bool hasValue = false;
         bool existsOnEntry = false;
     };
@@ -195,7 +198,10 @@ private:
     QStringList m_stagedAttachmentsRemove;
     QHash<QString, VaultSession::Field> m_initialCustomFields;
     QHash<QString, VaultSession::Field> m_initialTemplateFields;
+    QHash<QString, QString> m_initialSecrets;
     QHash<QString, QString> m_draftTemplateValues;
+    QSet<QString> m_editedStandardKeys;
+    QSet<QString> m_editedTemplateKeys;
     VaultSession::PasswordStrength m_initialStrength;
     QStringList m_initialTags;
     QList<VaultSession::AutoTypeAssociationItem> m_autoTypeAssociations;
@@ -219,7 +225,6 @@ private:
     QLineEdit* m_userName = nullptr;
     QLineEdit* m_password = nullptr;
     QLineEdit* m_url = nullptr;
-    QCheckBox* m_replacePassword = nullptr;
     QPushButton* m_showPassword = nullptr;
     QPushButton* m_generateToggle = nullptr;
     QProgressBar* m_strengthBar = nullptr;
