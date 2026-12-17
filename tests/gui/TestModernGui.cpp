@@ -72,7 +72,9 @@
 #include "gui/DatabaseWidget.h"
 #endif
 #ifdef KPXC_FEATURE_SSHAGENT
+#include "sshagent/AgentSettingsWidget.h"
 #include "sshagent/KeeAgentSettings.h"
+#include "sshagent/ManagedSSHAgent.h"
 #include "sshagent/OpenSSHKey.h"
 #include "sshagent/OpenSSHKeyGen.h"
 #include "sshagent/SSHAgent.h"
@@ -340,6 +342,7 @@ private slots:
     void testEditableProtectedPasswordTemplateAndCustomFields();
     void testRemoteProcessPropagatesSshAuthSock();
     void testSshKeyTemplateWorkflow();
+    void testManagedSshAgentSettingsAndIntegration();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -7015,6 +7018,163 @@ void TestModernGui::testSshKeyTemplateWorkflow()
     QVERIFY(QApplication::clipboard()->text().isEmpty());
 #else
     QSKIP("SSH Key template workflow test requires KPXC_FEATURE_SSHAGENT");
+#endif
+}
+
+void TestModernGui::testManagedSshAgentSettingsAndIntegration()
+{
+#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
+    if (ManagedSSHAgent::findSshAgentBinary().isEmpty()) {
+        QSKIP("ssh-agent binary not available");
+    }
+
+    const bool oldEnabled = sshAgent()->isEnabled();
+    const bool oldManaged = sshAgent()->useManagedAgent();
+    QString oldOverride = sshAgent()->authSockOverride();
+    const bool hadXdg = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+    const QByteArray oldXdg = qgetenv("XDG_RUNTIME_DIR");
+
+    const QString xdgRuntimeDir = m_dir.filePath(QStringLiteral("xdg-rt"));
+    QVERIFY(QDir().mkpath(xdgRuntimeDir));
+    QVERIFY(
+        QFile::setPermissions(xdgRuntimeDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    qputenv("XDG_RUNTIME_DIR", QFile::encodeName(xdgRuntimeDir));
+
+    const auto restore = qScopeGuard([&] {
+        sshAgent()->setEnabled(false);
+        sshAgent()->setUseManagedAgent(oldManaged);
+        sshAgent()->setAuthSockOverride(oldOverride);
+        sshAgent()->setEnabled(oldEnabled);
+        if (hadXdg) {
+            qputenv("XDG_RUNTIME_DIR", oldXdg);
+        } else {
+            qunsetenv("XDG_RUNTIME_DIR");
+        }
+        QApplication::clipboard()->clear();
+    });
+
+    sshAgent()->setEnabled(false);
+    sshAgent()->setUseManagedAgent(false);
+
+    // 1. Settings UI toggles managed mode, disables manual override, copies config, and starts managed agent
+    AgentSettingsWidget settingsWidget;
+    settingsWidget.loadSettings();
+
+    auto* enableCheck = settingsWidget.findChild<QCheckBox*>(QStringLiteral("enableSSHAgentCheckBox"));
+    auto* managedCheck = settingsWidget.findChild<QCheckBox*>(QStringLiteral("useManagedAgentCheckBox"));
+    auto* managedPanel = settingsWidget.findChild<QWidget*>(QStringLiteral("managedAgentWidget"));
+    auto* copyConfigBtn = settingsWidget.findChild<QPushButton*>(QStringLiteral("copyManagedAgentConfigButton"));
+    auto* sockOverrideEdit = settingsWidget.findChild<QLineEdit*>(QStringLiteral("sshAuthSockOverrideEdit"));
+    auto* sockValueLabel = settingsWidget.findChild<QLabel*>(QStringLiteral("sshAuthSockLabel"));
+    QVERIFY(enableCheck && managedCheck && managedPanel && copyConfigBtn && sockOverrideEdit && sockValueLabel);
+
+    enableCheck->setChecked(true);
+    managedCheck->setChecked(true);
+    QApplication::processEvents();
+    QVERIFY(managedPanel->isVisibleTo(&settingsWidget));
+    QVERIFY(!sockOverrideEdit->isEnabled());
+
+    copyConfigBtn->click();
+    QCOMPARE(QApplication::clipboard()->text(),
+             QStringLiteral("Host *\n    IdentityAgent \"%1\"\n").arg(sshAgent()->managedIdentityAgentConfigValue()));
+
+    settingsWidget.saveSettings();
+    QVERIFY(sshAgent()->isEnabled());
+    QVERIFY(sshAgent()->useManagedAgent());
+    QVERIFY(sshAgent()->isManagedAgentRunning());
+    const QString managedSock = sshAgent()->managedSocketPath();
+    QVERIFY(managedSock.startsWith(xdgRuntimeDir + QLatin1Char('/')));
+    QVERIFY(QFileInfo::exists(managedSock));
+
+    settingsWidget.loadSettings();
+    QCOMPARE(sockValueLabel->text(), managedSock);
+
+    // 2. RemoteProcess receives managed SSH_AUTH_SOCK automatically
+    {
+        RemoteProcess proc(this);
+        proc.start(QStringLiteral("printenv SSH_AUTH_SOCK"));
+        QVERIFY(proc.waitForFinished(5000));
+        QCOMPARE(proc.exitCode(), 0);
+        QCOMPARE(proc.readOutput().trimmed(), managedSock);
+    }
+
+    // 3. Vault unlock loads key into managed agent, detail card reflects Loaded status, and Copy ~/.ssh/config works
+    const QString dbPath = m_dir.filePath(QStringLiteral("managed-ssh.kdbx"));
+    QUuid entryId;
+    OpenSSHKey expectedKey;
+    QVERIFY(OpenSSHKeyGen::generateEd25519(expectedKey));
+    expectedKey.setComment(QStringLiteral("managed@example.com"));
+    QByteArray pemBytes = expectedKey.privateKey().toUtf8();
+    const auto pemGuard = qScopeGuard([&pemBytes] {
+        pemBytes.fill('\0');
+        pemBytes.clear();
+    });
+    const QString fingerprint = expectedKey.fingerprint();
+    const QString pubKey = expectedKey.publicKey().trimmed();
+    expectedKey.clearPrivate();
+
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Managed Server Key"));
+        entry->setIcon(30);
+        entry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:ssh-key"));
+        entry->attributes()->set(QStringLiteral("Key Type"), QStringLiteral("Ed25519"));
+        entry->attributes()->set(QStringLiteral("Fingerprint"), fingerprint);
+        entry->attributes()->set(QStringLiteral("Public Key"), pubKey);
+        entry->attachments()->set(QStringLiteral("id_ed25519.pem"), pemBytes);
+
+        KeeAgentSettings sshSettings;
+        sshSettings.setAllowUseOfSshKey(true);
+        sshSettings.setAddAtDatabaseOpen(true);
+        sshSettings.setRemoveAtDatabaseClose(true);
+        sshSettings.setSelectedType(QStringLiteral("attachment"));
+        sshSettings.setAttachmentName(QStringLiteral("id_ed25519.pem"));
+        sshSettings.toEntry(entry);
+        entry->setGroup(db.rootGroup());
+        entryId = entry->uuid();
+
+        QString err;
+        QVERIFY2(db.saveAs(dbPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(dbPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(pages && entries);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY(entries->count() >= 1 && entries->currentItem()
+                && entries->currentItem()->data(Qt::UserRole).toUuid() == entryId);
+
+    QLabel* statusPill = nullptr;
+    QPushButton* copyCfgBtn = nullptr;
+    QTRY_VERIFY((statusPill = m_window->findChild<QLabel*>(QStringLiteral("detailSshAgentStatusPill"))) != nullptr
+                && (copyCfgBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshCopyConfigButton")))
+                       != nullptr);
+    QCOMPARE(statusPill->text(), QStringLiteral("Loaded in Agent"));
+
+    QApplication::clipboard()->clear();
+    copyCfgBtn->click();
+    QVERIFY(QApplication::clipboard()->text().contains(
+        QStringLiteral("IdentityAgent \"%1\"").arg(sshAgent()->managedIdentityAgentConfigValue())));
+
+    // 4. Lock removes keys from managed agent while keeping agent socket alive until disabled
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    bool stillLoaded = true;
+    QVERIFY(sshAgent()->checkIdentity(expectedKey, stillLoaded));
+    QVERIFY(!stillLoaded);
+    QVERIFY(sshAgent()->isManagedAgentRunning());
+
+    // 5. Disabling SSH Agent in Settings stops the managed agent process and unlinks its socket
+    enableCheck->setChecked(false);
+    settingsWidget.saveSettings();
+    QVERIFY(!sshAgent()->isManagedAgentRunning());
+    QVERIFY(!QFileInfo::exists(managedSock));
+#else
+    QSKIP("Managed SSH Agent test requires non-Windows SSHAgent support");
 #endif
 }
 

@@ -1097,6 +1097,11 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
             updateDetail();
         }
     });
+#ifndef Q_OS_WIN
+    if (sshAgent()->isEnabled() && sshAgent()->useManagedAgent()) {
+        sshAgent()->ensureManagedAgentRunning();
+    }
+#endif
 #endif
 
     connect(autoType(), &AutoType::globalAutoTypeTriggered, this, &ModernWindow::performGlobalAutoType);
@@ -5429,6 +5434,13 @@ void ModernWindow::updateSession(bool unlocked)
         if (!m_session.canEdit()) {
             statusBar()->showMessage(tr("This database uses a newer KDBX version. Editing is disabled."));
         }
+#ifdef KPXC_FEATURE_SSHAGENT
+        if (!m_wasUnlocked) {
+            if (auto db = m_session.legacyDatabase()) {
+                sshAgent()->databaseUnlocked(db);
+            }
+        }
+#endif
         refreshGroups();
         updateEntries();
     } else {
@@ -5449,14 +5461,6 @@ void ModernWindow::updateSession(bool unlocked)
     if (m_trayLockAction) {
         m_trayLockAction->setEnabled(unlocked);
     }
-
-#ifdef KPXC_FEATURE_SSHAGENT
-    if (unlocked && !m_wasUnlocked) {
-        if (auto db = m_session.legacyDatabase()) {
-            sshAgent()->databaseUnlocked(db);
-        }
-    }
-#endif
 
     if (m_frontendHost) {
         if (unlocked && !m_wasUnlocked) {
@@ -7118,7 +7122,13 @@ void ModernWindow::buildDetailSshKeyCard(QWidget* panel,
                                   : fallbackPublicKey;
     if (!publicKey.isEmpty()) {
         const QString stem = suggestedSshKeyStem(details, attName);
-        const QString configSnippet = buildSshConfigSnippet(details, stem, sshAgent()->authSockOverride().trimmed());
+#ifndef Q_OS_WIN
+        const QString customSocket = sshAgent()->useManagedAgent() ? sshAgent()->managedIdentityAgentConfigValue()
+                                                                   : sshAgent()->authSockOverride().trimmed();
+#else
+        const QString customSocket = sshAgent()->authSockOverride().trimmed();
+#endif
+        const QString configSnippet = buildSshConfigSnippet(details, stem, customSocket);
 
         auto* copyPubBtn = new QPushButton(tr("Copy Public Key"), actionsHost);
         copyPubBtn->setObjectName(QStringLiteral("detailSshCopyPublicKeyButton"));
@@ -7180,14 +7190,19 @@ void ModernWindow::buildDetailSshKeyCard(QWidget* panel,
         body->addWidget(pillsHost);
     }
 
-    // Provide direct link to Application Settings when global SSH Agent integration is off
-    if (!agentEnabled) {
+    // Provide direct link to Application Settings when global SSH Agent integration is off or managed agent failed
+#ifndef Q_OS_WIN
+    const bool managedUnavailable = agentEnabled && sshAgent()->useManagedAgent()
+                                    && !sshAgent()->isManagedAgentRunning() && !sshAgent()->errorString().isEmpty();
+#else
+    const bool managedUnavailable = false;
+#endif
+    if (!agentEnabled || managedUnavailable) {
+        const QString statusMsg = !agentEnabled ? tr("SSH Agent integration is disabled in Application Settings.")
+                                                : sshAgent()->errorString();
         auto* disabledRow = new QHBoxLayout;
         disabledRow->setSpacing(8);
-        disabledRow->addWidget(wrapLabel(tr("SSH Agent integration is disabled in Application Settings."),
-                                         sshCard,
-                                         QStringLiteral("infoText")),
-                               1);
+        disabledRow->addWidget(wrapLabel(statusMsg, sshCard, QStringLiteral("infoText")), 1);
         auto* openSettingsBtn = new QPushButton(tr("SSH Agent Settings…"), sshCard);
         openSettingsBtn->setObjectName(QStringLiteral("detailSshOpenSettingsButton"));
         openSettingsBtn->setProperty("role", QStringLiteral("subtleAction"));
@@ -10288,6 +10303,9 @@ void ModernWindow::closeEvent(QCloseEvent* event)
         sshAgent()->databaseLocked(db);
     }
     sshAgent()->removeAllIdentities();
+#ifndef Q_OS_WIN
+    sshAgent()->stopManagedAgent();
+#endif
 #endif
     syncKeeShareDatabase({});
     m_session.lock();

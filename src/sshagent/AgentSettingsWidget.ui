@@ -94,6 +94,67 @@
        </widget>
       </item>
       <item>
+       <widget class="QCheckBox" name="useManagedAgentCheckBox">
+        <property name="text">
+         <string>Use KeePassXC-managed SSH agent (stops automatically on exit or crash)</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QWidget" name="managedAgentWidget" native="true">
+        <layout class="QVBoxLayout" name="managedAgentLayout">
+         <property name="leftMargin">
+          <number>22</number>
+         </property>
+         <property name="topMargin">
+          <number>2</number>
+         </property>
+         <property name="rightMargin">
+          <number>0</number>
+         </property>
+         <property name="bottomMargin">
+          <number>4</number>
+         </property>
+         <item>
+          <widget class="QLabel" name="managedAgentInfoLabel">
+           <property name="text">
+            <string>Add to ~/.ssh/config so ssh, scp, and git use this agent (Remote Sync uses it automatically):</string>
+           </property>
+           <property name="wordWrap">
+            <bool>true</bool>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <layout class="QHBoxLayout" name="managedAgentConfigRow">
+           <property name="spacing">
+            <number>8</number>
+           </property>
+           <item>
+            <widget class="QLineEdit" name="managedAgentConfigEdit">
+             <property name="font">
+              <font>
+               <family>Monospace</family>
+              </font>
+             </property>
+             <property name="readOnly">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QPushButton" name="copyManagedAgentConfigButton">
+             <property name="text">
+              <string>Copy</string>
+             </property>
+            </widget>
+           </item>
+          </layout>
+         </item>
+        </layout>
+       </widget>
+      </item>
+      <item>
        <layout class="QGridLayout" name="agentValues">
         <property name="topMargin">
          <number>10</number>
