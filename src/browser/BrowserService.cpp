@@ -450,6 +450,30 @@ QString BrowserService::getCurrentTotp(const QString& uuid)
     return {};
 }
 
+bool BrowserService::openEntry(const QString& uuid)
+{
+    QList<QSharedPointer<Database>> databases;
+    if (browserSettings()->searchInAllDatabases()) {
+        databases = getOpenDatabases();
+    } else if (auto db = getDatabase()) {
+        databases << db;
+    }
+
+    const auto entryUuid = Tools::hexToUuid(uuid);
+    for (const auto& db : databases) {
+        if (!db || !db->rootGroup()) {
+            continue;
+        }
+        auto* entry = db->rootGroup()->findEntryByUuid(entryUuid, true);
+        if (entry) {
+            emit requestOpenEntry(entryUuid);
+            return true;
+        }
+    }
+
+    return false;
+}
+
 QJsonArray
 BrowserService::findEntries(const EntryParameters& entryParameters, const StringPairList& keyList, bool* entriesFound)
 {

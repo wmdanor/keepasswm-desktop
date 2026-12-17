@@ -991,6 +991,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 #ifdef KPXC_FEATURE_BROWSER
     browserService()->connectFrontendHost(m_frontendHost);
     connect(browserService(), &BrowserService::requestUnlock, this, &ModernWindow::performBrowserUnlock);
+    connect(browserService(), &BrowserService::requestOpenEntry, this, &ModernWindow::performBrowserOpenEntry);
 #endif
 
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -1910,6 +1911,22 @@ void ModernWindow::cancelPendingBrowserUnlock()
     if (m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
+}
+
+void ModernWindow::performBrowserOpenEntry(const QUuid& entryUuid)
+{
+    bringToFront();
+    if (!m_session.isUnlocked() || m_session.isBusy() || entryUuid.isNull() || m_editor) {
+        return;
+    }
+
+    if (m_search && !m_search->text().isEmpty()) {
+        const QSignalBlocker block(m_search);
+        m_search->clear();
+    }
+
+    selectSidebarItem(VaultSession::SmartFilter::AllItems);
+    updateEntries(entryUuid, true, false);
 }
 #endif
 

@@ -38,6 +38,7 @@ static const QString BROWSER_REQUEST_GET_DATABASE_GROUPS = QStringLiteral("get-d
 static const QString BROWSER_REQUEST_GET_LOGINS = QStringLiteral("get-logins");
 static const QString BROWSER_REQUEST_GET_TOTP = QStringLiteral("get-totp");
 static const QString BROWSER_REQUEST_LOCK_DATABASE = QStringLiteral("lock-database");
+static const QString BROWSER_REQUEST_OPEN_ENTRY = QStringLiteral("open-entry");
 static const QString BROWSER_REQUEST_PASSKEYS_GET = QStringLiteral("passkeys-get");
 static const QString BROWSER_REQUEST_PASSKEYS_REGISTER = QStringLiteral("passkeys-register");
 static const QString BROWSER_REQUEST_REQUEST_AUTOTYPE = QStringLiteral("request-autotype");
@@ -104,6 +105,8 @@ QJsonObject BrowserAction::handleAction(QLocalSocket* socket, const QJsonObject&
         return handleGetTotp(json, action);
     } else if (action.compare(BROWSER_REQUEST_DELETE_ENTRY) == 0) {
         return handleDeleteEntry(json, action);
+    } else if (action.compare(BROWSER_REQUEST_OPEN_ENTRY) == 0) {
+        return handleOpenEntry(json, action);
     } else if (action.compare(BROWSER_REQUEST_REQUEST_AUTOTYPE) == 0) {
         return handleGlobalAutoType(json, action);
     } else if (action.compare("get-database-entries", Qt::CaseSensitive) == 0) {
@@ -494,6 +497,36 @@ QJsonObject BrowserAction::handleDeleteEntry(const QJsonObject& json, const QStr
     const auto result = browserService()->deleteEntry(uuid);
 
     const Parameters params{{"success", result ? TRUE_STR : FALSE_STR}};
+    return buildResponse(action, browserRequest.incrementedNonce, params);
+}
+
+QJsonObject BrowserAction::handleOpenEntry(const QJsonObject& json, const QString& action)
+{
+    if (!m_associated) {
+        return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
+    }
+
+    const auto browserRequest = decodeRequest(json);
+    if (browserRequest.isEmpty()) {
+        return getErrorReply(action, ERROR_KEEPASS_CANNOT_DECRYPT_MESSAGE);
+    }
+
+    const auto command = browserRequest.getString("action");
+    if (command.isEmpty() || command.compare(BROWSER_REQUEST_OPEN_ENTRY) != 0) {
+        return getErrorReply(action, ERROR_KEEPASS_INCORRECT_ACTION);
+    }
+
+    const auto uuid = browserRequest.getString("uuid");
+    if (!Tools::isValidUuid(uuid)) {
+        return getErrorReply(action, ERROR_KEEPASS_NO_VALID_UUID_PROVIDED);
+    }
+
+    const auto result = browserService()->openEntry(uuid);
+    if (!result) {
+        return getErrorReply(action, ERROR_KEEPASS_NO_LOGINS_FOUND);
+    }
+
+    const Parameters params{{"success", TRUE_STR}};
     return buildResponse(action, browserRequest.incrementedNonce, params);
 }
 

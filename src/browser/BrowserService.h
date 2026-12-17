@@ -129,6 +129,7 @@ public:
                   const QSharedPointer<Database>& selectedDb = {});
     bool updateEntry(const EntryParameters& entryParameters, const QString& uuid);
     bool deleteEntry(const QString& uuid);
+    bool openEntry(const QString& uuid);
     void removePluginData(Entry* entry) const;
     QJsonArray findEntries(const EntryParameters& entryParameters, const StringPairList& keyList, bool* entriesFound);
     void requestGlobalAutoType(const QString& search);
@@ -147,6 +148,7 @@ public:
 
 signals:
     void requestUnlock();
+    void requestOpenEntry(const QUuid& uuid);
     void passwordGenerated(QLocalSocket* socket, const QString& password, const QString& nonce);
     void databaseChanged();
 
