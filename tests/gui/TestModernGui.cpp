@@ -336,6 +336,7 @@ private slots:
     void testSidebarSymmetryAndPaneMargins();
     void testAsyncSortFilterAndRapidCancellationOnLargeVault();
     void testEditableProtectedPasswordTemplateAndCustomFields();
+    void testRemoteProcessPropagatesSshAuthSock();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -6772,6 +6773,31 @@ void TestModernGui::testEditableProtectedPasswordTemplateAndCustomFields()
     m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
     QTRY_COMPARE(pages->currentIndex(), 0);
     QVERIFY(!m_window->findChild<EntryEditorWidget*>());
+}
+
+void TestModernGui::testRemoteProcessPropagatesSshAuthSock()
+{
+#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
+    const bool oldEnabled = sshAgent()->isEnabled();
+    QString oldOverride = sshAgent()->authSockOverride();
+    const auto restoreAgent = qScopeGuard([&] {
+        sshAgent()->setAuthSockOverride(oldOverride);
+        sshAgent()->setEnabled(oldEnabled);
+    });
+
+    const QString expectedSock = m_dir.filePath(QStringLiteral("fake-ssh-agent.sock"));
+    QString sockToSet = expectedSock;
+    sshAgent()->setAuthSockOverride(sockToSet);
+    sshAgent()->setEnabled(true);
+
+    RemoteProcess proc(this);
+    proc.start(QStringLiteral("printenv SSH_AUTH_SOCK"));
+    QVERIFY(proc.waitForFinished(5000));
+    QCOMPARE(proc.exitCode(), 0);
+    QCOMPARE(proc.readOutput().trimmed(), expectedSock);
+#else
+    QSKIP("SSH Agent socket propagation test requires non-Windows SSHAgent support");
+#endif
 }
 
 #include "TestModernGui.moc"

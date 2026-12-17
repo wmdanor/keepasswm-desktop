@@ -90,6 +90,7 @@ private slots:
     void testSaveBackupPreservesBlockHashWatcherAndSubsequentSave();
     void testCrossPlatformFiltersSummaryFavoritesAndSubtitles();
     void testSnapshotQueryParityAndLargeVaultPerformance();
+    void testBuiltInSshKeyTemplate();
 
 private:
     QTemporaryDir m_dir;
@@ -3259,6 +3260,96 @@ void TestVaultSession::testSnapshotQueryParityAndLargeVaultPerformance()
 
     session.lock();
     QVERIFY(!session.snapshot());
+}
+
+void TestVaultSession::testBuiltInSshKeyTemplate()
+{
+    const auto path = m_dir.filePath(QStringLiteral("ssh-keys.kdbx"));
+    Database database;
+    QVERIFY(database.setKey(m_key));
+    database.metadata()->setDefaultUserName(QStringLiteral("default-login-user"));
+    const auto rootId = database.rootGroup()->uuid();
+    QString error;
+    QVERIFY2(database.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    const auto available = session.templates();
+    const auto sshIt = std::find_if(available.cbegin(), available.cend(), [](const VaultSession::TemplateInfo& info) {
+        return info.id == QStringLiteral("builtin:ssh-key");
+    });
+    QVERIFY(sshIt != available.cend());
+    QVERIFY(sshIt->builtIn);
+    QCOMPARE(sshIt->name, QStringLiteral("SSH Key"));
+    QCOMPARE(sshIt->iconNumber, 30);
+    QCOMPARE(sshIt->fields.size(), 4);
+    QCOMPARE(sshIt->fields.at(0).key, QStringLiteral("Key Type"));
+    QCOMPARE(sshIt->fields.at(1).key, QStringLiteral("Fingerprint"));
+    QCOMPARE(sshIt->fields.at(2).key, QStringLiteral("Public Key"));
+    QCOMPARE(sshIt->fields.at(2).type, VaultSession::FieldType::Multiline);
+    QCOMPARE(sshIt->fields.at(3).key, EntryAttributes::PasswordKey);
+    QCOMPARE(sshIt->fields.at(3).label, QStringLiteral("Passphrase"));
+    QCOMPARE(sshIt->fields.at(3).type, VaultSession::FieldType::ProtectedInline);
+    QVERIFY(sshIt->fields.at(3).protectedValue);
+    QVERIFY(!sshIt->fields.at(3).custom);
+
+    const QString fullFp = QStringLiteral("SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/");
+    VaultSession::EntryEdit edit;
+    edit.templateId = QStringLiteral("builtin:ssh-key");
+    edit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Deploy Key"));
+    edit.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("KeyPass!999"));
+    edit.customFields.append({std::nullopt, QStringLiteral("Key Type"), QStringLiteral("ssh-ed25519"), false});
+    edit.customFields.append({std::nullopt, QStringLiteral("Fingerprint"), fullFp, false});
+    edit.customFields.append({std::nullopt,
+                              QStringLiteral("Public Key"),
+                              QStringLiteral("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"),
+                              false});
+    edit.attachmentsToAdd.insert(
+        QStringLiteral("id_ed25519"),
+        QByteArrayLiteral("-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n"));
+
+    const auto createdId = session.createEntry(rootId, edit, &error);
+    QVERIFY2(!createdId.isNull(), qPrintable(error));
+
+    // Smart subtitle should display Key Type and truncated Fingerprint when username is empty
+    const auto list = session.entries(rootId);
+    QCOMPARE(list.size(), 1);
+    QCOMPARE(list.first().subtitle, QStringLiteral("ssh-ed25519 · SHA256:AbCdEfGhIjK…"));
+
+    // Protected passphrase must stay masked/empty in details() read model
+    const auto details = session.details(createdId);
+    QCOMPARE(details.templateName, QStringLiteral("SSH Key"));
+    QCOMPARE(details.iconNumber, 30);
+    QCOMPARE(details.attachments.size(), 1);
+    QCOMPARE(details.attachments.first().key, QStringLiteral("id_ed25519"));
+    bool sawPassphrase = false;
+    bool sawPublicKey = false;
+    for (const auto& field : details.fields) {
+        if (field.key == EntryAttributes::PasswordKey) {
+            sawPassphrase = true;
+            QVERIFY(field.protectedValue);
+            QVERIFY(field.hasValue);
+            QVERIFY(field.value.isEmpty());
+        } else if (field.key == QStringLiteral("Public Key")) {
+            sawPublicKey = true;
+            QCOMPARE(field.value, QStringLiteral("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"));
+        }
+    }
+    QVERIFY(sawPassphrase && sawPublicKey);
+    QCOMPARE(session.fieldValue(createdId, EntryAttributes::PasswordKey), QStringLiteral("KeyPass!999"));
+
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    QVERIFY(reopened.rootGroup()->findEntryByPath(QStringLiteral("/Templates/SSH Key")) != nullptr);
+    const auto* savedEntry = reopened.rootGroup()->findEntryByUuid(createdId);
+    QVERIFY(savedEntry);
+    QCOMPARE(savedEntry->password(), QStringLiteral("KeyPass!999"));
+    QCOMPARE(savedEntry->attributes()->value(QStringLiteral("Key Type")), QStringLiteral("ssh-ed25519"));
+    QVERIFY(savedEntry->attachments()->hasKey(QStringLiteral("id_ed25519")));
 }
 
 #include "TestVaultSession.moc"
