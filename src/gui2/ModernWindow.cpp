@@ -6383,6 +6383,9 @@ void ModernWindow::updateDetail()
             }
         }
 
+#ifdef KPXC_FEATURE_SSHAGENT
+        bool sshCardRendered = false;
+#endif
         if (details.isTemplateDefinition) {
             auto* tmplDefCard = new QFrame(panel);
             tmplDefCard->setObjectName(QStringLiteral("fieldCard"));
@@ -6512,6 +6515,12 @@ void ModernWindow::updateDetail()
                 tmplLayout->addLayout(emptyRow);
             }
             layout->addWidget(tmplCard);
+#ifdef KPXC_FEATURE_SSHAGENT
+            if (details.templateName.compare(QLatin1String("SSH Key"), Qt::CaseInsensitive) == 0) {
+                buildDetailSshKeyCard(panel, layout, id, details);
+                sshCardRendered = true;
+            }
+#endif
 
             // Populated non-template Credentials card
             auto* credCard = new QFrame(panel);
@@ -6761,13 +6770,26 @@ void ModernWindow::updateDetail()
             layout->addWidget(passkeyFrame);
         }
 
-        // Attachments card (hide internal KeeAgent XML metadata attachment)
+        // Attachments card (hide internal KeeAgent XML and managed SSH key attachment shown in SSH card)
+        QString managedSshAttachment;
+#ifdef KPXC_FEATURE_SSHAGENT
+        if (const auto* rawAttEntry = m_session.legacyEntry(id)) {
+            KeeAgentSettings sshAtt;
+            if (sshAtt.fromEntry(rawAttEntry) && sshAtt.selectedType() == QLatin1String("attachment")) {
+                managedSshAttachment = sshAtt.attachmentName();
+            }
+        }
+#endif
         QList<VaultSession::AttachmentInfo> visibleAttachments;
         visibleAttachments.reserve(details.attachments.size());
         for (const auto& att : details.attachments) {
-            if (att.key != QLatin1String("KeeAgent.settings")) {
-                visibleAttachments.append(att);
+            if (att.key == QLatin1String("KeeAgent.settings")) {
+                continue;
             }
+            if (!managedSshAttachment.isEmpty() && att.key == managedSshAttachment) {
+                continue;
+            }
+            visibleAttachments.append(att);
         }
         if (!visibleAttachments.isEmpty()) {
             auto* attFrame = new QFrame(panel);
@@ -6919,7 +6941,9 @@ void ModernWindow::updateDetail()
         }
 
 #ifdef KPXC_FEATURE_SSHAGENT
-        buildDetailSshKeyCard(panel, layout, id, details);
+        if (!sshCardRendered) {
+            buildDetailSshKeyCard(panel, layout, id, details);
+        }
 #endif
 
         // Footer metadata
@@ -7013,7 +7037,10 @@ void ModernWindow::buildDetailSshKeyCard(QWidget* panel,
     auto* sshHeader = new QHBoxLayout;
     sshHeader->setContentsMargins(14, 10, 14, 10);
     sshHeader->setSpacing(8);
-    sshHeader->addWidget(label(tr("SSH KEY"), sshCard, QStringLiteral("sectionHeader")), 1);
+    sshHeader->addWidget(label(isSshKeyTemplate ? tr("SSH AGENT & PRIVATE KEY") : tr("SSH KEY"),
+                               sshCard,
+                               QStringLiteral("sectionHeader")),
+                         1);
 
     auto* statusPill =
         label(!agentEnabled ? tr("Agent disabled") : (isLoaded ? tr("Loaded in Agent") : tr("Not in Agent")), sshCard);
@@ -7096,7 +7123,7 @@ void ModernWindow::buildDetailSshKeyCard(QWidget* panel,
         auto* copyPubBtn = new QPushButton(tr("Copy Public Key"), actionsHost);
         copyPubBtn->setObjectName(QStringLiteral("detailSshCopyPublicKeyButton"));
         copyPubBtn->setProperty("role", QStringLiteral("subtleAction"));
-        copyPubBtn->setIcon(icons()->icon(QStringLiteral("edit-copy")));
+        copyPubBtn->setIcon(icons()->icon(QStringLiteral("clipboard-text")));
         actionsLayout->addWidget(copyPubBtn);
         connect(copyPubBtn, &QPushButton::clicked, this, [this, publicKey] {
             clipboard()->setText(publicKey);
@@ -7115,7 +7142,7 @@ void ModernWindow::buildDetailSshKeyCard(QWidget* panel,
         auto* copyCfgBtn = new QPushButton(tr("Copy ~/.ssh/config"), actionsHost);
         copyCfgBtn->setObjectName(QStringLiteral("detailSshCopyConfigButton"));
         copyCfgBtn->setProperty("role", QStringLiteral("subtleAction"));
-        copyCfgBtn->setIcon(icons()->icon(QStringLiteral("edit-copy")));
+        copyCfgBtn->setIcon(icons()->icon(QStringLiteral("clipboard-text")));
         actionsLayout->addWidget(copyCfgBtn);
         connect(copyCfgBtn, &QPushButton::clicked, this, [this, configSnippet] {
             clipboard()->setText(configSnippet);
@@ -7208,10 +7235,18 @@ void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
         auto* copyPrivBtn = new QPushButton(tr("Copy"), sshCard);
         copyPrivBtn->setObjectName(QStringLiteral("detailSshCopyPrivateKeyButton"));
         copyPrivBtn->setProperty("role", QStringLiteral("subtleAction"));
-        copyPrivBtn->setIcon(icons()->icon(QStringLiteral("edit-copy")));
+        copyPrivBtn->setIcon(icons()->icon(QStringLiteral("password-copy")));
         copyPrivBtn->setEnabled(hasAttachment);
         privRow->addWidget(copyPrivBtn, 0, Qt::AlignTop);
+
+        auto* savePrivBtn = new QPushButton(tr("Save…"), sshCard);
+        savePrivBtn->setObjectName(QStringLiteral("detailSshSavePrivateKeyButton"));
+        savePrivBtn->setProperty("role", QStringLiteral("subtleAction"));
+        savePrivBtn->setIcon(icons()->icon(QStringLiteral("document-save")));
+        savePrivBtn->setEnabled(hasAttachment);
+        privRow->addWidget(savePrivBtn, 0, Qt::AlignTop);
         body->addLayout(privRow);
+        connect(savePrivBtn, &QPushButton::clicked, this, [this, id, attName] { saveAttachmentToFile(id, attName); });
 
         // Fetch private key attachment on demand and clear temporary buffers immediately
         const auto normalFont = privValue->font();

@@ -23,6 +23,11 @@
 #include "gui2/TemplateEditorDialog.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
+#ifdef KPXC_FEATURE_SSHAGENT
+#include "sshagent/KeeAgentSettings.h"
+#include "sshagent/OpenSSHKey.h"
+#include "sshagent/OpenSSHKeyGen.h"
+#endif
 
 #include <QBuffer>
 #include <QCheckBox>
@@ -372,6 +377,61 @@ namespace
         debitCard->setTags(QStringLiteral("finance"));
         debitCard->setGroup(finance);
 
+#ifdef KPXC_FEATURE_SSHAGENT
+        auto* sshTemplate = new Entry();
+        sshTemplate->setUuid(QUuid::createUuid());
+        sshTemplate->setTitle(QStringLiteral("SSH Key"));
+        sshTemplate->setIcon(30);
+        sshTemplate->setGroup(templatesGroup);
+        sshTemplate->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_position_Key Type"), QStringLiteral("0"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_title_Key Type"), QStringLiteral("Key Type"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_type_Key Type"), QStringLiteral("Inline"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_position_Fingerprint"), QStringLiteral("1"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_title_Fingerprint"), QStringLiteral("Fingerprint"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_type_Fingerprint"), QStringLiteral("Inline"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_position_Public Key"), QStringLiteral("2"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_title_Public Key"), QStringLiteral("Public Key"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_type_Public Key"), QStringLiteral("Multiline"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_position_Password"), QStringLiteral("3"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_title_Password"), QStringLiteral("Passphrase"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_type_Password"), QStringLiteral("Protected Inline"));
+
+        OpenSSHKey demoSshKey;
+        if (OpenSSHKeyGen::generateEd25519(demoSshKey)) {
+            demoSshKey.setComment(QStringLiteral("alex@workstation"));
+            QString pemText = demoSshKey.privateKey();
+            QByteArray pemBytes = pemText.toUtf8();
+            pemText.fill(QChar(0));
+
+            auto* deployKey = new Entry();
+            deployKey->setUuid(QUuid::createUuid());
+            deployKey->setTitle(QStringLiteral("GitHub Deploy Key"));
+            deployKey->setIcon(30);
+            deployKey->setUsername(QStringLiteral("git"));
+            deployKey->setUrl(QStringLiteral("https://github.com"));
+            deployKey->setTags(QStringLiteral("work, dev"));
+            deployKey->attributes()->set(QStringLiteral("_etm_template_uuid"),
+                                         Tools::uuidToHex(sshTemplate->uuid()).toUpper());
+            deployKey->attributes()->set(QStringLiteral("Key Type"), demoSshKey.type(), false);
+            deployKey->attributes()->set(QStringLiteral("Fingerprint"), demoSshKey.fingerprint(), false);
+            deployKey->attributes()->set(QStringLiteral("Public Key"), demoSshKey.publicKey().trimmed(), false);
+            deployKey->attachments()->set(QStringLiteral("id_ed25519"), pemBytes);
+            pemBytes.fill('\0');
+
+            KeeAgentSettings sshSettings;
+            sshSettings.setAllowUseOfSshKey(true);
+            sshSettings.setAddAtDatabaseOpen(true);
+            sshSettings.setRemoveAtDatabaseClose(true);
+            sshSettings.setSelectedType(QStringLiteral("attachment"));
+            sshSettings.setAttachmentName(QStringLiteral("id_ed25519"));
+            sshSettings.toEntry(deployKey);
+
+            deployKey->setGroup(work);
+        }
+        demoSshKey.clearPrivate();
+#endif
+
         RemoteSettings remoteSettings(db);
         auto* params = new RemoteParams;
         params->name = QStringLiteral("Nextcloud");
@@ -543,6 +603,51 @@ int main(int argc, char* argv[])
         }
         pumpUi(60);
     };
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    auto captureSshKeyShots = [&window,
+                               &rec](const QString& detailOut, const QString& cardOut, const QString& editOut) {
+        auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+        auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (groups) {
+            groups->expandAll();
+            if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {
+                groups->setCurrentItem(allItems);
+            }
+        }
+        pumpUi(60);
+        if (entries) {
+            entries->clearSelection();
+            if (auto* sshItem = findEntryStartingWith(entries, QStringLiteral("GitHub Deploy Key"))) {
+                entries->setCurrentItem(sshItem, QItemSelectionModel::ClearAndSelect);
+            }
+        }
+        pumpUi(80);
+        rec.snap(&window, detailOut);
+        if (auto* sshCard = window.findChild<QFrame*>(QStringLiteral("detailSshKeyCard"))) {
+            QWidget* p = sshCard->parentWidget();
+            while (p) {
+                if (auto* scroll = qobject_cast<QScrollArea*>(p)) {
+                    scroll->ensureWidgetVisible(sshCard, 0, 24);
+                    scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
+                    pumpUi(80);
+                    break;
+                }
+                p = p->parentWidget();
+            }
+            rec.snap(&window, cardOut);
+        }
+        if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
+            editBtn->click();
+        }
+        pumpUi(80);
+        rec.snap(&window, editOut);
+        if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+            cancelBtn->click();
+        }
+        pumpUi(60);
+    };
+#endif
 
     if (theme == QStringLiteral("light")) {
         // 1. Unlock screen
@@ -752,6 +857,11 @@ int main(int argc, char* argv[])
                 }
             }
         }
+#ifdef KPXC_FEATURE_SSHAGENT
+        captureSshKeyShots(outDir + QStringLiteral("/modern_20_ssh_key_detail_light.png"),
+                           outDir + QStringLiteral("/modern_20c_ssh_key_card_light.png"),
+                           outDir + QStringLiteral("/modern_21_ssh_key_edit_light.png"));
+#endif
         if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
             lockBtn->click();
             pumpUi(60);
@@ -947,6 +1057,12 @@ int main(int argc, char* argv[])
                 }
             }
         }
+
+#ifdef KPXC_FEATURE_SSHAGENT
+        captureSshKeyShots(outDir + QStringLiteral("/modern_20b_ssh_key_detail_dark.png"),
+                           outDir + QStringLiteral("/modern_20d_ssh_key_card_dark.png"),
+                           outDir + QStringLiteral("/modern_21b_ssh_key_edit_dark.png"));
+#endif
 
         if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
             lockBtn->click();

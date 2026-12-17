@@ -73,6 +73,8 @@
 #endif
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "sshagent/KeeAgentSettings.h"
+#include "sshagent/OpenSSHKey.h"
+#include "sshagent/OpenSSHKeyGen.h"
 #include "sshagent/SSHAgent.h"
 #endif
 #include "util/TemporaryFile.h"
@@ -337,6 +339,7 @@ private slots:
     void testAsyncSortFilterAndRapidCancellationOnLargeVault();
     void testEditableProtectedPasswordTemplateAndCustomFields();
     void testRemoteProcessPropagatesSshAuthSock();
+    void testSshKeyTemplateWorkflow();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -6797,6 +6800,218 @@ void TestModernGui::testRemoteProcessPropagatesSshAuthSock()
     QCOMPARE(proc.readOutput().trimmed(), expectedSock);
 #else
     QSKIP("SSH Agent socket propagation test requires non-Windows SSHAgent support");
+#endif
+}
+
+void TestModernGui::testSshKeyTemplateWorkflow()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    const bool oldSshEnabled = sshAgent()->isEnabled();
+    QString oldSockOverride = sshAgent()->authSockOverride();
+    const auto restoreSsh = qScopeGuard([&] {
+        sshAgent()->setAuthSockOverride(oldSockOverride);
+        sshAgent()->setEnabled(oldSshEnabled);
+    });
+    QString clearedOverride;
+    sshAgent()->setAuthSockOverride(clearedOverride);
+    sshAgent()->setEnabled(true);
+
+    const QString path = createDisposableVault(QStringLiteral("modern-ssh-template.kdbx"));
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* tmplBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+    auto* saveDbBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(pages && groups && tmplBtn && tmplBtn->menu() && saveDbBtn);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    // 1. Sidebar lists SSH Key type and + New dropdown includes SSH Key template action
+    QVERIFY(findSidebarItem(groups, QStringLiteral("SSH Key")) != nullptr);
+    QMetaObject::invokeMethod(tmplBtn->menu(), "aboutToShow", Qt::DirectConnection);
+    auto* sshAction = tmplBtn->menu()->findChild<QAction*>(QStringLiteral("actionNewTemplate_SSH Key"));
+    QVERIFY(sshAction != nullptr);
+    sshAction->trigger();
+    QApplication::processEvents();
+
+    // 2. Verify native SSH Key editor defaults and tucked extra login fields
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* sshPanel = editor->findChild<QWidget*>(QStringLiteral("editorSshKeyPanel"));
+    auto* enableCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorSshEnableCheck"));
+    auto* addOpenCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorSshAddOnOpenCheck"));
+    auto* removeCloseCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorSshRemoveOnCloseCheck"));
+    auto* showLoginCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorShowLoginFields"));
+    auto* usernameEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUsername"));
+    auto* urlEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUrl"));
+    auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+    auto* keyTypeEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_Key Type"));
+    auto* fpEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_Fingerprint"));
+    auto* pubEdit = editor->findChild<QPlainTextEdit*>(QStringLiteral("editorTemplateField_Public Key"));
+    auto* statusLbl = editor->findChild<QLabel*>(QStringLiteral("editorSshKeyStatus"));
+    QVERIFY(sshPanel && enableCheck && addOpenCheck && removeCloseCheck && showLoginCheck);
+    QVERIFY(usernameEdit && urlEdit && titleEdit && keyTypeEdit && fpEdit && pubEdit && statusLbl);
+
+    QVERIFY(sshPanel->isVisibleTo(editor));
+    QVERIFY(enableCheck->isChecked());
+    QVERIFY(addOpenCheck->isChecked());
+    QVERIFY(removeCloseCheck->isChecked());
+    QVERIFY(showLoginCheck->isVisibleTo(editor));
+    QVERIFY(!showLoginCheck->isChecked());
+    QVERIFY(!usernameEdit->isVisibleTo(editor));
+    QVERIFY(!urlEdit->isVisibleTo(editor));
+
+    bool foundPassphraseLabel = false;
+    for (auto* lbl : editor->findChildren<QLabel*>()) {
+        if (lbl->isVisibleTo(editor) && lbl->text().contains(QStringLiteral("Passphrase"))) {
+            foundPassphraseLabel = true;
+            break;
+        }
+    }
+    QVERIFY(foundPassphraseLabel);
+
+    // 3. Inline Generate Key creates Ed25519 key and populates template metadata automatically
+    auto* genBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSshGenerateButton"));
+    auto* genDrawer = editor->findChild<QWidget*>(QStringLiteral("editorSshGenDrawer"));
+    auto* genType = editor->findChild<QComboBox*>(QStringLiteral("editorSshGenType"));
+    auto* genComment = editor->findChild<QLineEdit*>(QStringLiteral("editorSshGenComment"));
+    auto* genConfirm = editor->findChild<QPushButton*>(QStringLiteral("editorSshGenConfirmButton"));
+    QVERIFY(genBtn && genDrawer && genType && genComment && genConfirm);
+
+    genBtn->click();
+    QVERIFY(genDrawer->isVisibleTo(editor));
+    const int edIdx = genType->findData(QStringLiteral("ed25519"));
+    QVERIFY(edIdx >= 0);
+    genType->setCurrentIndex(edIdx);
+    genComment->setText(QStringLiteral("test@example.com"));
+    genConfirm->click();
+    QApplication::processEvents();
+
+    const QString generatedFp = fpEdit->text().trimmed();
+    QCOMPARE(keyTypeEdit->text(), QStringLiteral("ssh-ed25519"));
+    QVERIFY(generatedFp.startsWith(QStringLiteral("SHA256:")));
+    QVERIFY(pubEdit->toPlainText().trimmed().startsWith(QStringLiteral("ssh-ed25519 ")));
+    QVERIFY(pubEdit->toPlainText().contains(QStringLiteral("test@example.com")));
+    QVERIFY(statusLbl->text().contains(QStringLiteral("SHA256:")));
+
+    titleEdit->setFocus();
+    QTest::keyClicks(titleEdit, QStringLiteral("Deploy SSH Key"));
+    auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(saveEditor);
+    saveEditor->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    // Save DB and verify materialized /Templates/SSH Key + KeeAgent.settings persistence
+    QVERIFY(saveDbBtn->isEnabled());
+    saveDbBtn->click();
+    QTRY_VERIFY(!saveDbBtn->isEnabled());
+    {
+        Database reopened;
+        QString err;
+        QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+        QVERIFY(reopened.rootGroup()->findEntryByPath(QStringLiteral("/Templates/SSH Key")) != nullptr);
+        const auto* saved = reopened.rootGroup()->findEntryByPath(QStringLiteral("/Deploy SSH Key"));
+        QVERIFY(saved);
+        QCOMPARE(saved->attributes()->value(QStringLiteral("Fingerprint")), generatedFp);
+        QVERIFY(saved->attachments()->hasKey(QStringLiteral("id_ed25519")));
+        QVERIFY(saved->attachments()->hasKey(QStringLiteral("KeeAgent.settings")));
+    }
+
+    // 4. Detail view shows 1Password-style SSH Key card, hides KeeAgent.settings, and guards Private Key
+    auto* sshCard = m_window->findChild<QFrame*>(QStringLiteral("detailSshKeyCard"));
+    auto* statusPill = m_window->findChild<QLabel*>(QStringLiteral("detailSshAgentStatusPill"));
+    auto* addAgentBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshAddButton"));
+    auto* removeAgentBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshRemoveButton"));
+    auto* copyPubBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshCopyPublicKeyButton"));
+    auto* savePubBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshSavePublicKeyButton"));
+    auto* copyCfgBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshCopyConfigButton"));
+    auto* privVal = m_window->findChild<QLabel*>(QStringLiteral("detailSshPrivateKeyValue"));
+    auto* revealPrivBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshRevealPrivateKeyButton"));
+    auto* copyPrivBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshCopyPrivateKeyButton"));
+    auto* savePrivBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshSavePrivateKeyButton"));
+    QVERIFY(sshCard && statusPill && addAgentBtn && removeAgentBtn);
+    QVERIFY(copyPubBtn && savePubBtn && copyCfgBtn && privVal && revealPrivBtn && copyPrivBtn && savePrivBtn);
+
+    QCOMPARE(privVal->text(), QStringLiteral("••••"));
+    revealPrivBtn->click();
+    QVERIFY(privVal->text().contains(QStringLiteral("-----BEGIN OPENSSH PRIVATE KEY-----")));
+    revealPrivBtn->click();
+    QCOMPARE(privVal->text(), QStringLiteral("••••"));
+
+    QVERIFY(!m_window->findChild<QWidget*>(QStringLiteral("viewAttachmentsCard")));
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentSave_KeeAgent.settings")));
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentPreview_KeeAgent.settings")));
+
+    QApplication::clipboard()->clear();
+    copyPubBtn->click();
+    QTRY_VERIFY(QApplication::clipboard()->text().startsWith(QStringLiteral("ssh-ed25519 ")));
+
+    copyCfgBtn->click();
+    QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentityFile ~/.ssh/")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentitiesOnly yes")));
+
+    copyPrivBtn->click();
+    QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("-----BEGIN OPENSSH PRIVATE KEY-----")));
+
+    // 5. Re-open editor -> Paste Key rejects malformed input cleanly, then accepts valid PEM and wipes paste buffer
+    auto* editBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editBtn);
+    editBtn->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+
+    editor = m_window->findChild<EntryEditorWidget*>();
+    auto* pasteToggle = editor->findChild<QPushButton*>(QStringLiteral("editorSshPasteToggle"));
+    auto* pasteDrawer = editor->findChild<QWidget*>(QStringLiteral("editorSshPasteDrawer"));
+    auto* pasteEdit = editor->findChild<QPlainTextEdit*>(QStringLiteral("editorSshPasteEdit"));
+    auto* pasteConfirm = editor->findChild<QPushButton*>(QStringLiteral("editorSshPasteConfirmButton"));
+    auto* errLbl = editor->findChild<QLabel*>(QStringLiteral("editorError"));
+    fpEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_Fingerprint"));
+    pubEdit = editor->findChild<QPlainTextEdit*>(QStringLiteral("editorTemplateField_Public Key"));
+    QVERIFY(pasteToggle && pasteDrawer && pasteEdit && pasteConfirm && errLbl && fpEdit && pubEdit);
+
+    pasteToggle->click();
+    QVERIFY(pasteDrawer->isVisibleTo(editor));
+    pasteEdit->setPlainText(QStringLiteral("not-a-valid-openssh-key"));
+    pasteConfirm->click();
+    QApplication::processEvents();
+    QVERIFY(errLbl->isVisibleTo(editor));
+    QVERIFY(!errLbl->text().isEmpty());
+    QCOMPARE(fpEdit->text().trimmed(), generatedFp);
+
+    OpenSSHKey rotatedKey;
+    QVERIFY(OpenSSHKeyGen::generateEd25519(rotatedKey));
+    rotatedKey.setComment(QStringLiteral("rotated@example.com"));
+    const QString rotatedFp = rotatedKey.fingerprint();
+    QString rotatedPem = rotatedKey.privateKey();
+    rotatedKey.clearPrivate();
+
+    pasteEdit->setPlainText(rotatedPem);
+    rotatedPem.fill(QChar(0));
+    pasteConfirm->click();
+    QApplication::processEvents();
+    QVERIFY(pasteEdit->toPlainText().isEmpty());
+    QCOMPARE(fpEdit->text().trimmed(), rotatedFp);
+    QVERIFY(pubEdit->toPlainText().contains(QStringLiteral("rotated@example.com")));
+
+    saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(saveEditor);
+    saveEditor->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    auto* fpView = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Fingerprint"));
+    QVERIFY(fpView);
+    QCOMPARE(fpView->text().trimmed(), rotatedFp);
+
+    // 6. Lock wipes SSH secrets and detail/editor panels cleanly
+    auto* lockBtn = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+    QVERIFY(lockBtn);
+    lockBtn->click();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QVERIFY(!m_window->findChild<QFrame*>(QStringLiteral("detailSshKeyCard")));
+    QVERIFY(!m_window->findChild<EntryEditorWidget*>());
+    QVERIFY(QApplication::clipboard()->text().isEmpty());
+#else
+    QSKIP("SSH Key template workflow test requires KPXC_FEATURE_SSHAGENT");
 #endif
 }
 
