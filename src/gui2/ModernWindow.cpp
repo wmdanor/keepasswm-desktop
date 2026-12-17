@@ -20,6 +20,7 @@
 #include "AutoTypeQuickDialog.h"
 #include "ClassicBridge.h"
 #include "EntryEditorWidget.h"
+#include "FlowLayout.h"
 #include "IconPickerDialog.h"
 #include "ModernFrontend.h"
 #include "ModernTheme.h"
@@ -167,6 +168,95 @@ namespace
         }
         return trimmed.left(nl).trimmed();
     }
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    // Look up an unprotected standard or template attribute value on EntryDetails::fields
+    QString detailFieldText(const VaultSession::EntryDetails& details, const QString& key)
+    {
+        for (const auto& field : details.fields) {
+            if (field.key == key && field.hasValue && !field.protectedValue) {
+                return field.value;
+            }
+        }
+        return {};
+    }
+
+    // Strip control characters and newlines so untrusted entry text cannot inject OpenSSH config directives
+    QString sanitizeSshConfigToken(const QString& raw, bool allowSpaces = false)
+    {
+        QString cleaned;
+        cleaned.reserve(raw.size());
+        for (const QChar ch : raw) {
+            const ushort code = ch.unicode();
+            if (code < 0x20 || code == 0x7f || ch == QLatin1Char('"')) {
+                continue;
+            }
+            if (!allowSpaces && ch.isSpace()) {
+                continue;
+            }
+            cleaned.append(ch);
+        }
+        return cleaned.trimmed();
+    }
+
+    // Derive a safe base filename for exported .pub files and IdentityFile examples
+    QString suggestedSshKeyStem(const VaultSession::EntryDetails& details, const QString& attachmentName)
+    {
+        QString base = QFileInfo(attachmentName).fileName();
+        if (base.endsWith(QLatin1String(".pub"), Qt::CaseInsensitive)
+            || base.endsWith(QLatin1String(".pem"), Qt::CaseInsensitive)) {
+            base.chop(4);
+        }
+        if (base.isEmpty()) {
+            base = detailFieldText(details, EntryAttributes::TitleKey).trimmed().toLower();
+            base.replace(QLatin1Char(' '), QLatin1Char('_'));
+        }
+        base = Tools::cleanFilename(base);
+        base.replace(QLatin1Char(' '), QLatin1Char('_'));
+        if (base.isEmpty() || base == QLatin1String(".") || base == QLatin1String("..")) {
+            return QStringLiteral("id_ssh");
+        }
+        return base;
+    }
+
+    // Build an OpenSSH ~/.ssh/config block referencing the public key stub and active agent socket
+    QString buildSshConfigSnippet(const VaultSession::EntryDetails& details,
+                                  const QString& stem,
+                                  const QString& customSocketPath)
+    {
+        const QString rawUrl = detailFieldText(details, EntryAttributes::URLKey).trimmed();
+        const QString urlHost =
+            rawUrl.isEmpty() ? QString() : sanitizeSshConfigToken(QUrl::fromUserInput(rawUrl).host());
+        const QString safeStem = sanitizeSshConfigToken(stem);
+        const QString alias =
+            urlHost.isEmpty() ? (safeStem.isEmpty() ? QStringLiteral("ssh-host") : safeStem) : urlHost;
+
+        QString user = sanitizeSshConfigToken(detailFieldText(details, EntryAttributes::UserNameKey));
+        if (user.isEmpty()
+            && (urlHost.compare(QLatin1String("github.com"), Qt::CaseInsensitive) == 0
+                || urlHost.compare(QLatin1String("gitlab.com"), Qt::CaseInsensitive) == 0
+                || urlHost.compare(QLatin1String("bitbucket.org"), Qt::CaseInsensitive) == 0)) {
+            user = QStringLiteral("git");
+        }
+
+        QStringList lines;
+        lines << QStringLiteral("Host %1").arg(alias);
+        if (!urlHost.isEmpty() && urlHost != alias) {
+            lines << QStringLiteral("    HostName %1").arg(urlHost);
+        }
+        if (!user.isEmpty()) {
+            lines << QStringLiteral("    User %1").arg(user);
+        }
+        lines << QStringLiteral("    IdentityFile ~/.ssh/%1.pub")
+                     .arg(safeStem.isEmpty() ? QStringLiteral("id_ssh") : safeStem);
+        lines << QStringLiteral("    IdentitiesOnly yes");
+        const QString safeSocket = sanitizeSshConfigToken(customSocketPath, true);
+        if (!safeSocket.isEmpty()) {
+            lines << QStringLiteral("    IdentityAgent \"%1\"").arg(safeSocket);
+        }
+        return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+    }
+#endif
 
     bool decodeAttachmentPreview(const QByteArray& data, QImage* outImage, QString* outText)
     {
@@ -2211,9 +2301,13 @@ void ModernWindow::addEntryToSshAgent(const QUuid& id)
         return;
     }
     OpenSSHKey key;
+    const auto keyGuard = qScopeGuard([&key] { key.clearPrivate(); });
     if (settings.toOpenSSHKey(rawEntry, key, true)) {
         if (sshAgent()->addIdentity(key, settings, db->uuid())) {
             statusBar()->showMessage(tr("Added SSH key to agent."), 3000);
+            if (!m_editor && m_currentEntryId == id) {
+                updateDetail();
+            }
         } else {
             statusBar()->showMessage(sshAgent()->errorString(), 6000);
         }
@@ -2237,9 +2331,13 @@ void ModernWindow::removeEntryFromSshAgent(const QUuid& id)
         return;
     }
     OpenSSHKey key;
+    const auto keyGuard = qScopeGuard([&key] { key.clearPrivate(); });
     if (settings.toOpenSSHKey(rawEntry, key, false)) {
         if (sshAgent()->removeIdentity(key)) {
             statusBar()->showMessage(tr("Removed SSH key from agent."), 3000);
+            if (!m_editor && m_currentEntryId == id) {
+                updateDetail();
+            }
         } else {
             statusBar()->showMessage(sshAgent()->errorString(), 6000);
         }
@@ -6132,6 +6230,11 @@ void ModernWindow::updateDetail()
                 } else if (field.custom) {
                     value->setObjectName(QStringLiteral("viewCustomField_%1").arg(field.key));
                 }
+                if (field.hasValue && !field.protectedValue
+                    && (field.key == QLatin1String("Key Type") || field.key == QLatin1String("Fingerprint")
+                        || field.key == QLatin1String("Public Key"))) {
+                    value->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                }
                 row->addWidget(value, 1);
 
                 if (field.protectedValue && field.hasValue) {
@@ -6658,8 +6761,15 @@ void ModernWindow::updateDetail()
             layout->addWidget(passkeyFrame);
         }
 
-        // Attachments card
-        if (!details.attachments.isEmpty()) {
+        // Attachments card (hide internal KeeAgent XML metadata attachment)
+        QList<VaultSession::AttachmentInfo> visibleAttachments;
+        visibleAttachments.reserve(details.attachments.size());
+        for (const auto& att : details.attachments) {
+            if (att.key != QLatin1String("KeeAgent.settings")) {
+                visibleAttachments.append(att);
+            }
+        }
+        if (!visibleAttachments.isEmpty()) {
             auto* attFrame = new QFrame(panel);
             attFrame->setObjectName(QStringLiteral("fieldCard"));
             auto* attFrameLayout = new QVBoxLayout(attFrame);
@@ -6684,7 +6794,7 @@ void ModernWindow::updateDetail()
             connect(attachBtn, &QPushButton::clicked, this, [this, id] { attachFileToEntry(id); });
 
             const auto locale = QLocale::system();
-            for (const auto& att : details.attachments) {
+            for (const auto& att : visibleAttachments) {
                 attLayout->addWidget(makeDivider(attCard));
                 auto* row = new QHBoxLayout;
                 row->setContentsMargins(14, 10, 14, 10);
@@ -6809,111 +6919,7 @@ void ModernWindow::updateDetail()
         }
 
 #ifdef KPXC_FEATURE_SSHAGENT
-        if (const auto* rawEntry = m_session.legacyEntry(id); rawEntry && rawEntry->database()) {
-            KeeAgentSettings sshSettings;
-            if (sshSettings.fromEntry(rawEntry) && (sshSettings.keyConfigured() || sshSettings.allowUseOfSshKey())) {
-                auto* sshCard = new QFrame(panel);
-                sshCard->setObjectName(QStringLiteral("detailSshKeyCard"));
-                auto* sshLayout = new QVBoxLayout(sshCard);
-                sshLayout->setContentsMargins(0, 0, 0, 0);
-                sshLayout->setSpacing(0);
-
-                auto* sshHeader = new QHBoxLayout;
-                sshHeader->setContentsMargins(14, 10, 14, 10);
-                sshHeader->setSpacing(8);
-                sshHeader->addWidget(label(tr("SSH KEY"), sshCard, QStringLiteral("sectionHeader")), 1);
-
-                const bool agentEnabled = sshAgent()->isEnabled();
-                const bool canOperateKey = agentEnabled && sshSettings.keyConfigured();
-
-                auto* addBtn = new QPushButton(tr("Add to Agent"), sshCard);
-                addBtn->setObjectName(QStringLiteral("detailSshAddButton"));
-                addBtn->setProperty("role", QStringLiteral("subtleAction"));
-                addBtn->setEnabled(canOperateKey);
-                sshHeader->addWidget(addBtn);
-                connect(addBtn, &QPushButton::clicked, this, [this, id] { addEntryToSshAgent(id); });
-
-                auto* removeBtn = new QPushButton(tr("Remove from Agent"), sshCard);
-                removeBtn->setObjectName(QStringLiteral("detailSshRemoveButton"));
-                removeBtn->setProperty("role", QStringLiteral("subtleAction"));
-                removeBtn->setEnabled(canOperateKey);
-                sshHeader->addWidget(removeBtn);
-                connect(removeBtn, &QPushButton::clicked, this, [this, id] { removeEntryFromSshAgent(id); });
-
-                sshLayout->addLayout(sshHeader);
-                sshLayout->addWidget(makeDivider(sshCard));
-
-                auto* body = new QVBoxLayout;
-                body->setContentsMargins(14, 10, 14, 10);
-                body->setSpacing(6);
-
-                QString sourceText;
-                if (sshSettings.selectedType() == QLatin1String("attachment")
-                    && !sshSettings.attachmentName().isEmpty()) {
-                    sourceText = tr("Attachment · %1").arg(sshSettings.attachmentName());
-                } else if (!sshSettings.fileName().isEmpty()) {
-                    sourceText = tr("External file · %1").arg(sshSettings.fileName());
-                } else {
-                    sourceText = tr("SSH agent settings configured");
-                }
-                body->addWidget(label(tr("Key Source"), sshCard, QStringLiteral("fieldLabel")));
-                body->addWidget(wrapLabel(sourceText, sshCard, QStringLiteral("fieldValue")));
-
-                OpenSSHKey openSshKey;
-                if (sshSettings.keyConfigured() && sshSettings.toOpenSSHKey(rawEntry, openSshKey, false)) {
-                    const auto fp = openSshKey.fingerprint();
-                    const auto comment = openSshKey.comment();
-                    const auto typeName = openSshKey.type();
-                    if (!fp.isEmpty()) {
-                        body->addWidget(label(tr("Fingerprint"), sshCard, QStringLiteral("fieldLabel")));
-                        const auto fpLine = typeName.isEmpty() ? fp : QStringLiteral("%1 · %2").arg(typeName, fp);
-                        auto* fpLabel = wrapLabel(fpLine, sshCard, QStringLiteral("fieldValue"));
-                        fpLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-                        fpLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                        body->addWidget(fpLabel);
-                    }
-                    if (!comment.isEmpty()) {
-                        body->addWidget(
-                            wrapLabel(tr("Comment · %1").arg(comment), sshCard, QStringLiteral("infoText")));
-                    }
-                }
-
-                if (sshSettings.addAtDatabaseOpen() || sshSettings.removeAtDatabaseClose()
-                    || sshSettings.useConfirmConstraintWhenAdding()) {
-                    auto* pillsRow = new QHBoxLayout;
-                    pillsRow->setSpacing(6);
-                    if (sshSettings.addAtDatabaseOpen()) {
-                        auto* p = label(tr("Add at unlock"), sshCard);
-                        p->setObjectName(QStringLiteral("badgePill"));
-                        p->setWordWrap(false);
-                        pillsRow->addWidget(p);
-                    }
-                    if (sshSettings.removeAtDatabaseClose()) {
-                        auto* p = label(tr("Remove at lock"), sshCard);
-                        p->setObjectName(QStringLiteral("badgePill"));
-                        p->setWordWrap(false);
-                        pillsRow->addWidget(p);
-                    }
-                    if (sshSettings.useConfirmConstraintWhenAdding()) {
-                        auto* p = label(tr("Confirm on use"), sshCard);
-                        p->setObjectName(QStringLiteral("badgePill"));
-                        p->setWordWrap(false);
-                        pillsRow->addWidget(p);
-                    }
-                    pillsRow->addStretch();
-                    body->addLayout(pillsRow);
-                }
-
-                if (!agentEnabled) {
-                    body->addWidget(wrapLabel(tr("SSH Agent integration is disabled in Application Settings."),
-                                              sshCard,
-                                              QStringLiteral("infoText")));
-                }
-
-                sshLayout->addLayout(body);
-                layout->addWidget(sshCard);
-            }
-        }
+        buildDetailSshKeyCard(panel, layout, id, details);
 #endif
 
         // Footer metadata
@@ -6961,6 +6967,385 @@ void ModernWindow::updateDetail()
     const auto restoreDetailUpdates = qScopeGuard([this] { m_detail->setUpdatesEnabled(true); });
     m_detail->setWidget(panel);
 }
+
+#ifdef KPXC_FEATURE_SSHAGENT
+void ModernWindow::buildDetailSshKeyCard(QWidget* panel,
+                                         QVBoxLayout* layout,
+                                         const QUuid& id,
+                                         const VaultSession::EntryDetails& details)
+{
+    const auto* rawEntry = m_session.legacyEntry(id);
+    if (!rawEntry || !rawEntry->database()) {
+        return;
+    }
+    const bool isSshKeyTemplate = (details.templateName.compare(QLatin1String("SSH Key"), Qt::CaseInsensitive) == 0)
+                                  || (rawEntry->attributes()
+                                          ->value(QStringLiteral("KP2A_TemplateId"))
+                                          .compare(QLatin1String("builtin:ssh-key"), Qt::CaseInsensitive)
+                                      == 0);
+
+    // Show card on SSH Key template entries (even before a key is attached) or entries with KeeAgent config
+    KeeAgentSettings sshSettings;
+    const bool hasSshSettings = sshSettings.fromEntry(rawEntry);
+    if (!isSshKeyTemplate && (!hasSshSettings || (!sshSettings.keyConfigured() && !sshSettings.allowUseOfSshKey()))) {
+        return;
+    }
+
+    OpenSSHKey openSshKey;
+    const auto openKeyGuard = qScopeGuard([&openSshKey] { openSshKey.clearPrivate(); });
+    const bool keyParsed =
+        hasSshSettings && sshSettings.keyConfigured() && sshSettings.toOpenSSHKey(rawEntry, openSshKey, false);
+
+    // Check live agent status for header pill without touching or decrypting the private key
+    const bool agentEnabled = sshAgent()->isEnabled();
+    const bool canOperateKey = agentEnabled && sshSettings.keyConfigured();
+    bool isLoaded = false;
+    if (agentEnabled && keyParsed && sshAgent()->isAgentRunning()) {
+        sshAgent()->checkIdentity(openSshKey, isLoaded);
+    }
+
+    auto* sshCard = new QFrame(panel);
+    sshCard->setObjectName(QStringLiteral("detailSshKeyCard"));
+    auto* sshLayout = new QVBoxLayout(sshCard);
+    sshLayout->setContentsMargins(0, 0, 0, 0);
+    sshLayout->setSpacing(0);
+
+    auto* sshHeader = new QHBoxLayout;
+    sshHeader->setContentsMargins(14, 10, 14, 10);
+    sshHeader->setSpacing(8);
+    sshHeader->addWidget(label(tr("SSH KEY"), sshCard, QStringLiteral("sectionHeader")), 1);
+
+    auto* statusPill =
+        label(!agentEnabled ? tr("Agent disabled") : (isLoaded ? tr("Loaded in Agent") : tr("Not in Agent")), sshCard);
+    statusPill->setObjectName(QStringLiteral("detailSshAgentStatusPill"));
+    statusPill->setProperty("agentState",
+                            !agentEnabled ? QStringLiteral("disabled")
+                                          : (isLoaded ? QStringLiteral("loaded") : QStringLiteral("idle")));
+    statusPill->setWordWrap(false);
+    sshHeader->addWidget(statusPill);
+    sshLayout->addLayout(sshHeader);
+    sshLayout->addWidget(makeDivider(sshCard));
+
+    auto* body = new QVBoxLayout;
+    body->setContentsMargins(14, 10, 14, 10);
+    body->setSpacing(8);
+
+    const QString attName =
+        (sshSettings.selectedType() == QLatin1String("attachment")) ? sshSettings.attachmentName() : QString();
+    bool hasAttachment = false;
+    for (const auto& att : details.attachments) {
+        if (!attName.isEmpty() && att.key == attName) {
+            hasAttachment = true;
+            break;
+        }
+    }
+    buildSshPrivateKeySection(panel, sshCard, body, id, attName, hasAttachment, sshSettings.fileName());
+
+    // Avoid duplicating Fingerprint when the SSH Key template already displays it above
+    bool hasTemplateFingerprint = false;
+    QString fallbackPublicKey;
+    for (const auto& field : details.fields) {
+        if (field.key == QLatin1String("Fingerprint") && field.hasValue && !field.value.trimmed().isEmpty()) {
+            hasTemplateFingerprint = true;
+        } else if (field.key == QLatin1String("Public Key") && field.hasValue && !field.value.trimmed().isEmpty()) {
+            fallbackPublicKey = field.value.trimmed();
+        }
+    }
+
+    if (keyParsed && !openSshKey.fingerprint().isEmpty() && (!isSshKeyTemplate || !hasTemplateFingerprint)) {
+        body->addWidget(label(tr("Fingerprint"), sshCard, QStringLiteral("fieldLabel")));
+        const auto typeName = openSshKey.type();
+        const auto fpLine = typeName.isEmpty() ? openSshKey.fingerprint()
+                                               : QStringLiteral("%1 · %2").arg(typeName, openSshKey.fingerprint());
+        auto* fpLabel = wrapLabel(fpLine, sshCard, QStringLiteral("fieldValue"));
+        fpLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        fpLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        body->addWidget(fpLabel);
+    }
+    if (keyParsed && !openSshKey.comment().isEmpty()) {
+        body->addWidget(wrapLabel(tr("Comment · %1").arg(openSshKey.comment()), sshCard, QStringLiteral("infoText")));
+    }
+
+    // Wrapping action bar stays clean across narrow and wide detail panes without horizontal scrolling
+    auto* actionsHost = new QWidget(sshCard);
+    auto* actionsLayout = new FlowLayout(6, 6, actionsHost);
+    actionsLayout->setContentsMargins(0, 2, 0, 2);
+
+    auto* addBtn = new QPushButton(tr("Add to Agent"), actionsHost);
+    addBtn->setObjectName(QStringLiteral("detailSshAddButton"));
+    addBtn->setProperty("role", QStringLiteral("subtleAction"));
+    addBtn->setEnabled(canOperateKey);
+    actionsLayout->addWidget(addBtn);
+    connect(addBtn, &QPushButton::clicked, this, [this, id] { addEntryToSshAgent(id); });
+
+    auto* removeBtn = new QPushButton(tr("Remove from Agent"), actionsHost);
+    removeBtn->setObjectName(QStringLiteral("detailSshRemoveButton"));
+    removeBtn->setProperty("role", QStringLiteral("subtleAction"));
+    removeBtn->setEnabled(canOperateKey);
+    actionsLayout->addWidget(removeBtn);
+    connect(removeBtn, &QPushButton::clicked, this, [this, id] { removeEntryFromSshAgent(id); });
+
+    // Expose one-click public key export and ~/.ssh/config snippet helpers whenever public material exists
+    const QString publicKey = (keyParsed && !openSshKey.publicKey().trimmed().isEmpty())
+                                  ? openSshKey.publicKey().trimmed()
+                                  : fallbackPublicKey;
+    if (!publicKey.isEmpty()) {
+        const QString stem = suggestedSshKeyStem(details, attName);
+        const QString configSnippet = buildSshConfigSnippet(details, stem, sshAgent()->authSockOverride().trimmed());
+
+        auto* copyPubBtn = new QPushButton(tr("Copy Public Key"), actionsHost);
+        copyPubBtn->setObjectName(QStringLiteral("detailSshCopyPublicKeyButton"));
+        copyPubBtn->setProperty("role", QStringLiteral("subtleAction"));
+        copyPubBtn->setIcon(icons()->icon(QStringLiteral("edit-copy")));
+        actionsLayout->addWidget(copyPubBtn);
+        connect(copyPubBtn, &QPushButton::clicked, this, [this, publicKey] {
+            clipboard()->setText(publicKey);
+            statusBar()->showMessage(tr("Copied public key to clipboard."), 3000);
+        });
+
+        auto* savePubBtn = new QPushButton(tr("Save .pub…"), actionsHost);
+        savePubBtn->setObjectName(QStringLiteral("detailSshSavePublicKeyButton"));
+        savePubBtn->setProperty("role", QStringLiteral("subtleAction"));
+        savePubBtn->setIcon(icons()->icon(QStringLiteral("document-save")));
+        actionsLayout->addWidget(savePubBtn);
+        connect(savePubBtn, &QPushButton::clicked, this, [this, publicKey, stem] {
+            saveSshPublicKeyToFile(publicKey, stem);
+        });
+
+        auto* copyCfgBtn = new QPushButton(tr("Copy ~/.ssh/config"), actionsHost);
+        copyCfgBtn->setObjectName(QStringLiteral("detailSshCopyConfigButton"));
+        copyCfgBtn->setProperty("role", QStringLiteral("subtleAction"));
+        copyCfgBtn->setIcon(icons()->icon(QStringLiteral("edit-copy")));
+        actionsLayout->addWidget(copyCfgBtn);
+        connect(copyCfgBtn, &QPushButton::clicked, this, [this, configSnippet] {
+            clipboard()->setText(configSnippet);
+            statusBar()->showMessage(tr("Copied ~/.ssh/config snippet to clipboard."), 3000);
+        });
+    }
+    body->addWidget(actionsHost);
+
+    // Summarize active KeeAgent unlock/lock/confirmation/lifetime policies as wrapping pills
+    const bool hasLifetime =
+        sshSettings.useLifetimeConstraintWhenAdding() && sshSettings.lifetimeConstraintDuration() > 0;
+    if (sshSettings.addAtDatabaseOpen() || sshSettings.removeAtDatabaseClose()
+        || sshSettings.useConfirmConstraintWhenAdding() || hasLifetime) {
+        auto* pillsHost = new QWidget(sshCard);
+        auto* pillsLayout = new FlowLayout(6, 6, pillsHost);
+        pillsLayout->setContentsMargins(0, 0, 0, 0);
+        auto addPill = [pillsHost, pillsLayout](const QString& text) {
+            auto* p = label(text, pillsHost);
+            p->setObjectName(QStringLiteral("badgePill"));
+            p->setWordWrap(false);
+            pillsLayout->addWidget(p);
+        };
+        if (sshSettings.addAtDatabaseOpen()) {
+            addPill(tr("Add at unlock"));
+        }
+        if (sshSettings.removeAtDatabaseClose()) {
+            addPill(tr("Remove at lock"));
+        }
+        if (sshSettings.useConfirmConstraintWhenAdding()) {
+            addPill(tr("Confirm on use"));
+        }
+        if (hasLifetime) {
+            addPill(tr("Lifetime %1s").arg(sshSettings.lifetimeConstraintDuration()));
+        }
+        body->addWidget(pillsHost);
+    }
+
+    // Provide direct link to Application Settings when global SSH Agent integration is off
+    if (!agentEnabled) {
+        auto* disabledRow = new QHBoxLayout;
+        disabledRow->setSpacing(8);
+        disabledRow->addWidget(wrapLabel(tr("SSH Agent integration is disabled in Application Settings."),
+                                         sshCard,
+                                         QStringLiteral("infoText")),
+                               1);
+        auto* openSettingsBtn = new QPushButton(tr("SSH Agent Settings…"), sshCard);
+        openSettingsBtn->setObjectName(QStringLiteral("detailSshOpenSettingsButton"));
+        openSettingsBtn->setProperty("role", QStringLiteral("subtleAction"));
+        disabledRow->addWidget(openSettingsBtn);
+        connect(openSettingsBtn, &QPushButton::clicked, this, &ModernWindow::openApplicationSettings);
+        body->addLayout(disabledRow);
+    }
+
+    sshLayout->addLayout(body);
+    layout->addWidget(sshCard);
+}
+
+void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
+                                             QWidget* sshCard,
+                                             QVBoxLayout* body,
+                                             const QUuid& id,
+                                             const QString& attName,
+                                             bool hasAttachment,
+                                             const QString& externalFileName)
+{
+    if (!attName.isEmpty()) {
+        auto* privHdr = new QHBoxLayout;
+        privHdr->setSpacing(6);
+        privHdr->addWidget(label(tr("Private Key"), sshCard, QStringLiteral("fieldLabel")));
+        privHdr->addWidget(label(tr("Attachment · %1").arg(attName), sshCard, QStringLiteral("infoText")), 1);
+        body->addLayout(privHdr);
+
+        auto* privRow = new QHBoxLayout;
+        privRow->setSpacing(6);
+        auto* privValue = wrapLabel(hasAttachment ? MaskedPlaceholder : tr("Missing attachment (%1)").arg(attName),
+                                    sshCard,
+                                    hasAttachment ? QStringLiteral("fieldValue") : QStringLiteral("infoText"));
+        privValue->setObjectName(QStringLiteral("detailSshPrivateKeyValue"));
+        privValue->setTextInteractionFlags(Qt::NoTextInteraction);
+        privRow->addWidget(privValue, 1);
+
+        auto* revealBtn = new QPushButton(tr("Reveal"), sshCard);
+        revealBtn->setObjectName(QStringLiteral("detailSshRevealPrivateKeyButton"));
+        revealBtn->setProperty("role", QStringLiteral("subtleAction"));
+        revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+        revealBtn->setCheckable(true);
+        revealBtn->setEnabled(hasAttachment);
+        privRow->addWidget(revealBtn, 0, Qt::AlignTop);
+
+        auto* copyPrivBtn = new QPushButton(tr("Copy"), sshCard);
+        copyPrivBtn->setObjectName(QStringLiteral("detailSshCopyPrivateKeyButton"));
+        copyPrivBtn->setProperty("role", QStringLiteral("subtleAction"));
+        copyPrivBtn->setIcon(icons()->icon(QStringLiteral("edit-copy")));
+        copyPrivBtn->setEnabled(hasAttachment);
+        privRow->addWidget(copyPrivBtn, 0, Qt::AlignTop);
+        body->addLayout(privRow);
+
+        // Fetch private key attachment on demand and clear temporary buffers immediately
+        const auto normalFont = privValue->font();
+        const QPointer<QWidget> panelPtr(panel);
+        connect(revealBtn,
+                &QPushButton::toggled,
+                this,
+                [this, id, attName, privValue, revealBtn, normalFont, panelPtr](bool show) {
+                    if (!panelPtr) {
+                        return;
+                    }
+                    if (show && m_session.isUnlocked() && !m_session.isBusy()) {
+                        QByteArray raw = m_session.attachmentData(id, attName);
+                        const auto rawGuard = qScopeGuard([&raw] {
+                            if (!raw.isEmpty()) {
+                                raw.fill('\0');
+                            }
+                            raw.clear();
+                        });
+                        QStringDecoder decoder(QStringDecoder::Utf8);
+                        QString pem = decoder.decode(raw);
+                        const auto pemGuard = qScopeGuard([&pem] {
+                            if (!pem.isEmpty()) {
+                                pem.fill(QChar(0));
+                            }
+                            pem.clear();
+                        });
+                        privValue->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                        privValue->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                        if (!decoder.hasError() && !raw.contains('\0') && !pem.trimmed().isEmpty()) {
+                            privValue->setText(pem.trimmed());
+                        } else {
+                            privValue->setText(tr("Binary private key (%1 bytes)").arg(raw.size()));
+                        }
+                        revealBtn->setText(tr("Hide"));
+                        revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-off")));
+                    } else {
+                        privValue->setTextInteractionFlags(Qt::NoTextInteraction);
+                        privValue->setFont(normalFont);
+                        privValue->setText(MaskedPlaceholder);
+                        revealBtn->setText(tr("Reveal"));
+                        revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+                    }
+                });
+        connect(copyPrivBtn, &QPushButton::clicked, this, [this, id, attName] {
+            if (!m_session.isUnlocked() || m_session.isBusy()) {
+                return;
+            }
+            QByteArray raw = m_session.attachmentData(id, attName);
+            const auto rawGuard = qScopeGuard([&raw] {
+                if (!raw.isEmpty()) {
+                    raw.fill('\0');
+                }
+                raw.clear();
+            });
+            QStringDecoder decoder(QStringDecoder::Utf8);
+            QString pem = decoder.decode(raw);
+            const auto pemGuard = qScopeGuard([&pem] {
+                if (!pem.isEmpty()) {
+                    pem.fill(QChar(0));
+                }
+                pem.clear();
+            });
+            if (!decoder.hasError() && !raw.contains('\0') && !pem.trimmed().isEmpty()) {
+                clipboard()->setText(pem);
+                statusBar()->showMessage(tr("Copied private key to clipboard."), 3000);
+            } else {
+                statusBar()->showMessage(tr("Private key attachment could not be copied as text."), 4000);
+            }
+        });
+        connect(this, &ModernWindow::vaultLocking, sshCard, [privValue, revealBtn, normalFont] {
+            const QSignalBlocker blockReveal(revealBtn);
+            revealBtn->setChecked(false);
+            revealBtn->setText(tr("Reveal"));
+            privValue->setTextInteractionFlags(Qt::NoTextInteraction);
+            privValue->setFont(normalFont);
+            privValue->setText(MaskedPlaceholder);
+        });
+    } else if (!externalFileName.isEmpty()) {
+        body->addWidget(label(tr("Key Source"), sshCard, QStringLiteral("fieldLabel")));
+        body->addWidget(
+            wrapLabel(tr("External file · %1").arg(externalFileName), sshCard, QStringLiteral("fieldValue")));
+    } else {
+        body->addWidget(
+            wrapLabel(tr("No private key attached yet. Edit this entry to generate, import, or paste an SSH key."),
+                      sshCard,
+                      QStringLiteral("infoText")));
+    }
+}
+
+void ModernWindow::saveSshPublicKeyToFile(const QString& publicKey, const QString& suggestedBaseName)
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || publicKey.trimmed().isEmpty()) {
+        return;
+    }
+    QString stem = Tools::cleanFilename(suggestedBaseName);
+    if (stem.endsWith(QLatin1String(".pub"), Qt::CaseInsensitive)) {
+        stem.chop(4);
+    }
+    if (stem.isEmpty() || stem == QLatin1String(".") || stem == QLatin1String("..")) {
+        stem = QStringLiteral("id_ssh");
+    }
+
+    QString dir = FileDialog::getLastDir(QStringLiteral("ssh_public_key"));
+    if (dir.isEmpty()) {
+        const QString sshDir = QDir::home().filePath(QStringLiteral(".ssh"));
+        dir = QFileInfo(sshDir).isDir() ? sshDir : QDir::homePath();
+    }
+    const QString defaultPath = QDir(dir).filePath(stem + QStringLiteral(".pub"));
+    const auto destPath = fileDialog()->getSaveFileName(
+        this, tr("Save SSH Public Key"), defaultPath, tr("SSH Public Key (*.pub);;All files (*)"));
+    if (destPath.isEmpty() || !m_session.isUnlocked()) {
+        return;
+    }
+    FileDialog::saveLastDir(QStringLiteral("ssh_public_key"), destPath, true);
+
+    const QByteArray payload = (publicKey.trimmed() + QLatin1Char('\n')).toUtf8();
+    QSaveFile out(destPath);
+    out.setDirectWriteFallback(!config()->get(Config::UseAtomicSaves).toBool());
+    if (!out.open(QIODevice::WriteOnly)) {
+        statusBar()->showMessage(tr("Could not write file: %1").arg(out.errorString()), 5000);
+        return;
+    }
+    out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    if (out.write(payload) != payload.size() || !out.commit()) {
+        const QString err = out.errorString();
+        out.cancelWriting();
+        statusBar()->showMessage(tr("Could not write file: %1").arg(err), 5000);
+        return;
+    }
+    QFile::setPermissions(destPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    statusBar()->showMessage(tr("Saved \"%1\".").arg(QFileInfo(destPath).fileName()), 3000);
+}
+#endif
 
 void ModernWindow::updateLiveTotp()
 {
@@ -7178,6 +7563,7 @@ bool ModernWindow::commitEdit()
     const auto sshDraft = m_editor->sshAgentDraft();
     KeeAgentSettings oldSsh;
     OpenSSHKey oldSshKey;
+    const auto oldKeyGuard = qScopeGuard([&oldSshKey] { oldSshKey.clearPrivate(); });
     bool hadOldSshKey = false;
     bool oldSshLoaded = false;
     if (!m_editor->isNewEntry() && !m_editingEntryId.isNull()) {
@@ -7193,77 +7579,6 @@ bool ModernWindow::commitEdit()
     const bool sshContentChanged = sshDraft.modified || !edit.attachmentsToAdd.isEmpty()
                                    || !edit.attachmentsToRemove.isEmpty()
                                    || edit.standardFields.contains(EntryAttributes::PasswordKey);
-    const auto applySshDraft = [&](const QUuid& targetEntryId) {
-        if (targetEntryId.isNull()) {
-            return;
-        }
-        auto* rawEntry = m_session.legacyEntry(targetEntryId);
-        if (!rawEntry) {
-            return;
-        }
-        KeeAgentSettings ssh;
-        ssh.fromEntry(rawEntry);
-        if (sshDraft.modified) {
-            if (!sshDraft.allowUse) {
-                ssh.reset();
-            } else {
-                ssh.setAllowUseOfSshKey(true);
-                ssh.setAddAtDatabaseOpen(sshDraft.addAtOpen);
-                ssh.setRemoveAtDatabaseClose(sshDraft.removeAtClose);
-                ssh.setUseConfirmConstraintWhenAdding(sshDraft.confirmUse);
-                ssh.setUseLifetimeConstraintWhenAdding(sshDraft.useLifetime);
-                ssh.setLifetimeConstraintDuration(sshDraft.lifetimeSeconds > 0 ? sshDraft.lifetimeSeconds : 600);
-                ssh.setSelectedType(sshDraft.selectedType.isEmpty() ? QStringLiteral("attachment")
-                                                                    : sshDraft.selectedType);
-                ssh.setAttachmentName(sshDraft.attachmentName);
-                ssh.setFileName(sshDraft.fileName);
-            }
-            ssh.toEntry(rawEntry);
-            if (auto db = m_session.legacyDatabase()) {
-                db->markAsModified();
-            }
-            m_session.invalidateSnapshot();
-        }
-        if (!sshContentChanged || !sshAgent()->isEnabled() || !sshAgent()->isAgentRunning()) {
-            return;
-        }
-        // Immediately load newly attached/enabled keys or remove replaced/disabled keys from active ssh-agent.
-        const auto db = m_session.legacyDatabase();
-        const bool shouldLoad = ssh.allowUseOfSshKey() && ssh.addAtDatabaseOpen() && ssh.keyConfigured();
-        if (!shouldLoad) {
-            if (hadOldSshKey && oldSshLoaded) {
-                sshAgent()->removeIdentity(oldSshKey);
-            }
-            return;
-        }
-        OpenSSHKey newKey;
-        if (!ssh.toOpenSSHKey(rawEntry, newKey, true)) {
-            statusBar()->showMessage(ssh.errorString(), 6000);
-            return;
-        }
-        if (hadOldSshKey && oldSshLoaded && !(oldSshKey == newKey)) {
-            sshAgent()->removeIdentity(oldSshKey);
-        }
-        bool newLoaded = false;
-        sshAgent()->checkIdentity(newKey, newLoaded);
-        const bool constraintsChanged =
-            (oldSsh.useConfirmConstraintWhenAdding() != ssh.useConfirmConstraintWhenAdding())
-            || (oldSsh.useLifetimeConstraintWhenAdding() != ssh.useLifetimeConstraintWhenAdding())
-            || (oldSsh.lifetimeConstraintDuration() != ssh.lifetimeConstraintDuration());
-        if (newLoaded && constraintsChanged) {
-            sshAgent()->removeIdentity(newKey);
-            newLoaded = false;
-        }
-        if (!newLoaded) {
-            if (db && sshAgent()->addIdentity(newKey, ssh, db->uuid())) {
-                statusBar()->showMessage(tr("SSH key loaded into agent."), 3000);
-            } else if (!sshAgent()->errorString().isEmpty()) {
-                statusBar()->showMessage(sshAgent()->errorString(), 6000);
-            }
-        } else {
-            sshAgent()->setAutoRemoveOnLock(newKey, ssh.removeAtDatabaseClose());
-        }
-    };
 #endif
 
     QString error;
@@ -7276,7 +7591,7 @@ bool ModernWindow::commitEdit()
             return false;
         }
 #ifdef KPXC_FEATURE_SSHAGENT
-        applySshDraft(createdId);
+        applySshDraftAndSyncAgent(createdId, sshContentChanged, oldSsh, oldSshKey, hadOldSshKey, oldSshLoaded);
 #endif
         cancelEdit(true);
         const bool staysInFolder =
@@ -7343,7 +7658,7 @@ bool ModernWindow::commitEdit()
         return false;
     }
 #ifdef KPXC_FEATURE_SSHAGENT
-    applySshDraft(editedId);
+    applySshDraftAndSyncAgent(editedId, sshContentChanged, oldSsh, oldSshKey, hadOldSshKey, oldSshLoaded);
 #endif
     cancelEdit(true);
     refreshGroups();
@@ -7354,6 +7669,93 @@ bool ModernWindow::commitEdit()
     }
     return true;
 }
+
+#ifdef KPXC_FEATURE_SSHAGENT
+void ModernWindow::applySshDraftAndSyncAgent(const QUuid& targetEntryId,
+                                             bool sshContentChanged,
+                                             const KeeAgentSettings& oldSsh,
+                                             OpenSSHKey& oldSshKey,
+                                             bool hadOldSshKey,
+                                             bool oldSshLoaded)
+{
+    if (!m_editor || targetEntryId.isNull()) {
+        return;
+    }
+    auto* rawEntry = m_session.legacyEntry(targetEntryId);
+    if (!rawEntry) {
+        return;
+    }
+
+    // Persist draft KeeAgent settings into the entry's KeeAgent.settings XML attachment
+    const auto sshDraft = m_editor->sshAgentDraft();
+    KeeAgentSettings ssh;
+    ssh.fromEntry(rawEntry);
+    if (sshDraft.modified) {
+        if (!sshDraft.allowUse) {
+            ssh.reset();
+        } else {
+            ssh.setAllowUseOfSshKey(true);
+            ssh.setAddAtDatabaseOpen(sshDraft.addAtOpen);
+            ssh.setRemoveAtDatabaseClose(sshDraft.removeAtClose);
+            ssh.setUseConfirmConstraintWhenAdding(sshDraft.confirmUse);
+            ssh.setUseLifetimeConstraintWhenAdding(sshDraft.useLifetime);
+            ssh.setLifetimeConstraintDuration(sshDraft.lifetimeSeconds > 0 ? sshDraft.lifetimeSeconds : 600);
+            ssh.setSelectedType(sshDraft.selectedType.isEmpty() ? QStringLiteral("attachment") : sshDraft.selectedType);
+            ssh.setAttachmentName(sshDraft.attachmentName);
+            ssh.setFileName(sshDraft.fileName);
+        }
+        ssh.toEntry(rawEntry);
+        if (auto db = m_session.legacyDatabase()) {
+            db->markAsModified();
+        }
+        m_session.invalidateSnapshot();
+    }
+
+    if (!sshContentChanged || !sshAgent()->isEnabled() || !sshAgent()->isAgentRunning()) {
+        return;
+    }
+
+    // Load newly attached/enabled keys or remove replaced/disabled keys from the running agent
+    const auto db = m_session.legacyDatabase();
+    const bool shouldLoad = ssh.allowUseOfSshKey() && ssh.addAtDatabaseOpen() && ssh.keyConfigured();
+    if (!shouldLoad) {
+        if (hadOldSshKey && oldSshLoaded) {
+            sshAgent()->removeIdentity(oldSshKey);
+        }
+        return;
+    }
+
+    OpenSSHKey newKey;
+    const auto newKeyGuard = qScopeGuard([&newKey] { newKey.clearPrivate(); });
+    if (!ssh.toOpenSSHKey(rawEntry, newKey, true)) {
+        statusBar()->showMessage(ssh.errorString(), 6000);
+        return;
+    }
+    if (hadOldSshKey && oldSshLoaded && !(oldSshKey == newKey)) {
+        sshAgent()->removeIdentity(oldSshKey);
+    }
+
+    bool newLoaded = false;
+    sshAgent()->checkIdentity(newKey, newLoaded);
+    const bool constraintsChanged =
+        (oldSsh.useConfirmConstraintWhenAdding() != ssh.useConfirmConstraintWhenAdding())
+        || (oldSsh.useLifetimeConstraintWhenAdding() != ssh.useLifetimeConstraintWhenAdding())
+        || (oldSsh.lifetimeConstraintDuration() != ssh.lifetimeConstraintDuration());
+    if (newLoaded && constraintsChanged) {
+        sshAgent()->removeIdentity(newKey);
+        newLoaded = false;
+    }
+    if (!newLoaded) {
+        if (db && sshAgent()->addIdentity(newKey, ssh, db->uuid())) {
+            statusBar()->showMessage(tr("SSH key loaded into agent."), 3000);
+        } else if (!sshAgent()->errorString().isEmpty()) {
+            statusBar()->showMessage(sshAgent()->errorString(), 6000);
+        }
+    } else {
+        sshAgent()->setAutoRemoveOnLock(newKey, ssh.removeAtDatabaseClose());
+    }
+}
+#endif
 
 void ModernWindow::cancelEdit(bool force)
 {

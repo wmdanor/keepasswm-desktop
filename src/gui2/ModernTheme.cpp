@@ -797,7 +797,8 @@ namespace ModernTheme
                      (c.dark ? blend(c.primaryText, c.cardBg, 0.28) : blend(c.primaryText, c.cardBg, 0.24)).name());
 
         const auto strengthCss = QStringLiteral(R"(
-            QLabel#viewPasswordStrength {
+            QLabel#viewPasswordStrength,
+            QLabel#detailSshAgentStatusPill {
                 background: %1;
                 color: %3;
                 border: 1px solid %2;
@@ -805,6 +806,10 @@ namespace ModernTheme
                 padding: 2px 8px;
                 font-size: 8.5pt;
                 font-weight: 600;
+            }
+            QLabel#detailSshAgentStatusPill[agentState="loaded"] {
+                color: %6;
+                border-color: %6;
             }
             QLabel#viewPasswordStrength[strengthQuality="empty"] {
                 color: %3;
