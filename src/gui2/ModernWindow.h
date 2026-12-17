@@ -128,6 +128,7 @@ private:
 #ifdef KPXC_FEATURE_BROWSER
     void performBrowserUnlock();
     void cancelPendingBrowserUnlock();
+    void performBrowserOpenEntry(const QUuid& entryUuid);
 #endif
 #ifdef KPXC_FEATURE_SSHAGENT
     void clearSshAgent();
