@@ -678,6 +678,210 @@ namespace
         return nullptr;
     }
 
+    struct TemplateIndex
+    {
+        QSet<const Entry*> templateSet;
+        QHash<QUuid, const Entry*> validDefsByUuid;
+        QHash<QString, const Entry*> templatesByNameLower;
+        QList<VaultSession::TemplateInfo> templates;
+        QHash<QString, QString> canonicalByIdUpper;
+        QHash<QString, QString> canonicalByNameLower;
+        QHash<QString, QString> builtInIdToCanonicalId;
+    };
+
+    TemplateIndex buildTemplateIndex(const Database& database, const QList<Entry*>& allEntries)
+    {
+        TemplateIndex index;
+        const auto* templatesGroup = database.metadata()->entryTemplatesGroup();
+        QList<VaultSession::TemplateInfo> dbTemplates;
+        QSet<QString> existingNames;
+
+        for (const auto* entry : allEntries) {
+            if (!entry) {
+                continue;
+            }
+            const auto* attrs = entry->attributes();
+            if (!entry->isRecycled()
+                && (attrs->hasKey(TemplateMarker) || isInSubtree(entry->group(), templatesGroup))) {
+                index.validDefsByUuid.insert(entry->uuid(), entry);
+            }
+            if (!isTemplateEntry(database, *entry)) {
+                continue;
+            }
+            index.templateSet.insert(entry);
+            const bool titleMasked = isMasked(attrs, EntryAttributes::TitleKey);
+            if (!titleMasked && !entry->title().isEmpty()) {
+                const QString nameLower = entry->title().toLower();
+                if (!index.templatesByNameLower.contains(nameLower)) {
+                    index.templatesByNameLower.insert(nameLower, entry);
+                }
+            }
+            const auto name =
+                (!titleMasked && !entry->title().isEmpty()) ? entry->title() : VaultSession::tr("Untitled template");
+            VaultSession::TemplateInfo info;
+            info.id = Tools::uuidToHex(entry->uuid()).toUpper();
+            info.entryUuid = entry->uuid();
+            info.name = name;
+            info.iconNumber = entry->iconNumber();
+            info.iconUuid = entry->iconUuid();
+            info.builtIn = false;
+            info.fields = parseTemplateSchema(*entry);
+            dbTemplates.append(std::move(info));
+            existingNames.insert(name.toLower());
+        }
+
+        std::sort(dbTemplates.begin(),
+                  dbTemplates.end(),
+                  [](const VaultSession::TemplateInfo& a, const VaultSession::TemplateInfo& b) {
+                      return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
+                  });
+        index.templates = std::move(dbTemplates);
+
+        for (auto& builtIn : builtInTemplates()) {
+            if (!existingNames.contains(builtIn.name.toLower())) {
+                index.templates.append(std::move(builtIn));
+            }
+        }
+
+        for (const auto& tmpl : asConst(index.templates)) {
+            index.canonicalByIdUpper.insert(tmpl.id.toUpper(), tmpl.id);
+            index.canonicalByNameLower.insert(tmpl.name.toLower(), tmpl.id);
+        }
+        for (const auto& builtIn : builtInTemplates()) {
+            const auto canonical = index.canonicalByNameLower.value(builtIn.name.toLower(), builtIn.id);
+            index.builtInIdToCanonicalId.insert(builtIn.id.toLower(), canonical);
+        }
+        return index;
+    }
+
+    QString
+    resolveEntryTemplateInfoFast(const TemplateIndex& tmplIndex, const Entry& entry, QString* outTemplateName = nullptr)
+    {
+        const Entry* definition = nullptr;
+        const auto templateId = parseTemplateUuidLink(entry.attributes()->value(TemplateUuid));
+        if (!templateId.isNull()) {
+            definition = tmplIndex.validDefsByUuid.value(templateId, nullptr);
+        }
+        const auto kp2aRaw = entry.attributes()->value(Kp2aTemplateIdKey).trimmed();
+        std::optional<VaultSession::TemplateInfo> builtIn;
+        if (!definition && !kp2aRaw.isEmpty()) {
+            const auto kp2aUuid = parseTemplateUuidLink(kp2aRaw);
+            if (!kp2aUuid.isNull()) {
+                definition = tmplIndex.validDefsByUuid.value(kp2aUuid, nullptr);
+            }
+            if (!definition) {
+                builtIn = findBuiltInTemplate(kp2aRaw);
+                if (builtIn) {
+                    definition = tmplIndex.templatesByNameLower.value(builtIn->name.toLower(), nullptr);
+                }
+            }
+            if (!definition) {
+                definition = tmplIndex.templatesByNameLower.value(kp2aRaw.toLower(), nullptr);
+            }
+        }
+
+        if (definition) {
+            if (outTemplateName && !isMasked(definition->attributes(), EntryAttributes::TitleKey)) {
+                *outTemplateName = definition->title();
+            }
+            return Tools::uuidToHex(definition->uuid()).toUpper();
+        }
+        if (!kp2aRaw.isEmpty()) {
+            if (!builtIn) {
+                builtIn = findBuiltInTemplate(kp2aRaw);
+            }
+            if (builtIn) {
+                if (outTemplateName) {
+                    *outTemplateName = builtIn->name;
+                }
+                return builtIn->id;
+            }
+        }
+        if (outTemplateName) {
+            outTemplateName->clear();
+        }
+        return {};
+    }
+
+    struct ExtendedQueryPredicates
+    {
+        bool favorite = false;
+        bool totp = false;
+        bool passkey = false;
+        bool weak = false;
+        bool reused = false;
+        bool expiring = false;
+        bool recycled = false;
+        QString remainingQuery;
+    };
+
+    ExtendedQueryPredicates parseExtendedQuery(const QString& raw)
+    {
+        ExtendedQueryPredicates pred;
+        QStringList kept;
+        QStringList rawTokens;
+        bool inQuotes = false;
+        QString current;
+        for (int i = 0; i < raw.size(); ++i) {
+            const QChar ch = raw.at(i);
+            if (ch == QLatin1Char('"') && (i == 0 || raw.at(i - 1) != QLatin1Char('\\'))) {
+                inQuotes = !inQuotes;
+                current.append(ch);
+            } else if (!inQuotes && ch.isSpace()) {
+                if (!current.isEmpty()) {
+                    rawTokens.append(current);
+                    current.clear();
+                }
+            } else {
+                current.append(ch);
+            }
+        }
+        if (!current.isEmpty()) {
+            rawTokens.append(current);
+        }
+
+        for (int i = 0; i < rawTokens.size(); ++i) {
+            const QString& tok = rawTokens.at(i);
+            const bool adjacentOr = (i > 0 && rawTokens.at(i - 1) == QLatin1String("|"))
+                                    || (i + 1 < rawTokens.size() && rawTokens.at(i + 1) == QLatin1String("|"));
+            if (!adjacentOr && !tok.startsWith(QLatin1Char('-')) && !tok.startsWith(QLatin1Char('!'))) {
+                const QString lower = tok.toLower();
+                if (lower == QLatin1String("is:favorite") || lower == QLatin1String("is:fav")) {
+                    pred.favorite = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:totp") || lower == QLatin1String("is:otp")
+                    || lower == QLatin1String("is:2fa")) {
+                    pred.totp = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:passkey")) {
+                    pred.passkey = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:weak")) {
+                    pred.weak = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:reused")) {
+                    pred.reused = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:expiring")) {
+                    pred.expiring = true;
+                    continue;
+                }
+                if (lower == QLatin1String("is:recycled")) {
+                    pred.recycled = true;
+                    continue;
+                }
+            }
+            kept.append(tok);
+        }
+        pred.remainingQuery = kept.join(QLatin1Char(' ')).trimmed();
+        return pred;
+    }
+
     bool isFavoriteTag(const QString& tag)
     {
         return tag.trimmed().compare(FavoriteTagName, Qt::CaseInsensitive) == 0;
@@ -725,56 +929,6 @@ namespace
     bool isRegularEntry(const Database& database, const Entry& entry)
     {
         return !entry.isRecycled() && !isTemplateEntry(database, entry);
-    }
-
-    bool isLoginEntry(const Database& database, const Entry& entry)
-    {
-        if (!isRegularEntry(database, entry)) {
-            return false;
-        }
-        QString tmplName;
-        return resolveEntryTemplateInfo(database, entry, &tmplName).isEmpty() && tmplName.isEmpty();
-    }
-
-    bool matchesTemplateFilter(const Database& database, const Entry& entry, const QString& templateIdOrName)
-    {
-        const auto target = templateIdOrName.trimmed();
-        if (target.isEmpty()) {
-            return true;
-        }
-
-        QString entryTmplName;
-        const QString entryTmplId = resolveEntryTemplateInfo(database, entry, &entryTmplName);
-        if (entryTmplId.isEmpty() && entryTmplName.isEmpty()) {
-            return false;
-        }
-        if (!entryTmplId.isEmpty() && entryTmplId.compare(target, Qt::CaseInsensitive) == 0) {
-            return true;
-        }
-        if (!entryTmplName.isEmpty() && entryTmplName.compare(target, Qt::CaseInsensitive) == 0) {
-            return true;
-        }
-
-        const auto targetUuid = parseTemplateUuidLink(target);
-        if (!targetUuid.isNull()) {
-            const auto targetHex = Tools::uuidToHex(targetUuid).toUpper();
-            if (!entryTmplId.isEmpty() && entryTmplId.compare(targetHex, Qt::CaseInsensitive) == 0) {
-                return true;
-            }
-            if (const auto* targetDef = database.rootGroup()->findEntryByUuid(targetUuid);
-                targetDef && !isMasked(targetDef->attributes(), EntryAttributes::TitleKey)) {
-                if (!entryTmplName.isEmpty() && entryTmplName.compare(targetDef->title(), Qt::CaseInsensitive) == 0) {
-                    return true;
-                }
-            }
-        }
-
-        if (const auto builtIn = findBuiltInTemplate(target)) {
-            if (!entryTmplName.isEmpty() && entryTmplName.compare(builtIn->name, Qt::CaseInsensitive) == 0) {
-                return true;
-            }
-        }
-        return false;
     }
 
     VaultSession::GroupItem buildGroupItem(const Database& db, const Group* group)
@@ -876,27 +1030,6 @@ namespace
         return passwordDigest(rawPassword);
     }
 
-    QSet<QByteArray> collectReusedPasswordDigests(const Database& database)
-    {
-        QHash<QByteArray, int> counts;
-        for (const auto* entry : database.rootGroup()->entriesRecursive(false)) {
-            if (!entry || !isRegularEntry(database, *entry)) {
-                continue;
-            }
-            const auto digest = rawPasswordDigestForReuse(*entry);
-            if (!digest.isEmpty()) {
-                counts[digest] += 1;
-            }
-        }
-        QSet<QByteArray> reused;
-        for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
-            if (it.value() >= 2) {
-                reused.insert(it.key());
-            }
-        }
-        return reused;
-    }
-
     bool isWeakQuality(VaultSession::PasswordStrength::Quality quality)
     {
         return quality == VaultSession::PasswordStrength::Quality::Bad
@@ -972,7 +1105,10 @@ namespace
         return groupName;
     }
 
-    VaultSession::EntryItem makeEntryItem(const Database& database, const Entry& entry, const QDateTime& nowUtc)
+    VaultSession::EntryItem makeEntryItem(const Database& database,
+                                          const Entry& entry,
+                                          const QDateTime& nowUtc,
+                                          const TemplateIndex* tmplIndex = nullptr)
     {
         const auto* attributes = entry.attributes();
         const auto title = attributes->isProtected(EntryAttributes::TitleKey) ? QString() : entry.title();
@@ -981,9 +1117,16 @@ namespace
         const auto groupName = entry.group() ? entry.group()->name() : QString();
 
         QString templateName;
-        const QString templateId = resolveEntryTemplateInfo(database, entry, &templateName);
+        const QString templateId = tmplIndex ? resolveEntryTemplateInfoFast(*tmplIndex, entry, &templateName)
+                                             : resolveEntryTemplateInfo(database, entry, &templateName);
         const bool recycled = entry.isRecycled();
-        const bool expired = entry.isExpired();
+        const auto& timeInfo = entry.timeInfo();
+        const bool hasExpiry = timeInfo.expires();
+        const QDateTime expiryUtc = hasExpiry ? timeInfo.expiryTime().toUTC() : QDateTime();
+        const bool expired = hasExpiry && expiryUtc < nowUtc;
+        const auto entryTags = entry.tagList();
+        const bool isFav =
+            std::any_of(entryTags.cbegin(), entryTags.cend(), [](const QString& tag) { return isFavoriteTag(tag); });
 
         VaultSession::EntryItem item;
         item.id = entry.uuid();
@@ -995,17 +1138,17 @@ namespace
         item.iconUuid = entry.iconUuid();
         item.url = url;
         item.groupName = groupName;
-        item.tags = entry.tagList();
+        item.tags = entryTags;
         item.expired = expired;
         item.hasAttachments = !entry.attachments()->isEmpty();
-        item.creationTime = entry.timeInfo().creationTime().toLocalTime();
-        item.lastModificationTime = entry.timeInfo().lastModificationTime().toLocalTime();
+        item.creationTime = timeInfo.creationTime().toLocalTime();
+        item.lastModificationTime = timeInfo.lastModificationTime().toLocalTime();
         item.templateName = templateName;
         item.templateId = templateId;
         item.subtitle = buildSmartEntrySubtitle(entry, username, url, templateName, groupName);
-        item.isFavorite = isFavoriteEntry(entry);
+        item.isFavorite = isFav;
         item.hasPasskey = entry.hasPasskey();
-        item.expiringSoon = !recycled && !expired && isExpiringSoonEntry(entry, nowUtc);
+        item.expiringSoon = !recycled && !expired && hasExpiry && expiryUtc > nowUtc && expiryUtc <= nowUtc.addDays(30);
         return item;
     }
 
@@ -1644,7 +1787,15 @@ VaultSession::VaultSession(QObject* parent)
 {
 }
 
-VaultSession::~VaultSession() = default;
+VaultSession::~VaultSession()
+{
+    for (const auto& conn : asConst(m_dbSnapshotConns)) {
+        disconnect(conn);
+    }
+    m_dbSnapshotConns.clear();
+    m_snapshotCache.reset();
+    m_database.reset();
+}
 
 bool VaultSession::unlock(const QString& path,
                           const QString& password,
@@ -1696,7 +1847,9 @@ bool VaultSession::unlock(const QString& path,
     }
 
     m_strengthCache.clear();
+    m_snapshotCache.reset();
     m_database = std::move(database);
+    connectDatabaseSnapshotSignals();
     m_database->updateTagList();
     emit unlockedChanged(true);
     return true;
@@ -1713,7 +1866,9 @@ bool VaultSession::adoptDatabase(const QSharedPointer<Database>& database, QStri
         return false;
     }
     m_strengthCache.clear();
+    m_snapshotCache.reset();
     m_database = database;
+    connectDatabaseSnapshotSignals();
     m_database->updateTagList();
     emit unlockedChanged(true);
     return true;
@@ -1724,10 +1879,41 @@ void VaultSession::lock()
     if (m_busy) {
         m_lockPending = true;
     } else if (m_database) {
+        for (const auto& conn : asConst(m_dbSnapshotConns)) {
+            disconnect(conn);
+        }
+        m_dbSnapshotConns.clear();
         m_strengthCache.clear();
+        m_snapshotCache.reset();
         m_database.reset();
         emit unlockedChanged(false);
     }
+}
+
+void VaultSession::connectDatabaseSnapshotSignals()
+{
+    for (const auto& conn : asConst(m_dbSnapshotConns)) {
+        disconnect(conn);
+    }
+    m_dbSnapshotConns.clear();
+    if (m_database) {
+        auto* db = m_database.data();
+        m_dbSnapshotConns = {
+            connect(db, &Database::modified, this, &VaultSession::invalidateSnapshot),
+            connect(db, &Database::databaseSaved, this, &VaultSession::invalidateSnapshot),
+            connect(db, &Database::databaseDiscarded, this, &VaultSession::invalidateSnapshot),
+            connect(db, &Database::tagListUpdated, this, &VaultSession::invalidateSnapshot),
+            connect(db, &Database::groupAdded, this, &VaultSession::invalidateSnapshot),
+            connect(db, &Database::groupRemoved, this, &VaultSession::invalidateSnapshot),
+            connect(db, &Database::groupMoved, this, &VaultSession::invalidateSnapshot),
+            connect(db, &Database::groupDataChanged, this, &VaultSession::invalidateSnapshot),
+        };
+    }
+}
+
+void VaultSession::invalidateSnapshot()
+{
+    m_snapshotCache.reset();
 }
 
 bool VaultSession::isUnlocked() const
@@ -1850,6 +2036,7 @@ QUuid VaultSession::createGroup(const QUuid& parentGroupId, const GroupEdit& edi
     applyGroupEditFields(group, edit);
     group->setParent(parent);
     m_database->markAsModified();
+    invalidateSnapshot();
     return group->uuid();
 }
 
@@ -1876,6 +2063,7 @@ bool VaultSession::updateGroup(const QUuid& groupId, const GroupEdit& edit, QStr
     }
     applyGroupEditFields(group, edit);
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -1892,6 +2080,7 @@ QUuid VaultSession::cloneGroup(const QUuid& groupId, QString* error)
     cloned->setParent(source->parentGroup());
     m_database->updateTagList();
     m_database->markAsModified();
+    invalidateSnapshot();
     return cloned->uuid();
 }
 
@@ -1907,6 +2096,7 @@ bool VaultSession::sortSubgroups(const QUuid& groupId, bool reverse, QString* er
 
     group->sortChildrenRecursively(reverse);
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -1929,6 +2119,7 @@ bool VaultSession::moveGroup(const QUuid& groupId, const QUuid& targetParentId, 
         group->setParent(target);
         m_database->updateTagList();
         m_database->markAsModified();
+        invalidateSnapshot();
     }
     return true;
 }
@@ -1949,6 +2140,7 @@ bool VaultSession::recycleGroup(const QUuid& groupId, QString* error)
     m_database->recycleGroup(group);
     m_database->updateTagList();
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -1969,6 +2161,7 @@ bool VaultSession::restoreGroup(const QUuid& groupId, QString* error)
     group->setPreviousParentGroup(nullptr);
     m_database->updateTagList();
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -1983,6 +2176,7 @@ bool VaultSession::deleteGroupPermanently(const QUuid& groupId, QString* error)
     delete group;
     m_database->updateTagList();
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -2005,49 +2199,14 @@ bool VaultSession::emptyRecycleBin(QString* error)
     m_database->emptyRecycleBin();
     m_database->updateTagList();
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
 QList<VaultSession::TemplateInfo> VaultSession::templates() const
 {
-    QList<TemplateInfo> result;
-    if (!m_database || m_busy) {
-        return result;
-    }
-
-    QList<TemplateInfo> dbTemplates;
-    QSet<QString> existingNames;
-    for (const auto* entry : m_database->rootGroup()->entriesRecursive(false)) {
-        if (!entry || !isTemplateEntry(*m_database, *entry)) {
-            continue;
-        }
-        const auto* attrs = entry->attributes();
-        const auto name = (!isMasked(attrs, EntryAttributes::TitleKey) && !entry->title().isEmpty())
-                              ? entry->title()
-                              : tr("Untitled template");
-        TemplateInfo info;
-        info.id = Tools::uuidToHex(entry->uuid()).toUpper();
-        info.entryUuid = entry->uuid();
-        info.name = name;
-        info.iconNumber = entry->iconNumber();
-        info.iconUuid = entry->iconUuid();
-        info.builtIn = false;
-        info.fields = parseTemplateSchema(*entry);
-        dbTemplates.append(std::move(info));
-        existingNames.insert(name.toLower());
-    }
-
-    std::sort(dbTemplates.begin(), dbTemplates.end(), [](const TemplateInfo& a, const TemplateInfo& b) {
-        return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
-    });
-    result = std::move(dbTemplates);
-
-    for (auto& builtIn : builtInTemplates()) {
-        if (!existingNames.contains(builtIn.name.toLower())) {
-            result.append(std::move(builtIn));
-        }
-    }
-    return result;
+    const auto snap = snapshot();
+    return snap ? snap->templates : QList<TemplateInfo>{};
 }
 
 QUuid VaultSession::defaultCreateGroup(const QUuid& preferredGroup) const
@@ -2238,6 +2397,7 @@ QUuid VaultSession::ensureTemplatesGroup(QString* error)
     m_database->metadata()->setEntryTemplatesGroup(existing);
     m_database->metadata()->setEntryTemplatesGroupChanged(Clock::currentDateTimeUtc());
     m_database->markAsModified();
+    invalidateSnapshot();
     return existing->uuid();
 }
 
@@ -2304,6 +2464,7 @@ QUuid VaultSession::createTemplate(const TemplateDefinitionEdit& edit, QString* 
     entry->setGroup(group);
     m_database->updateTagList();
     m_database->markAsModified();
+    invalidateSnapshot();
     return entry->uuid();
 }
 
@@ -2326,6 +2487,7 @@ bool VaultSession::updateTemplate(const QUuid& templateEntryId, const TemplateDe
 
     m_database->updateTagList();
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -2502,78 +2664,47 @@ VaultSession::cachedStrengthForEntry(const Entry& entry, bool computeIfMissing, 
     return computed;
 }
 
+namespace
+{
+    void updateSummaryDynamicExpiry(VaultSession::VaultSummary& summary,
+                                    const VaultSession::VaultSnapshot& snap,
+                                    const QDateTime& nowUtc)
+    {
+        summary.expiredEntries = 0;
+        summary.expiringSoonEntries = 0;
+        const QDateTime soonLimit = nowUtc.addDays(30);
+        for (const auto& rec : snap.records) {
+            if (!rec.isRegular || !rec.hasExpiry) {
+                continue;
+            }
+            if (rec.expiryTimeUtc < nowUtc) {
+                ++summary.expiredEntries;
+            } else if (rec.expiryTimeUtc > nowUtc && rec.expiryTimeUtc <= soonLimit) {
+                ++summary.expiringSoonEntries;
+            }
+        }
+    }
+} // namespace
+
 VaultSession::VaultSummary VaultSession::summary() const
 {
-    VaultSummary result;
     if (!m_database || m_busy) {
-        return result;
+        return {};
     }
 
-    const QDateTime nowUtc = Clock::currentDateTimeUtc();
-    const auto tmplList = templates();
-    QHash<QString, QString> canonicalByNameLower;
-    QHash<QString, QString> canonicalByIdUpper;
-    for (const auto& tmpl : tmplList) {
-        canonicalByIdUpper.insert(tmpl.id.toUpper(), tmpl.id);
-        canonicalByNameLower.insert(tmpl.name.toLower(), tmpl.id);
-        result.templateCounts.insert(tmpl.id, 0);
-    }
-
-    QHash<QByteArray, int> reuseCounts;
-    for (const auto* entry : m_database->rootGroup()->entriesRecursive(false)) {
-        if (!entry) {
-            continue;
-        }
-        if (entry->isRecycled()) {
-            ++result.recycledEntries;
-            continue;
-        }
-        if (!isRegularEntry(*m_database, *entry)) {
-            continue;
-        }
-        ++result.totalEntries;
-        if (isFavoriteEntry(*entry)) {
-            ++result.favoriteEntries;
-        }
-        if (entry->hasValidTotp()) {
-            ++result.totpEntries;
-        }
-        if (entry->hasPasskey()) {
-            ++result.passkeyEntries;
-        }
-        if (isWeakQuality(cachedStrengthForEntry(*entry, true).quality)) {
-            ++result.weakEntries;
-        }
-        if (entry->isExpired()) {
-            ++result.expiredEntries;
-        } else if (isExpiringSoonEntry(*entry, nowUtc)) {
-            ++result.expiringSoonEntries;
-        }
-
-        QString tmplName;
-        const QString tmplId = resolveEntryTemplateInfo(*m_database, *entry, &tmplName);
-        if (tmplId.isEmpty() && tmplName.isEmpty()) {
-            ++result.loginEntries;
-        } else {
-            QString canonical = canonicalByIdUpper.value(tmplId.toUpper());
-            if (canonical.isEmpty() && !tmplName.isEmpty()) {
-                canonical = canonicalByNameLower.value(tmplName.toLower());
-            }
-            if (!canonical.isEmpty()) {
-                result.templateCounts[canonical] += 1;
-            }
-        }
-
-        const QByteArray digest = rawPasswordDigestForReuse(*entry);
-        if (!digest.isEmpty()) {
-            reuseCounts[digest] += 1;
+    auto snap = snapshot();
+    if (snap && !snap->weakCountComplete) {
+        auto tasks = uncachedPasswordTasks();
+        if (!tasks.isEmpty()) {
+            const_cast<VaultSession*>(this)->applyPasswordHealthResults(evaluatePasswordBatch(std::move(tasks)));
+            snap = snapshot();
         }
     }
-    for (auto it = reuseCounts.cbegin(); it != reuseCounts.cend(); ++it) {
-        if (it.value() >= 2) {
-            result.reusedEntries += it.value();
-        }
+    if (!snap) {
+        return {};
     }
+    auto result = snap->baseSummary;
+    updateSummaryDynamicExpiry(result, *snap, Clock::currentDateTimeUtc());
     return result;
 }
 
@@ -2582,81 +2713,15 @@ VaultSession::VaultSummary VaultSession::summaryFast(bool* weakCountComplete) co
     if (weakCountComplete) {
         *weakCountComplete = true;
     }
-    VaultSummary result;
-    if (!m_database || m_busy) {
-        return result;
+    const auto snap = snapshot();
+    if (!snap) {
+        return {};
     }
-
-    const QDateTime nowUtc = Clock::currentDateTimeUtc();
-    const auto tmplList = templates();
-    QHash<QString, QString> canonicalByNameLower;
-    QHash<QString, QString> canonicalByIdUpper;
-    for (const auto& tmpl : tmplList) {
-        canonicalByIdUpper.insert(tmpl.id.toUpper(), tmpl.id);
-        canonicalByNameLower.insert(tmpl.name.toLower(), tmpl.id);
-        result.templateCounts.insert(tmpl.id, 0);
+    if (weakCountComplete) {
+        *weakCountComplete = snap->weakCountComplete;
     }
-
-    QHash<QByteArray, int> reuseCounts;
-    for (const auto* entry : m_database->rootGroup()->entriesRecursive(false)) {
-        if (!entry) {
-            continue;
-        }
-        if (entry->isRecycled()) {
-            ++result.recycledEntries;
-            continue;
-        }
-        if (!isRegularEntry(*m_database, *entry)) {
-            continue;
-        }
-        ++result.totalEntries;
-        if (isFavoriteEntry(*entry)) {
-            ++result.favoriteEntries;
-        }
-        if (entry->hasValidTotp()) {
-            ++result.totpEntries;
-        }
-        if (entry->hasPasskey()) {
-            ++result.passkeyEntries;
-        }
-        bool hit = false;
-        const auto quality = cachedStrengthForEntry(*entry, false, &hit).quality;
-        if (!hit && weakCountComplete) {
-            *weakCountComplete = false;
-        }
-        if (hit && isWeakQuality(quality)) {
-            ++result.weakEntries;
-        }
-        if (entry->isExpired()) {
-            ++result.expiredEntries;
-        } else if (isExpiringSoonEntry(*entry, nowUtc)) {
-            ++result.expiringSoonEntries;
-        }
-
-        QString tmplName;
-        const QString tmplId = resolveEntryTemplateInfo(*m_database, *entry, &tmplName);
-        if (tmplId.isEmpty() && tmplName.isEmpty()) {
-            ++result.loginEntries;
-        } else {
-            QString canonical = canonicalByIdUpper.value(tmplId.toUpper());
-            if (canonical.isEmpty() && !tmplName.isEmpty()) {
-                canonical = canonicalByNameLower.value(tmplName.toLower());
-            }
-            if (!canonical.isEmpty()) {
-                result.templateCounts[canonical] += 1;
-            }
-        }
-
-        const QByteArray digest = rawPasswordDigestForReuse(*entry);
-        if (!digest.isEmpty()) {
-            reuseCounts[digest] += 1;
-        }
-    }
-    for (auto it = reuseCounts.cbegin(); it != reuseCounts.cend(); ++it) {
-        if (it.value() >= 2) {
-            result.reusedEntries += it.value();
-        }
-    }
+    auto result = snap->baseSummary;
+    updateSummaryDynamicExpiry(result, *snap, Clock::currentDateTimeUtc());
     return result;
 }
 
@@ -2690,38 +2755,478 @@ void VaultSession::applyPasswordHealthResults(const QVector<PasswordHealthResult
     if (!m_database) {
         return;
     }
+    bool changed = false;
     for (const auto& res : results) {
         if (m_database->rootGroup()->findEntryByUuid(res.entryId)) {
             m_strengthCache.insert(res.entryId, qMakePair(res.passwordDigest, res.strength));
+            changed = true;
         }
+    }
+    if (changed) {
+        invalidateSnapshot();
     }
 }
 
 QList<VaultSession::TagItem> VaultSession::tagItems() const
 {
-    QList<TagItem> result;
+    const auto snap = snapshot();
+    return snap ? snap->tagItems : QList<TagItem>{};
+}
+
+QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::snapshot() const
+{
     if (!m_database || m_busy) {
-        return result;
+        return {};
     }
-    QHash<QString, int> counts;
-    for (const auto* entry : m_database->rootGroup()->entriesRecursive(false)) {
-        if (!entry || !isRegularEntry(*m_database, *entry)) {
+    if (!m_snapshotCache) {
+        m_snapshotCache = buildSnapshot();
+    }
+    return m_snapshotCache;
+}
+
+// Construct an immutable metadata-only snapshot for O(N) UI queries and safe background sorting.
+QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::buildSnapshot() const
+{
+    if (!m_database || m_busy) {
+        return {};
+    }
+
+    // Single-pass DFS traversal preserves GroupOrder and indexes vault templates cleanly.
+    const QDateTime nowUtc = Clock::currentDateTimeUtc();
+    const auto allEntries = m_database->rootGroup()->entriesRecursive(false);
+    const TemplateIndex tmplIndex = buildTemplateIndex(*m_database, allEntries);
+
+    // Pass 1: Hash non-reference raw passwords for reuse detection (digests stay local and are wiped below).
+    QHash<QByteArray, int> reuseCounts;
+    QVector<QByteArray> perEntryReuseDigest(allEntries.size());
+    for (int i = 0; i < allEntries.size(); ++i) {
+        const auto* entry = allEntries.at(i);
+        if (!entry || entry->isRecycled() || tmplIndex.templateSet.contains(entry)) {
             continue;
         }
-        for (const auto& tag : entry->tagList()) {
-            if (isFavoriteTag(tag)) {
-                continue;
-            }
-            counts[tag] += 1;
+        auto digest = rawPasswordDigestForReuse(*entry);
+        if (!digest.isEmpty()) {
+            reuseCounts[digest] += 1;
+            perEntryReuseDigest[i] = std::move(digest);
         }
     }
-    result.reserve(counts.size());
-    for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
-        result.append({it.key(), it.value()});
+
+    // Populate immutable snapshot lookup maps and initialize zeroed per-template counters.
+    auto snap = QSharedPointer<VaultSnapshot>::create();
+    snap->templates = tmplIndex.templates;
+    snap->templateCanonicalByIdUpper = tmplIndex.canonicalByIdUpper;
+    snap->templateCanonicalByNameLower = tmplIndex.canonicalByNameLower;
+    snap->builtInIdToCanonicalId = tmplIndex.builtInIdToCanonicalId;
+    const auto* recycleBin = m_database->metadata()->recycleBin();
+    snap->recycleBinId = recycleBin ? recycleBin->uuid() : QUuid();
+    for (const auto& tmpl : asConst(snap->templates)) {
+        snap->baseSummary.templateCounts.insert(tmpl.id, 0);
     }
-    std::sort(result.begin(), result.end(), [](const TagItem& a, const TagItem& b) {
+    snap->records.reserve(allEntries.size());
+    snap->recordIndexById.reserve(allEntries.size());
+
+    // Pass 2: Build redacted metadata records (zero secrets/TOTP seeds) and aggregate summary totals.
+    QHash<QString, int> tagCounts;
+    for (int i = 0; i < allEntries.size(); ++i) {
+        const auto* entry = allEntries.at(i);
+        if (!entry) {
+            continue;
+        }
+
+        EntryIndexRecord rec;
+        rec.groupId = entry->group() ? entry->group()->uuid() : QUuid();
+        rec.isRecycled = entry->isRecycled();
+        rec.isRegular = !rec.isRecycled && !tmplIndex.templateSet.contains(entry);
+        rec.item = makeEntryItem(*m_database, *entry, nowUtc, &tmplIndex);
+        rec.titleFolded = rec.item.title.toCaseFolded();
+
+        const auto& timeInfo = entry->timeInfo();
+        rec.hasExpiry = timeInfo.expires();
+        if (rec.hasExpiry) {
+            rec.expiryTimeUtc = timeInfo.expiryTime().toUTC();
+        }
+
+        if (rec.isRecycled) {
+            ++snap->baseSummary.recycledEntries;
+        } else if (rec.isRegular) {
+            ++snap->baseSummary.totalEntries;
+            if (rec.item.isFavorite) {
+                ++snap->baseSummary.favoriteEntries;
+            }
+            if (rec.item.hasTotp) {
+                ++snap->baseSummary.totpEntries;
+            }
+            if (rec.item.hasPasskey) {
+                ++snap->baseSummary.passkeyEntries;
+            }
+
+            // Read only cached password strength scores so snapshot builds never block the UI thread.
+            bool hit = false;
+            const auto quality = cachedStrengthForEntry(*entry, false, &hit).quality;
+            if (!hit) {
+                snap->weakCountComplete = false;
+            } else {
+                rec.isWeakCached = true;
+                rec.isWeak = isWeakQuality(quality);
+                if (rec.isWeak) {
+                    ++snap->baseSummary.weakEntries;
+                }
+            }
+
+            if (!perEntryReuseDigest.at(i).isEmpty() && reuseCounts.value(perEntryReuseDigest.at(i)) >= 2) {
+                rec.isReused = true;
+                ++snap->baseSummary.reusedEntries;
+            }
+
+            if (rec.item.expired) {
+                ++snap->baseSummary.expiredEntries;
+            } else if (rec.item.expiringSoon) {
+                ++snap->baseSummary.expiringSoonEntries;
+            }
+
+            // Map untemplated entries to Logins; resolve custom/built-in template keys and non-favorite tags.
+            if (rec.item.templateId.isEmpty() && rec.item.templateName.isEmpty()) {
+                rec.isLogin = true;
+                ++snap->baseSummary.loginEntries;
+            } else {
+                QString canonical = snap->templateCanonicalByIdUpper.value(rec.item.templateId.toUpper());
+                if (canonical.isEmpty() && !rec.item.templateName.isEmpty()) {
+                    canonical = snap->templateCanonicalByNameLower.value(rec.item.templateName.toLower());
+                }
+                rec.templateCanonicalId = !canonical.isEmpty() ? canonical : rec.item.templateId;
+                rec.templateNameLower = rec.item.templateName.toLower();
+                if (!canonical.isEmpty()) {
+                    snap->baseSummary.templateCounts[canonical] += 1;
+                }
+            }
+
+            for (const auto& tag : asConst(rec.item.tags)) {
+                if (!isFavoriteTag(tag)) {
+                    tagCounts[tag] += 1;
+                }
+            }
+        }
+
+        // Wipe temporary reuse digest before moving metadata record into snapshot storage.
+        perEntryReuseDigest[i].fill('\0');
+        snap->recordIndexById.insert(rec.item.id, snap->records.size());
+        snap->records.append(std::move(rec));
+    }
+
+    // Materialize sidebar tag counts in case-insensitive alphabetical order.
+    snap->tagItems.reserve(tagCounts.size());
+    for (auto it = tagCounts.cbegin(); it != tagCounts.cend(); ++it) {
+        snap->tagItems.append({it.key(), it.value()});
+    }
+    std::sort(snap->tagItems.begin(), snap->tagItems.end(), [](const TagItem& a, const TagItem& b) {
         return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
     });
+    return snap;
+}
+
+QString VaultSession::extractTextSearchQuery(const QString& rawQuery)
+{
+    return parseExtendedQuery(rawQuery).remainingQuery;
+}
+
+QSet<QUuid> VaultSession::searchCandidateIds(const EntryFilter& filter) const
+{
+    QSet<QUuid> matches;
+    if (!m_database || m_busy) {
+        return matches;
+    }
+    const auto pred = parseExtendedQuery(filter.query);
+    if (pred.remainingQuery.isEmpty()) {
+        return matches;
+    }
+
+    EntrySearcher searcher(false, true);
+    QList<Entry*> rawMatches;
+    switch (filter.smart) {
+    case SmartFilter::None: {
+        const auto* base = m_database->rootGroup()->findGroupByUuid(filter.groupId);
+        if (!base) {
+            return matches;
+        }
+        const bool inBin = isInSubtree(base, m_database->metadata()->recycleBin());
+        rawMatches = searcher.search(pred.remainingQuery, base, inBin);
+        break;
+    }
+    case SmartFilter::RecycleBin: {
+        const auto* recycleBin = m_database->metadata()->recycleBin();
+        if (!recycleBin) {
+            return matches;
+        }
+        rawMatches = searcher.search(pred.remainingQuery, recycleBin, true);
+        break;
+    }
+    case SmartFilter::AllItems:
+    case SmartFilter::Favorites:
+    case SmartFilter::Logins:
+    case SmartFilter::WithTotp:
+    case SmartFilter::Passkeys:
+    case SmartFilter::Template:
+    case SmartFilter::Weak:
+    case SmartFilter::Reused:
+    case SmartFilter::Expired:
+    case SmartFilter::ExpiringSoon:
+    case SmartFilter::Tag:
+        rawMatches = searcher.search(pred.remainingQuery, m_database->rootGroup());
+        break;
+    }
+
+    matches.reserve(rawMatches.size());
+    for (const auto* entry : rawMatches) {
+        if (entry) {
+            matches.insert(entry->uuid());
+        }
+    }
+    return matches;
+}
+
+namespace
+{
+    // Deterministically sort matched snapshot indices without touching live Database objects.
+    // Pre-folded titles avoid repeated UTF-8 case folding; UUIDs break ties stably.
+    void sortSnapshotIndices(QVector<int>& matchedIndices,
+                             const QVector<VaultSession::EntryIndexRecord>& recs,
+                             VaultSession::SortOrder sort)
+    {
+        switch (sort) {
+        case VaultSession::SortOrder::Default:
+        case VaultSession::SortOrder::GroupOrder:
+            break;
+        case VaultSession::SortOrder::TitleAsc:
+            std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
+                const auto& a = recs.at(ia);
+                const auto& b = recs.at(ib);
+                const int cmp = QString::compare(a.titleFolded, b.titleFolded);
+                return cmp != 0 ? cmp < 0 : a.item.id < b.item.id;
+            });
+            break;
+        case VaultSession::SortOrder::TitleDesc:
+            std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
+                const auto& a = recs.at(ia);
+                const auto& b = recs.at(ib);
+                const int cmp = QString::compare(a.titleFolded, b.titleFolded);
+                return cmp != 0 ? cmp > 0 : a.item.id < b.item.id;
+            });
+            break;
+        case VaultSession::SortOrder::ModifiedDesc:
+            std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
+                const auto& a = recs.at(ia);
+                const auto& b = recs.at(ib);
+                if (a.item.lastModificationTime != b.item.lastModificationTime) {
+                    return a.item.lastModificationTime > b.item.lastModificationTime;
+                }
+                return QString::compare(a.titleFolded, b.titleFolded) < 0;
+            });
+            break;
+        case VaultSession::SortOrder::CreatedDesc:
+            std::stable_sort(matchedIndices.begin(), matchedIndices.end(), [&recs](int ia, int ib) {
+                const auto& a = recs.at(ia);
+                const auto& b = recs.at(ib);
+                if (a.item.creationTime != b.item.creationTime) {
+                    return a.item.creationTime > b.item.creationTime;
+                }
+                return QString::compare(a.titleFolded, b.titleFolded) < 0;
+            });
+            break;
+        }
+    }
+} // namespace
+
+// Pure lock-free query over an immutable VaultSnapshot; safe to execute on worker threads.
+QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<const VaultSnapshot>& snapshot,
+                                                           const EntryFilter& filter,
+                                                           const std::optional<QSet<QUuid>>& textSearchMatches,
+                                                           const QDateTime& nowUtc)
+{
+    QList<EntryItem> result;
+    if (!snapshot) {
+        return result;
+    }
+
+    // Parse extended `is:*` predicates; fail closed if free-text tokens exist without UI-thread search IDs.
+    const auto pred = parseExtendedQuery(filter.query);
+    if (!pred.remainingQuery.isEmpty() && !textSearchMatches.has_value()) {
+        return result;
+    }
+
+    // Evaluate expiry dynamically against caller UTC time so cached snapshots stay accurate over time.
+    const QDateTime effectiveNow = nowUtc.isValid() ? nowUtc.toUTC() : Clock::currentDateTimeUtc();
+    const QDateTime soonLimit = effectiveNow.addDays(30);
+
+    // Resolve template filter target to a canonical vault UUID or built-in alias before scanning records.
+    QString tmplTargetCanonId;
+    QString tmplTargetNameLower;
+    bool matchAllTemplates = true;
+    if (filter.smart == SmartFilter::Template) {
+        const QString trimmedTarget = filter.templateId.trimmed();
+        if (!trimmedTarget.isEmpty()) {
+            matchAllTemplates = false;
+            tmplTargetCanonId = snapshot->templateCanonicalByIdUpper.value(trimmedTarget.toUpper());
+            tmplTargetNameLower = trimmedTarget.toLower();
+            if (tmplTargetCanonId.isEmpty()) {
+                tmplTargetCanonId = snapshot->builtInIdToCanonicalId.value(tmplTargetNameLower);
+            }
+            if (tmplTargetCanonId.isEmpty()) {
+                tmplTargetCanonId = snapshot->templateCanonicalByNameLower.value(tmplTargetNameLower);
+            }
+            if (tmplTargetCanonId.isEmpty()) {
+                const auto targetUuid = parseTemplateUuidLink(trimmedTarget);
+                if (!targetUuid.isNull()) {
+                    const auto hexUpper = Tools::uuidToHex(targetUuid).toUpper();
+                    tmplTargetCanonId = snapshot->templateCanonicalByIdUpper.value(hexUpper, hexUpper);
+                }
+            }
+        }
+    }
+
+    // Smart views (except RecycleBin) exclude recycled entries and template definition records.
+    const bool requireRegular = (filter.smart != SmartFilter::None && filter.smart != SmartFilter::RecycleBin);
+    QVector<int> matchedIndices;
+    matchedIndices.reserve(snapshot->records.size());
+    QVector<bool> matchedExpired(snapshot->records.size(), false);
+    QVector<bool> matchedExpiringSoon(snapshot->records.size(), false);
+
+    // Stage 1: Linear filter pass collecting matching record indices and dynamic expiry states.
+    for (int i = 0; i < snapshot->records.size(); ++i) {
+        const auto& rec = snapshot->records.at(i);
+        if (requireRegular && !rec.isRegular) {
+            continue;
+        }
+        if (filter.smart == SmartFilter::RecycleBin && !rec.isRecycled) {
+            continue;
+        }
+        // Group view switches from direct group match to UI-computed recursive EntrySearcher matches when searching.
+        if (filter.smart == SmartFilter::None) {
+            if (textSearchMatches.has_value()) {
+                if (!textSearchMatches->contains(rec.item.id)) {
+                    continue;
+                }
+            } else if (rec.groupId != filter.groupId) {
+                continue;
+            }
+        } else if (textSearchMatches.has_value() && !textSearchMatches->contains(rec.item.id)) {
+            continue;
+        }
+
+        const bool expired = rec.hasExpiry && rec.expiryTimeUtc < effectiveNow;
+        const bool expiringSoon = !rec.isRecycled && !expired && rec.hasExpiry && rec.expiryTimeUtc > effectiveNow
+                                  && rec.expiryTimeUtc <= soonLimit;
+
+        // Enforce active sidebar/quick SmartFilter category constraints.
+        switch (filter.smart) {
+        case SmartFilter::Favorites:
+            if (!rec.item.isFavorite) {
+                continue;
+            }
+            break;
+        case SmartFilter::Logins:
+            if (!rec.isLogin) {
+                continue;
+            }
+            break;
+        case SmartFilter::WithTotp:
+            if (!rec.item.hasTotp) {
+                continue;
+            }
+            break;
+        case SmartFilter::Passkeys:
+            if (!rec.item.hasPasskey) {
+                continue;
+            }
+            break;
+        case SmartFilter::Template:
+            if (rec.templateCanonicalId.isEmpty() && rec.templateNameLower.isEmpty()) {
+                continue;
+            }
+            if (!matchAllTemplates) {
+                const bool idMatch = !tmplTargetCanonId.isEmpty()
+                                     && rec.templateCanonicalId.compare(tmplTargetCanonId, Qt::CaseInsensitive) == 0;
+                const bool nameMatch = !tmplTargetNameLower.isEmpty() && rec.templateNameLower == tmplTargetNameLower;
+                if (!idMatch && !nameMatch) {
+                    continue;
+                }
+            }
+            break;
+        case SmartFilter::Weak:
+            if (!rec.isWeakCached || !rec.isWeak) {
+                continue;
+            }
+            break;
+        case SmartFilter::Reused:
+            if (!rec.isReused) {
+                continue;
+            }
+            break;
+        case SmartFilter::Expired:
+            if (!expired) {
+                continue;
+            }
+            break;
+        case SmartFilter::ExpiringSoon:
+            if (!expiringSoon) {
+                continue;
+            }
+            break;
+        case SmartFilter::Tag:
+            if (filter.tag.isEmpty() || !rec.item.tags.contains(filter.tag)) {
+                continue;
+            }
+            break;
+        case SmartFilter::None:
+        case SmartFilter::AllItems:
+        case SmartFilter::RecycleBin:
+            break;
+        }
+
+        // Enforce explicit `is:*` search predicates and caller capability flags.
+        if (pred.favorite && !rec.item.isFavorite) {
+            continue;
+        }
+        if (pred.totp && !rec.item.hasTotp) {
+            continue;
+        }
+        if (pred.passkey && !rec.item.hasPasskey) {
+            continue;
+        }
+        if (pred.weak && (!rec.isWeakCached || !rec.isWeak)) {
+            continue;
+        }
+        if (pred.reused && !rec.isReused) {
+            continue;
+        }
+        if (pred.expiring && !expiringSoon) {
+            continue;
+        }
+        if (pred.recycled && !rec.isRecycled) {
+            continue;
+        }
+        if (filter.onlyWithTotp && !rec.item.hasTotp) {
+            continue;
+        }
+        if (filter.onlyWithUrl && rec.item.url.trimmed().isEmpty()) {
+            continue;
+        }
+
+        matchedExpired[i] = expired;
+        matchedExpiringSoon[i] = expiringSoon;
+        matchedIndices.append(i);
+    }
+
+    // Stage 2: Sort filtered index subset and materialize EntryItems with fresh expiry status.
+    const auto& recs = snapshot->records;
+    sortSnapshotIndices(matchedIndices, recs, filter.sort);
+
+    result.reserve(matchedIndices.size());
+    for (const int idx : matchedIndices) {
+        EntryItem item = recs.at(idx).item;
+        item.expired = matchedExpired.at(idx);
+        item.expiringSoon = matchedExpiringSoon.at(idx);
+        result.append(std::move(item));
+    }
     return result;
 }
 
@@ -2736,272 +3241,25 @@ QList<VaultSession::EntryItem> VaultSession::entries(const QUuid& group, const Q
 
 QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) const
 {
-    QList<EntryItem> result;
     if (!m_database || m_busy) {
-        return result;
+        return {};
     }
-
-    struct ExtendedQueryPredicates
-    {
-        bool favorite = false;
-        bool totp = false;
-        bool passkey = false;
-        bool weak = false;
-        bool reused = false;
-        bool expiring = false;
-        bool recycled = false;
-        QString remainingQuery;
-    };
-
-    const auto parseExtendedQuery = [](const QString& raw) {
-        ExtendedQueryPredicates pred;
-        QStringList kept;
-        QStringList rawTokens;
-        bool inQuotes = false;
-        QString current;
-        for (int i = 0; i < raw.size(); ++i) {
-            const QChar ch = raw.at(i);
-            if (ch == QLatin1Char('"') && (i == 0 || raw.at(i - 1) != QLatin1Char('\\'))) {
-                inQuotes = !inQuotes;
-                current.append(ch);
-            } else if (!inQuotes && ch.isSpace()) {
-                if (!current.isEmpty()) {
-                    rawTokens.append(current);
-                    current.clear();
-                }
-            } else {
-                current.append(ch);
-            }
-        }
-        if (!current.isEmpty()) {
-            rawTokens.append(current);
-        }
-
-        for (int i = 0; i < rawTokens.size(); ++i) {
-            const QString& tok = rawTokens.at(i);
-            const bool adjacentOr = (i > 0 && rawTokens.at(i - 1) == QLatin1String("|"))
-                                    || (i + 1 < rawTokens.size() && rawTokens.at(i + 1) == QLatin1String("|"));
-            if (!adjacentOr && !tok.startsWith(QLatin1Char('-')) && !tok.startsWith(QLatin1Char('!'))) {
-                const QString lower = tok.toLower();
-                if (lower == QLatin1String("is:favorite") || lower == QLatin1String("is:fav")) {
-                    pred.favorite = true;
-                    continue;
-                }
-                if (lower == QLatin1String("is:totp") || lower == QLatin1String("is:otp")
-                    || lower == QLatin1String("is:2fa")) {
-                    pred.totp = true;
-                    continue;
-                }
-                if (lower == QLatin1String("is:passkey")) {
-                    pred.passkey = true;
-                    continue;
-                }
-                if (lower == QLatin1String("is:weak")) {
-                    pred.weak = true;
-                    continue;
-                }
-                if (lower == QLatin1String("is:reused")) {
-                    pred.reused = true;
-                    continue;
-                }
-                if (lower == QLatin1String("is:expiring")) {
-                    pred.expiring = true;
-                    continue;
-                }
-                if (lower == QLatin1String("is:recycled")) {
-                    pred.recycled = true;
-                    continue;
-                }
-            }
-            kept.append(tok);
-        }
-        pred.remainingQuery = kept.join(QLatin1Char(' ')).trimmed();
-        return pred;
-    };
 
     const auto pred = parseExtendedQuery(filter.query);
-    const bool hasSearchQuery = !pred.remainingQuery.isEmpty();
-    EntrySearcher searcher(false, true);
-    QList<Entry*> candidates;
-    bool requireRegular = false;
-
-    switch (filter.smart) {
-    case SmartFilter::None: {
-        const auto* base = m_database->rootGroup()->findGroupByUuid(filter.groupId);
-        if (!base) {
-            return result;
+    auto snap = snapshot();
+    if (snap && (filter.smart == SmartFilter::Weak || pred.weak) && !snap->weakCountComplete) {
+        auto tasks = uncachedPasswordTasks();
+        if (!tasks.isEmpty()) {
+            const_cast<VaultSession*>(this)->applyPasswordHealthResults(evaluatePasswordBatch(std::move(tasks)));
+            snap = snapshot();
         }
-        const bool inBin = isInSubtree(base, m_database->metadata()->recycleBin());
-        candidates = !hasSearchQuery ? base->entries() : searcher.search(pred.remainingQuery, base, inBin);
-        break;
-    }
-    case SmartFilter::RecycleBin: {
-        const auto* recycleBin = m_database->metadata()->recycleBin();
-        if (!recycleBin) {
-            return result;
-        }
-        candidates = !hasSearchQuery ? recycleBin->entriesRecursive(false)
-                                     : searcher.search(pred.remainingQuery, recycleBin, true);
-        break;
-    }
-    case SmartFilter::AllItems:
-    case SmartFilter::Favorites:
-    case SmartFilter::Logins:
-    case SmartFilter::WithTotp:
-    case SmartFilter::Passkeys:
-    case SmartFilter::Template:
-    case SmartFilter::Weak:
-    case SmartFilter::Reused:
-    case SmartFilter::Expired:
-    case SmartFilter::ExpiringSoon:
-    case SmartFilter::Tag:
-        requireRegular = true;
-        candidates = !hasSearchQuery ? m_database->rootGroup()->entriesRecursive(false)
-                                     : searcher.search(pred.remainingQuery, m_database->rootGroup());
-        break;
     }
 
-    const QDateTime nowUtc = Clock::currentDateTimeUtc();
-    const bool needReused = (filter.smart == SmartFilter::Reused) || pred.reused;
-    const QSet<QByteArray> reusedDigests = needReused ? collectReusedPasswordDigests(*m_database) : QSet<QByteArray>{};
-
-    for (const auto* entry : candidates) {
-        if (!entry) {
-            continue;
-        }
-        if (requireRegular && !isRegularEntry(*m_database, *entry)) {
-            continue;
-        }
-        switch (filter.smart) {
-        case SmartFilter::Favorites:
-            if (!isFavoriteEntry(*entry)) {
-                continue;
-            }
-            break;
-        case SmartFilter::Logins:
-            if (!isLoginEntry(*m_database, *entry)) {
-                continue;
-            }
-            break;
-        case SmartFilter::WithTotp:
-            if (!entry->hasValidTotp()) {
-                continue;
-            }
-            break;
-        case SmartFilter::Passkeys:
-            if (!entry->hasPasskey()) {
-                continue;
-            }
-            break;
-        case SmartFilter::Template:
-            if (!matchesTemplateFilter(*m_database, *entry, filter.templateId)) {
-                continue;
-            }
-            break;
-        case SmartFilter::Weak:
-            if (!isWeakQuality(cachedStrengthForEntry(*entry, true).quality)) {
-                continue;
-            }
-            break;
-        case SmartFilter::Reused: {
-            const QByteArray digest = rawPasswordDigestForReuse(*entry);
-            if (digest.isEmpty() || !reusedDigests.contains(digest)) {
-                continue;
-            }
-            break;
-        }
-        case SmartFilter::Expired:
-            if (!entry->isExpired()) {
-                continue;
-            }
-            break;
-        case SmartFilter::ExpiringSoon:
-            if (!isExpiringSoonEntry(*entry, nowUtc)) {
-                continue;
-            }
-            break;
-        case SmartFilter::Tag:
-            if (filter.tag.isEmpty() || !entry->tagList().contains(filter.tag)) {
-                continue;
-            }
-            break;
-        case SmartFilter::None:
-        case SmartFilter::AllItems:
-        case SmartFilter::RecycleBin:
-            break;
-        }
-
-        if (pred.favorite && !isFavoriteEntry(*entry)) {
-            continue;
-        }
-        if (pred.totp && !entry->hasValidTotp()) {
-            continue;
-        }
-        if (pred.passkey && !entry->hasPasskey()) {
-            continue;
-        }
-        if (pred.weak && !isWeakQuality(cachedStrengthForEntry(*entry, true).quality)) {
-            continue;
-        }
-        if (pred.reused) {
-            const QByteArray digest = rawPasswordDigestForReuse(*entry);
-            if (digest.isEmpty() || !reusedDigests.contains(digest)) {
-                continue;
-            }
-        }
-        if (pred.expiring && !isExpiringSoonEntry(*entry, nowUtc)) {
-            continue;
-        }
-        if (pred.recycled && !entry->isRecycled()) {
-            continue;
-        }
-
-        if (filter.onlyWithTotp && !entry->hasValidTotp()) {
-            continue;
-        }
-        if (filter.onlyWithUrl
-            && (entry->attributes()->isProtected(EntryAttributes::URLKey) || entry->url().trimmed().isEmpty())) {
-            continue;
-        }
-
-        result.append(makeEntryItem(*m_database, *entry, nowUtc));
+    std::optional<QSet<QUuid>> textMatches;
+    if (!pred.remainingQuery.isEmpty()) {
+        textMatches = searchCandidateIds(filter);
     }
-
-    switch (filter.sort) {
-    case SortOrder::Default:
-    case SortOrder::GroupOrder:
-        break;
-    case SortOrder::TitleAsc:
-        std::stable_sort(result.begin(), result.end(), [](const EntryItem& a, const EntryItem& b) {
-            const int cmp = QString::compare(a.title, b.title, Qt::CaseInsensitive);
-            return cmp != 0 ? cmp < 0 : a.id < b.id;
-        });
-        break;
-    case SortOrder::TitleDesc:
-        std::stable_sort(result.begin(), result.end(), [](const EntryItem& a, const EntryItem& b) {
-            const int cmp = QString::compare(a.title, b.title, Qt::CaseInsensitive);
-            return cmp != 0 ? cmp > 0 : a.id < b.id;
-        });
-        break;
-    case SortOrder::ModifiedDesc:
-        std::stable_sort(result.begin(), result.end(), [](const EntryItem& a, const EntryItem& b) {
-            if (a.lastModificationTime != b.lastModificationTime) {
-                return a.lastModificationTime > b.lastModificationTime;
-            }
-            return QString::compare(a.title, b.title, Qt::CaseInsensitive) < 0;
-        });
-        break;
-    case SortOrder::CreatedDesc:
-        std::stable_sort(result.begin(), result.end(), [](const EntryItem& a, const EntryItem& b) {
-            if (a.creationTime != b.creationTime) {
-                return a.creationTime > b.creationTime;
-            }
-            return QString::compare(a.title, b.title, Qt::CaseInsensitive) < 0;
-        });
-        break;
-    }
-
-    return result;
+    return querySnapshot(snap, filter, textMatches, Clock::currentDateTimeUtc());
 }
 
 VaultSession::EntryDetails VaultSession::details(const QUuid& id) const
@@ -3060,6 +3318,7 @@ QUuid VaultSession::addCustomIcon(const QByteArray& imageBytes, const QString& n
     }
     const auto uuid = QUuid::createUuid();
     metadata->addCustomIcon(uuid, imageBytes, name);
+    invalidateSnapshot();
     return uuid;
 }
 
@@ -3217,6 +3476,7 @@ bool VaultSession::addAttachment(const QUuid& entryId, const QString& key, const
     entry->attachments()->set(name, data);
     entry->endUpdate();
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -3235,6 +3495,7 @@ bool VaultSession::removeAttachment(const QUuid& entryId, const QString& key, QS
     entry->attachments()->remove(key);
     entry->endUpdate();
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -3297,6 +3558,7 @@ bool VaultSession::restoreHistoryItem(const QUuid& entryId, int historyIndex, QS
 
     m_database->updateTagList();
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -3313,6 +3575,7 @@ bool VaultSession::deleteHistoryItem(const QUuid& entryId, int historyIndex, QSt
     }
     entry->removeHistoryItems({entry->historyItems().at(historyIndex)});
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -3327,6 +3590,7 @@ bool VaultSession::clearHistory(const QUuid& entryId, QString* error)
         const auto items = entry->historyItems();
         entry->removeHistoryItems(items);
         m_database->markAsModified();
+        invalidateSnapshot();
     }
     return true;
 }
@@ -3384,6 +3648,7 @@ QUuid VaultSession::createEntry(const QUuid& group, const EntryEdit& edit, QStri
         attributes->set(TemplateUuid, Tools::uuidToHex(resolvedTemplate->uuid()).toUpper());
     }
     m_database->updateTagList();
+    invalidateSnapshot();
     return entry->uuid();
 }
 
@@ -3446,6 +3711,7 @@ bool VaultSession::updateEntry(const QUuid& id, const EntryEdit& edit, QString* 
         m_database->markAsModified();
     }
     m_database->updateTagList();
+    invalidateSnapshot();
     return true;
 }
 
@@ -3467,6 +3733,7 @@ bool VaultSession::moveEntry(const QUuid& entryId, const QUuid& targetGroupId, Q
         entry->setGroup(target);
         m_database->updateTagList();
         m_database->markAsModified();
+        invalidateSnapshot();
     }
     return true;
 }
@@ -3482,6 +3749,7 @@ QUuid VaultSession::duplicateEntry(const QUuid& id, QString* error)
     auto* clone = entry->clone(Entry::CloneDefault | Entry::CloneRenameTitle);
     clone->setGroup(entry->group());
     m_database->updateTagList();
+    invalidateSnapshot();
     return clone->uuid();
 }
 
@@ -3508,6 +3776,7 @@ QUuid VaultSession::cloneEntry(const QUuid& id, const CloneOptions& options, QSt
     clone->setGroup(entry->group());
     m_database->updateTagList();
     m_database->markAsModified();
+    invalidateSnapshot();
     return clone->uuid();
 }
 
@@ -3534,6 +3803,7 @@ bool VaultSession::moveEntryOrder(const QUuid& entryId, bool moveUp, QString* er
         return false;
     }
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -3571,6 +3841,7 @@ bool VaultSession::setTagForEntries(const QList<QUuid>& entryIds, const QString&
     if (changedCount > 0) {
         m_database->updateTagList();
         m_database->markAsModified();
+        invalidateSnapshot();
     }
     return true;
 }
@@ -3628,6 +3899,7 @@ bool VaultSession::setFavorites(const QList<QUuid>& entryIds, bool favorite, QSt
     if (changedCount > 0) {
         m_database->updateTagList();
         m_database->markAsModified();
+        invalidateSnapshot();
     }
     return true;
 }
@@ -3657,6 +3929,7 @@ bool VaultSession::recycleEntry(const QUuid& id, QString* error)
 
     m_database->recycleEntry(entry);
     m_database->updateTagList();
+    invalidateSnapshot();
     return true;
 }
 
@@ -3675,6 +3948,7 @@ bool VaultSession::restoreEntry(const QUuid& id, QString* error)
     entry->setGroup(target, false);
     entry->setPreviousParentGroup(nullptr);
     m_database->updateTagList();
+    invalidateSnapshot();
     return true;
 }
 
@@ -3698,6 +3972,7 @@ bool VaultSession::deleteEntryPermanently(const QUuid& id, ReferenceHandling ref
 
     delete entry;
     m_database->updateTagList();
+    invalidateSnapshot();
     return true;
 }
 
@@ -3732,6 +4007,7 @@ int VaultSession::moveEntries(const QList<QUuid>& entryIds, const QUuid& targetG
     if (moved > 0) {
         m_database->updateTagList();
         m_database->markAsModified();
+        invalidateSnapshot();
     }
     return moved;
 }
@@ -3764,6 +4040,7 @@ int VaultSession::recycleEntries(const QList<QUuid>& entryIds, QString* error)
     }
     if (!targets.isEmpty()) {
         m_database->updateTagList();
+        invalidateSnapshot();
     }
     return targets.size();
 }
@@ -3797,6 +4074,7 @@ int VaultSession::restoreEntries(const QList<QUuid>& entryIds, QString* error)
     }
     if (!targets.isEmpty()) {
         m_database->updateTagList();
+        invalidateSnapshot();
     }
     return targets.size();
 }
@@ -3844,6 +4122,7 @@ int VaultSession::deleteEntriesPermanently(const QList<QUuid>& entryIds, Referen
         delete entry;
     }
     m_database->updateTagList();
+    invalidateSnapshot();
     return targets.size();
 }
 
@@ -3871,6 +4150,7 @@ bool VaultSession::removePasskey(const QUuid& entryId, QString* error)
     entry->removePasskey();
     entry->endUpdate();
     m_database->markAsModified();
+    invalidateSnapshot();
     return true;
 }
 
@@ -4030,6 +4310,8 @@ VaultSession::ReloadStatus VaultSession::reload(bool mergeLocalChanges, QString*
 
     m_database = std::move(newDb);
     m_strengthCache.clear();
+    m_snapshotCache.reset();
+    connectDatabaseSnapshotSignals();
     m_database->updateTagList();
     emit databaseReplaced();
     return ReloadStatus::Reloaded;

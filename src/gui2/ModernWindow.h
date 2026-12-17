@@ -160,7 +160,7 @@ private:
     void triggerQuickSync();
     void mergeFromDatabase();
     void refreshRemoteSyncContext();
-    void refreshCurrentDbFileHash();
+    void refreshCurrentDbFileHash(bool allowAsync = true);
     Q_INVOKABLE void updateSyncUi();
     void showSyncBanner(const QString& state,
                         const QString& title,
@@ -223,7 +223,15 @@ private:
     void rebuildQuickFilterChips();
     void setQuickFilter(QuickFilterKind kind, const QString& templateId = {});
     void updateNewEntryButtonContext();
-    void updateEntries(const QUuid& selectEntryId = {});
+    void updateEntries(const QUuid& selectEntryId = {}, bool forceDetailRefresh = true, bool preferAsync = false);
+    QPixmap resolveEntryListIcon(int iconNumber, const QUuid& iconUuid, bool expired);
+    void cancelPendingEntryUpdates();
+    void beginPopulateEntries(quint64 generation,
+                              QList<VaultSession::EntryItem> matches,
+                              const QUuid& targetId,
+                              const QUuid& prevEntryId,
+                              bool forceDetailRefresh);
+    void populateNextEntryBatch();
     void updateDetail();
     void updateLiveTotp();
     void updateSaveAction();
@@ -321,7 +329,20 @@ private:
     QHash<QString, QPixmap> m_resolvedIconCache;
     QString m_lastAppliedStylesheet;
     quint64 m_healthScanGeneration = 0;
+    quint64 m_entriesQueryGeneration = 0;
+    quint64 m_fileHashGeneration = 0;
+    bool m_healthScanActive = false;
     QTimer m_searchDebounceTimer;
+    QTimer m_entryBatchTimer;
+    QTimer m_entriesBusyTimer;
+    QList<VaultSession::EntryItem> m_pendingEntryMatches;
+    int m_pendingEntryNextIndex = 0;
+    QUuid m_pendingEntryTargetId;
+    QUuid m_pendingEntryPrevId;
+    bool m_pendingEntryForceDetail = false;
+    bool m_pendingEntryTargetExists = false;
+    bool m_pendingEntrySelectedFound = false;
+    int m_pendingEntryMatchCount = 0;
     bool m_autoSavePending = false;
     bool m_detailShowingMulti = false;
     GuiFrontendHost* m_frontendHost = nullptr;

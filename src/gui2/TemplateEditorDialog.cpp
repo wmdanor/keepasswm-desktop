@@ -264,7 +264,7 @@ TemplateEditorDialog::TemplateEditorDialog(VaultSession* session,
     resize(680, 620);
 
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(18, 16, 18, 16);
+    root->setContentsMargins(16, 16, 16, 16);
     root->setSpacing(12);
 
     auto* headerRow = new QHBoxLayout;
@@ -837,7 +837,7 @@ TemplateManagerDialog::TemplateManagerDialog(VaultSession* session, QWidget* par
     resize(660, 520);
 
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(18, 16, 18, 16);
+    root->setContentsMargins(16, 16, 16, 16);
     root->setSpacing(12);
 
     auto* headerRow = new QHBoxLayout;

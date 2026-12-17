@@ -414,7 +414,7 @@ void EntryEditorWidget::initUi(const QString& heading,
 
     auto* headerPanel = new QWidget(this);
     auto* headerLayout = new QHBoxLayout(headerPanel);
-    headerLayout->setContentsMargins(20, 12, 16, 4);
+    headerLayout->setContentsMargins(4, 0, 2, 4);
     headerLayout->setSpacing(10);
 
     m_iconButton = new QPushButton(headerPanel);
@@ -449,7 +449,7 @@ void EntryEditorWidget::initUi(const QString& heading,
 
     m_errorLabel = makeLabel({}, this);
     m_errorLabel->setObjectName(QStringLiteral("editorError"));
-    m_errorLabel->setContentsMargins(20, 0, 16, 0);
+    m_errorLabel->setContentsMargins(4, 0, 2, 0);
     m_errorLabel->setVisible(false);
     root->addWidget(m_errorLabel);
 
@@ -464,13 +464,13 @@ void EntryEditorWidget::initUi(const QString& heading,
     auto* panel = new QWidget(m_scroll);
     panel->setObjectName(QStringLiteral("entryDetails"));
     auto* body = new QVBoxLayout(panel);
-    body->setContentsMargins(20, 8, 16, 16);
+    body->setContentsMargins(4, 4, 2, 12);
     body->setSpacing(12);
 
     auto* fieldsCard = new QFrame(panel);
     fieldsCard->setObjectName(QStringLiteral("fieldCard"));
     auto* fieldsCardLayout = new QVBoxLayout(fieldsCard);
-    fieldsCardLayout->setContentsMargins(14, 12, 14, 14);
+    fieldsCardLayout->setContentsMargins(14, 12, 14, 12);
     fieldsCardLayout->setSpacing(10);
     fieldsCardLayout->addWidget(makeLabel(tr("ENTRY FIELDS"), fieldsCard, QStringLiteral("sectionHeader")));
 
@@ -775,7 +775,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     auto* customCard = new QFrame(panel);
     customCard->setObjectName(QStringLiteral("fieldCard"));
     auto* customCardLayout = new QVBoxLayout(customCard);
-    customCardLayout->setContentsMargins(14, 12, 14, 14);
+    customCardLayout->setContentsMargins(14, 12, 14, 12);
     customCardLayout->setSpacing(8);
     customCardLayout->addWidget(makeLabel(tr("CUSTOM FIELDS"), customCard, QStringLiteral("sectionHeader")));
 
@@ -787,7 +787,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     auto* attachmentsCard = new QFrame(panel);
     attachmentsCard->setObjectName(QStringLiteral("fieldCard"));
     auto* attachmentsCardLayout = new QVBoxLayout(attachmentsCard);
-    attachmentsCardLayout->setContentsMargins(14, 12, 14, 14);
+    attachmentsCardLayout->setContentsMargins(14, 12, 14, 12);
     attachmentsCardLayout->setSpacing(8);
     auto* attHeader = new QHBoxLayout;
     attHeader->addWidget(makeLabel(tr("ATTACHMENTS"), attachmentsCard, QStringLiteral("sectionHeader")), 1);
@@ -809,7 +809,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     auto* autoTypeCard = new QFrame(panel);
     autoTypeCard->setObjectName(QStringLiteral("fieldCard"));
     auto* autoTypeCardLayout = new QVBoxLayout(autoTypeCard);
-    autoTypeCardLayout->setContentsMargins(14, 12, 14, 14);
+    autoTypeCardLayout->setContentsMargins(14, 12, 14, 12);
     autoTypeCardLayout->setSpacing(8);
 
     auto* autoTypeHeader = new QHBoxLayout;
@@ -964,7 +964,7 @@ void EntryEditorWidget::initUi(const QString& heading,
         // Match ModernTheme's #fieldCard appearance cleanly
         cardFrame->setObjectName(QStringLiteral("fieldCard"));
         auto* cardLayout = new QVBoxLayout(cardFrame);
-        cardLayout->setContentsMargins(14, 12, 14, 14);
+        cardLayout->setContentsMargins(14, 12, 14, 12);
         cardLayout->setSpacing(8);
 
         auto* browserHeader = new QHBoxLayout;
@@ -1097,7 +1097,7 @@ void EntryEditorWidget::initUi(const QString& heading,
         auto* sshFrame = new QFrame(panel);
         sshFrame->setObjectName(QStringLiteral("fieldCard"));
         auto* sshCardLayout = new QVBoxLayout(sshFrame);
-        sshCardLayout->setContentsMargins(14, 12, 14, 14);
+        sshCardLayout->setContentsMargins(14, 12, 14, 12);
         sshCardLayout->setSpacing(8);
 
         auto* sshHeader = new QHBoxLayout;
