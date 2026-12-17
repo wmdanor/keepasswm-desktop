@@ -7111,6 +7111,7 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
         KeeAgentSettings ssh;
         ssh.fromEntry(rawEntry);
         EntryEditorWidget::SshAgentDraft draft;
+        draft.presentOnEntry = ssh.allowUseOfSshKey() || ssh.keyConfigured();
         draft.allowUse = ssh.allowUseOfSshKey();
         draft.addAtOpen = ssh.addAtDatabaseOpen();
         draft.removeAtClose = ssh.removeAtDatabaseClose();
@@ -7120,6 +7121,12 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
         draft.selectedType = ssh.selectedType().isEmpty() ? QStringLiteral("attachment") : ssh.selectedType();
         draft.attachmentName = ssh.attachmentName();
         draft.fileName = ssh.fileName();
+        OpenSSHKey metaKey;
+        if (ssh.keyConfigured() && ssh.toOpenSSHKey(rawEntry, metaKey, false)) {
+            draft.keyType = metaKey.type();
+            draft.keyFingerprint = metaKey.fingerprint();
+            draft.keyEncrypted = metaKey.encrypted();
+        }
         editor->setSshAgentDraft(draft);
     }
 #endif
@@ -7169,8 +7176,25 @@ bool ModernWindow::commitEdit()
 
 #ifdef KPXC_FEATURE_SSHAGENT
     const auto sshDraft = m_editor->sshAgentDraft();
+    KeeAgentSettings oldSsh;
+    OpenSSHKey oldSshKey;
+    bool hadOldSshKey = false;
+    bool oldSshLoaded = false;
+    if (!m_editor->isNewEntry() && !m_editingEntryId.isNull()) {
+        if (const auto* preEntry = m_session.legacyEntry(m_editingEntryId)) {
+            if (oldSsh.fromEntry(preEntry) && oldSsh.allowUseOfSshKey() && oldSsh.keyConfigured()) {
+                hadOldSshKey = oldSsh.toOpenSSHKey(preEntry, oldSshKey, false);
+                if (hadOldSshKey && sshAgent()->isEnabled() && sshAgent()->isAgentRunning()) {
+                    sshAgent()->checkIdentity(oldSshKey, oldSshLoaded);
+                }
+            }
+        }
+    }
+    const bool sshContentChanged = sshDraft.modified || !edit.attachmentsToAdd.isEmpty()
+                                   || !edit.attachmentsToRemove.isEmpty()
+                                   || edit.standardFields.contains(EntryAttributes::PasswordKey);
     const auto applySshDraft = [&](const QUuid& targetEntryId) {
-        if (!sshDraft.modified || targetEntryId.isNull()) {
+        if (targetEntryId.isNull()) {
             return;
         }
         auto* rawEntry = m_session.legacyEntry(targetEntryId);
@@ -7179,24 +7203,66 @@ bool ModernWindow::commitEdit()
         }
         KeeAgentSettings ssh;
         ssh.fromEntry(rawEntry);
-        if (!sshDraft.allowUse) {
-            ssh.reset();
+        if (sshDraft.modified) {
+            if (!sshDraft.allowUse) {
+                ssh.reset();
+            } else {
+                ssh.setAllowUseOfSshKey(true);
+                ssh.setAddAtDatabaseOpen(sshDraft.addAtOpen);
+                ssh.setRemoveAtDatabaseClose(sshDraft.removeAtClose);
+                ssh.setUseConfirmConstraintWhenAdding(sshDraft.confirmUse);
+                ssh.setUseLifetimeConstraintWhenAdding(sshDraft.useLifetime);
+                ssh.setLifetimeConstraintDuration(sshDraft.lifetimeSeconds > 0 ? sshDraft.lifetimeSeconds : 600);
+                ssh.setSelectedType(sshDraft.selectedType.isEmpty() ? QStringLiteral("attachment")
+                                                                    : sshDraft.selectedType);
+                ssh.setAttachmentName(sshDraft.attachmentName);
+                ssh.setFileName(sshDraft.fileName);
+            }
+            ssh.toEntry(rawEntry);
+            if (auto db = m_session.legacyDatabase()) {
+                db->markAsModified();
+            }
+            m_session.invalidateSnapshot();
+        }
+        if (!sshContentChanged || !sshAgent()->isEnabled() || !sshAgent()->isAgentRunning()) {
+            return;
+        }
+        // Immediately load newly attached/enabled keys or remove replaced/disabled keys from active ssh-agent.
+        const auto db = m_session.legacyDatabase();
+        const bool shouldLoad = ssh.allowUseOfSshKey() && ssh.addAtDatabaseOpen() && ssh.keyConfigured();
+        if (!shouldLoad) {
+            if (hadOldSshKey && oldSshLoaded) {
+                sshAgent()->removeIdentity(oldSshKey);
+            }
+            return;
+        }
+        OpenSSHKey newKey;
+        if (!ssh.toOpenSSHKey(rawEntry, newKey, true)) {
+            statusBar()->showMessage(ssh.errorString(), 6000);
+            return;
+        }
+        if (hadOldSshKey && oldSshLoaded && !(oldSshKey == newKey)) {
+            sshAgent()->removeIdentity(oldSshKey);
+        }
+        bool newLoaded = false;
+        sshAgent()->checkIdentity(newKey, newLoaded);
+        const bool constraintsChanged =
+            (oldSsh.useConfirmConstraintWhenAdding() != ssh.useConfirmConstraintWhenAdding())
+            || (oldSsh.useLifetimeConstraintWhenAdding() != ssh.useLifetimeConstraintWhenAdding())
+            || (oldSsh.lifetimeConstraintDuration() != ssh.lifetimeConstraintDuration());
+        if (newLoaded && constraintsChanged) {
+            sshAgent()->removeIdentity(newKey);
+            newLoaded = false;
+        }
+        if (!newLoaded) {
+            if (db && sshAgent()->addIdentity(newKey, ssh, db->uuid())) {
+                statusBar()->showMessage(tr("SSH key loaded into agent."), 3000);
+            } else if (!sshAgent()->errorString().isEmpty()) {
+                statusBar()->showMessage(sshAgent()->errorString(), 6000);
+            }
         } else {
-            ssh.setAllowUseOfSshKey(true);
-            ssh.setAddAtDatabaseOpen(sshDraft.addAtOpen);
-            ssh.setRemoveAtDatabaseClose(sshDraft.removeAtClose);
-            ssh.setUseConfirmConstraintWhenAdding(sshDraft.confirmUse);
-            ssh.setUseLifetimeConstraintWhenAdding(sshDraft.useLifetime);
-            ssh.setLifetimeConstraintDuration(sshDraft.lifetimeSeconds > 0 ? sshDraft.lifetimeSeconds : 600);
-            ssh.setSelectedType(sshDraft.selectedType.isEmpty() ? QStringLiteral("attachment") : sshDraft.selectedType);
-            ssh.setAttachmentName(sshDraft.attachmentName);
-            ssh.setFileName(sshDraft.fileName);
+            sshAgent()->setAutoRemoveOnLock(newKey, ssh.removeAtDatabaseClose());
         }
-        ssh.toEntry(rawEntry);
-        if (auto db = m_session.legacyDatabase()) {
-            db->markAsModified();
-        }
-        m_session.invalidateSnapshot();
     };
 #endif
 

@@ -67,6 +67,9 @@ public:
         QString selectedType = QStringLiteral("attachment");
         QString attachmentName;
         QString fileName;
+        QString keyType;
+        QString keyFingerprint;
+        bool keyEncrypted = false;
     };
 #endif
 
@@ -170,6 +173,18 @@ private:
     void rebuildBrowserUrlsUi();
     void syncSshControls();
     void syncSshAttachmentChoices();
+    bool isSshKeyTemplateActive() const;
+    void setTemplateFieldValue(const QString& key, const QString& value);
+#ifdef KPXC_FEATURE_SSHAGENT
+    QWidget* buildSshKeyPanel(QWidget* parent);
+    QString activeSshAttachmentName() const;
+    bool applyPrivateKeyData(const QByteArray& rawPem, const QString& preferredName, QString* errorOut);
+    void generateAndAttachSshKey();
+    void importSshKeyFile();
+    void applyPastedSshKey();
+    void clearAttachedSshKey();
+    void updateSshKeyUi();
+#endif
     void updateLoginFieldsVisibility();
     void updatePasswordStrengthDisplay();
     void updateTotpState();
@@ -187,6 +202,7 @@ private:
     bool m_autoTypeAssocsChanged = false;
     bool m_browserChanged = false;
     bool m_hasLoginValues = false;
+    bool m_initialTotpConfigured = false;
     int m_iconNumber = 0;
     QUuid m_iconUuid;
     QUuid m_initialGroupId;
@@ -222,8 +238,11 @@ private:
     QWidget* m_loginContainer = nullptr;
     QList<StandardRow> m_standardRows;
     QLineEdit* m_title = nullptr;
+    QLabel* m_userNameLabel = nullptr;
     QLineEdit* m_userName = nullptr;
+    QLabel* m_passwordLabel = nullptr;
     QLineEdit* m_password = nullptr;
+    QLabel* m_urlLabel = nullptr;
     QLineEdit* m_url = nullptr;
     QPushButton* m_showPassword = nullptr;
     QPushButton* m_generateToggle = nullptr;
@@ -231,6 +250,8 @@ private:
     QLabel* m_strengthLabel = nullptr;
     PasswordGeneratorPanel* m_generator = nullptr;
 
+    QLabel* m_totpLabel = nullptr;
+    QWidget* m_totpSection = nullptr;
     QCheckBox* m_addTotp = nullptr;
     QCheckBox* m_replaceTotp = nullptr;
     QCheckBox* m_removeTotp = nullptr;
@@ -271,6 +292,19 @@ private:
 #endif
 
 #ifdef KPXC_FEATURE_SSHAGENT
+    QWidget* m_sshKeyPanel = nullptr;
+    QLabel* m_sshKeyStatus = nullptr;
+    QPushButton* m_sshGenToggle = nullptr;
+    QPushButton* m_sshImportBtn = nullptr;
+    QPushButton* m_sshPasteToggle = nullptr;
+    QPushButton* m_sshClearKeyBtn = nullptr;
+    QWidget* m_sshGenDrawer = nullptr;
+    QComboBox* m_sshGenType = nullptr;
+    QLineEdit* m_sshGenComment = nullptr;
+    QWidget* m_sshPasteDrawer = nullptr;
+    QLineEdit* m_sshPasteName = nullptr;
+    QPlainTextEdit* m_sshPasteEdit = nullptr;
+
     QPushButton* m_sshToggle = nullptr;
     QWidget* m_sshContainer = nullptr;
     QCheckBox* m_sshEnableCheck = nullptr;
@@ -282,6 +316,7 @@ private:
     QRadioButton* m_sshAttachmentRadio = nullptr;
     QComboBox* m_sshAttachmentCombo = nullptr;
     QRadioButton* m_sshFileRadio = nullptr;
+    QWidget* m_sshFileRowHost = nullptr;
     QLineEdit* m_sshFileEdit = nullptr;
     QPushButton* m_sshBrowseButton = nullptr;
 #endif
