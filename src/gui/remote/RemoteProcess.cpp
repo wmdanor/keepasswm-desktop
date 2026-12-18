@@ -17,6 +17,11 @@
 
 #include "RemoteProcess.h"
 
+#include "config-keepassx.h"
+#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
+#include "sshagent/SSHAgent.h"
+#include <QProcessEnvironment>
+#endif
 #include <QTemporaryDir>
 #include <QUuid>
 
@@ -40,6 +45,16 @@ void RemoteProcess::start(const QString& command)
     QStringList cmdList = QProcess::splitCommand(commandResolved);
     if (!cmdList.isEmpty()) {
         const QString program = cmdList.takeFirst();
+#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
+        if (sshAgent() && sshAgent()->isEnabled()) {
+            const QString sock = sshAgent()->socketPath(true);
+            if (!sock.isEmpty()) {
+                auto env = QProcessEnvironment::systemEnvironment();
+                env.insert(QStringLiteral("SSH_AUTH_SOCK"), sock);
+                m_process->setProcessEnvironment(env);
+            }
+        }
+#endif
         m_process->start(program, cmdList);
     }
 

@@ -18,6 +18,7 @@
 #include "EntryEditorWidget.h"
 
 #include "CustomFieldsEditor.h"
+#include "FlowLayout.h"
 #include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
 #include "autotype/AutoType.h"
@@ -26,12 +27,17 @@
 #include "core/Tools.h"
 #include "gui/DatabaseIcons.h"
 #include "gui/Icons.h"
+#ifdef KPXC_FEATURE_SSHAGENT
+#include "sshagent/OpenSSHKey.h"
+#include "sshagent/OpenSSHKeyGen.h"
+#endif
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDateTimeEdit>
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -61,120 +67,6 @@
 
 namespace
 {
-    class FlowLayout : public QLayout
-    {
-    public:
-        explicit FlowLayout(int hSpacing = 6, int vSpacing = 6, QWidget* parent = nullptr)
-            : QLayout(parent)
-            , m_hSpace(hSpacing)
-            , m_vSpace(vSpacing)
-        {
-        }
-
-        ~FlowLayout() override
-        {
-            QLayoutItem* item = nullptr;
-            while ((item = takeAt(0)) != nullptr) {
-                delete item;
-            }
-        }
-
-        void addItem(QLayoutItem* item) override
-        {
-            m_items.append(item);
-        }
-
-        int count() const override
-        {
-            return m_items.size();
-        }
-
-        QLayoutItem* itemAt(int index) const override
-        {
-            return m_items.value(index);
-        }
-
-        QLayoutItem* takeAt(int index) override
-        {
-            if (index >= 0 && index < m_items.size()) {
-                return m_items.takeAt(index);
-            }
-            return nullptr;
-        }
-
-        Qt::Orientations expandingDirections() const override
-        {
-            return {};
-        }
-
-        bool hasHeightForWidth() const override
-        {
-            return true;
-        }
-
-        int heightForWidth(int width) const override
-        {
-            return doLayout(QRect(0, 0, width, 0), true);
-        }
-
-        void setGeometry(const QRect& rect) override
-        {
-            QLayout::setGeometry(rect);
-            doLayout(rect, false);
-        }
-
-        QSize sizeHint() const override
-        {
-            return minimumSize();
-        }
-
-        QSize minimumSize() const override
-        {
-            QSize size;
-            for (const auto* item : m_items) {
-                size = size.expandedTo(item->minimumSize());
-            }
-            const auto margins = contentsMargins();
-            size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom());
-            return size;
-        }
-
-    private:
-        int doLayout(const QRect& rect, bool testOnly) const
-        {
-            int left = 0;
-            int top = 0;
-            int right = 0;
-            int bottom = 0;
-            getContentsMargins(&left, &top, &right, &bottom);
-            const auto effectiveRect = rect.adjusted(left, top, -right, -bottom);
-            int x = effectiveRect.x();
-            int y = effectiveRect.y();
-            int lineHeight = 0;
-
-            for (auto* item : m_items) {
-                const auto itemSize = item->sizeHint();
-                int nextX = x + itemSize.width() + m_hSpace;
-                if (nextX - m_hSpace > effectiveRect.right() && lineHeight > 0) {
-                    x = effectiveRect.x();
-                    y += lineHeight + m_vSpace;
-                    nextX = x + itemSize.width() + m_hSpace;
-                    lineHeight = 0;
-                }
-                if (!testOnly) {
-                    item->setGeometry(QRect(QPoint(x, y), itemSize));
-                }
-                x = nextX;
-                lineHeight = std::max(lineHeight, itemSize.height());
-            }
-            return y + lineHeight - rect.y() + bottom;
-        }
-
-        QList<QLayoutItem*> m_items;
-        int m_hSpace;
-        int m_vSpace;
-    };
-
     QLabel* makeLabel(const QString& text, QWidget* parent, const QString& role = {})
     {
         auto* widget = new QLabel(text, parent);
@@ -446,6 +338,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     connect(&m_strengthTimer, &QTimer::timeout, this, &EntryEditorWidget::updatePasswordStrengthDisplay);
 
     if (!m_isNew) {
+        m_initialTotpConfigured = totp.configured;
         m_hasLoginValues = totp.configured;
         for (const auto& field : fields) {
             if ((field.key == EntryAttributes::UserNameKey || field.key == EntryAttributes::PasswordKey
@@ -584,6 +477,12 @@ void EntryEditorWidget::initUi(const QString& heading,
     topForm->addRow(makeLabel(tr("Template"), topFormHost, QStringLiteral("fieldLabel")), m_templateCombo);
     fieldsCardLayout->addWidget(topFormHost);
 
+#ifdef KPXC_FEATURE_SSHAGENT
+    m_sshKeyPanel = buildSshKeyPanel(fieldsCard);
+    m_sshKeyPanel->setVisible(false);
+    fieldsCardLayout->addWidget(m_sshKeyPanel);
+#endif
+
     m_templateFieldsHost = new QWidget(fieldsCard);
     m_templateFieldsHost->setObjectName(QStringLiteral("editorTemplateFields"));
     m_templateFieldsLayout = new QFormLayout(m_templateFieldsHost);
@@ -696,9 +595,11 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_totpUriHint->setVisible(false);
     totpForm->addRow(m_totpUriHint);
 
+    m_totpSection = totpContainer;
     totpLayout->addWidget(m_totpDrawer);
     m_totpDrawer->setVisible(false);
-    form->addRow(makeLabel(tr("One-time password"), m_loginContainer, QStringLiteral("fieldLabel")), totpContainer);
+    m_totpLabel = makeLabel(tr("One-time password"), m_loginContainer, QStringLiteral("fieldLabel"));
+    form->addRow(m_totpLabel, m_totpSection);
     fieldsCardLayout->addWidget(m_loginContainer);
 
     auto* bottomFormHost = new QWidget(fieldsCard);
@@ -1215,17 +1116,19 @@ void EntryEditorWidget::initUi(const QString& heading,
 
         m_sshFileRadio = new QRadioButton(tr("External file"), m_sshContainer);
         m_sshFileRadio->setObjectName(QStringLiteral("editorSshFileRadio"));
-        auto* fileRow = new QHBoxLayout;
+        m_sshFileRowHost = new QWidget(m_sshContainer);
+        auto* fileRow = new QHBoxLayout(m_sshFileRowHost);
+        fileRow->setContentsMargins(0, 0, 0, 0);
         fileRow->setSpacing(6);
-        m_sshFileEdit = new QLineEdit(m_sshContainer);
+        m_sshFileEdit = new QLineEdit(m_sshFileRowHost);
         m_sshFileEdit->setObjectName(QStringLiteral("editorSshFileEdit"));
         m_sshFileEdit->setPlaceholderText(tr("~/.ssh/id_ed25519"));
         fileRow->addWidget(m_sshFileEdit, 1);
-        m_sshBrowseButton = new QPushButton(tr("Browse…"), m_sshContainer);
+        m_sshBrowseButton = new QPushButton(tr("Browse…"), m_sshFileRowHost);
         m_sshBrowseButton->setObjectName(QStringLiteral("editorSshBrowseButton"));
         m_sshBrowseButton->setProperty("role", QStringLiteral("subtleAction"));
         fileRow->addWidget(m_sshBrowseButton);
-        sourceForm->addRow(m_sshFileRadio, fileRow);
+        sourceForm->addRow(m_sshFileRadio, m_sshFileRowHost);
 
         sshLayout->addLayout(sourceForm);
         sshCardLayout->addWidget(m_sshContainer);
@@ -1239,6 +1142,7 @@ void EntryEditorWidget::initUi(const QString& heading,
             m_sshDraft.modified = true;
             markDirty();
             syncSshControls();
+            updateSshKeyUi();
         };
         connect(m_sshEnableCheck, &QCheckBox::toggled, this, onSshEdited);
         connect(m_sshAddOnOpenCheck, &QCheckBox::toggled, this, onSshEdited);
@@ -1258,11 +1162,13 @@ void EntryEditorWidget::initUi(const QString& heading,
                 m_sshDraft.modified = true;
                 markDirty();
                 syncSshControls();
+                updateSshKeyUi();
             }
         });
 
         syncSshAttachmentChoices();
         syncSshControls();
+        updateSshKeyUi();
     }
 #endif
 
@@ -1318,8 +1224,11 @@ void EntryEditorWidget::initUi(const QString& heading,
         m_selectedTemplateId = m_templateCombo->currentData().toString();
         m_templateChanged = true;
         markDirty();
+        const auto* active = findTemplateById(m_templates, m_selectedTemplateId);
+        if (m_isNew && !m_iconChanged) {
+            setSelectedIcon(active ? active->iconNumber : 0, active ? active->iconUuid : QUuid(), {}, false);
+        }
         if (m_isNew && m_userName && !m_userName->isModified()) {
-            const auto* active = findTemplateById(m_templates, m_selectedTemplateId);
             if (active && !templateIncludesKey(active, EntryAttributes::UserNameKey)) {
                 m_userName->clear();
             } else if (!active && m_userName->text().isEmpty() && !m_defaultUserName.isEmpty()) {
@@ -1328,6 +1237,9 @@ void EntryEditorWidget::initUi(const QString& heading,
         }
         rebuildTemplateFields();
         updateLoginFieldsVisibility();
+#ifdef KPXC_FEATURE_SSHAGENT
+        updateSshKeyUi();
+#endif
     });
     connect(m_showLoginFields, &QCheckBox::toggled, this, [this] { updateLoginFieldsVisibility(); });
 
@@ -1461,7 +1373,8 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
         m_generator->setVisible(false);
         vbox->addWidget(m_generator);
 
-        form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), container);
+        m_passwordLabel = makeLabel(field.label, parent, QStringLiteral("fieldLabel"));
+        form->addRow(m_passwordLabel, container);
 
         row.line = m_password;
         row.show = m_showPassword;
@@ -1486,6 +1399,9 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
             m_editedStandardKeys.insert(EntryAttributes::PasswordKey);
             markDirty();
             m_strengthTimer.start();
+#ifdef KPXC_FEATURE_SSHAGENT
+            updateSshKeyUi();
+#endif
         });
         connect(m_generator, &PasswordGeneratorPanel::passwordAccepted, this, [this](const QString& generated) {
             {
@@ -1604,7 +1520,13 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
             row.show->setCheckable(true);
             row.show->setAccessibleName(tr("Show %1").arg(field.label));
             controls->addWidget(row.show);
-            form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), controls);
+            auto* rowLabel = makeLabel(field.label, parent, QStringLiteral("fieldLabel"));
+            if (field.key == EntryAttributes::UserNameKey) {
+                m_userNameLabel = rowLabel;
+            } else if (field.key == EntryAttributes::URLKey) {
+                m_urlLabel = rowLabel;
+            }
+            form->addRow(rowLabel, controls);
 
             connect(row.show, &QPushButton::toggled, row.line, [line = row.line, showBtn = row.show](bool show) {
                 line->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
@@ -1613,7 +1535,13 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
                     icons()->icon(show ? QStringLiteral("password-show-off") : QStringLiteral("password-show-on")));
             });
         } else {
-            form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), row.line);
+            auto* rowLabel = makeLabel(field.label, parent, QStringLiteral("fieldLabel"));
+            if (field.key == EntryAttributes::UserNameKey) {
+                m_userNameLabel = rowLabel;
+            } else if (field.key == EntryAttributes::URLKey) {
+                m_urlLabel = rowLabel;
+            }
+            form->addRow(rowLabel, row.line);
         }
 
         connect(row.line, &QLineEdit::textChanged, this, [this, fieldKey] {
@@ -1798,6 +1726,9 @@ void EntryEditorWidget::rebuildTemplateFields()
             row.text->setPlainText(initialValue);
             row.text->setMinimumHeight(row.text->fontMetrics().lineSpacing() * 4 + 12);
             row.text->setAccessibleName(sf.label);
+            if (sf.key == QLatin1String("Public Key")) {
+                row.text->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            }
             m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
                                            row.text);
             connect(row.text, &QPlainTextEdit::textChanged, this, [this, fieldKey] {
@@ -1809,6 +1740,9 @@ void EntryEditorWidget::rebuildTemplateFields()
             row.line->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
             row.line->setText(initialValue);
             row.line->setAccessibleName(sf.label);
+            if (sf.key == QLatin1String("Key Type") || sf.key == QLatin1String("Fingerprint")) {
+                row.line->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            }
             if (sf.type == VaultSession::FieldType::Url) {
                 row.line->setPlaceholderText(QStringLiteral("https://example.com"));
             } else if (sf.type == VaultSession::FieldType::Date) {
@@ -1832,14 +1766,59 @@ void EntryEditorWidget::updateLoginFieldsVisibility()
 {
     const auto* active = findTemplateById(m_templates, m_selectedTemplateId);
     const bool hasSelectedTemplate = !m_selectedTemplateId.isEmpty();
+    const bool isSshKey = isSshKeyTemplateActive();
     const bool templateHasLogin = !hasSelectedTemplate || !active
                                   || templateIncludesKey(active, EntryAttributes::UserNameKey)
                                   || templateIncludesKey(active, EntryAttributes::PasswordKey)
                                   || templateIncludesKey(active, EntryAttributes::URLKey);
-    const bool hasEnteredLogin = m_hasLoginValues || (m_userName && !m_userName->text().trimmed().isEmpty())
-                                 || (m_url && !m_url->text().trimmed().isEmpty())
-                                 || (m_password && !m_password->text().isEmpty()) || m_passwordChanged;
+    const bool hasUserName = m_userName && !m_userName->text().trimmed().isEmpty();
+    const bool hasUrl = m_url && !m_url->text().trimmed().isEmpty();
+    const bool hasTotpAction = (m_addTotp && m_addTotp->isChecked()) || (m_replaceTotp && m_replaceTotp->isChecked());
+    const bool hasTotp = (!m_isNew && m_initialTotpConfigured) || hasTotpAction;
+    const bool hasExtraLoginValues = hasUserName || hasUrl || hasTotp;
+    const bool hasEnteredLogin =
+        m_hasLoginValues || hasExtraLoginValues || (m_password && !m_password->text().isEmpty()) || m_passwordChanged;
 
+    if (m_passwordLabel && m_password) {
+        m_passwordLabel->setText(isSshKey ? tr("Passphrase (optional)") : tr("Password"));
+        m_password->setPlaceholderText(isSshKey ? tr("Optional — required only if private key is encrypted")
+                                                : tr("Enter password"));
+    }
+
+    const auto setLoginExtrasVisible = [this](bool visible) {
+        if (m_userNameLabel) {
+            m_userNameLabel->setVisible(visible);
+        }
+        if (m_userName) {
+            m_userName->setVisible(visible);
+        }
+        if (m_urlLabel) {
+            m_urlLabel->setVisible(visible);
+        }
+        if (m_url) {
+            m_url->setVisible(visible);
+        }
+        if (m_totpLabel) {
+            m_totpLabel->setVisible(visible);
+        }
+        if (m_totpSection) {
+            m_totpSection->setVisible(visible);
+        }
+    };
+
+    if (isSshKey) {
+        // Keep Passphrase accessible on SSH Key entries while tucking Username/URL/TOTP behind the toggle unless
+        // populated.
+        m_showLoginFields->setText(tr("Show extra login fields (Username, URL, TOTP)"));
+        m_loginContainer->setVisible(true);
+        const bool showExtras = hasExtraLoginValues || m_showLoginFields->isChecked();
+        m_showLoginFields->setVisible(!hasExtraLoginValues);
+        setLoginExtrasVisible(showExtras);
+        return;
+    }
+
+    m_showLoginFields->setText(tr("Show login fields (Username, Password, URL, TOTP)"));
+    setLoginExtrasVisible(true);
     if (templateHasLogin || hasEnteredLogin) {
         m_showLoginFields->setVisible(false);
         m_loginContainer->setVisible(true);
@@ -1946,7 +1925,10 @@ void EntryEditorWidget::rebuildAttachmentsUi()
         row->addWidget(removeBtn);
 
         connect(removeBtn, &QPushButton::clicked, this, [this, key, isExisting]() {
-            m_stagedAttachmentsAdd.remove(key);
+            if (m_stagedAttachmentsAdd.contains(key)) {
+                m_stagedAttachmentsAdd[key].fill('\0');
+                m_stagedAttachmentsAdd.remove(key);
+            }
             if (isExisting && !m_stagedAttachmentsRemove.contains(key)) {
                 m_stagedAttachmentsRemove.append(key);
             }
@@ -1958,13 +1940,17 @@ void EntryEditorWidget::rebuildAttachmentsUi()
 
     bool anyShown = false;
     for (const auto& att : m_existingAttachments) {
-        if (m_stagedAttachmentsRemove.contains(att.key) || m_stagedAttachmentsAdd.contains(att.key)) {
+        if (att.key == QLatin1String("KeeAgent.settings") || m_stagedAttachmentsRemove.contains(att.key)
+            || m_stagedAttachmentsAdd.contains(att.key)) {
             continue;
         }
         anyShown = true;
         addRow(att.key, att.size, true, false);
     }
     for (auto it = m_stagedAttachmentsAdd.cbegin(); it != m_stagedAttachmentsAdd.cend(); ++it) {
+        if (it.key() == QLatin1String("KeeAgent.settings")) {
+            continue;
+        }
         anyShown = true;
         addRow(it.key(), it.value().size(), existingKeys.contains(it.key()), true);
     }
@@ -1973,6 +1959,9 @@ void EntryEditorWidget::rebuildAttachmentsUi()
             makeLabel(tr("No attachments."), m_attachmentsListHost, QStringLiteral("infoText")));
     }
     syncSshAttachmentChoices();
+#ifdef KPXC_FEATURE_SSHAGENT
+    updateSshKeyUi();
+#endif
 }
 
 VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
@@ -2188,6 +2177,22 @@ void EntryEditorWidget::clearSecrets()
     if (m_customFields) {
         m_customFields->clearSecrets();
     }
+#ifdef KPXC_FEATURE_SSHAGENT
+    wipePlainTextEdit(m_sshPasteEdit);
+    if (m_sshPasteName) {
+        m_sshPasteName->clear();
+    }
+    if (m_sshPasteDrawer) {
+        m_sshPasteDrawer->setVisible(false);
+    }
+    if (m_sshGenDrawer) {
+        m_sshGenDrawer->setVisible(false);
+    }
+#endif
+    for (auto it = m_stagedAttachmentsAdd.begin(); it != m_stagedAttachmentsAdd.end(); ++it) {
+        it.value().fill('\0');
+    }
+    m_stagedAttachmentsAdd.clear();
 }
 
 void EntryEditorWidget::updatePasswordStrengthDisplay()
@@ -2340,6 +2345,7 @@ void EntryEditorWidget::setSshAgentDraft(const SshAgentDraft& draft)
         m_sshContainer->setVisible(draft.allowUse);
     }
     syncSshControls();
+    updateSshKeyUi();
 }
 
 EntryEditorWidget::SshAgentDraft EntryEditorWidget::sshAgentDraft() const
@@ -2415,6 +2421,573 @@ void EntryEditorWidget::syncSshAttachmentChoices()
     syncSshControls();
 #endif
 }
+
+bool EntryEditorWidget::isSshKeyTemplateActive() const
+{
+    if (m_selectedTemplateId == QLatin1String("builtin:ssh-key")) {
+        return true;
+    }
+    if (const auto* active = findTemplateById(m_templates, m_selectedTemplateId)) {
+        return active->name.compare(QLatin1String("SSH Key"), Qt::CaseInsensitive) == 0;
+    }
+    if (m_templateCombo) {
+        return m_templateCombo->currentText().compare(QLatin1String("SSH Key"), Qt::CaseInsensitive) == 0;
+    }
+    return false;
+}
+
+void EntryEditorWidget::setTemplateFieldValue(const QString& key, const QString& value)
+{
+    m_draftTemplateValues.insert(key, value);
+    m_editedTemplateKeys.insert(key);
+    for (const auto& row : m_templateRows) {
+        if (row.key != key) {
+            continue;
+        }
+        if (row.text) {
+            const QSignalBlocker block(row.text);
+            row.text->setPlainText(value);
+        } else if (row.line) {
+            const QSignalBlocker block(row.line);
+            row.line->setText(value);
+        }
+    }
+    markDirty();
+}
+
+#ifdef KPXC_FEATURE_SSHAGENT
+QWidget* EntryEditorWidget::buildSshKeyPanel(QWidget* parent)
+{
+    // Card-styled private key action bar + collapsible Generate / Paste drawers for SSH Key entries.
+    auto* panel = new QWidget(parent);
+    panel->setObjectName(QStringLiteral("editorSshKeyPanel"));
+    panel->setProperty("role", QStringLiteral("generatorDrawer"));
+    auto* layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(12, 10, 12, 10);
+    layout->setSpacing(8);
+
+    // Header + live private-key status summary
+    layout->addWidget(makeLabel(tr("PRIVATE KEY"), panel, QStringLiteral("sectionHeader")));
+    m_sshKeyStatus = makeLabel(tr("No private key attached yet — generate a new key, import a file, or paste PEM."),
+                               panel,
+                               QStringLiteral("infoText"));
+    m_sshKeyStatus->setObjectName(QStringLiteral("editorSshKeyStatus"));
+    layout->addWidget(m_sshKeyStatus);
+
+    // Responsive wrapping action buttons
+    auto* actionsHost = new QWidget(panel);
+    auto* actionsLayout = new FlowLayout(6, 6, actionsHost);
+    actionsLayout->setContentsMargins(0, 0, 0, 0);
+
+    m_sshGenToggle = new QPushButton(tr("Generate Key…"), actionsHost);
+    m_sshGenToggle->setObjectName(QStringLiteral("editorSshGenerateButton"));
+    m_sshGenToggle->setProperty("role", QStringLiteral("primaryAction"));
+    m_sshGenToggle->setCheckable(true);
+    actionsLayout->addWidget(m_sshGenToggle);
+
+    m_sshImportBtn = new QPushButton(tr("Import File…"), actionsHost);
+    m_sshImportBtn->setObjectName(QStringLiteral("editorSshImportButton"));
+    m_sshImportBtn->setProperty("role", QStringLiteral("subtleAction"));
+    actionsLayout->addWidget(m_sshImportBtn);
+
+    m_sshPasteToggle = new QPushButton(tr("Paste Key"), actionsHost);
+    m_sshPasteToggle->setObjectName(QStringLiteral("editorSshPasteToggle"));
+    m_sshPasteToggle->setProperty("role", QStringLiteral("subtleAction"));
+    m_sshPasteToggle->setCheckable(true);
+    actionsLayout->addWidget(m_sshPasteToggle);
+
+    m_sshClearKeyBtn = new QPushButton(tr("Remove Key"), actionsHost);
+    m_sshClearKeyBtn->setObjectName(QStringLiteral("editorSshClearKeyButton"));
+    m_sshClearKeyBtn->setProperty("role", QStringLiteral("subtleAction"));
+    m_sshClearKeyBtn->setEnabled(false);
+    actionsLayout->addWidget(m_sshClearKeyBtn);
+    layout->addWidget(actionsHost);
+
+    // Inline Generate Key drawer
+    m_sshGenDrawer = new QWidget(panel);
+    m_sshGenDrawer->setObjectName(QStringLiteral("editorSshGenDrawer"));
+    m_sshGenDrawer->setVisible(false);
+    auto* genForm = new QFormLayout(m_sshGenDrawer);
+    genForm->setContentsMargins(0, 4, 0, 0);
+    genForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    genForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    m_sshGenType = new QComboBox(m_sshGenDrawer);
+    m_sshGenType->setObjectName(QStringLiteral("editorSshGenType"));
+    m_sshGenType->addItem(tr("Ed25519 (Recommended)"), QStringLiteral("ed25519"));
+    m_sshGenType->addItem(tr("RSA 4096-bit"), QStringLiteral("rsa-4096"));
+    m_sshGenType->addItem(tr("RSA 3072-bit"), QStringLiteral("rsa-3072"));
+    m_sshGenType->addItem(tr("ECDSA P-256"), QStringLiteral("ecdsa-256"));
+    m_sshGenType->addItem(tr("ECDSA P-384"), QStringLiteral("ecdsa-384"));
+    m_sshGenType->addItem(tr("ECDSA P-521"), QStringLiteral("ecdsa-521"));
+    genForm->addRow(makeLabel(tr("Algorithm"), m_sshGenDrawer, QStringLiteral("fieldLabel")), m_sshGenType);
+
+    m_sshGenComment = new QLineEdit(m_sshGenDrawer);
+    m_sshGenComment->setObjectName(QStringLiteral("editorSshGenComment"));
+    m_sshGenComment->setPlaceholderText(tr("Key comment (defaults to title)"));
+    genForm->addRow(makeLabel(tr("Comment"), m_sshGenDrawer, QStringLiteral("fieldLabel")), m_sshGenComment);
+
+    auto* genActions = new QHBoxLayout;
+    genActions->setSpacing(6);
+    auto* genConfirm = new QPushButton(tr("Generate & Attach"), m_sshGenDrawer);
+    genConfirm->setObjectName(QStringLiteral("editorSshGenConfirmButton"));
+    genConfirm->setProperty("role", QStringLiteral("primaryAction"));
+    auto* genCancel = new QPushButton(tr("Cancel"), m_sshGenDrawer);
+    genCancel->setObjectName(QStringLiteral("editorSshGenCancelButton"));
+    genCancel->setProperty("role", QStringLiteral("subtleAction"));
+    genActions->addWidget(genConfirm);
+    genActions->addWidget(genCancel);
+    genActions->addStretch(1);
+    genForm->addRow(genActions);
+    layout->addWidget(m_sshGenDrawer);
+
+    // Inline Paste PEM drawer
+    m_sshPasteDrawer = new QWidget(panel);
+    m_sshPasteDrawer->setObjectName(QStringLiteral("editorSshPasteDrawer"));
+    m_sshPasteDrawer->setVisible(false);
+    auto* pasteForm = new QFormLayout(m_sshPasteDrawer);
+    pasteForm->setContentsMargins(0, 4, 0, 0);
+    pasteForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    pasteForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    m_sshPasteName = new QLineEdit(m_sshPasteDrawer);
+    m_sshPasteName->setObjectName(QStringLiteral("editorSshPasteName"));
+    m_sshPasteName->setPlaceholderText(tr("Auto (e.g. id_ed25519)"));
+    pasteForm->addRow(makeLabel(tr("Attachment filename"), m_sshPasteDrawer, QStringLiteral("fieldLabel")),
+                      m_sshPasteName);
+
+    m_sshPasteEdit = new QPlainTextEdit(m_sshPasteDrawer);
+    m_sshPasteEdit->setObjectName(QStringLiteral("editorSshPasteEdit"));
+    m_sshPasteEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    m_sshPasteEdit->setMinimumHeight(m_sshPasteEdit->fontMetrics().lineSpacing() * 5 + 14);
+    m_sshPasteEdit->setPlaceholderText(QStringLiteral("-----BEGIN OPENSSH PRIVATE KEY-----\n..."));
+    pasteForm->addRow(makeLabel(tr("Private Key (PEM)"), m_sshPasteDrawer, QStringLiteral("fieldLabel")),
+                      m_sshPasteEdit);
+
+    auto* pasteActions = new QHBoxLayout;
+    pasteActions->setSpacing(6);
+    auto* pasteConfirm = new QPushButton(tr("Use Pasted Key"), m_sshPasteDrawer);
+    pasteConfirm->setObjectName(QStringLiteral("editorSshPasteConfirmButton"));
+    pasteConfirm->setProperty("role", QStringLiteral("primaryAction"));
+    auto* pasteCancel = new QPushButton(tr("Cancel"), m_sshPasteDrawer);
+    pasteCancel->setObjectName(QStringLiteral("editorSshPasteCancelButton"));
+    pasteCancel->setProperty("role", QStringLiteral("subtleAction"));
+    pasteActions->addWidget(pasteConfirm);
+    pasteActions->addWidget(pasteCancel);
+    pasteActions->addStretch(1);
+    pasteForm->addRow(pasteActions);
+    layout->addWidget(m_sshPasteDrawer);
+
+    // Wire mutual drawer visibility and key lifecycle actions
+    connect(m_sshGenToggle, &QPushButton::toggled, this, [this](bool visible) {
+        m_sshGenDrawer->setVisible(visible);
+        if (visible && m_sshPasteToggle && m_sshPasteToggle->isChecked()) {
+            m_sshPasteToggle->setChecked(false);
+        }
+    });
+    connect(m_sshPasteToggle, &QPushButton::toggled, this, [this](bool visible) {
+        m_sshPasteDrawer->setVisible(visible);
+        if (visible && m_sshGenToggle && m_sshGenToggle->isChecked()) {
+            m_sshGenToggle->setChecked(false);
+        }
+        if (visible && m_sshPasteEdit) {
+            m_sshPasteEdit->setFocus();
+        } else if (!visible) {
+            wipePlainTextEdit(m_sshPasteEdit);
+            if (m_sshPasteName) {
+                m_sshPasteName->clear();
+            }
+        }
+    });
+    connect(genCancel, &QPushButton::clicked, this, [this] { m_sshGenToggle->setChecked(false); });
+    connect(pasteCancel, &QPushButton::clicked, this, [this] { m_sshPasteToggle->setChecked(false); });
+    connect(genConfirm, &QPushButton::clicked, this, &EntryEditorWidget::generateAndAttachSshKey);
+    connect(m_sshImportBtn, &QPushButton::clicked, this, &EntryEditorWidget::importSshKeyFile);
+    connect(pasteConfirm, &QPushButton::clicked, this, &EntryEditorWidget::applyPastedSshKey);
+    connect(m_sshClearKeyBtn, &QPushButton::clicked, this, &EntryEditorWidget::clearAttachedSshKey);
+    return panel;
+}
+
+QString EntryEditorWidget::activeSshAttachmentName() const
+{
+    if (!m_sshAttachmentCombo) {
+        return {};
+    }
+    const QString comboText = m_sshAttachmentCombo->currentText().trimmed();
+    if (!comboText.isEmpty()) {
+        return comboText;
+    }
+    const QString candidate = m_sshDraft.attachmentName.trimmed();
+    if (candidate.isEmpty() || m_stagedAttachmentsRemove.contains(candidate)) {
+        return {};
+    }
+    if (m_stagedAttachmentsAdd.contains(candidate)) {
+        return candidate;
+    }
+    for (const auto& att : m_existingAttachments) {
+        if (att.key == candidate) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+bool EntryEditorWidget::applyPrivateKeyData(const QByteArray& rawPem, const QString& preferredName, QString* errorOut)
+{
+    if (rawPem.isEmpty()) {
+        if (errorOut) {
+            *errorOut = tr("Private key data is empty.");
+        }
+        return false;
+    }
+    if (rawPem.size() > 1024 * 1024) {
+        if (errorOut) {
+            *errorOut = tr("Private key exceeds the 1 MiB size limit.");
+        }
+        return false;
+    }
+
+    OpenSSHKey key;
+    if (!key.parsePKCS1PEM(rawPem)) {
+        if (errorOut) {
+            *errorOut = key.errorString().isEmpty() ? tr("Invalid OpenSSH / PEM private key.") : key.errorString();
+        }
+        return false;
+    }
+
+    // Attempt in-memory decryption if key is encrypted and a Passphrase was already provided.
+    const QString passphrase = m_password ? m_password->text() : QString();
+    if (key.encrypted() && !passphrase.isEmpty()) {
+        if (!key.openKey(passphrase) && key.publicKey().isEmpty()) {
+            if (errorOut) {
+                *errorOut =
+                    key.errorString().isEmpty() ? tr("Passphrase could not decrypt private key.") : key.errorString();
+            }
+            key.clearPrivate();
+            return false;
+        }
+    }
+
+    // Derive clean non-colliding attachment filename.
+    const QString prevKeyName = activeSshAttachmentName();
+    QString keyName = QFileInfo(preferredName.trimmed()).fileName();
+    if (keyName.isEmpty()) {
+        const QString kType = key.type();
+        if (kType.startsWith(QLatin1String("ecdsa"))) {
+            keyName = QStringLiteral("id_ecdsa");
+        } else if (kType.startsWith(QLatin1String("ssh-")) && kType.size() > 4) {
+            keyName = QStringLiteral("id_") + kType.mid(4);
+        } else {
+            keyName = QStringLiteral("id_ssh");
+        }
+    }
+    if (keyName == QLatin1String("KeeAgent.settings")) {
+        keyName = QStringLiteral("id_ssh");
+    }
+
+    const auto hasAttachmentNamed = [this](const QString& candidate) {
+        if (m_stagedAttachmentsAdd.contains(candidate)) {
+            return true;
+        }
+        for (const auto& att : m_existingAttachments) {
+            if (att.key == candidate && !m_stagedAttachmentsRemove.contains(candidate)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (preferredName.trimmed().isEmpty() && keyName != prevKeyName && hasAttachmentNamed(keyName)) {
+        for (int i = 1; i < 100; ++i) {
+            const QString candidate = QStringLiteral("%1.%2").arg(keyName).arg(i);
+            if (!hasAttachmentNamed(candidate) || candidate == prevKeyName) {
+                keyName = candidate;
+                break;
+            }
+        }
+    }
+
+    // Remove superseded SSH key attachment cleanly when filename changes.
+    if (!prevKeyName.isEmpty() && prevKeyName != keyName) {
+        if (m_stagedAttachmentsAdd.contains(prevKeyName)) {
+            m_stagedAttachmentsAdd[prevKeyName].fill('\0');
+            m_stagedAttachmentsAdd.remove(prevKeyName);
+        }
+        for (const auto& att : m_existingAttachments) {
+            if (att.key == prevKeyName && !m_stagedAttachmentsRemove.contains(prevKeyName)) {
+                m_stagedAttachmentsRemove.append(prevKeyName);
+                break;
+            }
+        }
+    }
+
+    m_sshDraft.attachmentName = keyName;
+    m_sshDraft.selectedType = QStringLiteral("attachment");
+    m_sshDraft.keyType = key.type();
+    m_sshDraft.keyFingerprint = key.fingerprint();
+    m_sshDraft.keyEncrypted = key.encrypted();
+    m_sshDraft.modified = true;
+
+    // Enable SSH Agent defaults on attachment even when adding to a fresh entry.
+    const bool autoAgentSetup = !m_sshDraft.presentOnEntry || (m_sshEnableCheck && !m_sshEnableCheck->isChecked());
+    if (m_sshEnableCheck) {
+        const QSignalBlocker b1(m_sshEnableCheck);
+        const QSignalBlocker b2(m_sshAddOnOpenCheck);
+        const QSignalBlocker b3(m_sshRemoveOnCloseCheck);
+        const QSignalBlocker b4(m_sshAttachmentRadio);
+        const QSignalBlocker b5(m_sshFileRadio);
+        m_sshEnableCheck->setChecked(true);
+        if (autoAgentSetup) {
+            m_sshAddOnOpenCheck->setChecked(true);
+            m_sshRemoveOnCloseCheck->setChecked(true);
+        }
+        m_sshAttachmentRadio->setChecked(true);
+        m_sshFileRadio->setChecked(false);
+        m_sshDraft.presentOnEntry = true;
+    }
+
+    addAttachmentData(keyName, rawPem);
+    if (m_sshAttachmentCombo) {
+        const QSignalBlocker block(m_sshAttachmentCombo);
+        const int idx = m_sshAttachmentCombo->findText(keyName);
+        if (idx >= 0) {
+            m_sshAttachmentCombo->setCurrentIndex(idx);
+        }
+    }
+
+    // Mirror non-secret public metadata into SSH Key template fields for cross-platform display.
+    if (!key.type().isEmpty()) {
+        setTemplateFieldValue(QStringLiteral("Key Type"), key.type());
+    }
+    if (!key.fingerprint().isEmpty()) {
+        setTemplateFieldValue(QStringLiteral("Fingerprint"), key.fingerprint());
+    }
+    if (!key.publicKey().isEmpty()) {
+        setTemplateFieldValue(QStringLiteral("Public Key"), key.publicKey().trimmed());
+    }
+
+    setError({});
+    key.clearPrivate();
+    syncSshControls();
+    updateSshKeyUi();
+    return true;
+}
+
+void EntryEditorWidget::generateAndAttachSshKey()
+{
+    OpenSSHKey key;
+    const QString kind = m_sshGenType ? m_sshGenType->currentData().toString() : QStringLiteral("ed25519");
+    bool ok = false;
+    if (kind == QLatin1String("rsa-4096")) {
+        ok = OpenSSHKeyGen::generateRSA(key, 4096);
+    } else if (kind == QLatin1String("rsa-3072")) {
+        ok = OpenSSHKeyGen::generateRSA(key, 3072);
+    } else if (kind == QLatin1String("ecdsa-256")) {
+        ok = OpenSSHKeyGen::generateECDSA(key, 256);
+    } else if (kind == QLatin1String("ecdsa-384")) {
+        ok = OpenSSHKeyGen::generateECDSA(key, 384);
+    } else if (kind == QLatin1String("ecdsa-521")) {
+        ok = OpenSSHKeyGen::generateECDSA(key, 521);
+    } else {
+        ok = OpenSSHKeyGen::generateEd25519(key);
+    }
+    if (!ok) {
+        key.clearPrivate();
+        setError(tr("Failed to generate SSH key."));
+        return;
+    }
+
+    QString comment = m_sshGenComment ? m_sshGenComment->text().trimmed() : QString();
+    if (comment.isEmpty() && m_title && !m_title->text().trimmed().isEmpty()) {
+        comment = m_title->text().trimmed().toLower().replace(QLatin1Char(' '), QLatin1Char('-'));
+    }
+    if (!comment.isEmpty()) {
+        key.setComment(comment);
+    }
+
+    QString privText = key.privateKey();
+    key.clearPrivate();
+    QByteArray pem = privText.toUtf8();
+    wipeString(privText);
+
+    QString err;
+    const bool applied = applyPrivateKeyData(pem, QString(), &err);
+    pem.fill('\0');
+    if (!applied) {
+        setError(err);
+        return;
+    }
+    if (m_sshGenToggle) {
+        m_sshGenToggle->setChecked(false);
+    }
+}
+
+void EntryEditorWidget::importSshKeyFile()
+{
+    const QString sshDir = QDir::home().filePath(QStringLiteral(".ssh"));
+    const QString startDir = QDir(sshDir).exists() ? sshDir : QDir::homePath();
+    const QString path = QFileDialog::getOpenFileName(this, tr("Import SSH private key"), startDir);
+    if (path.isEmpty()) {
+        return;
+    }
+    QFile file(path);
+    if (file.size() > 1024 * 1024) {
+        setError(tr("Private key file exceeds the 1 MiB size limit."));
+        return;
+    }
+    if (!file.open(QIODevice::ReadOnly)) {
+        setError(tr("Failed to read file: %1").arg(file.errorString()));
+        return;
+    }
+    QByteArray raw = file.readAll();
+    QString err;
+    const bool applied = applyPrivateKeyData(raw, QFileInfo(path).fileName(), &err);
+    raw.fill('\0');
+    if (!applied) {
+        setError(err);
+    }
+}
+
+void EntryEditorWidget::applyPastedSshKey()
+{
+    QString text = m_sshPasteEdit ? m_sshPasteEdit->toPlainText().trimmed() : QString();
+    if (!text.isEmpty() && !text.endsWith(QLatin1Char('\n'))) {
+        text.append(QLatin1Char('\n'));
+    }
+    QByteArray raw = text.toUtf8();
+    wipeString(text);
+
+    const QString preferredName = m_sshPasteName ? m_sshPasteName->text().trimmed() : QString();
+    QString err;
+    const bool applied = applyPrivateKeyData(raw, preferredName, &err);
+    raw.fill('\0');
+    if (!applied) {
+        setError(err);
+        return;
+    }
+    if (m_sshPasteToggle) {
+        m_sshPasteToggle->setChecked(false);
+    }
+}
+
+void EntryEditorWidget::clearAttachedSshKey()
+{
+    const QString activeAtt = activeSshAttachmentName();
+    if (!activeAtt.isEmpty()) {
+        if (m_stagedAttachmentsAdd.contains(activeAtt)) {
+            m_stagedAttachmentsAdd[activeAtt].fill('\0');
+            m_stagedAttachmentsAdd.remove(activeAtt);
+        }
+        for (const auto& att : m_existingAttachments) {
+            if (att.key == activeAtt && !m_stagedAttachmentsRemove.contains(activeAtt)) {
+                m_stagedAttachmentsRemove.append(activeAtt);
+                break;
+            }
+        }
+    }
+    m_sshDraft.attachmentName.clear();
+    m_sshDraft.keyType.clear();
+    m_sshDraft.keyFingerprint.clear();
+    m_sshDraft.keyEncrypted = false;
+    m_sshDraft.modified = true;
+
+    if (m_sshEnableCheck) {
+        const QSignalBlocker block(m_sshEnableCheck);
+        m_sshEnableCheck->setChecked(false);
+    }
+    markDirty();
+    rebuildAttachmentsUi();
+    syncSshControls();
+    updateSshKeyUi();
+}
+
+void EntryEditorWidget::updateSshKeyUi()
+{
+    const bool isSshKey = isSshKeyTemplateActive();
+    if (m_sshKeyPanel) {
+        m_sshKeyPanel->setVisible(isSshKey);
+    }
+
+    // Seed 1Password-style defaults cleanly on fresh SSH Key entries without marking draft dirty prematurely.
+    if (m_isNew && m_sshEnableCheck && !m_sshDraft.modified) {
+        const QSignalBlocker b1(m_sshEnableCheck);
+        const QSignalBlocker b2(m_sshAddOnOpenCheck);
+        const QSignalBlocker b3(m_sshRemoveOnCloseCheck);
+        const QSignalBlocker b4(m_sshAttachmentRadio);
+        const QSignalBlocker b5(m_sshFileRadio);
+        m_sshEnableCheck->setChecked(isSshKey);
+        m_sshAddOnOpenCheck->setChecked(isSshKey);
+        m_sshRemoveOnCloseCheck->setChecked(isSshKey);
+        m_sshAttachmentRadio->setChecked(true);
+        m_sshFileRadio->setChecked(false);
+        syncSshControls();
+        if (m_sshContainer && m_sshToggle && isSshKey) {
+            const QSignalBlocker bt(m_sshToggle);
+            m_sshToggle->setChecked(true);
+            m_sshToggle->setText(tr("Hide"));
+            m_sshContainer->setVisible(true);
+        }
+    }
+
+    // Hide duplicate Attachment / External file radio controls inside SSH AGENT when managed by SSH Key panel.
+    const bool hideSourceRows = isSshKey && m_sshFileRadio && !m_sshFileRadio->isChecked();
+    if (m_sshAttachmentRadio && m_sshAttachmentCombo && m_sshFileRadio && m_sshFileRowHost) {
+        m_sshAttachmentRadio->setVisible(!hideSourceRows);
+        m_sshAttachmentCombo->setVisible(!hideSourceRows);
+        m_sshFileRadio->setVisible(!hideSourceRows);
+        m_sshFileRowHost->setVisible(!hideSourceRows);
+    }
+
+    if (!isSshKey || !m_sshKeyStatus) {
+        return;
+    }
+
+    const QString activeAtt = activeSshAttachmentName();
+    const bool hasExternalFile =
+        m_sshFileRadio && m_sshFileRadio->isChecked() && m_sshFileEdit && !m_sshFileEdit->text().trimmed().isEmpty();
+    const bool hasKey = !activeAtt.isEmpty() || hasExternalFile;
+
+    if (m_sshClearKeyBtn) {
+        m_sshClearKeyBtn->setEnabled(!activeAtt.isEmpty());
+    }
+    if (m_sshGenToggle) {
+        const QString nextRole = hasKey ? QStringLiteral("subtleAction") : QStringLiteral("primaryAction");
+        if (m_sshGenToggle->property("role").toString() != nextRole) {
+            m_sshGenToggle->setProperty("role", nextRole);
+            if (auto* st = m_sshGenToggle->style()) {
+                st->unpolish(m_sshGenToggle);
+                st->polish(m_sshGenToggle);
+            }
+        }
+    }
+
+    if (hasExternalFile && activeAtt.isEmpty()) {
+        m_sshKeyStatus->setText(tr("Using external key file · %1").arg(m_sshFileEdit->text().trimmed()));
+        return;
+    }
+    if (activeAtt.isEmpty()) {
+        m_sshKeyStatus->setText(tr("No private key attached yet — generate a new key, import a file, or paste PEM."));
+        return;
+    }
+
+    QString status = tr("Private key attached · %1").arg(activeAtt);
+    QStringList metaParts;
+    if (!m_sshDraft.keyType.isEmpty()) {
+        metaParts.append(m_sshDraft.keyType);
+    }
+    if (!m_sshDraft.keyFingerprint.isEmpty()) {
+        const auto& fp = m_sshDraft.keyFingerprint;
+        metaParts.append(fp.size() > 22 ? fp.left(18) + QStringLiteral("…") : fp);
+    }
+    if (!metaParts.isEmpty()) {
+        status += QStringLiteral(" (%1)").arg(metaParts.join(QStringLiteral(" · ")));
+    }
+    if (m_sshDraft.keyEncrypted) {
+        const bool hasPass = m_password && !m_password->text().isEmpty();
+        status += hasPass ? tr(" · Encrypted (Passphrase set)") : tr(" · Encrypted (enter Passphrase below)");
+    }
+    m_sshKeyStatus->setText(status);
+}
+#endif
 
 void EntryEditorWidget::markDirty()
 {

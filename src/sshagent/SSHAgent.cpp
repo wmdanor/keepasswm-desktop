@@ -24,7 +24,9 @@
 #include "crypto/Random.h"
 #include "sshagent/BinaryStream.h"
 #include "sshagent/KeeAgentSettings.h"
+#include "sshagent/ManagedSSHAgent.h"
 
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QLocalSocket>
 
@@ -34,6 +36,31 @@
 #endif
 
 Q_GLOBAL_STATIC(SSHAgent, s_sshAgent);
+
+SSHAgent::SSHAgent(QObject* parent)
+    : QObject(parent)
+    , m_managedAgent(new ManagedSSHAgent(this))
+{
+    connect(m_managedAgent.data(), &ManagedSSHAgent::stoppedUnexpectedly, this, [this](const QString& reason) {
+        m_addedKeys.clear();
+        m_error = reason;
+        emit error(reason);
+    });
+    if (auto* app = QCoreApplication::instance()) {
+        connect(app, &QCoreApplication::aboutToQuit, this, [this] {
+#ifndef Q_OS_WIN
+            stopManagedAgent();
+#endif
+        });
+    }
+}
+
+SSHAgent::~SSHAgent()
+{
+#ifndef Q_OS_WIN
+    stopManagedAgent();
+#endif
+}
 
 SSHAgent* SSHAgent::instance()
 {
@@ -49,9 +76,18 @@ void SSHAgent::setEnabled(bool enabled)
 {
     if (isEnabled() && !enabled) {
         removeAllIdentities();
+#ifndef Q_OS_WIN
+        stopManagedAgent();
+#endif
     }
 
     config()->set(Config::SSHAgent_Enabled, enabled);
+
+#ifndef Q_OS_WIN
+    if (enabled && useManagedAgent() && !ensureManagedAgentRunning()) {
+        emit error(m_error);
+    }
+#endif
 
     emit enabledChanged(enabled);
 }
@@ -96,6 +132,76 @@ void SSHAgent::setUsePageant(bool usePageant)
 {
     config()->set(Config::SSHAgent_UsePageant, usePageant);
 }
+#else
+bool SSHAgent::useManagedAgent() const
+{
+    return config()->get(Config::SSHAgent_UseManagedAgent).toBool();
+}
+
+void SSHAgent::setUseManagedAgent(bool useManaged)
+{
+    const bool wasManaged = useManagedAgent();
+    if (wasManaged != useManaged && isEnabled()) {
+        removeAllIdentities();
+        if (wasManaged && !useManaged) {
+            stopManagedAgent();
+        }
+    }
+
+    config()->set(Config::SSHAgent_UseManagedAgent, useManaged);
+
+    if (useManaged && isEnabled() && !ensureManagedAgentRunning()) {
+        emit error(m_error);
+    }
+
+    if (wasManaged != useManaged) {
+        emit enabledChanged(isEnabled());
+    }
+}
+
+QString SSHAgent::managedSocketPath() const
+{
+    if (m_managedAgent && m_managedAgent->isRunning()) {
+        return m_managedAgent->socketPath();
+    }
+    return ManagedSSHAgent::defaultSocketPath();
+}
+
+QString SSHAgent::managedIdentityAgentConfigValue() const
+{
+    return ManagedSSHAgent::defaultIdentityAgentConfigValue();
+}
+
+bool SSHAgent::isManagedAgentRunning() const
+{
+    return m_managedAgent && m_managedAgent->isRunning();
+}
+
+bool SSHAgent::ensureManagedAgentRunning()
+{
+    if (!m_managedAgent) {
+        m_error = tr("Managed SSH agent is not initialized.");
+        return false;
+    }
+    if (m_managedAgent->isRunning()) {
+        return true;
+    }
+    if (!m_managedAgent->start()) {
+        m_error = m_managedAgent->errorString();
+        return false;
+    }
+    return true;
+}
+
+void SSHAgent::stopManagedAgent()
+{
+    if (m_managedAgent) {
+        m_managedAgent->stop();
+    }
+    if (useManagedAgent()) {
+        m_addedKeys.clear();
+    }
+}
 #endif
 
 QString SSHAgent::socketPath(bool allowOverride) const
@@ -103,6 +209,10 @@ QString SSHAgent::socketPath(bool allowOverride) const
     QString socketPath;
 
 #ifndef Q_OS_WIN
+    if (allowOverride && useManagedAgent()) {
+        return managedSocketPath();
+    }
+
     if (allowOverride) {
         socketPath = authSockOverride();
     }
@@ -142,6 +252,9 @@ const QString SSHAgent::errorString() const
 bool SSHAgent::isAgentRunning() const
 {
 #ifndef Q_OS_WIN
+    if (useManagedAgent()) {
+        return isManagedAgentRunning();
+    }
     QFileInfo socketFileInfo(socketPath());
     return !socketFileInfo.path().isEmpty() && socketFileInfo.exists();
 #else
@@ -269,6 +382,14 @@ bool SSHAgent::sendMessagePageant(const QByteArray& in, QByteArray& out)
  */
 bool SSHAgent::addIdentity(OpenSSHKey& key, const KeeAgentSettings& settings, const QUuid& databaseUuid)
 {
+#ifndef Q_OS_WIN
+    if (isEnabled() && useManagedAgent() && !isManagedAgentRunning()) {
+        if (!ensureManagedAgentRunning()) {
+            return false;
+        }
+    }
+#endif
+
     if (!isAgentRunning()) {
         m_error = tr("No agent running, cannot add identity.");
         return false;
@@ -412,6 +533,14 @@ bool SSHAgent::clearAllAgentIdentities()
  */
 bool SSHAgent::listIdentities(QList<QSharedPointer<OpenSSHKey>>& list)
 {
+#ifndef Q_OS_WIN
+    if (isEnabled() && useManagedAgent() && !isManagedAgentRunning()) {
+        if (!ensureManagedAgentRunning()) {
+            return false;
+        }
+    }
+#endif
+
     if (!isAgentRunning()) {
         m_error = tr("No agent running, cannot list identities.");
         return false;
@@ -555,6 +684,13 @@ void SSHAgent::databaseUnlocked(const QSharedPointer<Database>& db)
         return;
     }
 
+#ifndef Q_OS_WIN
+    if (useManagedAgent() && !ensureManagedAgentRunning()) {
+        emit error(m_error);
+        return;
+    }
+#endif
+
     for (auto entry : db->rootGroup()->entriesRecursive()) {
         if (entry->isRecycled()) {
             continue;
@@ -576,8 +712,14 @@ void SSHAgent::databaseUnlocked(const QSharedPointer<Database>& db)
             continue;
         }
 
-        // Add key to agent; ignore errors if we have previously added the key
+        // Add key to agent; skip if this agent already holds the key
         bool known_key = m_addedKeys.contains(key);
+        if (known_key) {
+            bool alreadyLoaded = false;
+            if (checkIdentity(key, alreadyLoaded) && alreadyLoaded) {
+                continue;
+            }
+        }
         if (!addIdentity(key, settings, db->uuid()) && !known_key) {
             emit error(m_error);
         }

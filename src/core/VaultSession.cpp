@@ -593,6 +593,45 @@ namespace
             list.append(std::move(identity));
         }
 
+        {
+            VaultSession::TemplateInfo sshKey;
+            sshKey.id = QStringLiteral("builtin:ssh-key");
+            sshKey.name = VaultSession::tr("SSH Key");
+            sshKey.iconNumber = 30;
+            sshKey.builtIn = true;
+            sshKey.fields = {
+                {QStringLiteral("Key Type"),
+                 VaultSession::tr("Key Type"),
+                 VaultSession::FieldType::Inline,
+                 false,
+                 true,
+                 0,
+                 {}},
+                {QStringLiteral("Fingerprint"),
+                 VaultSession::tr("Fingerprint"),
+                 VaultSession::FieldType::Inline,
+                 false,
+                 true,
+                 1,
+                 {}},
+                {QStringLiteral("Public Key"),
+                 VaultSession::tr("Public Key"),
+                 VaultSession::FieldType::Multiline,
+                 false,
+                 true,
+                 2,
+                 {}},
+                {EntryAttributes::PasswordKey,
+                 VaultSession::tr("Passphrase"),
+                 VaultSession::FieldType::ProtectedInline,
+                 true,
+                 false,
+                 3,
+                 {}},
+            };
+            list.append(std::move(sshKey));
+        }
+
         return list;
     }
 
@@ -1091,6 +1130,15 @@ namespace
             if (const auto val = tryUnprotectedAttr(attributes, idKey); !val.isEmpty()) {
                 return val;
             }
+        }
+        const auto keyType = tryUnprotectedAttr(attributes, QStringLiteral("Key Type"));
+        const auto fingerprint = tryUnprotectedAttr(attributes, QStringLiteral("Fingerprint"));
+        if (!keyType.isEmpty() || !fingerprint.isEmpty()) {
+            const auto shortFp = fingerprint.size() > 22 ? fingerprint.left(18) + QStringLiteral("…") : fingerprint;
+            if (!keyType.isEmpty() && !shortFp.isEmpty()) {
+                return QStringLiteral("%1 · %2").arg(keyType, shortFp);
+            }
+            return !keyType.isEmpty() ? keyType : shortFp;
         }
 
         const auto trimmedUrl = url.trimmed();

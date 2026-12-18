@@ -39,6 +39,9 @@ private slots:
     void testKeyGenRSA();
     void testKeyGenECDSA();
     void testKeyGenEd25519();
+    void testManagedAgentLifecycle();
+    void testManagedAgentSecurityAndStaleSocket();
+    void testManagedAgentDiesOnParentSigkill();
     void cleanupTestCase();
 
 private:

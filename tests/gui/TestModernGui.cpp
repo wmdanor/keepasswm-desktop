@@ -72,7 +72,11 @@
 #include "gui/DatabaseWidget.h"
 #endif
 #ifdef KPXC_FEATURE_SSHAGENT
+#include "sshagent/AgentSettingsWidget.h"
 #include "sshagent/KeeAgentSettings.h"
+#include "sshagent/ManagedSSHAgent.h"
+#include "sshagent/OpenSSHKey.h"
+#include "sshagent/OpenSSHKeyGen.h"
 #include "sshagent/SSHAgent.h"
 #endif
 #include "util/TemporaryFile.h"
@@ -336,6 +340,9 @@ private slots:
     void testSidebarSymmetryAndPaneMargins();
     void testAsyncSortFilterAndRapidCancellationOnLargeVault();
     void testEditableProtectedPasswordTemplateAndCustomFields();
+    void testRemoteProcessPropagatesSshAuthSock();
+    void testSshKeyTemplateWorkflow();
+    void testManagedSshAgentSettingsAndIntegration();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -863,7 +870,8 @@ void TestModernGui::testSidebarFiltersQuickFiltersAndSort()
     const int descIdx = sortCombo->findData(static_cast<int>(VaultSession::SortOrder::TitleDesc));
     QVERIFY(descIdx >= 0);
     sortCombo->setCurrentIndex(descIdx);
-    QTRY_COMPARE(entries->item(0)->text(), QStringLiteral("Zeta Vault"));
+    QTRY_VERIFY(entries->count() == 3 && entries->item(0) && entries->item(0)->text() == QStringLiteral("Zeta Vault")
+                && entries->item(2));
     QCOMPARE(entries->item(2)->text(), QStringLiteral("Alpha Mail"));
 }
 
@@ -3645,7 +3653,8 @@ void TestModernGui::testConvenienceParityActions()
     ctxMenu->close();
 
     QTRY_COMPARE(sortCombo->currentData().toInt(), static_cast<int>(VaultSession::SortOrder::GroupOrder));
-    QTRY_COMPARE(entries->item(0)->data(Qt::UserRole).toUuid(), secondId);
+    QTRY_VERIFY(entries->count() >= 2 && entries->item(0) && entries->item(0)->data(Qt::UserRole).toUuid() == secondId
+                && entries->item(1));
     QCOMPARE(entries->item(1)->data(Qt::UserRole).toUuid(), firstId);
 
     ctxMenu = openEntryContextMenuForItem(0);
@@ -3657,7 +3666,8 @@ void TestModernGui::testConvenienceParityActions()
     moveDownAction->trigger();
     ctxMenu->close();
 
-    QTRY_COMPARE(entries->item(0)->data(Qt::UserRole).toUuid(), firstId);
+    QTRY_VERIFY(entries->count() >= 2 && entries->item(0) && entries->item(0)->data(Qt::UserRole).toUuid() == firstId
+                && entries->item(1));
     QCOMPARE(entries->item(1)->data(Qt::UserRole).toUuid(), secondId);
 
     // Clone with options dialog (enable credential referencing)
@@ -6381,7 +6391,7 @@ void TestModernGui::testAsyncSortFilterAndRapidCancellationOnLargeVault()
 
     QVERIFY(entries->uniformItemSizes());
     QTRY_COMPARE(pages->currentIndex(), 1);
-    QTRY_COMPARE(entries->count(), 500);
+    QTRY_VERIFY(entries->count() == 500 && entries->item(0) && entries->item(499));
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 000"));
     QCOMPARE(entries->item(499)->text(), QStringLiteral("Large Entry 499"));
     QVERIFY(countLabel->text().contains(QStringLiteral("500")));
@@ -6409,8 +6419,8 @@ void TestModernGui::testAsyncSortFilterAndRapidCancellationOnLargeVault()
     sortCombo->setCurrentIndex(ascIdx);
     sortCombo->setCurrentIndex(descIdx);
 
-    QTRY_COMPARE(entries->count(), 500);
-    QTRY_COMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 499"));
+    QTRY_VERIFY(entries->count() == 500 && entries->item(0)
+                && entries->item(0)->text() == QStringLiteral("Large Entry 499") && entries->item(499));
     QCOMPARE(entries->item(499)->text(), QStringLiteral("Large Entry 000"));
     QVERIFY(entries->currentItem());
     QCOMPARE(entries->currentItem()->data(Qt::UserRole).toUuid(), targetEntryId);
@@ -6418,11 +6428,11 @@ void TestModernGui::testAsyncSortFilterAndRapidCancellationOnLargeVault()
     // Search filter and clear on 500-entry collection
     search->setText(QStringLiteral("\"Large Entry 25\""));
     QTest::keyClick(search, Qt::Key_Return);
-    QTRY_COMPARE(entries->count(), 10);
+    QTRY_VERIFY(entries->count() == 10 && entries->item(0));
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 259"));
 
     clearFilters->click();
-    QTRY_COMPARE(entries->count(), 500);
+    QTRY_VERIFY(entries->count() == 500 && entries->item(0));
     QCOMPARE(entries->item(0)->text(), QStringLiteral("Large Entry 499"));
 
     // Compact mode updates delegate height and pre-scaled icon pixmaps across 500 rows
@@ -6772,6 +6782,422 @@ void TestModernGui::testEditableProtectedPasswordTemplateAndCustomFields()
     m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
     QTRY_COMPARE(pages->currentIndex(), 0);
     QVERIFY(!m_window->findChild<EntryEditorWidget*>());
+}
+
+void TestModernGui::testRemoteProcessPropagatesSshAuthSock()
+{
+#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
+    const bool oldEnabled = sshAgent()->isEnabled();
+    QString oldOverride = sshAgent()->authSockOverride();
+    const auto restoreAgent = qScopeGuard([&] {
+        sshAgent()->setAuthSockOverride(oldOverride);
+        sshAgent()->setEnabled(oldEnabled);
+    });
+
+    const QString expectedSock = m_dir.filePath(QStringLiteral("fake-ssh-agent.sock"));
+    QString sockToSet = expectedSock;
+    sshAgent()->setAuthSockOverride(sockToSet);
+    sshAgent()->setEnabled(true);
+
+    RemoteProcess proc(this);
+    proc.start(QStringLiteral("printenv SSH_AUTH_SOCK"));
+    QVERIFY(proc.waitForFinished(5000));
+    QCOMPARE(proc.exitCode(), 0);
+    QCOMPARE(proc.readOutput().trimmed(), expectedSock);
+#else
+    QSKIP("SSH Agent socket propagation test requires non-Windows SSHAgent support");
+#endif
+}
+
+void TestModernGui::testSshKeyTemplateWorkflow()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    const bool oldSshEnabled = sshAgent()->isEnabled();
+    QString oldSockOverride = sshAgent()->authSockOverride();
+    const auto restoreSsh = qScopeGuard([&] {
+        sshAgent()->setAuthSockOverride(oldSockOverride);
+        sshAgent()->setEnabled(oldSshEnabled);
+    });
+    QString clearedOverride;
+    sshAgent()->setAuthSockOverride(clearedOverride);
+    sshAgent()->setEnabled(true);
+
+    const QString path = createDisposableVault(QStringLiteral("modern-ssh-template.kdbx"));
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* tmplBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+    auto* saveDbBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(pages && groups && tmplBtn && tmplBtn->menu() && saveDbBtn);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    // 1. Sidebar lists SSH Key type and + New dropdown includes SSH Key template action
+    QVERIFY(findSidebarItem(groups, QStringLiteral("SSH Key")) != nullptr);
+    QMetaObject::invokeMethod(tmplBtn->menu(), "aboutToShow", Qt::DirectConnection);
+    auto* sshAction = tmplBtn->menu()->findChild<QAction*>(QStringLiteral("actionNewTemplate_SSH Key"));
+    QVERIFY(sshAction != nullptr);
+    sshAction->trigger();
+    QApplication::processEvents();
+
+    // 2. Verify native SSH Key editor defaults and tucked extra login fields
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* sshPanel = editor->findChild<QWidget*>(QStringLiteral("editorSshKeyPanel"));
+    auto* enableCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorSshEnableCheck"));
+    auto* addOpenCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorSshAddOnOpenCheck"));
+    auto* removeCloseCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorSshRemoveOnCloseCheck"));
+    auto* showLoginCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorShowLoginFields"));
+    auto* usernameEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUsername"));
+    auto* urlEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUrl"));
+    auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+    auto* keyTypeEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_Key Type"));
+    auto* fpEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_Fingerprint"));
+    auto* pubEdit = editor->findChild<QPlainTextEdit*>(QStringLiteral("editorTemplateField_Public Key"));
+    auto* statusLbl = editor->findChild<QLabel*>(QStringLiteral("editorSshKeyStatus"));
+    QVERIFY(sshPanel && enableCheck && addOpenCheck && removeCloseCheck && showLoginCheck);
+    QVERIFY(usernameEdit && urlEdit && titleEdit && keyTypeEdit && fpEdit && pubEdit && statusLbl);
+
+    QVERIFY(sshPanel->isVisibleTo(editor));
+    QVERIFY(enableCheck->isChecked());
+    QVERIFY(addOpenCheck->isChecked());
+    QVERIFY(removeCloseCheck->isChecked());
+    QVERIFY(showLoginCheck->isVisibleTo(editor));
+    QVERIFY(!showLoginCheck->isChecked());
+    QVERIFY(!usernameEdit->isVisibleTo(editor));
+    QVERIFY(!urlEdit->isVisibleTo(editor));
+
+    bool foundPassphraseLabel = false;
+    for (auto* lbl : editor->findChildren<QLabel*>()) {
+        if (lbl->isVisibleTo(editor) && lbl->text().contains(QStringLiteral("Passphrase"))) {
+            foundPassphraseLabel = true;
+            break;
+        }
+    }
+    QVERIFY(foundPassphraseLabel);
+
+    // 3. Inline Generate Key creates Ed25519 key and populates template metadata automatically
+    auto* genBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSshGenerateButton"));
+    auto* genDrawer = editor->findChild<QWidget*>(QStringLiteral("editorSshGenDrawer"));
+    auto* genType = editor->findChild<QComboBox*>(QStringLiteral("editorSshGenType"));
+    auto* genComment = editor->findChild<QLineEdit*>(QStringLiteral("editorSshGenComment"));
+    auto* genConfirm = editor->findChild<QPushButton*>(QStringLiteral("editorSshGenConfirmButton"));
+    QVERIFY(genBtn && genDrawer && genType && genComment && genConfirm);
+
+    genBtn->click();
+    QVERIFY(genDrawer->isVisibleTo(editor));
+    const int edIdx = genType->findData(QStringLiteral("ed25519"));
+    QVERIFY(edIdx >= 0);
+    genType->setCurrentIndex(edIdx);
+    genComment->setText(QStringLiteral("test@example.com"));
+    genConfirm->click();
+    QApplication::processEvents();
+
+    const QString generatedFp = fpEdit->text().trimmed();
+    QCOMPARE(keyTypeEdit->text(), QStringLiteral("ssh-ed25519"));
+    QVERIFY(generatedFp.startsWith(QStringLiteral("SHA256:")));
+    QVERIFY(pubEdit->toPlainText().trimmed().startsWith(QStringLiteral("ssh-ed25519 ")));
+    QVERIFY(pubEdit->toPlainText().contains(QStringLiteral("test@example.com")));
+    QVERIFY(statusLbl->text().contains(QStringLiteral("SHA256:")));
+
+    titleEdit->setFocus();
+    QTest::keyClicks(titleEdit, QStringLiteral("Deploy SSH Key"));
+    auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(saveEditor);
+    saveEditor->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    // Save DB and verify materialized /Templates/SSH Key + KeeAgent.settings persistence
+    QVERIFY(saveDbBtn->isEnabled());
+    saveDbBtn->click();
+    QTRY_VERIFY(!saveDbBtn->isEnabled());
+    {
+        Database reopened;
+        QString err;
+        QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+        QVERIFY(reopened.rootGroup()->findEntryByPath(QStringLiteral("/Templates/SSH Key")) != nullptr);
+        const auto* saved = reopened.rootGroup()->findEntryByPath(QStringLiteral("/Deploy SSH Key"));
+        QVERIFY(saved);
+        QCOMPARE(saved->attributes()->value(QStringLiteral("Fingerprint")), generatedFp);
+        QVERIFY(saved->attachments()->hasKey(QStringLiteral("id_ed25519")));
+        QVERIFY(saved->attachments()->hasKey(QStringLiteral("KeeAgent.settings")));
+    }
+
+    // 4. Detail view shows 1Password-style SSH Key card, hides KeeAgent.settings, and guards Private Key
+    auto* sshCard = m_window->findChild<QFrame*>(QStringLiteral("detailSshKeyCard"));
+    auto* statusPill = m_window->findChild<QLabel*>(QStringLiteral("detailSshAgentStatusPill"));
+    auto* addAgentBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshAddButton"));
+    auto* removeAgentBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshRemoveButton"));
+    auto* copyPubBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshCopyPublicKeyButton"));
+    auto* savePubBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshSavePublicKeyButton"));
+    auto* copyCfgBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshCopyConfigButton"));
+    auto* privVal = m_window->findChild<QLabel*>(QStringLiteral("detailSshPrivateKeyValue"));
+    auto* revealPrivBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshRevealPrivateKeyButton"));
+    auto* copyPrivBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshCopyPrivateKeyButton"));
+    auto* savePrivBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshSavePrivateKeyButton"));
+    QVERIFY(sshCard && statusPill && addAgentBtn && removeAgentBtn);
+    QVERIFY(copyPubBtn && savePubBtn && copyCfgBtn && privVal && revealPrivBtn && copyPrivBtn && savePrivBtn);
+
+    QCOMPARE(privVal->text(), QStringLiteral("••••"));
+    revealPrivBtn->click();
+    QVERIFY(privVal->text().contains(QStringLiteral("-----BEGIN OPENSSH PRIVATE KEY-----")));
+    revealPrivBtn->click();
+    QCOMPARE(privVal->text(), QStringLiteral("••••"));
+
+    QVERIFY(!m_window->findChild<QWidget*>(QStringLiteral("viewAttachmentsCard")));
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentSave_KeeAgent.settings")));
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentPreview_KeeAgent.settings")));
+
+    QApplication::clipboard()->clear();
+    copyPubBtn->click();
+    QTRY_VERIFY(QApplication::clipboard()->text().startsWith(QStringLiteral("ssh-ed25519 ")));
+
+    copyCfgBtn->click();
+    QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentityFile ~/.ssh/")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentitiesOnly yes")));
+
+    copyPrivBtn->click();
+    QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("-----BEGIN OPENSSH PRIVATE KEY-----")));
+
+    // 5. Re-open editor -> Paste Key rejects malformed input cleanly, then accepts valid PEM and wipes paste buffer
+    auto* editBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editBtn);
+    editBtn->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+
+    editor = m_window->findChild<EntryEditorWidget*>();
+    auto* pasteToggle = editor->findChild<QPushButton*>(QStringLiteral("editorSshPasteToggle"));
+    auto* pasteDrawer = editor->findChild<QWidget*>(QStringLiteral("editorSshPasteDrawer"));
+    auto* pasteEdit = editor->findChild<QPlainTextEdit*>(QStringLiteral("editorSshPasteEdit"));
+    auto* pasteConfirm = editor->findChild<QPushButton*>(QStringLiteral("editorSshPasteConfirmButton"));
+    auto* errLbl = editor->findChild<QLabel*>(QStringLiteral("editorError"));
+    fpEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_Fingerprint"));
+    pubEdit = editor->findChild<QPlainTextEdit*>(QStringLiteral("editorTemplateField_Public Key"));
+    QVERIFY(pasteToggle && pasteDrawer && pasteEdit && pasteConfirm && errLbl && fpEdit && pubEdit);
+
+    pasteToggle->click();
+    QVERIFY(pasteDrawer->isVisibleTo(editor));
+    pasteEdit->setPlainText(QStringLiteral("not-a-valid-openssh-key"));
+    pasteConfirm->click();
+    QApplication::processEvents();
+    QVERIFY(errLbl->isVisibleTo(editor));
+    QVERIFY(!errLbl->text().isEmpty());
+    QCOMPARE(fpEdit->text().trimmed(), generatedFp);
+
+    OpenSSHKey rotatedKey;
+    QVERIFY(OpenSSHKeyGen::generateEd25519(rotatedKey));
+    rotatedKey.setComment(QStringLiteral("rotated@example.com"));
+    const QString rotatedFp = rotatedKey.fingerprint();
+    QString rotatedPem = rotatedKey.privateKey();
+    rotatedKey.clearPrivate();
+
+    pasteEdit->setPlainText(rotatedPem);
+    rotatedPem.fill(QChar(0));
+    pasteConfirm->click();
+    QApplication::processEvents();
+    QVERIFY(pasteEdit->toPlainText().isEmpty());
+    QCOMPARE(fpEdit->text().trimmed(), rotatedFp);
+    QVERIFY(pubEdit->toPlainText().contains(QStringLiteral("rotated@example.com")));
+
+    saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(saveEditor);
+    saveEditor->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    auto* fpView = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Fingerprint"));
+    QVERIFY(fpView);
+    QCOMPARE(fpView->text().trimmed(), rotatedFp);
+
+    // 6. Lock wipes SSH secrets and detail/editor panels cleanly
+    auto* lockBtn = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+    QVERIFY(lockBtn);
+    lockBtn->click();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QVERIFY(!m_window->findChild<QFrame*>(QStringLiteral("detailSshKeyCard")));
+    QVERIFY(!m_window->findChild<EntryEditorWidget*>());
+    QVERIFY(QApplication::clipboard()->text().isEmpty());
+#else
+    QSKIP("SSH Key template workflow test requires KPXC_FEATURE_SSHAGENT");
+#endif
+}
+
+void TestModernGui::testManagedSshAgentSettingsAndIntegration()
+{
+#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
+    if (ManagedSSHAgent::findSshAgentBinary().isEmpty()) {
+        QSKIP("ssh-agent binary not available");
+    }
+
+    const bool oldEnabled = sshAgent()->isEnabled();
+    const bool oldManaged = sshAgent()->useManagedAgent();
+    QString oldOverride = sshAgent()->authSockOverride();
+    const bool hadXdg = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+    const QByteArray oldXdg = qgetenv("XDG_RUNTIME_DIR");
+
+    const QString xdgRuntimeDir = m_dir.filePath(QStringLiteral("xdg-rt"));
+    QVERIFY(QDir().mkpath(xdgRuntimeDir));
+    QVERIFY(
+        QFile::setPermissions(xdgRuntimeDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    qputenv("XDG_RUNTIME_DIR", QFile::encodeName(xdgRuntimeDir));
+
+    const auto restore = qScopeGuard([&] {
+        sshAgent()->setEnabled(false);
+        sshAgent()->setUseManagedAgent(oldManaged);
+        sshAgent()->setAuthSockOverride(oldOverride);
+        sshAgent()->setEnabled(oldEnabled);
+        if (hadXdg) {
+            qputenv("XDG_RUNTIME_DIR", oldXdg);
+        } else {
+            qunsetenv("XDG_RUNTIME_DIR");
+        }
+        QApplication::clipboard()->clear();
+    });
+
+    sshAgent()->setEnabled(false);
+    sshAgent()->setUseManagedAgent(false);
+
+    // 1. Settings UI toggles managed mode, disables manual override, copies config, and starts managed agent
+    AgentSettingsWidget settingsWidget;
+    settingsWidget.loadSettings();
+
+    auto* enableCheck = settingsWidget.findChild<QCheckBox*>(QStringLiteral("enableSSHAgentCheckBox"));
+    auto* managedCheck = settingsWidget.findChild<QCheckBox*>(QStringLiteral("useManagedAgentCheckBox"));
+    auto* managedPanel = settingsWidget.findChild<QWidget*>(QStringLiteral("managedAgentWidget"));
+    auto* copyConfigBtn = settingsWidget.findChild<QPushButton*>(QStringLiteral("copyManagedAgentConfigButton"));
+    auto* sockOverrideEdit = settingsWidget.findChild<QLineEdit*>(QStringLiteral("sshAuthSockOverrideEdit"));
+    auto* sockValueLabel = settingsWidget.findChild<QLabel*>(QStringLiteral("sshAuthSockLabel"));
+    QVERIFY(enableCheck && managedCheck && managedPanel && copyConfigBtn && sockOverrideEdit && sockValueLabel);
+
+    enableCheck->setChecked(true);
+    managedCheck->setChecked(true);
+    QApplication::processEvents();
+    QVERIFY(managedPanel->isVisibleTo(&settingsWidget));
+    QVERIFY(!sockOverrideEdit->isEnabled());
+
+    copyConfigBtn->click();
+    QCOMPARE(QApplication::clipboard()->text(),
+             QStringLiteral("Host *\n    IdentityAgent \"%1\"\n").arg(sshAgent()->managedIdentityAgentConfigValue()));
+
+    settingsWidget.saveSettings();
+    QVERIFY(sshAgent()->isEnabled());
+    QVERIFY(sshAgent()->useManagedAgent());
+    QVERIFY(sshAgent()->isManagedAgentRunning());
+    const QString managedSock = sshAgent()->managedSocketPath();
+    QVERIFY(managedSock.startsWith(xdgRuntimeDir + QLatin1Char('/')));
+    QVERIFY(QFileInfo::exists(managedSock));
+
+    settingsWidget.loadSettings();
+    QCOMPARE(sockValueLabel->text(), managedSock);
+
+    // 2. RemoteProcess receives managed SSH_AUTH_SOCK automatically
+    {
+        RemoteProcess proc(this);
+        proc.start(QStringLiteral("printenv SSH_AUTH_SOCK"));
+        QVERIFY(proc.waitForFinished(5000));
+        QCOMPARE(proc.exitCode(), 0);
+        QCOMPARE(proc.readOutput().trimmed(), managedSock);
+    }
+
+    // 3. Vault unlock loads key into managed agent, detail card reflects Loaded status, and Copy ~/.ssh/config works
+    const QString dbPath = m_dir.filePath(QStringLiteral("managed-ssh.kdbx"));
+    QUuid entryId;
+    OpenSSHKey expectedKey;
+    QVERIFY(OpenSSHKeyGen::generateEd25519(expectedKey));
+    expectedKey.setComment(QStringLiteral("managed@example.com"));
+    QByteArray pemBytes = expectedKey.privateKey().toUtf8();
+    const auto pemGuard = qScopeGuard([&pemBytes] {
+        pemBytes.fill('\0');
+        pemBytes.clear();
+    });
+    const QString fingerprint = expectedKey.fingerprint();
+    const QString pubKey = expectedKey.publicKey().trimmed();
+    expectedKey.clearPrivate();
+
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Managed Server Key"));
+        entry->setIcon(30);
+        entry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:ssh-key"));
+        entry->attributes()->set(QStringLiteral("Key Type"), QStringLiteral("Ed25519"));
+        entry->attributes()->set(QStringLiteral("Fingerprint"), fingerprint);
+        entry->attributes()->set(QStringLiteral("Public Key"), pubKey);
+        entry->attachments()->set(QStringLiteral("id_ed25519.pem"), pemBytes);
+
+        KeeAgentSettings sshSettings;
+        sshSettings.setAllowUseOfSshKey(true);
+        sshSettings.setAddAtDatabaseOpen(true);
+        sshSettings.setRemoveAtDatabaseClose(true);
+        sshSettings.setSelectedType(QStringLiteral("attachment"));
+        sshSettings.setAttachmentName(QStringLiteral("id_ed25519.pem"));
+        sshSettings.toEntry(entry);
+        entry->setGroup(db.rootGroup());
+        entryId = entry->uuid();
+
+        QString err;
+        QVERIFY2(db.saveAs(dbPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(dbPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(pages && entries);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY(entries->count() >= 1 && entries->currentItem()
+                && entries->currentItem()->data(Qt::UserRole).toUuid() == entryId);
+
+    QLabel* statusPill = nullptr;
+    QPushButton* copyCfgBtn = nullptr;
+    QTRY_VERIFY((statusPill = m_window->findChild<QLabel*>(QStringLiteral("detailSshAgentStatusPill"))) != nullptr
+                && (copyCfgBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshCopyConfigButton")))
+                       != nullptr);
+    QCOMPARE(statusPill->text(), QStringLiteral("Loaded in Agent"));
+
+    QApplication::clipboard()->clear();
+    copyCfgBtn->click();
+    QVERIFY(QApplication::clipboard()->text().contains(
+        QStringLiteral("IdentityAgent \"%1\"").arg(sshAgent()->managedIdentityAgentConfigValue())));
+
+    // 4. Lock removes keys from managed agent while keeping agent socket alive until disabled
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    bool stillLoaded = true;
+    QVERIFY(sshAgent()->checkIdentity(expectedKey, stillLoaded));
+    QVERIFY(!stillLoaded);
+    QVERIFY(sshAgent()->isManagedAgentRunning());
+
+    // 5. Disabling SSH Agent in Settings stops the managed agent process and unlinks its socket
+    enableCheck->setChecked(false);
+    settingsWidget.saveSettings();
+    QVERIFY(!sshAgent()->isManagedAgentRunning());
+    QVERIFY(!QFileInfo::exists(managedSock));
+
+    // 6. Unlock while disabled, then enable managed agent in Settings: key auto-loads immediately
+    m_window->openDatabase(dbPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY((statusPill = m_window->findChild<QLabel*>(QStringLiteral("detailSshAgentStatusPill"))) != nullptr);
+    QCOMPARE(statusPill->text(), QStringLiteral("Agent disabled"));
+
+    settingsWidget.loadSettings();
+    enableCheck->setChecked(true);
+    managedCheck->setChecked(true);
+    QApplication::processEvents();
+    settingsWidget.saveSettings();
+
+    QVERIFY(sshAgent()->isManagedAgentRunning());
+    bool reloadedInAgent = false;
+    QVERIFY(sshAgent()->checkIdentity(expectedKey, reloadedInAgent) && reloadedInAgent);
+    QTRY_VERIFY((statusPill = m_window->findChild<QLabel*>(QStringLiteral("detailSshAgentStatusPill"))) != nullptr
+                && statusPill->text() == QStringLiteral("Loaded in Agent"));
+
+    enableCheck->setChecked(false);
+    settingsWidget.saveSettings();
+    QVERIFY(!sshAgent()->isManagedAgentRunning());
+#else
+    QSKIP("Managed SSH Agent test requires non-Windows SSHAgent support");
+#endif
 }
 
 #include "TestModernGui.moc"

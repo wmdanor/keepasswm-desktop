@@ -45,6 +45,10 @@ class EntryEditorWidget;
 class EntryListDelegate;
 class GuiFrontendHost;
 class InactivityTimer;
+#ifdef KPXC_FEATURE_SSHAGENT
+class KeeAgentSettings;
+class OpenSSHKey;
+#endif
 class QAction;
 class QActionGroup;
 class QCheckBox;
@@ -63,6 +67,7 @@ class QScrollArea;
 class QSplitter;
 class QStackedWidget;
 class QToolButton;
+class QVBoxLayout;
 class QTreeWidget;
 class QTreeWidgetItem;
 class QuickUnlockDialog;
@@ -134,6 +139,24 @@ private:
     void clearSshAgent();
     void addEntryToSshAgent(const QUuid& id);
     void removeEntryFromSshAgent(const QUuid& id);
+    void buildDetailSshKeyCard(QWidget* panel,
+                               QVBoxLayout* layout,
+                               const QUuid& id,
+                               const VaultSession::EntryDetails& details);
+    void buildSshPrivateKeySection(QWidget* panel,
+                                   QWidget* sshCard,
+                                   QVBoxLayout* body,
+                                   const QUuid& id,
+                                   const QString& attName,
+                                   bool hasAttachment,
+                                   const QString& externalFileName);
+    void saveSshPublicKeyToFile(const QString& publicKey, const QString& suggestedBaseName);
+    void applySshDraftAndSyncAgent(const QUuid& targetEntryId,
+                                   bool sshContentChanged,
+                                   const KeeAgentSettings& oldSsh,
+                                   OpenSSHKey& oldSshKey,
+                                   bool hadOldSshKey,
+                                   bool oldSshLoaded);
 #endif
     void updateActionIcons();
     void updateThemeMenu();

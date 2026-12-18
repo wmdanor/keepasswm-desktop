@@ -20,18 +20,21 @@
 #define KEEPASSXC_SSHAGENT_H
 
 #include <QHash>
+#include <QScopedPointer>
 
 #include "OpenSSHKey.h"
 
 class KeeAgentSettings;
 class Database;
+class ManagedSSHAgent;
 
 class SSHAgent : public QObject
 {
     Q_OBJECT
 
 public:
-    ~SSHAgent() override = default;
+    explicit SSHAgent(QObject* parent = nullptr);
+    ~SSHAgent() override;
     static SSHAgent* instance();
 
     bool isEnabled() const;
@@ -47,6 +50,14 @@ public:
     bool usePageant() const;
     void setUseOpenSSH(bool useOpenSSH);
     void setUsePageant(bool usePageant);
+#else
+    bool useManagedAgent() const;
+    void setUseManagedAgent(bool useManaged);
+    QString managedSocketPath() const;
+    QString managedIdentityAgentConfigValue() const;
+    bool isManagedAgentRunning() const;
+    bool ensureManagedAgentRunning();
+    void stopManagedAgent();
 #endif
 
     const QString errorString() const;
@@ -91,6 +102,7 @@ private:
     const quint32 AGENT_COPYDATA_ID = 0x804e50ba;
 #endif
 
+    QScopedPointer<ManagedSSHAgent> m_managedAgent;
     QHash<OpenSSHKey, QPair<QUuid, bool>> m_addedKeys;
     QString m_error;
 };
