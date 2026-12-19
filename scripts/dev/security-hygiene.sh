@@ -69,23 +69,71 @@ diff_text = proc.stdout
 
 current_file = None
 current_func = ""
+new_lineno = 0
 violations = []
+suppressed = []
+file_cache = {}
+
+HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+# Bare ::system(/popen( or std::system(; never QLocale::system(), obj.system(, or ptr->system(.
+SHELL_SINK_RE = re.compile(r"(?<![\w.:>])(?:std::|::)?(?:system|popen)\s*\(")
+MAINWINDOW_DEREF_RE = re.compile(r"\bgetMainWindow\s*\(\s*\)\s*->")
+MAINWINDOW_GUARD_RE = re.compile(r"\bgetMainWindow\s*\(\s*\)\s*(?:\?|&&|\))")
+ASSIGNED_QLABEL_RE = re.compile(r"([\w>\-.]+)\s*=\s*new\s+QLabel\s*\(")
+BARE_QLABEL_RE = re.compile(r"\bnew\s+QLabel\s*\((.*)")
+STATIC_TEXT_RE = re.compile(r"^\s*(?:(?:QObject::|\w+::)?tr|QStringLiteral)\s*\(\s*\"")
+QLABEL_LOOKAHEAD = 40
+
+
+def new_file_lines(path):
+    if path not in file_cache:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                file_cache[path] = fh.read().splitlines()
+        except OSError:
+            file_cache[path] = []
+    return file_cache[path]
+
+
+def qlabel_violation(path, lineno, added):
+    """Return a message when an added QLabel in src/gui2 may interpret vault/file data as rich text."""
+    assigned = ASSIGNED_QLABEL_RE.search(added)
+    if assigned:
+        var = assigned.group(1)
+        window = "\n".join(new_file_lines(path)[lineno - 1 : lineno - 1 + QLABEL_LOOKAHEAD])
+        safe = re.compile(re.escape(var) + r"\s*->\s*(?:setTextFormat\s*\(\s*Qt::PlainText|setPixmap\s*\()")
+        if safe.search(window):
+            return None
+        return f"{path}:{lineno}: QLabel '{var}' added without setTextFormat(Qt::PlainText) (or setPixmap) within {QLABEL_LOOKAHEAD} lines: {added.strip()}"
+    bare = BARE_QLABEL_RE.search(added)
+    if bare:
+        args = bare.group(1)
+        if STATIC_TEXT_RE.search(args) and ".arg(" not in args:
+            return None
+        return f"{path}:{lineno}: unassigned QLabel with non-literal text defaults to Qt::AutoText: {added.strip()}"
+    return None
+
 
 for raw_line in diff_text.splitlines():
-    if raw_line.startswith("+++ b/"):
-        current_file = raw_line[6:]
+    if raw_line.startswith("+++ "):
+        current_file = raw_line[6:] if raw_line.startswith("+++ b/") else None
         current_func = ""
         continue
     if raw_line.startswith("@@ "):
-        # Track hunk context for polish() checks
+        # Track hunk context for polish() checks and new-file line numbers for look-ahead checks
         idx = raw_line.find("@@", 3)
         current_func = raw_line[idx + 2:].strip() if idx != -1 else ""
+        m = HUNK_RE.match(raw_line)
+        new_lineno = int(m.group(1)) if m else 0
         continue
     if not current_file or not raw_line.startswith("+") or raw_line.startswith("+++"):
         continue
 
+    lineno = new_lineno
+    new_lineno += 1
     added = raw_line[1:]
-    if "security-audit-ok:" in added:
+    if "security-audit-ok:" in added and current_file.startswith("src/"):
+        suppressed.append(f"{current_file}:{lineno}: {added.strip()}")
         continue
 
     if current_file.startswith("src/gui/styles/") and "polish" in current_func:
@@ -95,20 +143,27 @@ for raw_line in diff_text.splitlines():
     if current_file.startswith("src/gui2/") and current_file.endswith((".cpp", ".h")):
         if re.search(r"\b(Qt::RichText|Qt::AutoText|QTextBrowser)\b|setOpenExternalLinks\s*\(\s*true\s*\)", added):
             violations.append(f"{current_file}: unsafe rich-text / external-link sink added: {added.strip()}")
+        if "QLabel" in added:
+            msg = qlabel_violation(current_file, lineno, added)
+            if msg:
+                violations.append(msg)
 
     if (
         current_file.startswith("src/")
         and not current_file.startswith("src/gui/MainWindow")
         and current_file.endswith((".cpp", ".h"))
     ):
-        if re.search(r"\bgetMainWindow\s*\(\s*\)\s*->", added):
-            violations.append(f"{current_file}: unguarded getMainWindow()-> dereference added: {added.strip()}")
+        for deref in MAINWINDOW_DEREF_RE.finditer(added):
+            guarded = any(g.start() < deref.start() for g in MAINWINDOW_GUARD_RE.finditer(added))
+            if not guarded:
+                violations.append(f"{current_file}: unguarded getMainWindow()-> dereference added: {added.strip()}")
+                break
 
     if (
         current_file.startswith("src/gui2/")
         or current_file in ("src/core/VaultSession.cpp", "src/core/VaultSession.h", "src/gui/GuiFrontend.cpp")
     ):
-        if re.search(r"(^|[^\w.])(?:std::|::)?(?:system|popen)\s*\(", added):
+        if SHELL_SINK_RE.search(added):
             violations.append(f"{current_file}: shell process execution sink added: {added.strip()}")
 
     if current_file.startswith("src/gui2/") or current_file.startswith("src/core/VaultSession."):
@@ -117,11 +172,14 @@ for raw_line in diff_text.splitlines():
         ):
             violations.append(f"{current_file}: potential secret logging in Qt debug stream: {added.strip()}")
 
+for s in suppressed:
+    print(f"NOTE [security-hygiene]: suppressed via security-audit-ok: {s}")
+
 if violations:
     for v in violations:
         print(f"ERROR: {v}", file=sys.stderr)
     sys.exit(1)
-print(f"OK [diff hygiene]: scanned delta against {base_ref} with 0 violations.")
+print(f"OK [diff hygiene]: scanned delta against {base_ref} with 0 violations ({len(suppressed)} audited suppressions).")
 PY
 
 # 2. Verify all .agents/skills/*/SKILL.md files contain valid YAML frontmatter (name + description)
@@ -152,6 +210,39 @@ for path in skills:
         sys.exit(1)
 
 print(f"OK [skills]: validated frontmatter in {len(skills)} repo skills.")
+PY
+
+# 3. Fork-owned workflows must pin third-party actions to immutable 40-char commit SHAs (SEC-011)
+python3 - <<'PY' || fail "Workflow action pinning check failed."
+import re
+import sys
+
+FORK_WORKFLOWS = (".github/workflows/modern-ui-ci.yml", ".github/workflows/security-audit-gate.yml")
+USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+errors = []
+checked = 0
+for path in FORK_WORKFLOWS:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        continue
+    for lineno, line in enumerate(lines, 1):
+        m = USES_RE.match(line)
+        if not m:
+            continue
+        ref = m.group(1)
+        if ref.startswith("./") or ref.startswith("docker://"):
+            continue
+        checked += 1
+        if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
+            errors.append(f"{path}:{lineno}: action not pinned to a 40-char commit SHA: {ref}")
+
+if errors:
+    for e in errors:
+        print(f"ERROR: {e}", file=sys.stderr)
+    sys.exit(1)
+print(f"OK [workflows]: {checked} action references pinned to commit SHAs.")
 PY
 
 if [[ "$failures" -ne 0 ]]; then
