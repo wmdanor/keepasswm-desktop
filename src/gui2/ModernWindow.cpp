@@ -434,6 +434,21 @@ namespace
         return code;
     }
 
+    // QMessageBox::question() auto-detects rich text, so vault-controlled strings (entry/group names) containing
+    // markup would be rendered as HTML. Use this for any prompt interpolating vault data.
+    QMessageBox::StandardButton plainTextQuestion(QWidget* parent,
+                                                  const QString& title,
+                                                  const QString& text,
+                                                  QMessageBox::StandardButtons buttons,
+                                                  QMessageBox::StandardButton defaultButton,
+                                                  QMessageBox::Icon icon = QMessageBox::Question)
+    {
+        QMessageBox box(icon, title, text, buttons, parent);
+        box.setTextFormat(Qt::PlainText);
+        box.setDefaultButton(defaultButton);
+        return static_cast<QMessageBox::StandardButton>(box.exec());
+    }
+
     QString entryDisplayTitle(const VaultSession::EntryDetails& details)
     {
         for (const auto& field : details.fields) {
@@ -3259,7 +3274,7 @@ void ModernWindow::rebuildRecentDatabasesMenu()
         const QFileInfo fi(dbPath);
         auto* action = m_recentMenu->addAction(QStringLiteral("%1 — %2").arg(fi.fileName(), dbPath));
         action->setObjectName(QStringLiteral("actionRecentDatabase_%1").arg(i));
-        action->setToolTip(dbPath);
+        action->setToolTip(ModernTheme::plainToolTip(dbPath));
         connect(action, &QAction::triggered, this, [this, dbPath] { openDatabase(dbPath); });
     }
     m_recentMenu->addSeparator();
@@ -3289,7 +3304,7 @@ void ModernWindow::refreshRecentDatabases()
         const QFileInfo fi(dbPath);
         auto* item = new QListWidgetItem(QStringLiteral("%1\n%2").arg(fi.fileName(), dbPath), m_recentList);
         item->setData(Qt::UserRole, dbPath);
-        item->setToolTip(dbPath);
+        item->setToolTip(ModernTheme::plainToolTip(dbPath));
         item->setIcon(icons()->icon(QStringLiteral("database-lock")));
     }
     m_recentSection->setVisible(!existing.isEmpty());
@@ -4305,8 +4320,9 @@ void ModernWindow::updateSyncUi()
     if (m_syncButton->text() != buttonText) {
         m_syncButton->setText(buttonText);
     }
-    if (m_syncButton->toolTip() != tooltip) {
-        m_syncButton->setToolTip(tooltip);
+    const auto safeTooltip = ModernTheme::plainToolTip(tooltip);
+    if (m_syncButton->toolTip() != safeTooltip) {
+        m_syncButton->setToolTip(safeTooltip);
     }
     if (m_syncButton->property("syncState").toString() != stateStr) {
         m_syncButton->setProperty("syncState", stateStr);
@@ -4750,7 +4766,7 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
                 hasOverlayBadge = true;
                 const auto shareLabel = KeeShare::sharingLabel(rawGroup);
                 if (!shareLabel.isEmpty()) {
-                    item->setToolTip(0, shareLabel);
+                    item->setToolTip(0, ModernTheme::plainToolTip(shareLabel));
                 }
             }
         }
@@ -8024,12 +8040,12 @@ void ModernWindow::deleteOrRecycleEntry(const QUuid& id)
     if (!permanent) {
         if (!config()->get(Config::Security_NoConfirmMoveEntryToRecycleBin).toBool()) {
             QScopedValueRollback<bool> confirming(m_confirming, true);
-            const auto choice = QMessageBox::question(this,
-                                                      tr("Move to Recycle Bin"),
-                                                      tr("Move \"%1\" to the Recycle Bin?").arg(title),
-                                                      QMessageBox::Yes | QMessageBox::Cancel,
-                                                      QMessageBox::Yes);
-            if (choice != QMessageBox::Yes) {
+            const auto choice = plainTextQuestion(this,
+                                                  tr("Move to Recycle Bin"),
+                                                  tr("Move \"%1\" to the Recycle Bin?").arg(title),
+                                                  QMessageBox::Yes | QMessageBox::Cancel,
+                                                  QMessageBox::Yes);
+            if (choice != QMessageBox::Yes || !m_session.isUnlocked()) {
                 return;
             }
         }
@@ -8057,6 +8073,7 @@ void ModernWindow::deleteOrRecycleEntry(const QUuid& id)
                 tr("Permanently delete \"%1\"?\n\n%n other entry(s) reference this entry.", "", refs).arg(title),
                 QMessageBox::Cancel,
                 this);
+            box.setTextFormat(Qt::PlainText);
             auto* overwriteButton = box.addButton(tr("Overwrite references & delete"), QMessageBox::AcceptRole);
             auto* keepButton = box.addButton(tr("Delete anyway"), QMessageBox::DestructiveRole);
             box.setDefaultButton(QMessageBox::Cancel);
@@ -8069,12 +8086,11 @@ void ModernWindow::deleteOrRecycleEntry(const QUuid& id)
                 return;
             }
         } else {
-            const auto choice =
-                QMessageBox::question(this,
-                                      tr("Delete permanently"),
-                                      tr("Permanently delete \"%1\"? This cannot be undone.").arg(title),
-                                      QMessageBox::Yes | QMessageBox::Cancel,
-                                      QMessageBox::Cancel);
+            const auto choice = plainTextQuestion(this,
+                                                  tr("Delete permanently"),
+                                                  tr("Permanently delete \"%1\"? This cannot be undone.").arg(title),
+                                                  QMessageBox::Yes | QMessageBox::Cancel,
+                                                  QMessageBox::Cancel);
             if (choice != QMessageBox::Yes) {
                 return;
             }
@@ -9363,12 +9379,12 @@ void ModernWindow::deleteOrRecycleGroup(const QUuid& groupId)
     if (!permanent) {
         QScopedValueRollback<bool> confirming(m_confirming, true);
         const auto choice =
-            QMessageBox::question(this,
-                                  tr("Move Group to Recycle Bin"),
-                                  tr("Move \"%1\" and all its contents to the Recycle Bin?").arg(group.name),
-                                  QMessageBox::Yes | QMessageBox::Cancel,
-                                  QMessageBox::Cancel);
-        if (choice != QMessageBox::Yes) {
+            plainTextQuestion(this,
+                              tr("Move Group to Recycle Bin"),
+                              tr("Move \"%1\" and all its contents to the Recycle Bin?").arg(group.name),
+                              QMessageBox::Yes | QMessageBox::Cancel,
+                              QMessageBox::Cancel);
+        if (choice != QMessageBox::Yes || !m_session.isUnlocked()) {
             return;
         }
         if (m_activeSmartFilter == VaultSession::SmartFilter::None && m_currentGroupId == groupId) {
@@ -9380,13 +9396,14 @@ void ModernWindow::deleteOrRecycleGroup(const QUuid& groupId)
         }
     } else {
         QScopedValueRollback<bool> confirming(m_confirming, true);
-        const auto choice = QMessageBox::warning(
+        const auto choice = plainTextQuestion(
             this,
             tr("Delete Group Permanently"),
             tr("Permanently delete \"%1\" and all its entries? This cannot be undone.").arg(group.name),
             QMessageBox::Yes | QMessageBox::Cancel,
-            QMessageBox::Cancel);
-        if (choice != QMessageBox::Yes) {
+            QMessageBox::Cancel,
+            QMessageBox::Warning);
+        if (choice != QMessageBox::Yes || !m_session.isUnlocked()) {
             return;
         }
         if (m_activeSmartFilter == VaultSession::SmartFilter::None && m_currentGroupId == groupId) {

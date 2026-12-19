@@ -5428,6 +5428,49 @@ void TestModernGui::testTier2PlainTextEscapingAndAutoTypeLockPurge()
         QVERIFY(!dirtySavePromptText.contains(QStringLiteral("<img src=x>")));
     }
 
+    // 3b. SEC-005 (#8): delete/recycle confirmations interpolating vault-controlled entry titles use Qt::PlainText,
+    //     and ModernTheme::plainToolTip() neutralizes markup in vault/file-derived tooltips.
+    {
+        const auto origNoConfirm = config()->get(Config::Security_NoConfirmMoveEntryToRecycleBin);
+        config()->set(Config::Security_NoConfirmMoveEntryToRecycleBin, false);
+        const auto restoreNoConfirm =
+            qScopeGuard([&] { config()->set(Config::Security_NoConfirmMoveEntryToRecycleBin, origNoConfirm); });
+
+        auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+        QVERIFY(entries);
+        QTRY_COMPARE(entries->count(), 1);
+        entries->setCurrentRow(0);
+
+        auto* moreBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton"));
+        QVERIFY(moreBtn && moreBtn->menu());
+        QAction* deleteAct = nullptr;
+        for (auto* act : moreBtn->menu()->actions()) {
+            if (act->text() == QStringLiteral("Move to Recycle Bin")
+                || act->text() == QStringLiteral("Delete permanently…")) {
+                deleteAct = act;
+            }
+        }
+        QVERIFY(deleteAct);
+
+        bool sawDeletePrompt = false;
+        handleNextMessageBox([&](QMessageBox* box) {
+            sawDeletePrompt = true;
+            QCOMPARE(box->textFormat(), Qt::PlainText);
+            QVERIFY2(box->text().contains(htmlEntryTitle), qPrintable(box->text()));
+            box->reject();
+        });
+        deleteAct->trigger();
+        QTRY_VERIFY(sawDeletePrompt);
+        QApplication::processEvents();
+        QCOMPARE(entries->count(), 1);
+
+        QCOMPARE(ModernTheme::plainToolTip(QStringLiteral("/plain/path.kdbx")), QStringLiteral("/plain/path.kdbx"));
+        const auto safeTip = ModernTheme::plainToolTip(QStringLiteral("<b>x</b><img src=\"y\">\nline2"));
+        QVERIFY(!safeTip.contains(QStringLiteral("<img")));
+        QVERIFY(safeTip.contains(QStringLiteral("&lt;img")));
+        QVERIFY(safeTip.contains(QStringLiteral("<br")));
+    }
+
     // 4. SEC-008 (#11) & SEC-009 (#15): AutoTypeQuickDialog enforces Qt::PlainText + escaped tooltip,
     //    closes & drops QSharedPointer<Database> on lock, and never repopulates s_recentState via hideEvent()
     {

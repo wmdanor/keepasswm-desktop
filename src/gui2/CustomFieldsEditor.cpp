@@ -517,12 +517,12 @@ void CustomFieldsEditor::appendField(const VaultSession::Field* field, const QSt
     m_forms->addWidget(form);
     const QString displayText = field && !field->label.isEmpty() ? field->label : untitled;
     auto* item = new QListWidgetItem(displayText, m_fields);
-    item->setToolTip(displayText);
+    item->setToolTip(ModernTheme::plainToolTip(displayText));
     item->setData(Qt::UserRole, QVariant::fromValue(static_cast<QWidget*>(form)));
     connect(form->nameEditor(), &QLineEdit::textEdited, form, [this, item, untitled](const QString& name) {
         const QString nextLabel = name.trimmed().isEmpty() ? untitled : name;
         item->setText(nextLabel);
-        item->setToolTip(nextLabel);
+        item->setToolTip(ModernTheme::plainToolTip(nextLabel));
         markDirty();
     });
     connect(form->protectCheckBox(), &QCheckBox::toggled, this, [this] { markDirty(); });

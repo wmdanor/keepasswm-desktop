@@ -99,6 +99,7 @@ IconPickerDialog::IconPickerDialog(VaultSession* session,
     auto* tileLayout = new QHBoxLayout(iconTile);
     tileLayout->setContentsMargins(4, 4, 4, 4);
     m_previewLabel = new QLabel(iconTile);
+    m_previewLabel->setTextFormat(Qt::PlainText);
     m_previewLabel->setObjectName(QStringLiteral("iconPickerPreview"));
     m_previewLabel->setAlignment(Qt::AlignCenter);
     m_previewLabel->setFixedSize(36, 36);
@@ -435,8 +436,8 @@ void IconPickerDialog::populateCustomIcons(const QUuid& selectUuid)
         pixmap.loadFromData(custom.at(i).data);
         auto* item = new QListWidgetItem(QIcon(pixmap), QString(), m_customList);
         item->setData(Qt::UserRole, custom.at(i).id);
-        item->setToolTip(custom.at(i).name.isEmpty() ? custom.at(i).id.toString(QUuid::WithoutBraces)
-                                                     : custom.at(i).name);
+        item->setToolTip(ModernTheme::plainToolTip(
+            custom.at(i).name.isEmpty() ? custom.at(i).id.toString(QUuid::WithoutBraces) : custom.at(i).name));
         if (!selectUuid.isNull() && custom.at(i).id == selectUuid) {
             selectRow = i;
         }
