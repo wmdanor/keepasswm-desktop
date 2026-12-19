@@ -178,6 +178,7 @@ public:
         SSHAgent_UsePageant,
         SSHAgent_AuthSockOverride,
         SSHAgent_SecurityKeyProviderOverride,
+        SSHAgent_UseManagedAgent,
 
         FdoSecrets_Enabled,
         FdoSecrets_ShowNotification,

@@ -24,6 +24,7 @@
 #include <QMap>
 #include <QObject>
 #include <QPair>
+#include <QSet>
 #include <QSharedPointer>
 #include <QStringList>
 #include <QUrl>
@@ -132,6 +133,11 @@ public:
         QDateTime creationTime;
         QDateTime lastModificationTime;
         QString templateName = {};
+        QString templateId = {};
+        QString subtitle = {};
+        bool isFavorite = false;
+        bool hasPasskey = false;
+        bool expiringSoon = false;
     };
 
     enum class FieldType
@@ -327,6 +333,8 @@ public:
         bool browserOnlyHttpAuth = false;
         bool browserNotHttpAuth = false;
         QStringList browserAdditionalUrls;
+        bool isFavorite = false;
+        bool expiringSoon = false;
     };
 
     struct TagItem
@@ -338,19 +346,31 @@ public:
     struct VaultSummary
     {
         int totalEntries = 0;
+        int favoriteEntries = 0;
+        int loginEntries = 0;
         int totpEntries = 0;
+        int passkeyEntries = 0;
         int weakEntries = 0;
+        int reusedEntries = 0;
         int expiredEntries = 0;
+        int expiringSoonEntries = 0;
         int recycledEntries = 0;
+        QHash<QString, int> templateCounts;
     };
 
     enum class SmartFilter
     {
         None,
         AllItems,
+        Favorites,
+        Logins,
         WithTotp,
+        Passkeys,
+        Template,
         Weak,
+        Reused,
         Expired,
+        ExpiringSoon,
         Tag,
         RecycleBin
     };
@@ -381,6 +401,38 @@ public:
         bool onlyWithTotp = false;
         bool onlyWithUrl = false;
         SortOrder sort = SortOrder::Default;
+        QString templateId = {};
+    };
+
+    struct EntryIndexRecord
+    {
+        EntryItem item;
+        QUuid groupId;
+        bool isRegular = false;
+        bool isLogin = false;
+        bool isRecycled = false;
+        bool hasExpiry = false;
+        QDateTime expiryTimeUtc;
+        bool isWeakCached = false;
+        bool isWeak = false;
+        bool isReused = false;
+        QString templateCanonicalId;
+        QString templateNameLower;
+        QString titleFolded;
+    };
+
+    struct VaultSnapshot
+    {
+        QVector<EntryIndexRecord> records;
+        VaultSummary baseSummary;
+        bool weakCountComplete = true;
+        QList<TagItem> tagItems;
+        QList<TemplateInfo> templates;
+        QHash<QString, QString> templateCanonicalByIdUpper;
+        QHash<QString, QString> templateCanonicalByNameLower;
+        QHash<QString, QString> builtInIdToCanonicalId;
+        QHash<QUuid, int> recordIndexById;
+        QUuid recycleBinId;
     };
 
     struct CustomFieldEdit
@@ -511,6 +563,14 @@ public:
 
     QList<EntryItem> entries(const QUuid& group, const QString& query = {}) const;
     QList<EntryItem> entries(const EntryFilter& filter) const;
+    QSharedPointer<const VaultSnapshot> snapshot() const;
+    void invalidateSnapshot();
+    static QString extractTextSearchQuery(const QString& rawQuery);
+    QSet<QUuid> searchCandidateIds(const EntryFilter& filter) const;
+    static QList<EntryItem> querySnapshot(const QSharedPointer<const VaultSnapshot>& snapshot,
+                                          const EntryFilter& filter,
+                                          const std::optional<QSet<QUuid>>& textSearchMatches = std::nullopt,
+                                          const QDateTime& nowUtc = {});
     EntryDetails details(const QUuid& entry) const;
     QByteArray customIconData(const QUuid& iconUuid) const;
     QList<CustomIconItem> customIcons() const;
@@ -538,6 +598,9 @@ public:
     QUuid cloneEntry(const QUuid& entry, const CloneOptions& options, QString* error);
     bool moveEntryOrder(const QUuid& entryId, bool moveUp, QString* error);
     bool setTagForEntries(const QList<QUuid>& entryIds, const QString& tag, bool enabled, QString* error);
+    static QString favoriteTagName();
+    bool setFavorite(const QUuid& entryId, bool favorite, QString* error = nullptr);
+    bool setFavorites(const QList<QUuid>& entryIds, bool favorite, QString* error = nullptr);
     int referenceCount(const QUuid& entry) const;
     bool recycleEntry(const QUuid& entry, QString* error);
     bool restoreEntry(const QUuid& entry, QString* error);
@@ -583,11 +646,15 @@ signals:
     void databaseReplaced();
 
 private:
+    QSharedPointer<const VaultSnapshot> buildSnapshot() const;
+    void connectDatabaseSnapshotSignals();
     PasswordStrength
     cachedStrengthForEntry(const Entry& entry, bool computeIfMissing = true, bool* cacheHit = nullptr) const;
 
     QSharedPointer<Database> m_database;
     mutable QHash<QUuid, QPair<QByteArray, PasswordStrength>> m_strengthCache;
+    mutable QSharedPointer<const VaultSnapshot> m_snapshotCache;
+    QVector<QMetaObject::Connection> m_dbSnapshotConns;
     bool m_busy = false;
     bool m_lockPending = false;
 };

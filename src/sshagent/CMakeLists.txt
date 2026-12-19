@@ -22,6 +22,7 @@ if(KPXC_FEATURE_SSHAGENT)
         ASN1Key.cpp
         BinaryStream.cpp
         KeeAgentSettings.cpp
+        ManagedSSHAgent.cpp
         OpenSSHKey.cpp
         OpenSSHKeyGen.cpp
         OpenSSHKeyGenDialog.cpp

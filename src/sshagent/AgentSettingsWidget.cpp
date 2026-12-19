@@ -20,6 +20,11 @@
 #include "SSHAgent.h"
 #include "ui_AgentSettingsWidget.h"
 
+#include <QApplication>
+#include <QClipboard>
+#include <QPointer>
+#include <QTimer>
+
 AgentSettingsWidget::AgentSettingsWidget(QWidget* parent)
     : QWidget(parent)
     , m_ui(new Ui::AgentSettingsWidget())
@@ -29,8 +34,25 @@ AgentSettingsWidget::AgentSettingsWidget(QWidget* parent)
     m_ui->usePageantRadioButton->setVisible(false);
     m_ui->useOpenSSHRadioButton->setVisible(false);
     m_ui->useBothRadioButton->setVisible(false);
+    connect(m_ui->useManagedAgentCheckBox, &QCheckBox::toggled, this, &AgentSettingsWidget::toggleSettingsEnabled);
+    connect(m_ui->copyManagedAgentConfigButton, &QPushButton::clicked, this, [this] {
+        const QString snippet =
+            QStringLiteral("Host *\n    IdentityAgent \"%1\"\n").arg(sshAgent()->managedIdentityAgentConfigValue());
+        if (auto* cb = QApplication::clipboard()) {
+            cb->setText(snippet);
+        }
+        m_ui->copyManagedAgentConfigButton->setText(tr("Copied"));
+        const QPointer<QPushButton> btn(m_ui->copyManagedAgentConfigButton);
+        QTimer::singleShot(1500, this, [btn] {
+            if (btn) {
+                btn->setText(tr("Copy"));
+            }
+        });
+    });
 #else
     m_ui->sshAuthSockWidget->setVisible(false);
+    m_ui->useManagedAgentCheckBox->setVisible(false);
+    m_ui->managedAgentWidget->setVisible(false);
 #endif
     m_ui->sshAuthSockMessageWidget->setVisible(sshAgent()->isEnabled());
     m_ui->sshAuthSockMessageWidget->setCloseButtonVisible(false);
@@ -53,12 +75,17 @@ void AgentSettingsWidget::loadSettings()
     m_ui->useBothRadioButton->setChecked(sshAgent()->usePageant() && sshAgent()->useOpenSSH());
     sshAgentEnabled = sshAgentEnabled && (sshAgent()->usePageant() || sshAgent()->useOpenSSH());
 #else
-    auto sshAuthSock = sshAgent()->socketPath(false);
-    auto sshAuthSockOverride = sshAgent()->authSockOverride();
+    const bool managedAgent = sshAgent()->useManagedAgent();
+    m_ui->useManagedAgentCheckBox->setChecked(managedAgent);
+    m_ui->managedAgentConfigEdit->setText(
+        QStringLiteral("IdentityAgent \"%1\"").arg(sshAgent()->managedIdentityAgentConfigValue()));
+
+    const auto sshAuthSock = managedAgent ? sshAgent()->managedSocketPath() : sshAgent()->socketPath(false);
+    const auto sshAuthSockOverride = sshAgent()->authSockOverride();
     m_ui->sshAuthSockLabel->setText(sshAuthSock.isEmpty() ? tr("(empty)") : sshAuthSock);
     m_ui->sshAuthSockOverrideEdit->setText(sshAuthSockOverride);
-    auto sshSecurityKeyProvider = sshAgent()->securityKeyProvider(false);
-    auto sshSecurityKeyProviderOverride = sshAgent()->securityKeyProviderOverride();
+    const auto sshSecurityKeyProvider = sshAgent()->securityKeyProvider(false);
+    const auto sshSecurityKeyProviderOverride = sshAgent()->securityKeyProviderOverride();
     m_ui->sshSecurityKeyProviderLabel->setText(sshSecurityKeyProvider.isEmpty() ? tr("(empty)")
                                                                                 : sshSecurityKeyProvider);
     m_ui->sshSecurityKeyProviderOverrideEdit->setText(sshSecurityKeyProviderOverride);
@@ -68,18 +95,30 @@ void AgentSettingsWidget::loadSettings()
 
     if (sshAgentEnabled) {
 #ifndef Q_OS_WIN
-        if (sshAuthSock.isEmpty() && sshAuthSockOverride.isEmpty()) {
+        if (!managedAgent && sshAuthSock.isEmpty() && sshAuthSockOverride.isEmpty()) {
             m_ui->sshAuthSockMessageWidget->showMessage(
                 tr("No SSH Agent socket available. Either make sure SSH_AUTH_SOCK environment variable exists or set "
                    "an override."),
                 MessageWidget::Warning);
+            toggleSettingsEnabled();
+            return;
+        }
+        if (managedAgent && !sshAgent()->ensureManagedAgentRunning()) {
+            m_ui->sshAuthSockMessageWidget->showMessage(sshAgent()->errorString(), MessageWidget::Error);
+            toggleSettingsEnabled();
             return;
         }
 #endif
         QList<QSharedPointer<OpenSSHKey>> keys;
         if (sshAgent()->listIdentities(keys)) {
+#ifndef Q_OS_WIN
+            m_ui->sshAuthSockMessageWidget->showMessage(managedAgent ? tr("KeePassXC-managed SSH Agent is running!")
+                                                                     : tr("SSH Agent connection is working!"),
+                                                        MessageWidget::Positive);
+#else
             m_ui->sshAuthSockMessageWidget->showMessage(tr("SSH Agent connection is working!"),
                                                         MessageWidget::Positive);
+#endif
         } else {
             m_ui->sshAuthSockMessageWidget->showMessage(sshAgent()->errorString(), MessageWidget::Error);
         }
@@ -94,14 +133,41 @@ void AgentSettingsWidget::saveSettings()
     sshAgent()->setAuthSockOverride(sshAuthSockOverride);
     auto sshSecurityKeyProviderOverride = m_ui->sshSecurityKeyProviderOverrideEdit->text().trimmed();
     sshAgent()->setSecurityKeyProviderOverride(sshSecurityKeyProviderOverride);
+    const bool enableChecked = m_ui->enableSSHAgentCheckBox->isChecked();
 #ifdef Q_OS_WIN
     sshAgent()->setUsePageant(m_ui->usePageantRadioButton->isChecked() || m_ui->useBothRadioButton->isChecked());
     sshAgent()->setUseOpenSSH(m_ui->useOpenSSHRadioButton->isChecked() || m_ui->useBothRadioButton->isChecked());
+    sshAgent()->setEnabled(enableChecked);
+#else
+    const bool managedChecked = m_ui->useManagedAgentCheckBox->isChecked();
+    if (!enableChecked) {
+        sshAgent()->setEnabled(false);
+        sshAgent()->setUseManagedAgent(managedChecked);
+    } else if (!sshAgent()->isEnabled()) {
+        sshAgent()->setUseManagedAgent(managedChecked);
+        sshAgent()->setEnabled(true);
+    } else if (managedChecked != sshAgent()->useManagedAgent()) {
+        sshAgent()->setUseManagedAgent(managedChecked);
+    }
 #endif
-    sshAgent()->setEnabled(m_ui->enableSSHAgentCheckBox->isChecked());
 }
 
 void AgentSettingsWidget::toggleSettingsEnabled()
 {
-    m_ui->agentConfigPageBody->setEnabled(m_ui->enableSSHAgentCheckBox->isChecked());
+    const bool enabled = m_ui->enableSSHAgentCheckBox->isChecked();
+    m_ui->agentConfigPageBody->setEnabled(enabled);
+#ifndef Q_OS_WIN
+    const bool managed = m_ui->useManagedAgentCheckBox->isChecked();
+    m_ui->managedAgentWidget->setVisible(managed);
+    m_ui->sshAuthSockOverrideLabel->setEnabled(enabled && !managed);
+    m_ui->sshAuthSockOverrideEdit->setEnabled(enabled && !managed);
+
+    const QString previewSock = managed ? sshAgent()->managedSocketPath() : sshAgent()->socketPath(false);
+    m_ui->sshAuthSockLabel->setText(previewSock.isEmpty() ? tr("(empty)") : previewSock);
+    if (enabled && managed && !sshAgent()->isManagedAgentRunning()) {
+        m_ui->sshAuthSockMessageWidget->setVisible(true);
+        m_ui->sshAuthSockMessageWidget->showMessage(tr("Click OK to start the KeePassXC-managed SSH Agent."),
+                                                    MessageWidget::Information);
+    }
+#endif
 }

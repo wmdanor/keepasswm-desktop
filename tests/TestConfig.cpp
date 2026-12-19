@@ -101,3 +101,28 @@ void TestConfig::testGuiInterfaceConfig()
 
     tempFile.remove();
 }
+
+void TestConfig::testSshAgentManagedConfig()
+{
+    TemporaryFile tempFile;
+    tempFile.open();
+    tempFile.close();
+
+    Config::createConfigFromFile(tempFile.fileName());
+    QCOMPARE(config()->getDefault(Config::SSHAgent_UseManagedAgent).toBool(), false);
+    QCOMPARE(config()->get(Config::SSHAgent_UseManagedAgent).toBool(), false);
+
+    config()->set(Config::SSHAgent_UseManagedAgent, true);
+    config()->sync();
+
+    Config::createConfigFromFile(tempFile.fileName());
+    QCOMPARE(config()->get(Config::SSHAgent_UseManagedAgent).toBool(), true);
+
+    config()->set(Config::SSHAgent_UseManagedAgent, false);
+    config()->sync();
+
+    Config::createConfigFromFile(tempFile.fileName());
+    QCOMPARE(config()->get(Config::SSHAgent_UseManagedAgent).toBool(), false);
+
+    tempFile.remove();
+}

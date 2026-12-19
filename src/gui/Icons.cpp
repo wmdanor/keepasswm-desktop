@@ -87,27 +87,62 @@ QIcon Icons::trayIcon(bool unlocked)
     }
 
     auto iconAppearance = trayIconAppearance();
+    QString resolvedName;
+    bool isMask = false;
     if (!iconAppearance.startsWith("monochrome")) {
-        return icon(QString("%1%2").arg(applicationIconName(), suffix), false);
+        resolvedName = QString("%1%2").arg(applicationIconName(), suffix);
+    } else {
+#if defined(Q_OS_WIN)
+        if (osUtils->isStatusBarDark()) {
+            resolvedName = QString("keepassxc-monochrome-light%1").arg(suffix);
+        } else {
+            resolvedName = QString("keepassxc-monochrome-dark%1").arg(suffix);
+        }
+#elif defined(Q_OS_MACOS)
+        resolvedName = QString("keepassxc-monochrome-light%1").arg(suffix);
+#else
+        resolvedName = QString("%1-%2%3").arg(applicationIconName(), iconAppearance, suffix);
+#endif
+        isMask = true;
     }
 
-    QIcon i;
-#if defined(Q_OS_WIN)
-    if (osUtils->isStatusBarDark()) {
-        i = icon(QString("keepassxc-monochrome-light%1").arg(suffix), false);
-    } else {
-        i = icon(QString("keepassxc-monochrome-dark%1").arg(suffix), false);
+    QIcon i = icon(resolvedName, false);
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
+    if (!i.isNull()) {
+        // Qt's StatusNotifierItem tray backend publishes QIcon::name() in IconName whenever a
+        // QIcon comes from QIcon::fromTheme(). KDE Plasma and other hosts ignore IconPixmap when
+        // IconName is non-empty, which leaves the tray slot invisible if our resource-only
+        // keepassxc-monochrome-* icons are not in the host's XDG icon theme (e.g. side-by-side
+        // prefix installs or Flatpak). Caching a nameless multi-DPI pixmap QIcon guarantees valid
+        // IconPixmap frames with an empty IconName.
+        const QString cacheKey =
+            QStringLiteral("tray-pixmap:%1:%2").arg(isMask ? QStringLiteral("1") : QStringLiteral("0"), resolvedName);
+        if (QIcon cached = m_iconCache.value(cacheKey); !cached.isNull()) {
+            return cached;
+        }
+
+        QIcon pixmapIcon;
+        for (const int sz : {16, 22, 24, 28, 32, 36, 44, 48, 64}) {
+            QImage img(QSize(sz, sz), QImage::Format_ARGB32_Premultiplied);
+            img.fill(Qt::transparent);
+            QPainter painter(&img);
+            painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+            i.paint(&painter, QRect(0, 0, sz, sz));
+            painter.end();
+            pixmapIcon.addPixmap(QPixmap::fromImage(img));
+        }
+        pixmapIcon.setIsMask(isMask);
+        m_iconCache.insert(cacheKey, pixmapIcon);
+        return pixmapIcon;
     }
-#elif defined(Q_OS_MACOS)
-    i = icon(QString("keepassxc-monochrome-light%1").arg(suffix), false);
-#else
-    i = icon(QString("%1-%2%3").arg(applicationIconName(), iconAppearance, suffix), false);
 #endif
-    // Set as mask to allow the operating system to recolour the tray icon. This may look weird
-    // if we failed to detect the status bar background colour correctly, but it is certainly
-    // better than a barely visible icon and even if we did guess correctly, it allows for better
-    // integration should the system's preferred colours not be 100% black or white.
-    i.setIsMask(true);
+    if (isMask) {
+        // Set as mask to allow the operating system to recolour the tray icon. This may look weird
+        // if we failed to detect the status bar background colour correctly, but it is certainly
+        // better than a barely visible icon and even if we did guess correctly, it allows for better
+        // integration should the system's preferred colours not be 100% black or white.
+        i.setIsMask(true);
+    }
     return i;
 }
 

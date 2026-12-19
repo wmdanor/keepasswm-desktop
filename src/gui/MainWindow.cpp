@@ -219,6 +219,11 @@ MainWindow::MainWindow()
     connect(sshAgent(), SIGNAL(enabledChanged(bool)), this, SLOT(agentEnabled(bool)));
     connect(m_ui->actionClearSSHAgent, SIGNAL(triggered()), SLOT(clearSSHAgent()));
     m_ui->settingsWidget->addSettingsPage(new AgentSettingsPage());
+#ifndef Q_OS_WIN
+    if (sshAgent()->isEnabled() && sshAgent()->useManagedAgent()) {
+        sshAgent()->ensureManagedAgentRunning();
+    }
+#endif
 #else
     agentEnabled(false);
 #endif
@@ -671,6 +676,9 @@ MainWindow::~MainWindow()
 {
 #ifdef KPXC_FEATURE_SSHAGENT
     sshAgent()->removeAllIdentities();
+#ifndef Q_OS_WIN
+    sshAgent()->stopManagedAgent();
+#endif
 #endif
 }
 

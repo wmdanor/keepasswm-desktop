@@ -20,10 +20,12 @@
 #include "AutoTypeQuickDialog.h"
 #include "ClassicBridge.h"
 #include "EntryEditorWidget.h"
+#include "FlowLayout.h"
 #include "IconPickerDialog.h"
 #include "ModernFrontend.h"
 #include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
+#include "QuickUnlockDialog.h"
 #include "RemoteSyncState.h"
 #include "TemplateEditorDialog.h"
 #include "autotype/AutoType.h"
@@ -101,6 +103,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -112,6 +115,7 @@
 #include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSizePolicy>
@@ -122,6 +126,7 @@
 #include <QStringDecoder>
 #include <QStyle>
 #include <QStyleOption>
+#include <QStyledItemDelegate>
 #include <QTabWidget>
 #include <QTextEdit>
 #include <QTextLayout>
@@ -131,6 +136,7 @@
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <QWidgetAction>
 #include <QWindow>
 
@@ -162,6 +168,95 @@ namespace
         }
         return trimmed.left(nl).trimmed();
     }
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    // Look up an unprotected standard or template attribute value on EntryDetails::fields
+    QString detailFieldText(const VaultSession::EntryDetails& details, const QString& key)
+    {
+        for (const auto& field : details.fields) {
+            if (field.key == key && field.hasValue && !field.protectedValue) {
+                return field.value;
+            }
+        }
+        return {};
+    }
+
+    // Strip control characters and newlines so untrusted entry text cannot inject OpenSSH config directives
+    QString sanitizeSshConfigToken(const QString& raw, bool allowSpaces = false)
+    {
+        QString cleaned;
+        cleaned.reserve(raw.size());
+        for (const QChar ch : raw) {
+            const ushort code = ch.unicode();
+            if (code < 0x20 || code == 0x7f || ch == QLatin1Char('"')) {
+                continue;
+            }
+            if (!allowSpaces && ch.isSpace()) {
+                continue;
+            }
+            cleaned.append(ch);
+        }
+        return cleaned.trimmed();
+    }
+
+    // Derive a safe base filename for exported .pub files and IdentityFile examples
+    QString suggestedSshKeyStem(const VaultSession::EntryDetails& details, const QString& attachmentName)
+    {
+        QString base = QFileInfo(attachmentName).fileName();
+        if (base.endsWith(QLatin1String(".pub"), Qt::CaseInsensitive)
+            || base.endsWith(QLatin1String(".pem"), Qt::CaseInsensitive)) {
+            base.chop(4);
+        }
+        if (base.isEmpty()) {
+            base = detailFieldText(details, EntryAttributes::TitleKey).trimmed().toLower();
+            base.replace(QLatin1Char(' '), QLatin1Char('_'));
+        }
+        base = Tools::cleanFilename(base);
+        base.replace(QLatin1Char(' '), QLatin1Char('_'));
+        if (base.isEmpty() || base == QLatin1String(".") || base == QLatin1String("..")) {
+            return QStringLiteral("id_ssh");
+        }
+        return base;
+    }
+
+    // Build an OpenSSH ~/.ssh/config block referencing the public key stub and active agent socket
+    QString buildSshConfigSnippet(const VaultSession::EntryDetails& details,
+                                  const QString& stem,
+                                  const QString& customSocketPath)
+    {
+        const QString rawUrl = detailFieldText(details, EntryAttributes::URLKey).trimmed();
+        const QString urlHost =
+            rawUrl.isEmpty() ? QString() : sanitizeSshConfigToken(QUrl::fromUserInput(rawUrl).host());
+        const QString safeStem = sanitizeSshConfigToken(stem);
+        const QString alias =
+            urlHost.isEmpty() ? (safeStem.isEmpty() ? QStringLiteral("ssh-host") : safeStem) : urlHost;
+
+        QString user = sanitizeSshConfigToken(detailFieldText(details, EntryAttributes::UserNameKey));
+        if (user.isEmpty()
+            && (urlHost.compare(QLatin1String("github.com"), Qt::CaseInsensitive) == 0
+                || urlHost.compare(QLatin1String("gitlab.com"), Qt::CaseInsensitive) == 0
+                || urlHost.compare(QLatin1String("bitbucket.org"), Qt::CaseInsensitive) == 0)) {
+            user = QStringLiteral("git");
+        }
+
+        QStringList lines;
+        lines << QStringLiteral("Host %1").arg(alias);
+        if (!urlHost.isEmpty() && urlHost != alias) {
+            lines << QStringLiteral("    HostName %1").arg(urlHost);
+        }
+        if (!user.isEmpty()) {
+            lines << QStringLiteral("    User %1").arg(user);
+        }
+        lines << QStringLiteral("    IdentityFile ~/.ssh/%1.pub")
+                     .arg(safeStem.isEmpty() ? QStringLiteral("id_ssh") : safeStem);
+        lines << QStringLiteral("    IdentitiesOnly yes");
+        const QString safeSocket = sanitizeSshConfigToken(customSocketPath, true);
+        if (!safeSocket.isEmpty()) {
+            lines << QStringLiteral("    IdentityAgent \"%1\"").arg(safeSocket);
+        }
+        return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+    }
+#endif
 
     bool decodeAttachmentPreview(const QByteArray& data, QImage* outImage, QString* outText)
     {
@@ -383,8 +478,11 @@ namespace
         return false;
     }
 
-    QTreeWidgetItem*
-    findSidebarTarget(QTreeWidget* tree, VaultSession::SmartFilter smart, const QUuid& groupId, const QString& tag)
+    QTreeWidgetItem* findSidebarTarget(QTreeWidget* tree,
+                                       VaultSession::SmartFilter smart,
+                                       const QUuid& groupId,
+                                       const QString& tag,
+                                       const QString& templateId = {})
     {
         for (int i = 0; i < tree->topLevelItemCount(); ++i) {
             QList<QTreeWidgetItem*> stack{tree->topLevelItem(i)};
@@ -392,7 +490,7 @@ namespace
                 auto* current = stack.takeLast();
                 const auto kind =
                     static_cast<ModernTheme::SidebarKind>(current->data(0, ModernTheme::KindRole).toInt());
-                if (kind != ModernTheme::SidebarKind::SectionHeader) {
+                if (kind != ModernTheme::SidebarKind::SectionHeader && kind != ModernTheme::SidebarKind::Action) {
                     const auto itemSmart =
                         static_cast<VaultSession::SmartFilter>(current->data(0, ModernTheme::SmartFilterRole).toInt());
                     if (smart == VaultSession::SmartFilter::None) {
@@ -403,6 +501,11 @@ namespace
                     } else if (smart == VaultSession::SmartFilter::Tag) {
                         if (kind == ModernTheme::SidebarKind::Tag
                             && current->data(0, ModernTheme::TagNameRole).toString() == tag) {
+                            return current;
+                        }
+                    } else if (smart == VaultSession::SmartFilter::Template) {
+                        if (kind == ModernTheme::SidebarKind::Template && !templateId.isEmpty()
+                            && current->data(0, ModernTheme::TemplateIdRole).toString() == templateId) {
                             return current;
                         }
                     } else if (itemSmart == smart) {
@@ -446,6 +549,131 @@ namespace
         return entry.groupName;
     }
 
+    QColor blendColor(const QColor& a, const QColor& b, qreal weightA)
+    {
+        const qreal t = std::clamp(weightA, 0.0, 1.0);
+        return QColor::fromRgbF(a.redF() * t + b.redF() * (1.0 - t),
+                                a.greenF() * t + b.greenF() * (1.0 - t),
+                                a.blueF() * t + b.blueF() * (1.0 - t),
+                                a.alphaF() * t + b.alphaF() * (1.0 - t));
+    }
+
+    QPixmap tintPixmapMonochrome(const QPixmap& src, const QColor& color)
+    {
+        if (src.isNull()) {
+            return {};
+        }
+        QPixmap tinted(src.size());
+        tinted.setDevicePixelRatio(src.devicePixelRatio());
+        tinted.fill(Qt::transparent);
+        QPainter painter(&tinted);
+        painter.drawPixmap(0, 0, src);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        painter.fillRect(tinted.rect(), color);
+        return tinted;
+    }
+
+    QIcon makeSidebarIcon(const QUuid& iconUuid, const QPixmap& normalPixmap, bool hasOverlayBadge)
+    {
+        QIcon icon(normalPixmap);
+        if (iconUuid.isNull() && !hasOverlayBadge && !normalPixmap.isNull()) {
+            const auto colors = ModernTheme::colors(QApplication::palette());
+            if (!colors.dark) {
+                const auto selectedPixmap = tintPixmapMonochrome(normalPixmap, colors.accentText);
+                if (!selectedPixmap.isNull()) {
+                    icon.addPixmap(selectedPixmap, QIcon::Selected);
+                }
+            }
+        }
+        return icon;
+    }
+
+    class RecentDatabaseListDelegate final : public QStyledItemDelegate
+    {
+    public:
+        explicit RecentDatabaseListDelegate(QObject* parent = nullptr)
+            : QStyledItemDelegate(parent)
+        {
+        }
+
+        void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+        {
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+
+            const auto c = ModernTheme::colors(QApplication::palette());
+            const bool selected = option.state.testFlag(QStyle::State_Selected);
+            const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
+            const QRect pillRect = option.rect.adjusted(2, 1, -2, -1);
+
+            if (selected) {
+                const auto fill =
+                    option.state.testFlag(QStyle::State_Active) ? c.accent : blendColor(c.accent, c.paneBg, 0.72);
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(fill);
+                painter->drawRoundedRect(pillRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+            } else if (hovered) {
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(c.hoverBg);
+                painter->drawRoundedRect(pillRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+            }
+
+            const QRect contentRect = pillRect.adjusted(8, 5, -8, -5);
+            int textLeft = contentRect.left();
+
+            const auto icon = index.data(Qt::DecorationRole).value<QIcon>();
+            if (!icon.isNull()) {
+                const QSize iconSize(18, 18);
+                const QRect iconRect(
+                    textLeft, contentRect.center().y() - iconSize.height() / 2, iconSize.width(), iconSize.height());
+                icon.paint(painter, iconRect, Qt::AlignCenter, selected ? QIcon::Selected : QIcon::Normal);
+                textLeft += iconSize.width() + 8;
+            }
+
+            const QString display = index.data(Qt::DisplayRole).toString();
+            const int nl = display.indexOf(QLatin1Char('\n'));
+            const QString title = nl >= 0 ? display.left(nl) : display;
+            const QString subtitle = nl >= 0 ? display.mid(nl + 1) : index.data(Qt::UserRole).toString();
+
+            const int textWidth = std::max(0, contentRect.right() - textLeft);
+            auto titleFont = option.font;
+            titleFont.setWeight(QFont::DemiBold);
+            auto subFont = option.font;
+            subFont.setPointSizeF(std::max(7.5, subFont.pointSizeF() - 0.8));
+
+            const QFontMetrics titleFm(titleFont);
+            const QFontMetrics subFm(subFont);
+            const int totalTextH = subtitle.isEmpty() ? titleFm.height() : (titleFm.height() + subFm.height() + 2);
+            const int topY = contentRect.center().y() - totalTextH / 2;
+
+            painter->setFont(titleFont);
+            painter->setPen(selected ? c.accentText : c.primaryText);
+            const QRect titleRect(textLeft, topY, textWidth, titleFm.height());
+            painter->drawText(
+                titleRect, Qt::AlignLeft | Qt::AlignVCenter, titleFm.elidedText(title, Qt::ElideRight, textWidth));
+
+            if (!subtitle.isEmpty()) {
+                painter->setFont(subFont);
+                painter->setPen(selected ? blendColor(c.accentText, c.accent, 0.82) : c.infoText);
+                const QRect subRect(textLeft, titleRect.bottom() + 2, textWidth, subFm.height());
+                painter->drawText(
+                    subRect, Qt::AlignLeft | Qt::AlignVCenter, subFm.elidedText(subtitle, Qt::ElideMiddle, textWidth));
+            }
+
+            painter->restore();
+        }
+
+        QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& /*index*/) const override
+        {
+            auto titleFont = option.font;
+            titleFont.setWeight(QFont::DemiBold);
+            auto subFont = option.font;
+            subFont.setPointSizeF(std::max(7.5, subFont.pointSizeF() - 0.8));
+            const int height = std::max(44, QFontMetrics(titleFont).height() + QFontMetrics(subFont).height() + 14);
+            return QSize(option.rect.width(), height);
+        }
+    };
+
     class EntryDragListWidget final : public QListWidget
     {
     public:
@@ -478,10 +706,17 @@ namespace
         }
     };
 
+    enum class SidebarDropTarget
+    {
+        Group,
+        RecycleBin,
+        Favorites
+    };
+
     class GroupDropTreeWidget final : public QTreeWidget
     {
     public:
-        using DropCallback = std::function<void(const QUuid&, const QUuid&, bool)>;
+        using DropCallback = std::function<void(const QUuid&, SidebarDropTarget, const QUuid&)>;
 
         explicit GroupDropTreeWidget(QWidget* parent = nullptr)
             : QTreeWidget(parent)
@@ -549,15 +784,22 @@ namespace
             }
             const auto smart =
                 static_cast<VaultSession::SmartFilter>(target->data(0, ModernTheme::SmartFilterRole).toInt());
-            const bool toBin = (smart == VaultSession::SmartFilter::RecycleBin);
-            const auto targetGroupId = toBin ? QUuid() : target->data(0, Qt::UserRole).toUuid();
+            SidebarDropTarget dropTarget = SidebarDropTarget::Group;
+            QUuid targetGroupId;
+            if (smart == VaultSession::SmartFilter::RecycleBin) {
+                dropTarget = SidebarDropTarget::RecycleBin;
+            } else if (smart == VaultSession::SmartFilter::Favorites) {
+                dropTarget = SidebarDropTarget::Favorites;
+            } else {
+                targetGroupId = target->data(0, Qt::UserRole).toUuid();
+            }
             event->acceptProposedAction();
             if (m_onDrop) {
                 QPointer<QTreeWidget> guard(this);
                 auto cb = m_onDrop;
-                QTimer::singleShot(0, this, [guard, cb, entryId, targetGroupId, toBin]() {
+                QTimer::singleShot(0, this, [guard, cb, entryId, dropTarget, targetGroupId]() {
                     if (guard) {
-                        cb(entryId, targetGroupId, toBin);
+                        cb(entryId, dropTarget, targetGroupId);
                     }
                 });
             }
@@ -577,7 +819,7 @@ namespace
             if (kind == ModernTheme::SidebarKind::SmartFilter) {
                 const auto smart =
                     static_cast<VaultSession::SmartFilter>(item->data(0, ModernTheme::SmartFilterRole).toInt());
-                return smart == VaultSession::SmartFilter::RecycleBin;
+                return smart == VaultSession::SmartFilter::RecycleBin || smart == VaultSession::SmartFilter::Favorites;
             }
             return false;
         }
@@ -601,7 +843,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_body = new QWidget(this);
     m_body->setObjectName(QStringLiteral("modernBody"));
     auto* layout = new QVBoxLayout(m_body);
-    layout->setContentsMargins(16, 12, 16, 14);
+    layout->setContentsMargins(16, 12, 16, 10);
     layout->setSpacing(10);
 
     auto* toolbar = new QHBoxLayout;
@@ -808,7 +1050,19 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 
     m_searchDebounceTimer.setSingleShot(true);
     m_searchDebounceTimer.setInterval(60);
-    connect(&m_searchDebounceTimer, &QTimer::timeout, this, [this] { updateEntries(); });
+    connect(&m_searchDebounceTimer, &QTimer::timeout, this, [this] { updateEntries({}, false); });
+
+    m_entryBatchTimer.setSingleShot(true);
+    m_entryBatchTimer.setInterval(0);
+    connect(&m_entryBatchTimer, &QTimer::timeout, this, &ModernWindow::populateNextEntryBatch);
+
+    m_entriesBusyTimer.setSingleShot(true);
+    m_entriesBusyTimer.setInterval(120);
+    connect(&m_entriesBusyTimer, &QTimer::timeout, this, [this] {
+        if (m_entriesCountLabel && m_session.isUnlocked()) {
+            m_entriesCountLabel->setText(tr("Updating…"));
+        }
+    });
 
     static bool s_keeShareInitialized = false;
     if (!s_keeShareInitialized) {
@@ -828,6 +1082,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 #ifdef KPXC_FEATURE_BROWSER
     browserService()->connectFrontendHost(m_frontendHost);
     connect(browserService(), &BrowserService::requestUnlock, this, &ModernWindow::performBrowserUnlock);
+    connect(browserService(), &BrowserService::requestOpenEntry, this, &ModernWindow::performBrowserOpenEntry);
 #endif
 
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -839,13 +1094,29 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
             m_clearSshAgentAction->setVisible(enabled);
             m_clearSshAgentAction->setEnabled(enabled);
         }
+        if (enabled && m_session.isUnlocked()) {
+            if (auto db = m_session.legacyDatabase()) {
+                sshAgent()->databaseUnlocked(db);
+            }
+        }
         if (m_session.isUnlocked() && !m_editor && !m_detailShowingMulti && !m_currentEntryId.isNull()) {
             updateDetail();
         }
     });
+#ifndef Q_OS_WIN
+    if (sshAgent()->isEnabled() && sshAgent()->useManagedAgent()) {
+        sshAgent()->ensureManagedAgentRunning();
+    }
+#endif
 #endif
 
     connect(autoType(), &AutoType::globalAutoTypeTriggered, this, &ModernWindow::performGlobalAutoType);
+    connect(autoType(), &AutoType::autotypeFinished, this, [this] {
+        if (std::exchange(m_relockAfterAutoType, false) && config()->get(Config::Security_RelockAutoType).toBool()
+            && m_session.isUnlocked() && !m_session.isBusy()) {
+            lock();
+        }
+    });
     registerGlobalAutoTypeShortcut();
 
     connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow* window) {
@@ -880,6 +1151,10 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
                 m_showingTouchPrompt = true;
                 setUnlockStatus(tr("Touch your hardware key to continue…"), false);
             }
+            if (m_quickUnlockDialog && m_quickUnlockDialog->isVisible()) {
+                m_showingTouchPrompt = true;
+                m_quickUnlockDialog->setStatus(tr("Touch your hardware key to continue…"), false);
+            }
         },
         Qt::QueuedConnection);
     connect(
@@ -887,9 +1162,15 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         &YubiKey::challengeCompleted,
         this,
         [this] {
-            if (m_showingTouchPrompt && m_status) {
+            if (m_showingTouchPrompt) {
                 m_showingTouchPrompt = false;
-                setUnlockStatus(m_unlocking ? tr("Unlocking database…") : QString(), false);
+                const QString msg = m_unlocking ? tr("Unlocking database…") : QString();
+                if (m_status) {
+                    setUnlockStatus(msg, false);
+                }
+                if (m_quickUnlockDialog && m_quickUnlockDialog->isVisible()) {
+                    m_quickUnlockDialog->setStatus(msg, false);
+                }
             }
         },
         Qt::QueuedConnection);
@@ -930,6 +1211,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     updateThemeMenu();
     refreshRecentDatabases();
     updateSession(false);
+    connect(osUtils, &OSUtilsBase::statusbarThemeChanged, this, &ModernWindow::updateTrayIcon);
     updateTrayIcon();
     const auto savedGeometry = config()->get(Config::GUI_MainWindowGeometry).toByteArray();
     if (!savedGeometry.isEmpty()) {
@@ -939,6 +1221,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 
 ModernWindow::~ModernWindow()
 {
+    closeQuickUnlockDialog();
 #ifdef KPXC_FEATURE_BROWSER
     if (m_frontendHost) {
         browserService()->connectFrontendHost(nullptr);
@@ -1219,8 +1502,10 @@ void ModernWindow::rebuildNewTemplateMenu()
         return;
     }
 
-    auto* defaultAction = m_newTemplateMenu->addAction(
-        icons()->icon(QStringLiteral("entry-new")), tr("Login (Default)"), this, &ModernWindow::startNewEntry);
+    auto* defaultAction =
+        m_newTemplateMenu->addAction(icons()->icon(QStringLiteral("entry-new")), tr("Login (Standard)"), this, [this] {
+            startNewEntryWithTemplate(QString());
+        });
     defaultAction->setObjectName(QStringLiteral("actionNewTemplate_default"));
 
     const auto available = m_session.templates();
@@ -1435,12 +1720,100 @@ void ModernWindow::performGlobalAutoType(const QString& search)
     if (!m_path.isEmpty()) {
         m_pendingGlobalAutoType = true;
         m_pendingGlobalAutoTypeSearch = search;
+        setUnlockStatus(tr("Unlock database to perform Auto-Type…"), false);
+        showQuickUnlockDialog(tr("Unlock database to perform Auto-Type"));
+    } else {
         bringToFront();
+        setUnlockStatus(tr("Open a database to perform Auto-Type…"), false);
+    }
+}
+
+void ModernWindow::showQuickUnlockDialog(const QString& subtitle)
+{
+    if (m_quickUnlockDialog) {
+        m_quickUnlockDialog->show();
+        m_quickUnlockDialog->raise();
+        m_quickUnlockDialog->activateWindow();
+        m_quickUnlockDialog->focusPasswordInput(true);
+        return;
+    }
+
+    YubiKey::KeyMap keys;
+    std::optional<YubiKeySlot> selectedSlot = m_rememberedYubiKeySlot;
+    if (m_hardwareKeyCombo) {
+        for (int i = 0; i < m_hardwareKeyCombo->count(); ++i) {
+            const auto data = m_hardwareKeyCombo->itemData(i);
+            if (data.canConvert<YubiKeySlot>()) {
+                keys.insert(data.value<YubiKeySlot>(), m_hardwareKeyCombo->itemText(i));
+            }
+        }
+        if (m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
+            selectedSlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
+        }
+    }
+    const bool useHardwareKey = m_useHardwareKey && m_useHardwareKey->isChecked();
+
+    auto* dlg = new QuickUnlockDialog(m_allowScreenCapture);
+    m_quickUnlockDialog = dlg;
+    dlg->configure(m_path, subtitle, m_keyFile ? m_keyFile->text() : QString(), keys, selectedSlot, useHardwareKey);
+
+    connect(dlg,
+            &QuickUnlockDialog::unlockRequested,
+            this,
+            [this](const QString& password, const QString& keyFile, const QSharedPointer<ChallengeResponseKey>& crKey) {
+                unlockWithCredentials(password, keyFile, crKey, true);
+            });
+    connect(dlg, &QuickUnlockDialog::refreshHardwareKeysRequested, this, &ModernWindow::pollHardwareKeys);
+    connect(dlg, &QuickUnlockDialog::openMainWindowRequested, this, [this] {
+        bringToFront();
+        closeQuickUnlockDialog();
         setUnlockStatus(tr("Unlock database to perform Auto-Type…"), false);
         if (m_password) {
             m_password->setFocus();
             m_password->selectAll();
         }
+    });
+    connect(dlg, &QDialog::rejected, this, [this] {
+        if (!m_session.isUnlocked()) {
+            cancelPendingGlobalAutoType();
+        }
+    });
+
+#ifdef Q_OS_MACOS
+    autoType()->raiseWindow();
+    Tools::wait(50);
+#endif
+    dlg->show();
+    dlg->raise();
+    dlg->activateWindow();
+    dlg->focusPasswordInput(false);
+
+    if (keys.isEmpty() && !m_pollingHardwareKeys) {
+        pollHardwareKeys();
+    }
+}
+
+void ModernWindow::closeQuickUnlockDialog()
+{
+    if (!m_quickUnlockDialog) {
+        return;
+    }
+    auto* dlg = m_quickUnlockDialog.data();
+    m_quickUnlockDialog.clear();
+    dlg->disconnect(this);
+    dlg->clearSensitiveInputs();
+    if (!dlg->close()) {
+        dlg->deleteLater();
+    }
+}
+
+void ModernWindow::cancelPendingGlobalAutoType()
+{
+    const bool hadPending = std::exchange(m_pendingGlobalAutoType, false);
+    m_pendingGlobalAutoTypeSearch.clear();
+    m_relockAfterAutoType = false;
+    if (hadPending && m_status && !m_session.isUnlocked() && !m_unlocking && !m_pendingBrowserUnlock) {
+        setUnlockStatus({}, false);
     }
 }
 
@@ -1593,6 +1966,7 @@ void ModernWindow::handleExternalDatabaseMutation()
     }
     m_customIconCache.clear();
     m_resolvedIconCache.clear();
+    m_session.invalidateSnapshot();
     refreshGroups(m_currentGroupId);
     updateEntries(m_currentEntryId);
     updateSaveAction();
@@ -1639,6 +2013,22 @@ void ModernWindow::cancelPendingBrowserUnlock()
     if (m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
+}
+
+void ModernWindow::performBrowserOpenEntry(const QUuid& entryUuid)
+{
+    bringToFront();
+    if (!m_session.isUnlocked() || m_session.isBusy() || entryUuid.isNull() || m_editor) {
+        return;
+    }
+
+    if (m_search && !m_search->text().isEmpty()) {
+        const QSignalBlocker block(m_search);
+        m_search->clear();
+    }
+
+    selectSidebarItem(VaultSession::SmartFilter::AllItems);
+    updateEntries(entryUuid, true, false);
 }
 #endif
 
@@ -1739,6 +2129,9 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
             const auto prevGroup = m_currentGroupId;
             const auto prevEntry = m_currentEntryId;
             ++m_healthScanGeneration;
+            m_healthScanActive = false;
+            ++m_fileHashGeneration;
+            cancelPendingEntryUpdates();
             m_customIconCache.clear();
             m_resolvedIconCache.clear();
             connectDatabaseSignals(m_session.legacyDatabase());
@@ -1926,9 +2319,13 @@ void ModernWindow::addEntryToSshAgent(const QUuid& id)
         return;
     }
     OpenSSHKey key;
+    const auto keyGuard = qScopeGuard([&key] { key.clearPrivate(); });
     if (settings.toOpenSSHKey(rawEntry, key, true)) {
         if (sshAgent()->addIdentity(key, settings, db->uuid())) {
             statusBar()->showMessage(tr("Added SSH key to agent."), 3000);
+            if (!m_editor && m_currentEntryId == id) {
+                updateDetail();
+            }
         } else {
             statusBar()->showMessage(sshAgent()->errorString(), 6000);
         }
@@ -1952,9 +2349,13 @@ void ModernWindow::removeEntryFromSshAgent(const QUuid& id)
         return;
     }
     OpenSSHKey key;
+    const auto keyGuard = qScopeGuard([&key] { key.clearPrivate(); });
     if (settings.toOpenSSHKey(rawEntry, key, false)) {
         if (sshAgent()->removeIdentity(key)) {
             statusBar()->showMessage(tr("Removed SSH key from agent."), 3000);
+            if (!m_editor && m_currentEntryId == id) {
+                updateDetail();
+            }
         } else {
             statusBar()->showMessage(sshAgent()->errorString(), 6000);
         }
@@ -2028,17 +2429,8 @@ void ModernWindow::updateActionIcons()
     if (m_lockButton) {
         m_lockButton->setIcon(icons()->icon(QStringLiteral("database-lock")));
     }
-    if (m_newEntryButton) {
-        m_newEntryButton->setIcon(icons()->icon(QStringLiteral("entry-new")));
-    }
     if (m_searchAction) {
         m_searchAction->setIcon(icons()->icon(QStringLiteral("system-search")));
-    }
-    if (m_filterTotpButton) {
-        m_filterTotpButton->setIcon(icons()->icon(QStringLiteral("totp")));
-    }
-    if (m_filterUrlButton) {
-        m_filterUrlButton->setIcon(icons()->icon(QStringLiteral("web")));
     }
     if (m_openAction) {
         m_openAction->setIcon(icons()->icon(QStringLiteral("document-open")));
@@ -2088,11 +2480,13 @@ QPixmap ModernWindow::resolveIcon(int iconNumber, const QUuid& iconUuid, bool ex
     if (!m_session.isUnlocked()) {
         return {};
     }
-    const auto cacheKey = QStringLiteral("%1|%2|%3|%4")
+    const auto colors = ModernTheme::colors(QApplication::palette());
+    const auto cacheKey = QStringLiteral("%1|%2|%3|%4|%5")
                               .arg(iconNumber)
                               .arg(iconUuid.toString(QUuid::WithoutBraces))
                               .arg(expired ? 1 : 0)
-                              .arg(static_cast<int>(size));
+                              .arg(static_cast<int>(size))
+                              .arg(colors.dark ? 1 : 0);
     const auto cached = m_resolvedIconCache.constFind(cacheKey);
     if (cached != m_resolvedIconCache.cend()) {
         return *cached;
@@ -2115,11 +2509,44 @@ QPixmap ModernWindow::resolveIcon(int iconNumber, const QUuid& iconUuid, bool ex
         }
     }
     if (resolved.isNull()) {
-        const auto builtin = databaseIcons()->icon(iconNumber, size);
+        auto builtin = databaseIcons()->icon(iconNumber, size);
+        if (!colors.dark) {
+            builtin = tintPixmapMonochrome(builtin, colors.labelText);
+        }
         resolved = expired ? databaseIcons()->applyBadge(builtin, DatabaseIcons::Badges::Expired) : builtin;
     }
     m_resolvedIconCache.insert(cacheKey, resolved);
     return resolved;
+}
+
+QPixmap ModernWindow::resolveEntryListIcon(int iconNumber, const QUuid& iconUuid, bool expired)
+{
+    if (!m_session.isUnlocked()) {
+        return {};
+    }
+    const auto colors = ModernTheme::colors(QApplication::palette());
+    const int targetPx = (m_entryListDelegate && m_entryListDelegate->compactMode()) ? 16 : 20;
+    const auto cacheKey = QStringLiteral("list|%1|%2|%3|%4|%5")
+                              .arg(iconNumber)
+                              .arg(iconUuid.toString(QUuid::WithoutBraces))
+                              .arg(expired ? 1 : 0)
+                              .arg(targetPx)
+                              .arg(colors.dark ? 1 : 0);
+    const auto cached = m_resolvedIconCache.constFind(cacheKey);
+    if (cached != m_resolvedIconCache.cend()) {
+        return *cached;
+    }
+
+    const auto base = resolveIcon(iconNumber, iconUuid, expired, IconSize::Medium);
+    if (base.isNull()) {
+        return {};
+    }
+    const bool exactFit = (base.width() == targetPx && base.height() <= targetPx)
+                          || (base.height() == targetPx && base.width() <= targetPx);
+    const auto scaled =
+        exactFit ? base : base.scaled(targetPx, targetPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    m_resolvedIconCache.insert(cacheKey, scaled);
+    return scaled;
 }
 
 QWidget* ModernWindow::createUnlockPage()
@@ -2262,14 +2689,28 @@ QWidget* ModernWindow::createUnlockPage()
     recentHeader->addWidget(m_clearRecentButton);
     recentLayout->addLayout(recentHeader);
 
-    m_recentList = new QListWidget(m_recentSection);
+    auto* recentFrame = new QFrame(m_recentSection);
+    recentFrame->setObjectName(QStringLiteral("recentDatabasesFrame"));
+    recentFrame->setMinimumHeight(88);
+    recentFrame->setMaximumHeight(144);
+    recentFrame->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto* recentFrameLayout = new QVBoxLayout(recentFrame);
+    recentFrameLayout->setContentsMargins(4, 4, 4, 4);
+    recentFrameLayout->setSpacing(0);
+
+    m_recentList = new QListWidget(recentFrame);
     m_recentList->setObjectName(QStringLiteral("recentDatabasesList"));
-    m_recentList->setMinimumHeight(80);
-    m_recentList->setMaximumHeight(132);
-    m_recentList->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_recentList->setFrameShape(QFrame::NoFrame);
+    m_recentList->viewport()->setAutoFillBackground(false);
+    m_recentList->setItemDelegate(new RecentDatabaseListDelegate(m_recentList));
+    m_recentList->setUniformItemSizes(true);
+    m_recentList->setSpacing(2);
+    m_recentList->setMouseTracking(true);
+    m_recentList->viewport()->setMouseTracking(true);
     m_recentList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_recentList->setTextElideMode(Qt::ElideMiddle);
-    recentLayout->addWidget(m_recentList);
+    recentFrameLayout->addWidget(m_recentList);
+    recentLayout->addWidget(recentFrame);
     m_recentSection->setVisible(false);
     cardLayout->addWidget(m_recentSection);
 
@@ -2303,15 +2744,20 @@ QWidget* ModernWindow::createUnlockPage()
             openDatabase(dbPath);
         }
     });
-#ifdef KPXC_FEATURE_BROWSER
     auto* escapeUnlockShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), scroll);
     escapeUnlockShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(escapeUnlockShortcut, &QShortcut::activated, this, [this] {
-        if (!m_session.isUnlocked() && m_pendingBrowserUnlock) {
-            cancelPendingBrowserUnlock();
+        if (!m_session.isUnlocked()) {
+#ifdef KPXC_FEATURE_BROWSER
+            if (m_pendingBrowserUnlock) {
+                cancelPendingBrowserUnlock();
+            }
+#endif
+            if (m_pendingGlobalAutoType) {
+                cancelPendingGlobalAutoType();
+            }
         }
     });
-#endif
     return scroll;
 }
 
@@ -2321,11 +2767,11 @@ QWidget* ModernWindow::createVaultPage()
     m_splitter->setObjectName(QStringLiteral("modernSplitter"));
     auto* navigation = new QWidget(m_splitter);
     auto* navLayout = new QVBoxLayout(navigation);
-    navLayout->setContentsMargins(0, 0, 6, 0);
-    navLayout->setSpacing(6);
+    navLayout->setContentsMargins(0, 0, 4, 0);
+    navLayout->setSpacing(8);
 
     auto* navHeader = new QHBoxLayout;
-    navHeader->setSpacing(6);
+    navHeader->setSpacing(8);
     navHeader->addWidget(label(tr("Vault"), navigation, QStringLiteral("paneTitle")), 1);
     m_newGroupButton = new QPushButton(tr("+ Group"), navigation);
     m_newGroupButton->setObjectName(QStringLiteral("newGroupButton"));
@@ -2341,25 +2787,32 @@ QWidget* ModernWindow::createVaultPage()
     m_groups->setTextElideMode(Qt::ElideRight);
     m_groups->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_groups->setContextMenuPolicy(Qt::CustomContextMenu);
-    m_groups->setRootIsDecorated(true);
+    m_groups->setRootIsDecorated(false);
     m_groups->setIndentation(14);
     m_groups->setMouseTracking(true);
     m_groups->setItemDelegate(new SidebarDelegate(m_groups));
-    dropGroups->setDropCallback([this](const QUuid& entryId, const QUuid& targetGroupId, bool toBin) {
+    m_groups->viewport()->installEventFilter(this);
+    dropGroups->setDropCallback([this](const QUuid& entryId, SidebarDropTarget target, const QUuid& targetGroupId) {
         if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
             return;
         }
-        if (toBin) {
+        switch (target) {
+        case SidebarDropTarget::RecycleBin:
             deleteOrRecycleEntry(entryId);
-        } else {
+            break;
+        case SidebarDropTarget::Favorites:
+            setEntriesFavorite({entryId}, true);
+            break;
+        case SidebarDropTarget::Group:
             moveEntryToGroup(entryId, targetGroupId);
+            break;
         }
     });
     navLayout->addWidget(m_groups, 1);
 
     auto* listPane = new QWidget(m_splitter);
     auto* listLayout = new QVBoxLayout(listPane);
-    listLayout->setContentsMargins(6, 0, 6, 0);
+    listLayout->setContentsMargins(4, 0, 4, 0);
     listLayout->setSpacing(8);
 
     auto* listHeader = new QHBoxLayout;
@@ -2370,19 +2823,30 @@ QWidget* ModernWindow::createVaultPage()
     m_entriesCountLabel->setWordWrap(false);
     listHeader->addWidget(m_entriesCountLabel, 1);
 
-    m_newEntryButton = new QPushButton(tr("New"), listPane);
-    m_newEntryButton->setObjectName(QStringLiteral("newEntryButton"));
-    m_newEntryButton->setProperty("role", QStringLiteral("primaryAction"));
-    listHeader->addWidget(m_newEntryButton);
+    m_newEntrySplitGroup = new QFrame(listPane);
+    m_newEntrySplitGroup->setObjectName(QStringLiteral("newEntrySplitGroup"));
+    auto* splitLayout = new QHBoxLayout(m_newEntrySplitGroup);
+    splitLayout->setContentsMargins(0, 0, 0, 0);
+    splitLayout->setSpacing(0);
 
-    m_newTemplateButton = new QPushButton(tr("Template"), listPane);
+    m_newEntryButton = new QPushButton(tr("+ New"), m_newEntrySplitGroup);
+    m_newEntryButton->setObjectName(QStringLiteral("newEntryButton"));
+    m_newEntryButton->setProperty("role", QStringLiteral("splitPrimaryLeft"));
+
+    m_newTemplateButton = new QPushButton(QString(), m_newEntrySplitGroup);
     m_newTemplateButton->setObjectName(QStringLiteral("newTemplateButton"));
-    m_newTemplateButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_newTemplateButton->setProperty("role", QStringLiteral("splitPrimaryRight"));
     m_newTemplateButton->setProperty("hasMenu", true);
+    m_newTemplateButton->setFixedWidth(26);
+    m_newTemplateButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     m_newTemplateButton->setToolTip(tr("New entry from template"));
+    m_newTemplateButton->setAccessibleName(tr("New entry from template"));
     buildNewTemplateMenu();
     m_newTemplateButton->setMenu(m_newTemplateMenu);
-    listHeader->addWidget(m_newTemplateButton);
+
+    splitLayout->addWidget(m_newEntryButton);
+    splitLayout->addWidget(m_newTemplateButton);
+    listHeader->addWidget(m_newEntrySplitGroup);
     listLayout->addLayout(listHeader);
 
     m_search = new QLineEdit(listPane);
@@ -2405,18 +2869,28 @@ QWidget* ModernWindow::createVaultPage()
     searchRow->addWidget(m_searchHelpButton);
     listLayout->addLayout(searchRow);
 
-    auto* filterRow = new QHBoxLayout;
-    filterRow->setSpacing(6);
-    m_filterTotpButton = new QPushButton(tr("2FA"), listPane);
-    m_filterTotpButton->setObjectName(QStringLiteral("filterTotpButton"));
-    m_filterTotpButton->setCheckable(true);
-    m_filterTotpButton->setProperty("role", QStringLiteral("filterChip"));
+    m_quickFilterScroll = new QScrollArea(listPane);
+    m_quickFilterScroll->setObjectName(QStringLiteral("quickFilterChipScroll"));
+    m_quickFilterScroll->setFrameShape(QFrame::NoFrame);
+    m_quickFilterScroll->setWidgetResizable(true);
+    m_quickFilterScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_quickFilterScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_quickFilterScroll->setFixedHeight(32);
 
-    m_filterUrlButton = new QPushButton(tr("Has URL"), listPane);
-    m_filterUrlButton->setObjectName(QStringLiteral("filterUrlButton"));
-    m_filterUrlButton->setCheckable(true);
-    m_filterUrlButton->setProperty("role", QStringLiteral("filterChip"));
+    m_quickFilterContainer = new QWidget(m_quickFilterScroll);
+    m_quickFilterContainer->setObjectName(QStringLiteral("quickFilterChipContainer"));
+    m_quickFilterLayout = new QHBoxLayout(m_quickFilterContainer);
+    m_quickFilterLayout->setContentsMargins(0, 2, 0, 2);
+    m_quickFilterLayout->setSpacing(6);
+    m_quickFilterLayout->addStretch(1);
+    m_quickFilterScroll->setWidget(m_quickFilterContainer);
+    if (m_quickFilterScroll->viewport()) {
+        m_quickFilterScroll->viewport()->installEventFilter(this);
+    }
+    listLayout->addWidget(m_quickFilterScroll);
 
+    auto* sortRow = new QHBoxLayout;
+    sortRow->setSpacing(6);
     m_clearFiltersButton = new QPushButton(tr("Reset"), listPane);
     m_clearFiltersButton->setObjectName(QStringLiteral("clearFiltersButton"));
     m_clearFiltersButton->setProperty("role", QStringLiteral("filterChip"));
@@ -2431,16 +2905,15 @@ QWidget* ModernWindow::createVaultPage()
     m_sortCombo->addItem(tr("Created"), static_cast<int>(VaultSession::SortOrder::CreatedDesc));
     m_sortCombo->addItem(tr("Group order"), static_cast<int>(VaultSession::SortOrder::GroupOrder));
 
-    filterRow->addWidget(m_filterTotpButton);
-    filterRow->addWidget(m_filterUrlButton);
-    filterRow->addWidget(m_clearFiltersButton);
-    filterRow->addStretch();
-    filterRow->addWidget(m_sortCombo);
-    listLayout->addLayout(filterRow);
+    sortRow->addWidget(m_clearFiltersButton);
+    sortRow->addStretch();
+    sortRow->addWidget(m_sortCombo);
+    listLayout->addLayout(sortRow);
 
     m_entries = new EntryDragListWidget(listPane);
     m_entries->setObjectName(QStringLiteral("entryList"));
     m_entries->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_entries->setUniformItemSizes(true);
     m_entries->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_entries->setContextMenuPolicy(Qt::CustomContextMenu);
     m_entries->setMouseTracking(true);
@@ -2475,33 +2948,29 @@ QWidget* ModernWindow::createVaultPage()
     }
 
     connect(m_groups, &QTreeWidget::currentItemChanged, this, &ModernWindow::onGroupChanged);
+    connect(m_groups, &QTreeWidget::itemClicked, this, &ModernWindow::onSidebarItemClicked);
     connect(m_groups, &QWidget::customContextMenuRequested, this, &ModernWindow::showGroupContextMenu);
     connect(m_newGroupButton, &QPushButton::clicked, this, [this] { createGroupInteractive(); });
     connect(m_search, &QLineEdit::textChanged, this, [this](const QString& text) {
         if (text.isEmpty()) {
             m_searchDebounceTimer.stop();
-            updateEntries();
+            updateEntries({}, false);
         } else if (!config()->get(Config::GUI_SearchWaitForEnter).toBool()) {
             m_searchDebounceTimer.start();
         }
     });
     connect(m_search, &QLineEdit::returnPressed, this, [this] {
         m_searchDebounceTimer.stop();
-        updateEntries();
+        updateEntries({}, false);
     });
-    connect(m_filterTotpButton, &QPushButton::toggled, this, [this] { updateEntries(); });
-    connect(m_filterUrlButton, &QPushButton::toggled, this, [this] { updateEntries(); });
     connect(m_clearFiltersButton, &QPushButton::clicked, this, [this] {
         const QSignalBlocker blockSearch(m_search);
-        const QSignalBlocker blockTotp(m_filterTotpButton);
-        const QSignalBlocker blockUrl(m_filterUrlButton);
         m_searchDebounceTimer.stop();
         m_search->clear();
-        m_filterTotpButton->setChecked(false);
-        m_filterUrlButton->setChecked(false);
-        updateEntries();
+        setQuickFilter(QuickFilterKind::All);
     });
-    connect(m_sortCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { updateEntries(); });
+    connect(
+        m_sortCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { updateEntries({}, false, true); });
     connect(m_searchHelpButton, &QToolButton::clicked, this, &ModernWindow::toggleSearchHelp);
     connect(m_entries, &QListWidget::currentItemChanged, this, &ModernWindow::onEntryChanged);
     connect(m_entries, &QListWidget::itemSelectionChanged, this, &ModernWindow::onEntrySelectionChanged);
@@ -2859,6 +3328,10 @@ void ModernWindow::onHardwareKeysDetected(bool found)
         m_refreshHardwareKeys->setEnabled(!m_unlocking);
     }
     if (!m_useHardwareKey || !m_hardwareKeyCombo) {
+        if (m_quickUnlockDialog) {
+            m_quickUnlockDialog->setHardwareKeys(found ? YubiKey::instance()->foundKeys() : YubiKey::KeyMap{},
+                                                 m_rememberedYubiKeySlot);
+        }
         return;
     }
 
@@ -2871,6 +3344,9 @@ void ModernWindow::onHardwareKeysDetected(bool found)
         m_hardwareKeyCombo->setEnabled(false);
         m_useHardwareKey->setChecked(false);
         m_useHardwareKey->setEnabled(false);
+        if (m_quickUnlockDialog) {
+            m_quickUnlockDialog->setHardwareKeys({}, m_rememberedYubiKeySlot);
+        }
         return;
     }
 
@@ -2892,6 +3368,9 @@ void ModernWindow::onHardwareKeysDetected(bool found)
         m_useHardwareKey->setChecked(false);
         m_useHardwareKey->setEnabled(false);
         m_hardwareKeyCombo->setEnabled(false);
+        if (m_quickUnlockDialog) {
+            m_quickUnlockDialog->setHardwareKeys({}, m_rememberedYubiKeySlot);
+        }
         return;
     }
 
@@ -2899,6 +3378,9 @@ void ModernWindow::onHardwareKeysDetected(bool found)
     m_useHardwareKey->setEnabled(allowSelect);
     m_useHardwareKey->setChecked(allowSelect && matchedRemembered);
     m_hardwareKeyCombo->setEnabled(allowSelect && matchedRemembered);
+    if (m_quickUnlockDialog) {
+        m_quickUnlockDialog->setHardwareKeys(keys, m_rememberedYubiKeySlot);
+    }
 }
 
 void ModernWindow::setUnlockStatus(const QString& text, bool isError)
@@ -3036,10 +3518,15 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
     m_searchDebounceTimer.stop();
     m_autoSavePending = false;
     ++m_healthScanGeneration;
+    m_healthScanActive = false;
+    ++m_fileHashGeneration;
+    cancelPendingEntryUpdates();
     m_pendingReload = false;
     m_pendingReloadTriggeredBySave = false;
     m_pendingGlobalAutoType = false;
+    m_relockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    closeQuickUnlockDialog();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
@@ -3097,21 +3584,32 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
 
 void ModernWindow::unlock(const QString& password)
 {
-    if (m_session.isBusy() || m_unlocking) {
-        return;
-    }
     QSharedPointer<ChallengeResponseKey> crKey;
     if (m_useHardwareKey && m_useHardwareKey->isChecked() && m_hardwareKeyCombo
         && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
         crKey = QSharedPointer<ChallengeResponseKey>::create(m_hardwareKeyCombo->currentData().value<YubiKeySlot>());
     }
-    const auto keyFile = m_keyFile->text();
+    const auto keyFile = m_keyFile ? m_keyFile->text() : QString();
+    unlockWithCredentials(password, keyFile, crKey, false);
+}
+
+bool ModernWindow::unlockWithCredentials(const QString& password,
+                                         const QString& keyFile,
+                                         const QSharedPointer<ChallengeResponseKey>& crKey,
+                                         bool fromQuickDialog)
+{
+    if (m_session.isBusy() || m_unlocking) {
+        return false;
+    }
     const auto dbPath = m_path;
     QString error;
 
     m_unlocking = true;
     setUnlockBusy(true);
     setUnlockStatus(tr("Unlocking database…"), false);
+    if (fromQuickDialog && m_quickUnlockDialog) {
+        m_quickUnlockDialog->setBusy(true, tr("Unlocking database…"));
+    }
     QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 
     const bool opened = m_session.unlock(dbPath, password, keyFile, &error, crKey);
@@ -3121,16 +3619,25 @@ void ModernWindow::unlock(const QString& password)
 
     if (!opened) {
         setUnlockStatus(error, true);
-        if (m_password) {
+        if (fromQuickDialog && m_quickUnlockDialog) {
+            m_quickUnlockDialog->setError(error);
+        } else if (m_password) {
             m_password->setFocus();
             m_password->selectAll();
         }
-        return;
+        return false;
     }
 
     if (m_password) {
         m_password->clear();
     }
+    if (fromQuickDialog && m_keyFile) {
+        m_keyFile->setText(keyFile);
+    }
+    if (fromQuickDialog && m_quickUnlockDialog) {
+        m_quickUnlockDialog->setBusy(false);
+    }
+    closeQuickUnlockDialog();
     setUnlockStatus({}, false);
     if (!dbPath.isEmpty() && config()->get(Config::RememberLastKeyFiles).toBool()) {
         const auto dbKey = QDir::toNativeSeparators(QFileInfo(dbPath).absoluteFilePath());
@@ -3162,11 +3669,16 @@ void ModernWindow::unlock(const QString& password)
         const auto search = m_pendingGlobalAutoTypeSearch;
         m_pendingGlobalAutoType = false;
         m_pendingGlobalAutoTypeSearch.clear();
+        m_relockAfterAutoType = config()->get(Config::Security_RelockAutoType).toBool();
         QTimer::singleShot(0, this, [this, search] {
             if (m_session.isUnlocked()) {
                 if (auto db = m_session.legacyDatabase()) {
                     autoType()->performGlobalAutoType({db}, search);
+                } else {
+                    m_relockAfterAutoType = false;
                 }
+            } else {
+                m_relockAfterAutoType = false;
             }
         });
     }
@@ -3174,6 +3686,7 @@ void ModernWindow::unlock(const QString& password)
     if (!wasBrowserUnlock && !wasGlobalAutoType && config()->get(Config::MinimizeAfterUnlock).toBool()) {
         minimizeOrHide();
     }
+    return true;
 }
 
 void ModernWindow::lock()
@@ -3181,15 +3694,25 @@ void ModernWindow::lock()
     m_externalMutationTimer.stop();
     m_searchDebounceTimer.stop();
     m_syncAgeTimer.stop();
+    m_rootPopCandidate = nullptr;
+    m_activeTemplateId.clear();
+    m_foldersExpanded = false;
+    m_quickFilter = QuickFilterKind::All;
+    m_quickFilterTemplateId.clear();
     m_lastSyncError.clear();
     m_lastSyncErrorProfile.clear();
     hideSyncBanner();
     m_autoSavePending = false;
     ++m_healthScanGeneration;
+    m_healthScanActive = false;
+    ++m_fileHashGeneration;
+    cancelPendingEntryUpdates();
     m_pendingReload = false;
     m_pendingReloadTriggeredBySave = false;
     m_pendingGlobalAutoType = false;
+    m_relockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    closeQuickUnlockDialog();
     AutoTypeQuickDialog::clearRecentState();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
@@ -3508,9 +4031,10 @@ void ModernWindow::syncWithRemote(const QString& profileName)
         m_newTemplateButton->setEnabled(editable);
         m_customIconCache.clear();
         m_resolvedIconCache.clear();
+        m_session.invalidateSnapshot();
         refreshGroups();
         updateEntries(m_currentEntryId);
-        refreshCurrentDbFileHash();
+        refreshCurrentDbFileHash(false);
     }
 
     if (result.success) {
@@ -3616,6 +4140,7 @@ void ModernWindow::mergeFromDatabase()
         m_newTemplateButton->setEnabled(editable);
         m_customIconCache.clear();
         m_resolvedIconCache.clear();
+        m_session.invalidateSnapshot();
         refreshGroups();
         updateEntries(m_currentEntryId);
         refreshCurrentDbFileHash();
@@ -3657,13 +4182,30 @@ void ModernWindow::refreshRemoteSyncContext()
     updateSyncUi();
 }
 
-void ModernWindow::refreshCurrentDbFileHash()
+void ModernWindow::refreshCurrentDbFileHash(bool allowAsync)
 {
+    const quint64 generation = ++m_fileHashGeneration;
     if (!m_session.isUnlocked() || m_session.filePath().isEmpty()) {
         m_currentDbFileSha256.clear();
         return;
     }
-    m_currentDbFileSha256 = RemoteSyncState::computeFileSha256(m_session.filePath());
+
+    const QString path = m_session.filePath();
+    if (!allowAsync || QFileInfo(path).size() < 512 * 1024) {
+        m_currentDbFileSha256 = RemoteSyncState::computeFileSha256(path);
+        return;
+    }
+
+    AsyncTask::runThenCallback([path]() { return RemoteSyncState::computeFileSha256(path); },
+                               this,
+                               [this, generation, path](const QString& sha256) {
+                                   if (generation != m_fileHashGeneration || !m_session.isUnlocked()
+                                       || m_session.filePath() != path) {
+                                       return;
+                                   }
+                                   m_currentDbFileSha256 = sha256;
+                                   updateSyncUi();
+                               });
 }
 
 void ModernWindow::updateSyncUi()
@@ -3931,6 +4473,7 @@ void ModernWindow::openDatabaseSettings(int initialPage, int securityTab)
             }
             m_customIconCache.clear();
             m_resolvedIconCache.clear();
+            m_session.invalidateSnapshot();
             updateSaveAction();
             if (config()->get(Config::AutoSaveAfterEveryChange).toBool() && m_session.hasChanges()) {
                 save();
@@ -3962,6 +4505,7 @@ void ModernWindow::openDatabaseReports()
         }
         m_customIconCache.clear();
         m_resolvedIconCache.clear();
+        m_session.invalidateSnapshot();
         updateSaveAction();
         if (config()->get(Config::AutoSaveAfterEveryChange).toBool() && m_session.hasChanges()) {
             save();
@@ -4081,10 +4625,15 @@ void ModernWindow::updateSaveAction()
 
 void ModernWindow::refreshGroups(const QUuid& selectGroupId)
 {
+    m_rootPopCandidate = nullptr;
     if (!selectGroupId.isNull()) {
         m_activeSmartFilter = VaultSession::SmartFilter::None;
         m_currentGroupId = selectGroupId;
         m_activeTag.clear();
+        m_activeTemplateId.clear();
+        m_foldersExpanded = true;
+    } else if (m_activeSmartFilter == VaultSession::SmartFilter::None && !m_currentGroupId.isNull()) {
+        m_foldersExpanded = true;
     }
 
     const QSignalBlocker blocker(m_groups);
@@ -4092,25 +4641,26 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
     const auto restoreGroupUpdates = qScopeGuard([this] { m_groups->setUpdatesEnabled(true); });
     m_groups->clear();
 
-    const auto addSection = [&](const QString& title) {
+    const auto addSection = [&](const QString& title, bool collapsible = false, bool expanded = false) {
         auto* header = new QTreeWidgetItem(QStringList{title});
         header->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::SectionHeader));
-        header->setFlags(Qt::NoItemFlags);
+        header->setData(0, ModernTheme::CollapsibleRole, collapsible);
+        header->setData(0, ModernTheme::ExpandedRole, expanded);
+        header->setFlags(collapsible ? Qt::ItemIsEnabled : Qt::NoItemFlags);
         m_groups->addTopLevelItem(header);
+        return header;
     };
 
-    const auto addSmartItem =
-        [&](const QString& title, VaultSession::SmartFilter smart, const QString& iconName, int count) {
-            auto* item = new QTreeWidgetItem(QStringList{title});
-            item->setIcon(0, icons()->icon(iconName));
-            item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::SmartFilter));
-            item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(smart));
-            item->setData(0, ModernTheme::CountRole, count);
-            m_groups->addTopLevelItem(item);
-            return item;
-        };
+    const auto addSmartItem = [&](const QString& title, VaultSession::SmartFilter smart, const QIcon& icon, int count) {
+        auto* item = new QTreeWidgetItem(QStringList{title});
+        item->setIcon(0, icon);
+        item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::SmartFilter));
+        item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(smart));
+        item->setData(0, ModernTheme::CountRole, count);
+        m_groups->addTopLevelItem(item);
+        return item;
+    };
 
-    addSection(tr("Filters"));
     bool weakCountComplete = true;
     const auto stats = m_session.summaryFast(&weakCountComplete);
     const auto allGroups = m_session.groups();
@@ -4122,62 +4672,119 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
         }
     }
 
-    addSmartItem(
-        tr("All Items"), VaultSession::SmartFilter::AllItems, QStringLiteral("database-search"), stats.totalEntries);
-    addSmartItem(
-        tr("One-time passwords"), VaultSession::SmartFilter::WithTotp, QStringLiteral("totp"), stats.totpEntries);
-    addSmartItem(tr("Weak passwords"), VaultSession::SmartFilter::Weak, QStringLiteral("health"), stats.weakEntries);
-    if (stats.expiredEntries > 0) {
-        addSmartItem(
-            tr("Expired"), VaultSession::SmartFilter::Expired, QStringLiteral("entry-expire"), stats.expiredEntries);
-    }
-    QTreeWidgetItem* recycleBinItem = nullptr;
-    if (m_session.recycleBinEnabled() || stats.recycledEntries > 0 || hasRecycledGroups) {
-        recycleBinItem = addSmartItem(
-            tr("Recycle Bin"), VaultSession::SmartFilter::RecycleBin, QStringLiteral("trash"), stats.recycledEntries);
+    const bool isDark = ModernTheme::colors(QApplication::palette()).dark;
+    const auto favIcon = stats.favoriteEntries > 0
+                             ? QIcon(QStringLiteral(":/modern/icons/star-filled.svg"))
+                             : QIcon(isDark ? QStringLiteral(":/modern/icons/star-outline-dark.svg")
+                                            : QStringLiteral(":/modern/icons/star-outline-light.svg"));
+
+    // 1. Top items
+    addSmartItem(tr("All Items"),
+                 VaultSession::SmartFilter::AllItems,
+                 icons()->icon(QStringLiteral("database-search")),
+                 stats.totalEntries);
+    addSmartItem(tr("Favorites"), VaultSession::SmartFilter::Favorites, favIcon, stats.favoriteEntries);
+
+    // 2. Item Types & Templates
+    addSection(tr("Item Types & Templates"));
+    addSmartItem(tr("Logins"),
+                 VaultSession::SmartFilter::Logins,
+                 makeSidebarIcon({}, resolveIcon(0, {}, false, IconSize::Default), false),
+                 stats.loginEntries);
+    addSmartItem(tr("Two-Factor (2FA)"),
+                 VaultSession::SmartFilter::WithTotp,
+                 icons()->icon(QStringLiteral("totp")),
+                 stats.totpEntries);
+    addSmartItem(tr("Passkeys"),
+                 VaultSession::SmartFilter::Passkeys,
+                 icons()->icon(QStringLiteral("passkey")),
+                 stats.passkeyEntries);
+
+    const auto availableTemplates = m_session.templates();
+    for (const auto& tmpl : availableTemplates) {
+        auto* item = new QTreeWidgetItem(QStringList{tmpl.name});
+        item->setIcon(0,
+                      makeSidebarIcon(
+                          tmpl.iconUuid, resolveIcon(tmpl.iconNumber, tmpl.iconUuid, false, IconSize::Default), false));
+        item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Template));
+        item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::Template));
+        item->setData(0, ModernTheme::TemplateIdRole, tmpl.id);
+        item->setData(0, ModernTheme::CountRole, stats.templateCounts.value(tmpl.id, 0));
+        m_groups->addTopLevelItem(item);
     }
 
-    addSection(tr("Groups"));
+    auto* manageTemplatesItem = new QTreeWidgetItem(QStringList{tr("Manage Templates…")});
+    manageTemplatesItem->setIcon(0, icons()->icon(QStringLiteral("entry-edit")));
+    manageTemplatesItem->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Action));
+    manageTemplatesItem->setData(0, ModernTheme::ActionIdRole, QStringLiteral("manage_templates"));
+    manageTemplatesItem->setFlags(Qt::ItemIsEnabled);
+    m_groups->addTopLevelItem(manageTemplatesItem);
+
+    // 3. Collapsible Folders (system Templates group and Recycle Bin hidden)
+    auto* foldersHeader = addSection(tr("Folders"), true, m_foldersExpanded);
     const auto legacyDb = m_session.legacyDatabase();
     QHash<QUuid, QTreeWidgetItem*> items;
+    QSet<QUuid> skippedSystemGroups;
+    QList<VaultSession::GroupItem> recycledGroups;
+    int visibleUserFolders = 0;
+
     for (const auto& group : allGroups) {
         if (group.isRecycleBin) {
             continue;
         }
+        if (group.isRecycled) {
+            recycledGroups.append(group);
+            continue;
+        }
+        if (group.isTemplatesGroup || skippedSystemGroups.contains(group.parent)) {
+            skippedSystemGroups.insert(group.id);
+            continue;
+        }
+
         auto* item = new QTreeWidgetItem(QStringList{group.name});
         auto iconPixmap = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
+        bool hasOverlayBadge = false;
         if (const auto* rawGroup = legacyDb ? legacyDb->rootGroup()->findGroupByUuid(group.id) : nullptr) {
             if (KeeShare::isShared(rawGroup)) {
                 iconPixmap = KeeShare::indicatorBadge(rawGroup, iconPixmap);
+                hasOverlayBadge = true;
                 const auto shareLabel = KeeShare::sharingLabel(rawGroup);
                 if (!shareLabel.isEmpty()) {
                     item->setToolTip(0, shareLabel);
                 }
             }
         }
-        item->setIcon(0, QIcon(iconPixmap));
+        item->setIcon(0, makeSidebarIcon(group.iconUuid, iconPixmap, hasOverlayBadge));
         item->setData(0, Qt::UserRole, group.id);
         item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Group));
         item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::None));
         item->setData(0, ModernTheme::CountRole, group.entryCount);
-        item->setData(0, ModernTheme::RecycledRole, group.isRecycled);
-        if (group.isRecycled) {
-            if (auto* parent = items.value(group.parent)) {
-                parent->addChild(item);
-            } else if (recycleBinItem) {
-                recycleBinItem->addChild(item);
-            } else {
-                m_groups->addTopLevelItem(item);
-            }
-        } else if (auto* parent = items.value(group.parent)) {
+        item->setData(0, ModernTheme::RecycledRole, false);
+
+        if (auto* parent = items.value(group.parent)) {
             parent->addChild(item);
         } else {
+            item->setData(0, ModernTheme::FolderSectionItemRole, true);
             m_groups->addTopLevelItem(item);
+            item->setHidden(!m_foldersExpanded);
+        }
+        if (!group.isRoot) {
+            ++visibleUserFolders;
         }
         items.insert(group.id, item);
     }
-    m_groups->expandToDepth(1);
+    foldersHeader->setData(0, ModernTheme::CountRole, visibleUserFolders);
 
+    auto* newFolderItem = new QTreeWidgetItem(QStringList{tr("+ New Folder…")});
+    newFolderItem->setIcon(0, icons()->icon(QStringLiteral("group-new")));
+    newFolderItem->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Action));
+    newFolderItem->setData(0, ModernTheme::ActionIdRole, QStringLiteral("new_folder"));
+    newFolderItem->setData(0, ModernTheme::FolderSectionItemRole, true);
+    newFolderItem->setFlags(Qt::ItemIsEnabled);
+    m_groups->addTopLevelItem(newFolderItem);
+    newFolderItem->setHidden(!m_foldersExpanded);
+
+    // 4. Tags (Favorite already excluded in VaultSession::tagItems)
     const auto tagList = m_session.tagItems();
     if (!tagList.isEmpty()) {
         addSection(tr("Tags"));
@@ -4192,20 +4799,115 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
         }
     }
 
-    auto* target = findSidebarTarget(m_groups, m_activeSmartFilter, m_currentGroupId, m_activeTag);
+    // 5. Watchtower & Trash
+    addSection(tr("Watchtower & Trash"));
+    auto* weakItem = addSmartItem(tr("Weak Passwords"),
+                                  VaultSession::SmartFilter::Weak,
+                                  icons()->icon(QStringLiteral("health")),
+                                  stats.weakEntries);
+    weakItem->setData(0, ModernTheme::WarnCountRole, true);
+
+    auto* reusedItem = addSmartItem(tr("Reused Passwords"),
+                                    VaultSession::SmartFilter::Reused,
+                                    icons()->icon(QStringLiteral("entry-clone")),
+                                    stats.reusedEntries);
+    reusedItem->setData(0, ModernTheme::DangerCountRole, true);
+
+    auto* expiredItem = addSmartItem(tr("Expired"),
+                                     VaultSession::SmartFilter::Expired,
+                                     icons()->icon(QStringLiteral("entry-expire")),
+                                     stats.expiredEntries);
+    expiredItem->setData(0, ModernTheme::DangerCountRole, true);
+
+    auto* expiringSoonItem = addSmartItem(tr("Expiring Within 30 Days"),
+                                          VaultSession::SmartFilter::ExpiringSoon,
+                                          icons()->icon(QStringLiteral("dialog-warning")),
+                                          stats.expiringSoonEntries);
+    expiringSoonItem->setData(0, ModernTheme::WarnCountRole, true);
+
+    QTreeWidgetItem* recycleBinItem = nullptr;
+    if (m_session.recycleBinEnabled() || stats.recycledEntries > 0 || hasRecycledGroups) {
+        recycleBinItem = addSmartItem(tr("Recycle Bin"),
+                                      VaultSession::SmartFilter::RecycleBin,
+                                      icons()->icon(QStringLiteral("trash")),
+                                      stats.recycledEntries);
+    }
+
+    for (const auto& group : recycledGroups) {
+        auto* item = new QTreeWidgetItem(QStringList{group.name});
+        auto iconPixmap = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
+        item->setIcon(0, makeSidebarIcon(group.iconUuid, iconPixmap, false));
+        item->setData(0, Qt::UserRole, group.id);
+        item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Group));
+        item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::None));
+        item->setData(0, ModernTheme::CountRole, group.entryCount);
+        item->setData(0, ModernTheme::RecycledRole, true);
+        if (auto* parent = items.value(group.parent)) {
+            parent->addChild(item);
+        } else if (recycleBinItem) {
+            recycleBinItem->addChild(item);
+        } else {
+            m_groups->addTopLevelItem(item);
+        }
+        items.insert(group.id, item);
+    }
+
+    m_groups->expandToDepth(1);
+
+    auto* target = findSidebarTarget(m_groups, m_activeSmartFilter, m_currentGroupId, m_activeTag, m_activeTemplateId);
     if (!target) {
         m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
         m_currentGroupId = QUuid();
         m_activeTag.clear();
+        m_activeTemplateId.clear();
         target = findSidebarTarget(m_groups, m_activeSmartFilter, {}, {});
     }
     if (target) {
+        if (static_cast<ModernTheme::SidebarKind>(target->data(0, ModernTheme::KindRole).toInt())
+                == ModernTheme::SidebarKind::Group
+            && !target->data(0, ModernTheme::RecycledRole).toBool() && !m_foldersExpanded) {
+            setFoldersSectionExpanded(true);
+        }
+        for (auto* p = target->parent(); p; p = p->parent()) {
+            m_groups->expandItem(p);
+        }
         m_groups->setCurrentItem(target);
     }
     updateSearchPlaceholder();
+    rebuildQuickFilterChips();
+    updateNewEntryButtonContext();
     if (!weakCountComplete) {
         scheduleAsyncWeakPasswordScan();
     }
+}
+
+void ModernWindow::setFoldersSectionExpanded(bool expanded)
+{
+    m_foldersExpanded = expanded;
+    if (!m_groups) {
+        return;
+    }
+    const QSignalBlocker blocker(m_groups);
+    m_groups->setUpdatesEnabled(false);
+    const auto restoreUpdates = qScopeGuard([this] { m_groups->setUpdatesEnabled(true); });
+    for (int i = 0; i < m_groups->topLevelItemCount(); ++i) {
+        auto* item = m_groups->topLevelItem(i);
+        if (!item) {
+            continue;
+        }
+        const auto kind = static_cast<ModernTheme::SidebarKind>(item->data(0, ModernTheme::KindRole).toInt());
+        if (kind == ModernTheme::SidebarKind::SectionHeader && item->data(0, ModernTheme::CollapsibleRole).toBool()) {
+            item->setData(0, ModernTheme::ExpandedRole, expanded);
+        }
+        if (item->data(0, ModernTheme::FolderSectionItemRole).toBool()) {
+            item->setHidden(!expanded);
+            if (expanded && kind == ModernTheme::SidebarKind::Group) {
+                m_groups->expandItem(item);
+            }
+        }
+    }
+    m_groups->doItemsLayout();
+    m_groups->viewport()->update();
 }
 
 void ModernWindow::scheduleAsyncWeakPasswordScan()
@@ -4219,11 +4921,16 @@ void ModernWindow::scheduleAsyncWeakPasswordScan()
     }
 
     const quint64 generation = ++m_healthScanGeneration;
+    m_healthScanActive = true;
     AsyncTask::runThenCallback(
         [tasks = std::move(tasks)]() mutable { return VaultSession::evaluatePasswordBatch(std::move(tasks)); },
         this,
         [this, generation](const QVector<VaultSession::PasswordHealthResult>& results) {
-            if (generation != m_healthScanGeneration || !m_session.isUnlocked() || m_session.isBusy()) {
+            if (generation != m_healthScanGeneration) {
+                return;
+            }
+            m_healthScanActive = false;
+            if (!m_session.isUnlocked() || m_session.isBusy()) {
                 return;
             }
             m_session.applyPasswordHealthResults(results);
@@ -4242,34 +4949,92 @@ void ModernWindow::scheduleAsyncWeakPasswordScan()
                     break;
                 }
             }
-            if (m_activeSmartFilter == VaultSession::SmartFilter::Weak && !m_editor) {
-                updateEntries(m_currentEntryId);
+            const bool showingWeakQuery =
+                m_search && m_search->text().contains(QLatin1String("is:weak"), Qt::CaseInsensitive);
+            if ((m_activeSmartFilter == VaultSession::SmartFilter::Weak || showingWeakQuery) && !m_editor) {
+                updateEntries(m_currentEntryId, false);
             }
         });
 }
 
-void ModernWindow::selectSidebarItem(VaultSession::SmartFilter smart, const QUuid& groupId, const QString& tag)
+void ModernWindow::selectSidebarItem(VaultSession::SmartFilter smart,
+                                     const QUuid& groupId,
+                                     const QString& tag,
+                                     const QString& templateId)
 {
     m_activeSmartFilter = smart;
     m_currentGroupId = (smart == VaultSession::SmartFilter::None) ? groupId : QUuid();
     m_activeTag = (smart == VaultSession::SmartFilter::Tag) ? tag : QString();
-    if (auto* target = findSidebarTarget(m_groups, m_activeSmartFilter, m_currentGroupId, m_activeTag)) {
+    m_activeTemplateId = (smart == VaultSession::SmartFilter::Template) ? templateId : QString();
+    if (auto* target =
+            findSidebarTarget(m_groups, m_activeSmartFilter, m_currentGroupId, m_activeTag, m_activeTemplateId)) {
+        if (static_cast<ModernTheme::SidebarKind>(target->data(0, ModernTheme::KindRole).toInt())
+                == ModernTheme::SidebarKind::Group
+            && !target->data(0, ModernTheme::RecycledRole).toBool() && !m_foldersExpanded) {
+            setFoldersSectionExpanded(true);
+        }
         const QSignalBlocker block(m_groups);
         m_groups->setCurrentItem(target);
     }
+    m_quickFilter = QuickFilterKind::All;
+    m_quickFilterTemplateId.clear();
+    rebuildQuickFilterChips();
+    updateNewEntryButtonContext();
     updateSearchPlaceholder();
+}
+
+void ModernWindow::onSidebarItemClicked(QTreeWidgetItem* item, int /*column*/)
+{
+    auto* rootPopItem = std::exchange(m_rootPopCandidate, nullptr);
+    if (!item || !m_session.isUnlocked() || m_session.isBusy()) {
+        return;
+    }
+
+    const auto kind = static_cast<ModernTheme::SidebarKind>(item->data(0, ModernTheme::KindRole).toInt());
+    if (kind == ModernTheme::SidebarKind::SectionHeader) {
+        if (item->data(0, ModernTheme::CollapsibleRole).toBool()) {
+            setFoldersSectionExpanded(!m_foldersExpanded);
+        }
+        return;
+    }
+    if (kind == ModernTheme::SidebarKind::Action) {
+        const auto actionId = item->data(0, ModernTheme::ActionIdRole).toString();
+        if (actionId == QLatin1String("manage_templates")) {
+            openTemplateManager();
+        } else if (actionId == QLatin1String("new_folder")) {
+            createGroupInteractive();
+        }
+        return;
+    }
+
+    if (item == rootPopItem && !m_editor) {
+        if (m_search) {
+            const QSignalBlocker blockSearch(m_search);
+            m_searchDebounceTimer.stop();
+            m_search->clear();
+        }
+        m_quickFilter = QuickFilterKind::All;
+        m_quickFilterTemplateId.clear();
+        rebuildQuickFilterChips();
+        updateNewEntryButtonContext();
+        updateEntries({}, false);
+        if (m_entries) {
+            m_entries->scrollToTop();
+        }
+    }
 }
 
 void ModernWindow::onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous)
 {
-    if (current
-        && static_cast<ModernTheme::SidebarKind>(current->data(0, ModernTheme::KindRole).toInt())
-               == ModernTheme::SidebarKind::SectionHeader) {
-        if (previous) {
-            const QSignalBlocker blocker(m_groups);
-            m_groups->setCurrentItem(previous);
+    if (current) {
+        const auto kind = static_cast<ModernTheme::SidebarKind>(current->data(0, ModernTheme::KindRole).toInt());
+        if (kind == ModernTheme::SidebarKind::SectionHeader || kind == ModernTheme::SidebarKind::Action) {
+            if (previous) {
+                const QSignalBlocker blocker(m_groups);
+                m_groups->setCurrentItem(previous);
+            }
+            return;
         }
-        return;
     }
 
     const auto nextSmart =
@@ -4277,20 +5042,22 @@ void ModernWindow::onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* pre
                 : VaultSession::SmartFilter::AllItems;
     const auto nextGroupId = current ? current->data(0, Qt::UserRole).toUuid() : QUuid();
     const auto nextTag = current ? current->data(0, ModernTheme::TagNameRole).toString() : QString();
+    const auto nextTemplateId = current ? current->data(0, ModernTheme::TemplateIdRole).toString() : QString();
 
     const auto prevSmart = m_activeSmartFilter;
     const auto prevGroupId = m_currentGroupId;
     const auto prevTag = m_activeTag;
+    const auto prevTemplateId = m_activeTemplateId;
 
     if (m_editor) {
         if (!confirmDiscardDraft()) {
             const QSignalBlocker blocker(m_groups);
-            if (auto* prevItem = findSidebarTarget(m_groups, prevSmart, prevGroupId, prevTag)) {
+            if (auto* prevItem = findSidebarTarget(m_groups, prevSmart, prevGroupId, prevTag, prevTemplateId)) {
                 m_groups->setCurrentItem(prevItem);
             }
             return;
         }
-        if (auto* nextItem = findSidebarTarget(m_groups, nextSmart, nextGroupId, nextTag)) {
+        if (auto* nextItem = findSidebarTarget(m_groups, nextSmart, nextGroupId, nextTag, nextTemplateId)) {
             const QSignalBlocker blocker(m_groups);
             m_groups->setCurrentItem(nextItem);
         }
@@ -4306,8 +5073,46 @@ void ModernWindow::onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* pre
     m_activeTag = (m_activeSmartFilter == VaultSession::SmartFilter::Tag && selected)
                       ? selected->data(0, ModernTheme::TagNameRole).toString()
                       : QString();
+    m_activeTemplateId = (m_activeSmartFilter == VaultSession::SmartFilter::Template && selected)
+                             ? selected->data(0, ModernTheme::TemplateIdRole).toString()
+                             : QString();
+    if (m_activeSmartFilter == VaultSession::SmartFilter::None && !m_currentGroupId.isNull() && !m_foldersExpanded
+        && selected && !selected->data(0, ModernTheme::RecycledRole).toBool()) {
+        setFoldersSectionExpanded(true);
+    }
+    m_quickFilter = QuickFilterKind::All;
+    m_quickFilterTemplateId.clear();
+    rebuildQuickFilterChips();
+    updateNewEntryButtonContext();
     updateSearchPlaceholder();
-    updateEntries();
+    updateEntries({}, false);
+}
+
+void ModernWindow::setEntriesFavorite(const QList<QUuid>& entryIds, bool favorite)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || entryIds.isEmpty()) {
+        return;
+    }
+    QString error;
+    if (!m_session.setFavorites(entryIds, favorite, &error)) {
+        if (!error.isEmpty()) {
+            statusBar()->showMessage(error, 5000);
+        }
+        return;
+    }
+    refreshGroups();
+    updateEntries(m_currentEntryId);
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+    if (entryIds.size() == 1) {
+        statusBar()->showMessage(favorite ? tr("Added to Favorites.") : tr("Removed from Favorites."), 3000);
+    } else {
+        statusBar()->showMessage(favorite ? tr("Added %n item(s) to Favorites.", "", entryIds.size())
+                                          : tr("Removed %n item(s) from Favorites.", "", entryIds.size()),
+                                 3000);
+    }
 }
 
 void ModernWindow::onEntryChanged(QListWidgetItem* current, QListWidgetItem* previous)
@@ -4329,6 +5134,11 @@ void ModernWindow::onEntryChanged(QListWidgetItem* current, QListWidgetItem* pre
     }
     const auto* selected = m_entries->currentItem();
     m_currentEntryId = selected ? selected->data(Qt::UserRole).toUuid() : QUuid();
+    if (m_entryBatchTimer.isActive()) {
+        m_pendingEntrySelectedFound = true;
+        m_pendingEntryForceDetail = false;
+        m_pendingEntryPrevId = m_currentEntryId;
+    }
     updateDetail();
 }
 
@@ -4379,14 +5189,36 @@ void ModernWindow::updateSearchPlaceholder()
     case VaultSession::SmartFilter::AllItems:
         m_search->setPlaceholderText(tr("Search all items…"));
         break;
+    case VaultSession::SmartFilter::Favorites:
+        m_search->setPlaceholderText(tr("Search Favorites…"));
+        break;
+    case VaultSession::SmartFilter::Logins:
+        m_search->setPlaceholderText(tr("Search logins…"));
+        break;
     case VaultSession::SmartFilter::WithTotp:
         m_search->setPlaceholderText(tr("Search 2FA items…"));
+        break;
+    case VaultSession::SmartFilter::Passkeys:
+        m_search->setPlaceholderText(tr("Search passkeys…"));
+        break;
+    case VaultSession::SmartFilter::Template:
+        if (const auto* item = m_groups ? m_groups->currentItem() : nullptr) {
+            m_search->setPlaceholderText(tr("Search %1…").arg(item->text(0)));
+        } else {
+            m_search->setPlaceholderText(tr("Search template items…"));
+        }
         break;
     case VaultSession::SmartFilter::Weak:
         m_search->setPlaceholderText(tr("Search weak passwords…"));
         break;
+    case VaultSession::SmartFilter::Reused:
+        m_search->setPlaceholderText(tr("Search reused passwords…"));
+        break;
     case VaultSession::SmartFilter::Expired:
         m_search->setPlaceholderText(tr("Search expired items…"));
+        break;
+    case VaultSession::SmartFilter::ExpiringSoon:
+        m_search->setPlaceholderText(tr("Search expiring items…"));
         break;
     case VaultSession::SmartFilter::RecycleBin:
         m_search->setPlaceholderText(tr("Search Recycle Bin…"));
@@ -4430,7 +5262,9 @@ void ModernWindow::toggleSearchHelp()
         const QList<QPair<QString, QString>> rows = {
             {QStringLiteral("title:  username:  url:  notes:"), tr("Match specific standard entry fields")},
             {QStringLiteral("tag:  group:  attr:  attach:"), tr("Match tags, group hierarchy, attributes, or files")},
-            {QStringLiteral("is:expired  is:weak  has:totp"), tr("Filter expired, weak, or 2FA entries")},
+            {QStringLiteral("is:favorite  is:totp  is:passkey"), tr("Filter favorites, 2FA, or passkey items")},
+            {QStringLiteral("is:weak  is:reused  is:expired  is:expiring"),
+             tr("Filter Watchtower security & expiry items")},
             {QStringLiteral("\"exact phrase\"  =exact  !exclude"), tr("Exact phrases, full matches, or negated terms")},
             {QStringLiteral("+case  *regex  ?single  a | b"), tr("Case-sensitive, wildcards/regex, or logical OR")},
         };
@@ -4580,23 +5414,27 @@ void ModernWindow::updateSession(bool unlocked)
     }
 
     {
+        cancelPendingEntryUpdates();
+        ++m_fileHashGeneration;
+        m_healthScanActive = false;
         const QSignalBlocker groupBlock(m_groups);
         const QSignalBlocker searchBlock(m_search);
-        const QSignalBlocker totpBlock(m_filterTotpButton);
-        const QSignalBlocker urlBlock(m_filterUrlButton);
         const QSignalBlocker sortBlock(m_sortCombo);
         const QSignalBlocker entryBlock(m_entries);
         m_groups->clear();
         m_searchDebounceTimer.stop();
         m_search->clear();
-        m_filterTotpButton->setChecked(false);
-        m_filterUrlButton->setChecked(false);
         m_sortCombo->setCurrentIndex(0);
         m_entries->clear();
     }
+    m_rootPopCandidate = nullptr;
     m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
     m_currentGroupId = QUuid();
     m_activeTag.clear();
+    m_activeTemplateId.clear();
+    m_foldersExpanded = false;
+    m_quickFilter = QuickFilterKind::All;
+    m_quickFilterTemplateId.clear();
     m_currentEntryId = QUuid();
     m_customIconCache.clear();
     m_resolvedIconCache.clear();
@@ -4609,10 +5447,21 @@ void ModernWindow::updateSession(bool unlocked)
         if (!m_session.canEdit()) {
             statusBar()->showMessage(tr("This database uses a newer KDBX version. Editing is disabled."));
         }
+#ifdef KPXC_FEATURE_SSHAGENT
+        if (!m_wasUnlocked) {
+            if (auto db = m_session.legacyDatabase()) {
+                sshAgent()->databaseUnlocked(db);
+            }
+        }
+#endif
         refreshGroups();
         updateEntries();
-    } else if (selected) {
-        m_password->setFocus();
+    } else {
+        rebuildQuickFilterChips();
+        updateNewEntryButtonContext();
+        if (selected) {
+            m_password->setFocus();
+        }
     }
 
     connectDatabaseSignals(unlocked ? m_session.legacyDatabase() : QSharedPointer<Database>{});
@@ -4626,14 +5475,6 @@ void ModernWindow::updateSession(bool unlocked)
         m_trayLockAction->setEnabled(unlocked);
     }
 
-#ifdef KPXC_FEATURE_SSHAGENT
-    if (unlocked && !m_wasUnlocked) {
-        if (auto db = m_session.legacyDatabase()) {
-            sshAgent()->databaseUnlocked(db);
-        }
-    }
-#endif
-
     if (m_frontendHost) {
         if (unlocked && !m_wasUnlocked) {
             m_frontendHost->emitDatabaseUnlocked();
@@ -4645,55 +5486,357 @@ void ModernWindow::updateSession(bool unlocked)
     m_wasUnlocked = unlocked;
 }
 
-void ModernWindow::updateEntries(const QUuid& selectEntryId)
+void ModernWindow::rebuildQuickFilterChips()
 {
-    const bool hasActiveFilters =
-        !m_search->text().trimmed().isEmpty() || m_filterTotpButton->isChecked() || m_filterUrlButton->isChecked();
+    if (!m_quickFilterScroll || !m_quickFilterContainer || !m_quickFilterLayout) {
+        return;
+    }
+
+    while (auto* item = m_quickFilterLayout->takeAt(0)) {
+        if (auto* w = item->widget()) {
+            w->hide();
+            w->setParent(nullptr);
+            w->deleteLater();
+        }
+        delete item;
+    }
+
+    const bool showChips = m_session.isUnlocked() && m_activeSmartFilter == VaultSession::SmartFilter::AllItems;
+    m_quickFilterScroll->setVisible(showChips);
+    if (!showChips) {
+        m_quickFilter = QuickFilterKind::All;
+        m_quickFilterTemplateId.clear();
+        m_quickFilterLayout->addStretch(1);
+        return;
+    }
+
+    const auto stats = m_session.summaryFast();
+    const auto templates = m_session.templates();
+    bool templateStillActive = false;
+
+    const auto addChip =
+        [this](const QString& text, const QString& objectName, QuickFilterKind kind, const QString& templateId = {}) {
+            auto* chip = new QPushButton(text, m_quickFilterContainer);
+            chip->setObjectName(objectName);
+            chip->setCheckable(true);
+            chip->setProperty("role", QStringLiteral("filterChip"));
+            chip->setProperty("quickFilterKind", static_cast<int>(kind));
+            chip->setProperty("quickFilterTemplateId", templateId);
+            chip->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+            const bool active =
+                (m_quickFilter == kind) && (kind != QuickFilterKind::Template || m_quickFilterTemplateId == templateId);
+            chip->setChecked(active);
+            connect(chip, &QPushButton::clicked, this, [this, kind, templateId](bool checked) {
+                if (kind != QuickFilterKind::All && !checked) {
+                    setQuickFilter(QuickFilterKind::All);
+                } else {
+                    setQuickFilter(kind, templateId);
+                }
+            });
+            m_quickFilterLayout->addWidget(chip);
+        };
+
+    addChip(tr("All"), QStringLiteral("quickChip_all"), QuickFilterKind::All);
+    addChip(tr("Favorites"), QStringLiteral("quickChip_favorites"), QuickFilterKind::Favorites);
+    addChip(tr("Logins"), QStringLiteral("quickChip_logins"), QuickFilterKind::Logins);
+    addChip(tr("2FA"), QStringLiteral("quickChip_totp"), QuickFilterKind::Totp);
+    addChip(tr("Passkeys"), QStringLiteral("quickChip_passkeys"), QuickFilterKind::Passkeys);
+
+    for (const auto& tmpl : templates) {
+        if (stats.templateCounts.value(tmpl.id, 0) > 0) {
+            if (m_quickFilter == QuickFilterKind::Template && m_quickFilterTemplateId == tmpl.id) {
+                templateStillActive = true;
+            }
+            addChip(
+                tmpl.name, QStringLiteral("quickChip_template_%1").arg(tmpl.id), QuickFilterKind::Template, tmpl.id);
+        }
+    }
+
+    if (m_quickFilter == QuickFilterKind::Template && !templateStillActive) {
+        m_quickFilter = QuickFilterKind::All;
+        m_quickFilterTemplateId.clear();
+        if (auto* allBtn = m_quickFilterContainer->findChild<QPushButton*>(QStringLiteral("quickChip_all"))) {
+            const QSignalBlocker b(allBtn);
+            allBtn->setChecked(true);
+        }
+    }
+    m_quickFilterLayout->addStretch(1);
+}
+
+void ModernWindow::setQuickFilter(QuickFilterKind kind, const QString& templateId)
+{
+    m_quickFilter = kind;
+    m_quickFilterTemplateId = (kind == QuickFilterKind::Template) ? templateId : QString();
+    if (m_quickFilterContainer) {
+        const auto chips = m_quickFilterContainer->findChildren<QPushButton*>();
+        for (auto* chip : chips) {
+            const auto chipKind = static_cast<QuickFilterKind>(chip->property("quickFilterKind").toInt());
+            const auto chipTmpl = chip->property("quickFilterTemplateId").toString();
+            const bool active = (chipKind == m_quickFilter)
+                                && (m_quickFilter != QuickFilterKind::Template || chipTmpl == m_quickFilterTemplateId);
+            const QSignalBlocker blocker(chip);
+            chip->setChecked(active);
+        }
+    }
+    updateNewEntryButtonContext();
+    updateEntries({}, false);
+}
+
+void ModernWindow::updateNewEntryButtonContext()
+{
+    if (!m_newEntryButton) {
+        return;
+    }
+    if (!m_session.isUnlocked()) {
+        m_newEntryButton->setToolTip(tr("Create a new entry"));
+        return;
+    }
+
+    QString activeTemplateId;
+    if (m_activeSmartFilter == VaultSession::SmartFilter::Template && !m_activeTemplateId.isEmpty()) {
+        activeTemplateId = m_activeTemplateId;
+    } else if (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter == QuickFilterKind::Template
+               && !m_quickFilterTemplateId.isEmpty()) {
+        activeTemplateId = m_quickFilterTemplateId;
+    }
+
+    if (!activeTemplateId.isEmpty()) {
+        for (const auto& tmpl : m_session.templates()) {
+            if (tmpl.id == activeTemplateId) {
+                m_newEntryButton->setToolTip(tr("New %1 entry").arg(tmpl.name));
+                return;
+            }
+        }
+    }
+
+    if (m_activeSmartFilter == VaultSession::SmartFilter::None && !m_currentGroupId.isNull()) {
+        if (const auto* rawGroup = m_session.legacyGroup(m_currentGroupId); rawGroup && !rawGroup->isRecycled()) {
+            m_newEntryButton->setToolTip(tr("New Login entry in %1").arg(rawGroup->name()));
+            return;
+        }
+    }
+
+    m_newEntryButton->setToolTip(tr("New Login entry"));
+}
+
+void ModernWindow::cancelPendingEntryUpdates()
+{
+    ++m_entriesQueryGeneration;
+    m_entryBatchTimer.stop();
+    m_entriesBusyTimer.stop();
+    m_pendingEntryMatches.clear();
+    m_pendingEntryNextIndex = 0;
+    m_pendingEntryTargetId = QUuid();
+    m_pendingEntryPrevId = QUuid();
+    m_pendingEntryForceDetail = false;
+    m_pendingEntryTargetExists = false;
+    m_pendingEntrySelectedFound = false;
+    m_pendingEntryMatchCount = 0;
+}
+
+void ModernWindow::updateEntries(const QUuid& selectEntryId, bool forceDetailRefresh, bool preferAsync)
+{
+    const bool hasQuickFilter =
+        (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter != QuickFilterKind::All);
+    const bool hasActiveFilters = !m_search->text().trimmed().isEmpty() || hasQuickFilter;
     m_clearFiltersButton->setVisible(hasActiveFilters);
 
-    int matchCount = 0;
+    cancelPendingEntryUpdates();
+    const quint64 generation = m_entriesQueryGeneration;
+    const auto prevEntryId = m_currentEntryId;
+    const auto targetId = !selectEntryId.isNull() ? selectEntryId : m_currentEntryId;
+
+    if (!m_session.isUnlocked()) {
+        {
+            QSignalBlocker blocker(m_entries);
+            m_entries->clear();
+        }
+        m_currentEntryId = QUuid();
+        m_entriesCountLabel->clear();
+        updateDetail();
+        return;
+    }
+
+    VaultSession::EntryFilter filter;
+    filter.smart = m_activeSmartFilter;
+    filter.groupId = m_currentGroupId;
+    filter.tag = m_activeTag;
+    filter.templateId = m_activeTemplateId;
+    if (m_activeSmartFilter == VaultSession::SmartFilter::AllItems) {
+        switch (m_quickFilter) {
+        case QuickFilterKind::All:
+            break;
+        case QuickFilterKind::Favorites:
+            filter.smart = VaultSession::SmartFilter::Favorites;
+            break;
+        case QuickFilterKind::Logins:
+            filter.smart = VaultSession::SmartFilter::Logins;
+            break;
+        case QuickFilterKind::Totp:
+            filter.smart = VaultSession::SmartFilter::WithTotp;
+            break;
+        case QuickFilterKind::Passkeys:
+            filter.smart = VaultSession::SmartFilter::Passkeys;
+            break;
+        case QuickFilterKind::Template:
+            filter.smart = VaultSession::SmartFilter::Template;
+            filter.templateId = m_quickFilterTemplateId;
+            break;
+        }
+    }
+    filter.query = m_search->text();
+    filter.sort = static_cast<VaultSession::SortOrder>(m_sortCombo->currentData().toInt());
+
+    const auto snap = m_session.snapshot();
+    if (snap && !snap->weakCountComplete && !m_healthScanActive
+        && (filter.smart == VaultSession::SmartFilter::Weak
+            || filter.query.contains(QLatin1String("is:weak"), Qt::CaseInsensitive))) {
+        scheduleAsyncWeakPasswordScan();
+    }
+
+    std::optional<QSet<QUuid>> textMatches;
+    if (!VaultSession::extractTextSearchQuery(filter.query).isEmpty()) {
+        textMatches = m_session.searchCandidateIds(filter);
+    }
+
+    const QDateTime nowUtc = Clock::currentDateTimeUtc();
+    const bool runAsync = snap && (preferAsync || snap->records.size() >= 100);
+    if (runAsync) {
+        m_entriesBusyTimer.start();
+        AsyncTask::runThenCallback(
+            [snap, filter, textMatches = std::move(textMatches), nowUtc]() {
+                return VaultSession::querySnapshot(snap, filter, textMatches, nowUtc);
+            },
+            this,
+            [this, generation, targetId, prevEntryId, forceDetailRefresh](QList<VaultSession::EntryItem> matches) {
+                if (generation != m_entriesQueryGeneration || !m_session.isUnlocked() || m_session.isBusy()) {
+                    return;
+                }
+                m_entriesBusyTimer.stop();
+                beginPopulateEntries(generation, std::move(matches), targetId, prevEntryId, forceDetailRefresh);
+            });
+    } else {
+        auto matches = VaultSession::querySnapshot(snap, filter, textMatches, nowUtc);
+        beginPopulateEntries(generation, std::move(matches), targetId, prevEntryId, forceDetailRefresh);
+    }
+}
+
+void ModernWindow::beginPopulateEntries(quint64 generation,
+                                        QList<VaultSession::EntryItem> matches,
+                                        const QUuid& targetId,
+                                        const QUuid& prevEntryId,
+                                        bool forceDetailRefresh)
+{
+    if (generation != m_entriesQueryGeneration) {
+        return;
+    }
+
+    m_pendingEntryMatches = std::move(matches);
+    m_pendingEntryNextIndex = 0;
+    m_pendingEntryTargetId = targetId;
+    m_pendingEntryPrevId = prevEntryId;
+    m_pendingEntryForceDetail = forceDetailRefresh;
+    m_pendingEntryMatchCount = m_pendingEntryMatches.size();
+    m_pendingEntrySelectedFound = false;
+    m_pendingEntryTargetExists = false;
+
+    if (!targetId.isNull()) {
+        for (const auto& entry : asConst(m_pendingEntryMatches)) {
+            if (entry.id == targetId) {
+                m_pendingEntryTargetExists = true;
+                break;
+            }
+        }
+    }
+
     {
         QSignalBlocker blocker(m_entries);
         m_entries->setUpdatesEnabled(false);
         const auto restoreEntriesUpdates = qScopeGuard([this] { m_entries->setUpdatesEnabled(true); });
-        const auto targetId = !selectEntryId.isNull() ? selectEntryId : m_currentEntryId;
         m_entries->clear();
+    }
 
-        if (m_session.isUnlocked()) {
-            VaultSession::EntryFilter filter;
-            filter.smart = m_activeSmartFilter;
-            filter.groupId = m_currentGroupId;
-            filter.tag = m_activeTag;
-            filter.query = m_search->text();
-            filter.onlyWithTotp = m_filterTotpButton->isChecked();
-            filter.onlyWithUrl = m_filterUrlButton->isChecked();
-            filter.sort = static_cast<VaultSession::SortOrder>(m_sortCombo->currentData().toInt());
+    m_entriesCountLabel->setText(m_session.isUnlocked() ? tr("%n item(s)", "", m_pendingEntryMatchCount) : QString());
 
-            const auto matches = m_session.entries(filter);
-            matchCount = matches.size();
-            for (const auto& entry : matches) {
-                const auto displayTitle = entry.title.isEmpty() ? tr("Untitled entry") : entry.title;
-                auto* item = new QListWidgetItem(displayTitle, m_entries);
-                item->setData(Qt::UserRole, entry.id);
-                item->setData(ModernTheme::TitleRole, displayTitle);
-                item->setData(ModernTheme::SubtitleRole, entryListSubtitle(entry));
-                item->setData(ModernTheme::HasTotpRole, entry.hasTotp);
-                item->setData(ModernTheme::ExpiredRole, entry.expired);
-                item->setData(ModernTheme::IconPixmapRole,
-                              resolveIcon(entry.iconNumber, entry.iconUuid, entry.expired, IconSize::Medium));
-                if (entry.id == targetId) {
-                    m_entries->setCurrentItem(item);
-                }
-            }
-            if (!m_entries->currentItem()) {
-                m_entries->setCurrentRow(0);
+    if (m_pendingEntryMatches.isEmpty()) {
+        m_currentEntryId = QUuid();
+        if (forceDetailRefresh || !prevEntryId.isNull() || m_detailShowingMulti) {
+            updateDetail();
+        }
+        return;
+    }
+
+    populateNextEntryBatch();
+}
+
+void ModernWindow::populateNextEntryBatch()
+{
+    if (!m_session.isUnlocked() || m_pendingEntryNextIndex >= m_pendingEntryMatches.size()) {
+        return;
+    }
+
+    const int batchSize = (m_pendingEntryNextIndex == 0) ? 80 : 120;
+    const int end = std::min(m_pendingEntryNextIndex + batchSize, static_cast<int>(m_pendingEntryMatches.size()));
+
+    {
+        QSignalBlocker blocker(m_entries);
+        m_entries->setUpdatesEnabled(false);
+        const auto restoreEntriesUpdates = qScopeGuard([this] { m_entries->setUpdatesEnabled(true); });
+
+        for (int i = m_pendingEntryNextIndex; i < end; ++i) {
+            const auto& entry = m_pendingEntryMatches.at(i);
+            const auto displayTitle = entry.title.isEmpty() ? tr("Untitled entry") : entry.title;
+            auto* item = new QListWidgetItem(displayTitle);
+            item->setData(Qt::UserRole, entry.id);
+            item->setData(ModernTheme::TitleRole, displayTitle);
+            item->setData(ModernTheme::SubtitleRole,
+                          !entry.subtitle.isEmpty() ? entry.subtitle : entryListSubtitle(entry));
+            item->setData(ModernTheme::HasTotpRole, entry.hasTotp);
+            item->setData(ModernTheme::ExpiredRole, entry.expired);
+            item->setData(ModernTheme::IsFavoriteRole, entry.isFavorite);
+            item->setData(ModernTheme::IconPixmapRole,
+                          resolveEntryListIcon(entry.iconNumber, entry.iconUuid, entry.expired));
+            m_entries->addItem(item);
+            if (!m_pendingEntrySelectedFound && !m_pendingEntryTargetId.isNull()
+                && entry.id == m_pendingEntryTargetId) {
+                m_entries->setCurrentItem(item);
+                m_currentEntryId = entry.id;
+                m_pendingEntrySelectedFound = true;
             }
         }
-        const auto* current = m_entries->currentItem();
-        m_currentEntryId = current ? current->data(Qt::UserRole).toUuid() : QUuid();
+        m_pendingEntryNextIndex = end;
+
+        if (!m_pendingEntrySelectedFound && !m_pendingEntryTargetExists && m_entries->count() > 0) {
+            m_entries->setCurrentRow(0);
+            const auto* current = m_entries->currentItem();
+            m_currentEntryId = current ? current->data(Qt::UserRole).toUuid() : QUuid();
+            m_pendingEntrySelectedFound = true;
+        }
     }
-    m_entriesCountLabel->setText(m_session.isUnlocked() ? tr("%n item(s)", "", matchCount) : QString());
-    updateDetail();
+
+    if (m_pendingEntryNextIndex < m_pendingEntryMatches.size()) {
+        if (m_pendingEntrySelectedFound
+            && (m_pendingEntryForceDetail || m_currentEntryId != m_pendingEntryPrevId || m_detailShowingMulti)) {
+            updateDetail();
+            m_pendingEntryPrevId = m_currentEntryId;
+            m_pendingEntryForceDetail = false;
+        }
+        m_entryBatchTimer.start();
+    } else {
+        if (!m_pendingEntrySelectedFound && m_entries->count() > 0) {
+            QSignalBlocker blocker(m_entries);
+            m_entries->setCurrentRow(0);
+            const auto* current = m_entries->currentItem();
+            m_currentEntryId = current ? current->data(Qt::UserRole).toUuid() : QUuid();
+        }
+        const bool needDetail =
+            m_pendingEntryForceDetail || m_currentEntryId != m_pendingEntryPrevId || m_detailShowingMulti;
+        m_pendingEntryMatches.clear();
+        m_pendingEntryNextIndex = 0;
+        if (needDetail) {
+            updateDetail();
+        }
+    }
 }
 
 void ModernWindow::updateDetail()
@@ -4709,7 +5852,7 @@ void ModernWindow::updateDetail()
     panel->setObjectName(QStringLiteral("entryDetails"));
     panel->setMinimumWidth(0);
     auto* layout = new QVBoxLayout(panel);
-    layout->setContentsMargins(18, 8, 12, 16);
+    layout->setContentsMargins(4, 0, 2, 12);
     layout->setSpacing(12);
 
     const auto selectedIds = selectedEntryIds();
@@ -4877,6 +6020,27 @@ void ModernWindow::updateDetail()
             restoreButton->setEnabled(editable);
             header->addWidget(restoreButton, 0, Qt::AlignTop);
             connect(restoreButton, &QPushButton::clicked, this, [this, id] { restoreEntry(id); });
+        }
+
+        if (!details.isTemplateDefinition && !details.recycled) {
+            const bool isDark = ModernTheme::colors(QApplication::palette()).dark;
+            auto* favButton = new QPushButton(panel);
+            favButton->setObjectName(QStringLiteral("viewFavoriteButton"));
+            favButton->setProperty("role", QStringLiteral("subtleAction"));
+            favButton->setProperty("favorite", details.isFavorite);
+            favButton->setCheckable(true);
+            favButton->setChecked(details.isFavorite);
+            favButton->setIcon(QIcon(details.isFavorite
+                                         ? QStringLiteral(":/modern/icons/star-filled.svg")
+                                         : (isDark ? QStringLiteral(":/modern/icons/star-outline-dark.svg")
+                                                   : QStringLiteral(":/modern/icons/star-outline-light.svg"))));
+            favButton->setToolTip(details.isFavorite ? tr("Remove from Favorites") : tr("Add to Favorites"));
+            favButton->setAccessibleName(favButton->toolTip());
+            favButton->setEnabled(editable);
+            header->addWidget(favButton, 0, Qt::AlignTop);
+            connect(favButton, &QPushButton::clicked, this, [this, id, fav = details.isFavorite] {
+                setEntriesFavorite({id}, !fav);
+            });
         }
 
         if (!details.isTemplateDefinition && !details.recycled && autoType()->isAvailable()) {
@@ -5084,6 +6248,11 @@ void ModernWindow::updateDetail()
                 } else if (field.custom) {
                     value->setObjectName(QStringLiteral("viewCustomField_%1").arg(field.key));
                 }
+                if (field.hasValue && !field.protectedValue
+                    && (field.key == QLatin1String("Key Type") || field.key == QLatin1String("Fingerprint")
+                        || field.key == QLatin1String("Public Key"))) {
+                    value->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                }
                 row->addWidget(value, 1);
 
                 if (field.protectedValue && field.hasValue) {
@@ -5232,6 +6401,9 @@ void ModernWindow::updateDetail()
             }
         }
 
+#ifdef KPXC_FEATURE_SSHAGENT
+        bool sshCardRendered = false;
+#endif
         if (details.isTemplateDefinition) {
             auto* tmplDefCard = new QFrame(panel);
             tmplDefCard->setObjectName(QStringLiteral("fieldCard"));
@@ -5361,6 +6533,12 @@ void ModernWindow::updateDetail()
                 tmplLayout->addLayout(emptyRow);
             }
             layout->addWidget(tmplCard);
+#ifdef KPXC_FEATURE_SSHAGENT
+            if (details.templateName.compare(QLatin1String("SSH Key"), Qt::CaseInsensitive) == 0) {
+                buildDetailSshKeyCard(panel, layout, id, details);
+                sshCardRendered = true;
+            }
+#endif
 
             // Populated non-template Credentials card
             auto* credCard = new QFrame(panel);
@@ -5610,8 +6788,28 @@ void ModernWindow::updateDetail()
             layout->addWidget(passkeyFrame);
         }
 
-        // Attachments card
-        if (!details.attachments.isEmpty()) {
+        // Attachments card (hide internal KeeAgent XML and managed SSH key attachment shown in SSH card)
+        QString managedSshAttachment;
+#ifdef KPXC_FEATURE_SSHAGENT
+        if (const auto* rawAttEntry = m_session.legacyEntry(id)) {
+            KeeAgentSettings sshAtt;
+            if (sshAtt.fromEntry(rawAttEntry) && sshAtt.selectedType() == QLatin1String("attachment")) {
+                managedSshAttachment = sshAtt.attachmentName();
+            }
+        }
+#endif
+        QList<VaultSession::AttachmentInfo> visibleAttachments;
+        visibleAttachments.reserve(details.attachments.size());
+        for (const auto& att : details.attachments) {
+            if (att.key == QLatin1String("KeeAgent.settings")) {
+                continue;
+            }
+            if (!managedSshAttachment.isEmpty() && att.key == managedSshAttachment) {
+                continue;
+            }
+            visibleAttachments.append(att);
+        }
+        if (!visibleAttachments.isEmpty()) {
             auto* attFrame = new QFrame(panel);
             attFrame->setObjectName(QStringLiteral("fieldCard"));
             auto* attFrameLayout = new QVBoxLayout(attFrame);
@@ -5636,7 +6834,7 @@ void ModernWindow::updateDetail()
             connect(attachBtn, &QPushButton::clicked, this, [this, id] { attachFileToEntry(id); });
 
             const auto locale = QLocale::system();
-            for (const auto& att : details.attachments) {
+            for (const auto& att : visibleAttachments) {
                 attLayout->addWidget(makeDivider(attCard));
                 auto* row = new QHBoxLayout;
                 row->setContentsMargins(14, 10, 14, 10);
@@ -5761,110 +6959,8 @@ void ModernWindow::updateDetail()
         }
 
 #ifdef KPXC_FEATURE_SSHAGENT
-        if (const auto* rawEntry = m_session.legacyEntry(id); rawEntry && rawEntry->database()) {
-            KeeAgentSettings sshSettings;
-            if (sshSettings.fromEntry(rawEntry) && (sshSettings.keyConfigured() || sshSettings.allowUseOfSshKey())) {
-                auto* sshCard = new QFrame(panel);
-                sshCard->setObjectName(QStringLiteral("detailSshKeyCard"));
-                auto* sshLayout = new QVBoxLayout(sshCard);
-                sshLayout->setContentsMargins(0, 0, 0, 0);
-                sshLayout->setSpacing(0);
-
-                auto* sshHeader = new QHBoxLayout;
-                sshHeader->setContentsMargins(14, 10, 14, 10);
-                sshHeader->setSpacing(8);
-                sshHeader->addWidget(label(tr("SSH KEY"), sshCard, QStringLiteral("sectionHeader")), 1);
-
-                const bool agentEnabled = sshAgent()->isEnabled();
-                const bool canOperateKey = agentEnabled && sshSettings.keyConfigured();
-
-                auto* addBtn = new QPushButton(tr("Add to Agent"), sshCard);
-                addBtn->setObjectName(QStringLiteral("detailSshAddButton"));
-                addBtn->setProperty("role", QStringLiteral("subtleAction"));
-                addBtn->setEnabled(canOperateKey);
-                sshHeader->addWidget(addBtn);
-                connect(addBtn, &QPushButton::clicked, this, [this, id] { addEntryToSshAgent(id); });
-
-                auto* removeBtn = new QPushButton(tr("Remove from Agent"), sshCard);
-                removeBtn->setObjectName(QStringLiteral("detailSshRemoveButton"));
-                removeBtn->setProperty("role", QStringLiteral("subtleAction"));
-                removeBtn->setEnabled(canOperateKey);
-                sshHeader->addWidget(removeBtn);
-                connect(removeBtn, &QPushButton::clicked, this, [this, id] { removeEntryFromSshAgent(id); });
-
-                sshLayout->addLayout(sshHeader);
-                sshLayout->addWidget(makeDivider(sshCard));
-
-                auto* body = new QVBoxLayout;
-                body->setContentsMargins(14, 10, 14, 10);
-                body->setSpacing(6);
-
-                QString sourceText;
-                if (sshSettings.selectedType() == QLatin1String("attachment")
-                    && !sshSettings.attachmentName().isEmpty()) {
-                    sourceText = tr("Attachment · %1").arg(sshSettings.attachmentName());
-                } else if (!sshSettings.fileName().isEmpty()) {
-                    sourceText = tr("External file · %1").arg(sshSettings.fileName());
-                } else {
-                    sourceText = tr("SSH agent settings configured");
-                }
-                body->addWidget(label(tr("Key Source"), sshCard, QStringLiteral("fieldLabel")));
-                body->addWidget(wrapLabel(sourceText, sshCard, QStringLiteral("fieldValue")));
-
-                OpenSSHKey openSshKey;
-                if (sshSettings.keyConfigured() && sshSettings.toOpenSSHKey(rawEntry, openSshKey, false)) {
-                    const auto fp = openSshKey.fingerprint();
-                    const auto comment = openSshKey.comment();
-                    const auto typeName = openSshKey.type();
-                    if (!fp.isEmpty()) {
-                        body->addWidget(label(tr("Fingerprint"), sshCard, QStringLiteral("fieldLabel")));
-                        const auto fpLine = typeName.isEmpty() ? fp : QStringLiteral("%1 · %2").arg(typeName, fp);
-                        auto* fpLabel = wrapLabel(fpLine, sshCard, QStringLiteral("fieldValue"));
-                        fpLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-                        fpLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                        body->addWidget(fpLabel);
-                    }
-                    if (!comment.isEmpty()) {
-                        body->addWidget(
-                            wrapLabel(tr("Comment · %1").arg(comment), sshCard, QStringLiteral("infoText")));
-                    }
-                }
-
-                if (sshSettings.addAtDatabaseOpen() || sshSettings.removeAtDatabaseClose()
-                    || sshSettings.useConfirmConstraintWhenAdding()) {
-                    auto* pillsRow = new QHBoxLayout;
-                    pillsRow->setSpacing(6);
-                    if (sshSettings.addAtDatabaseOpen()) {
-                        auto* p = label(tr("Add at unlock"), sshCard);
-                        p->setObjectName(QStringLiteral("badgePill"));
-                        p->setWordWrap(false);
-                        pillsRow->addWidget(p);
-                    }
-                    if (sshSettings.removeAtDatabaseClose()) {
-                        auto* p = label(tr("Remove at lock"), sshCard);
-                        p->setObjectName(QStringLiteral("badgePill"));
-                        p->setWordWrap(false);
-                        pillsRow->addWidget(p);
-                    }
-                    if (sshSettings.useConfirmConstraintWhenAdding()) {
-                        auto* p = label(tr("Confirm on use"), sshCard);
-                        p->setObjectName(QStringLiteral("badgePill"));
-                        p->setWordWrap(false);
-                        pillsRow->addWidget(p);
-                    }
-                    pillsRow->addStretch();
-                    body->addLayout(pillsRow);
-                }
-
-                if (!agentEnabled) {
-                    body->addWidget(wrapLabel(tr("SSH Agent integration is disabled in Application Settings."),
-                                              sshCard,
-                                              QStringLiteral("infoText")));
-                }
-
-                sshLayout->addLayout(body);
-                layout->addWidget(sshCard);
-            }
+        if (!sshCardRendered) {
+            buildDetailSshKeyCard(panel, layout, id, details);
         }
 #endif
 
@@ -5886,11 +6982,12 @@ void ModernWindow::updateDetail()
         auto* emptyCard = new QFrame(panel);
         emptyCard->setObjectName(QStringLiteral("fieldCard"));
         auto* emptyLayout = new QVBoxLayout(emptyCard);
-        emptyLayout->setContentsMargins(20, 20, 20, 20);
+        emptyLayout->setContentsMargins(18, 16, 18, 16);
         emptyLayout->setSpacing(10);
 
         const bool hasFilters =
-            !m_search->text().trimmed().isEmpty() || m_filterTotpButton->isChecked() || m_filterUrlButton->isChecked();
+            !m_search->text().trimmed().isEmpty()
+            || (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter != QuickFilterKind::All);
         emptyLayout->addWidget(wrapLabel(
             hasFilters ? tr("No matching entries") : tr("Select an entry"), emptyCard, QStringLiteral("paneTitle")));
         emptyLayout->addWidget(wrapLabel(hasFilters
@@ -5912,6 +7009,419 @@ void ModernWindow::updateDetail()
     const auto restoreDetailUpdates = qScopeGuard([this] { m_detail->setUpdatesEnabled(true); });
     m_detail->setWidget(panel);
 }
+
+#ifdef KPXC_FEATURE_SSHAGENT
+void ModernWindow::buildDetailSshKeyCard(QWidget* panel,
+                                         QVBoxLayout* layout,
+                                         const QUuid& id,
+                                         const VaultSession::EntryDetails& details)
+{
+    const auto* rawEntry = m_session.legacyEntry(id);
+    if (!rawEntry || !rawEntry->database()) {
+        return;
+    }
+    const bool isSshKeyTemplate = (details.templateName.compare(QLatin1String("SSH Key"), Qt::CaseInsensitive) == 0)
+                                  || (rawEntry->attributes()
+                                          ->value(QStringLiteral("KP2A_TemplateId"))
+                                          .compare(QLatin1String("builtin:ssh-key"), Qt::CaseInsensitive)
+                                      == 0);
+
+    // Show card on SSH Key template entries (even before a key is attached) or entries with KeeAgent config
+    KeeAgentSettings sshSettings;
+    const bool hasSshSettings = sshSettings.fromEntry(rawEntry);
+    if (!isSshKeyTemplate && (!hasSshSettings || (!sshSettings.keyConfigured() && !sshSettings.allowUseOfSshKey()))) {
+        return;
+    }
+
+    OpenSSHKey openSshKey;
+    const auto openKeyGuard = qScopeGuard([&openSshKey] { openSshKey.clearPrivate(); });
+    const bool keyParsed =
+        hasSshSettings && sshSettings.keyConfigured() && sshSettings.toOpenSSHKey(rawEntry, openSshKey, false);
+
+    // Check live agent status for header pill without touching or decrypting the private key
+    const bool agentEnabled = sshAgent()->isEnabled();
+    const bool canOperateKey = agentEnabled && sshSettings.keyConfigured();
+    bool isLoaded = false;
+    if (agentEnabled && keyParsed && sshAgent()->isAgentRunning()) {
+        sshAgent()->checkIdentity(openSshKey, isLoaded);
+    }
+
+    auto* sshCard = new QFrame(panel);
+    sshCard->setObjectName(QStringLiteral("detailSshKeyCard"));
+    auto* sshLayout = new QVBoxLayout(sshCard);
+    sshLayout->setContentsMargins(0, 0, 0, 0);
+    sshLayout->setSpacing(0);
+
+    auto* sshHeader = new QHBoxLayout;
+    sshHeader->setContentsMargins(14, 10, 14, 10);
+    sshHeader->setSpacing(8);
+    sshHeader->addWidget(label(isSshKeyTemplate ? tr("SSH AGENT & PRIVATE KEY") : tr("SSH KEY"),
+                               sshCard,
+                               QStringLiteral("sectionHeader")),
+                         1);
+
+    auto* statusPill =
+        label(!agentEnabled ? tr("Agent disabled") : (isLoaded ? tr("Loaded in Agent") : tr("Not in Agent")), sshCard);
+    statusPill->setObjectName(QStringLiteral("detailSshAgentStatusPill"));
+    statusPill->setProperty("agentState",
+                            !agentEnabled ? QStringLiteral("disabled")
+                                          : (isLoaded ? QStringLiteral("loaded") : QStringLiteral("idle")));
+    statusPill->setWordWrap(false);
+    sshHeader->addWidget(statusPill);
+    sshLayout->addLayout(sshHeader);
+    sshLayout->addWidget(makeDivider(sshCard));
+
+    auto* body = new QVBoxLayout;
+    body->setContentsMargins(14, 10, 14, 10);
+    body->setSpacing(8);
+
+    const QString attName =
+        (sshSettings.selectedType() == QLatin1String("attachment")) ? sshSettings.attachmentName() : QString();
+    bool hasAttachment = false;
+    for (const auto& att : details.attachments) {
+        if (!attName.isEmpty() && att.key == attName) {
+            hasAttachment = true;
+            break;
+        }
+    }
+    buildSshPrivateKeySection(panel, sshCard, body, id, attName, hasAttachment, sshSettings.fileName());
+
+    // Avoid duplicating Fingerprint when the SSH Key template already displays it above
+    bool hasTemplateFingerprint = false;
+    QString fallbackPublicKey;
+    for (const auto& field : details.fields) {
+        if (field.key == QLatin1String("Fingerprint") && field.hasValue && !field.value.trimmed().isEmpty()) {
+            hasTemplateFingerprint = true;
+        } else if (field.key == QLatin1String("Public Key") && field.hasValue && !field.value.trimmed().isEmpty()) {
+            fallbackPublicKey = field.value.trimmed();
+        }
+    }
+
+    if (keyParsed && !openSshKey.fingerprint().isEmpty() && (!isSshKeyTemplate || !hasTemplateFingerprint)) {
+        body->addWidget(label(tr("Fingerprint"), sshCard, QStringLiteral("fieldLabel")));
+        const auto typeName = openSshKey.type();
+        const auto fpLine = typeName.isEmpty() ? openSshKey.fingerprint()
+                                               : QStringLiteral("%1 · %2").arg(typeName, openSshKey.fingerprint());
+        auto* fpLabel = wrapLabel(fpLine, sshCard, QStringLiteral("fieldValue"));
+        fpLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        fpLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        body->addWidget(fpLabel);
+    }
+    if (keyParsed && !openSshKey.comment().isEmpty()) {
+        body->addWidget(wrapLabel(tr("Comment · %1").arg(openSshKey.comment()), sshCard, QStringLiteral("infoText")));
+    }
+
+    // Wrapping action bar stays clean across narrow and wide detail panes without horizontal scrolling
+    auto* actionsHost = new QWidget(sshCard);
+    auto* actionsLayout = new FlowLayout(6, 6, actionsHost);
+    actionsLayout->setContentsMargins(0, 2, 0, 2);
+
+    auto* addBtn = new QPushButton(tr("Add to Agent"), actionsHost);
+    addBtn->setObjectName(QStringLiteral("detailSshAddButton"));
+    addBtn->setProperty("role", QStringLiteral("subtleAction"));
+    addBtn->setEnabled(canOperateKey);
+    actionsLayout->addWidget(addBtn);
+    connect(addBtn, &QPushButton::clicked, this, [this, id] { addEntryToSshAgent(id); });
+
+    auto* removeBtn = new QPushButton(tr("Remove from Agent"), actionsHost);
+    removeBtn->setObjectName(QStringLiteral("detailSshRemoveButton"));
+    removeBtn->setProperty("role", QStringLiteral("subtleAction"));
+    removeBtn->setEnabled(canOperateKey);
+    actionsLayout->addWidget(removeBtn);
+    connect(removeBtn, &QPushButton::clicked, this, [this, id] { removeEntryFromSshAgent(id); });
+
+    // Expose one-click public key export and ~/.ssh/config snippet helpers whenever public material exists
+    const QString publicKey = (keyParsed && !openSshKey.publicKey().trimmed().isEmpty())
+                                  ? openSshKey.publicKey().trimmed()
+                                  : fallbackPublicKey;
+    if (!publicKey.isEmpty()) {
+        const QString stem = suggestedSshKeyStem(details, attName);
+#ifndef Q_OS_WIN
+        const QString customSocket = sshAgent()->useManagedAgent() ? sshAgent()->managedIdentityAgentConfigValue()
+                                                                   : sshAgent()->authSockOverride().trimmed();
+#else
+        const QString customSocket = sshAgent()->authSockOverride().trimmed();
+#endif
+        const QString configSnippet = buildSshConfigSnippet(details, stem, customSocket);
+
+        auto* copyPubBtn = new QPushButton(tr("Copy Public Key"), actionsHost);
+        copyPubBtn->setObjectName(QStringLiteral("detailSshCopyPublicKeyButton"));
+        copyPubBtn->setProperty("role", QStringLiteral("subtleAction"));
+        copyPubBtn->setIcon(icons()->icon(QStringLiteral("clipboard-text")));
+        actionsLayout->addWidget(copyPubBtn);
+        connect(copyPubBtn, &QPushButton::clicked, this, [this, publicKey] {
+            clipboard()->setText(publicKey);
+            statusBar()->showMessage(tr("Copied public key to clipboard."), 3000);
+        });
+
+        auto* savePubBtn = new QPushButton(tr("Save .pub…"), actionsHost);
+        savePubBtn->setObjectName(QStringLiteral("detailSshSavePublicKeyButton"));
+        savePubBtn->setProperty("role", QStringLiteral("subtleAction"));
+        savePubBtn->setIcon(icons()->icon(QStringLiteral("document-save")));
+        actionsLayout->addWidget(savePubBtn);
+        connect(savePubBtn, &QPushButton::clicked, this, [this, publicKey, stem] {
+            saveSshPublicKeyToFile(publicKey, stem);
+        });
+
+        auto* copyCfgBtn = new QPushButton(tr("Copy ~/.ssh/config"), actionsHost);
+        copyCfgBtn->setObjectName(QStringLiteral("detailSshCopyConfigButton"));
+        copyCfgBtn->setProperty("role", QStringLiteral("subtleAction"));
+        copyCfgBtn->setIcon(icons()->icon(QStringLiteral("clipboard-text")));
+        actionsLayout->addWidget(copyCfgBtn);
+        connect(copyCfgBtn, &QPushButton::clicked, this, [this, configSnippet] {
+            clipboard()->setText(configSnippet);
+            statusBar()->showMessage(tr("Copied ~/.ssh/config snippet to clipboard."), 3000);
+        });
+    }
+    body->addWidget(actionsHost);
+
+    // Summarize active KeeAgent unlock/lock/confirmation/lifetime policies as wrapping pills
+    const bool hasLifetime =
+        sshSettings.useLifetimeConstraintWhenAdding() && sshSettings.lifetimeConstraintDuration() > 0;
+    if (sshSettings.addAtDatabaseOpen() || sshSettings.removeAtDatabaseClose()
+        || sshSettings.useConfirmConstraintWhenAdding() || hasLifetime) {
+        auto* pillsHost = new QWidget(sshCard);
+        auto* pillsLayout = new FlowLayout(6, 6, pillsHost);
+        pillsLayout->setContentsMargins(0, 0, 0, 0);
+        auto addPill = [pillsHost, pillsLayout](const QString& text) {
+            auto* p = label(text, pillsHost);
+            p->setObjectName(QStringLiteral("badgePill"));
+            p->setWordWrap(false);
+            pillsLayout->addWidget(p);
+        };
+        if (sshSettings.addAtDatabaseOpen()) {
+            addPill(tr("Add at unlock"));
+        }
+        if (sshSettings.removeAtDatabaseClose()) {
+            addPill(tr("Remove at lock"));
+        }
+        if (sshSettings.useConfirmConstraintWhenAdding()) {
+            addPill(tr("Confirm on use"));
+        }
+        if (hasLifetime) {
+            addPill(tr("Lifetime %1s").arg(sshSettings.lifetimeConstraintDuration()));
+        }
+        body->addWidget(pillsHost);
+    }
+
+    // Provide direct link to Application Settings when global SSH Agent integration is off or managed agent failed
+#ifndef Q_OS_WIN
+    const bool managedUnavailable = agentEnabled && sshAgent()->useManagedAgent()
+                                    && !sshAgent()->isManagedAgentRunning() && !sshAgent()->errorString().isEmpty();
+#else
+    const bool managedUnavailable = false;
+#endif
+    if (!agentEnabled || managedUnavailable) {
+        const QString statusMsg = !agentEnabled ? tr("SSH Agent integration is disabled in Application Settings.")
+                                                : sshAgent()->errorString();
+        auto* disabledRow = new QHBoxLayout;
+        disabledRow->setSpacing(8);
+        disabledRow->addWidget(wrapLabel(statusMsg, sshCard, QStringLiteral("infoText")), 1);
+        auto* openSettingsBtn = new QPushButton(tr("SSH Agent Settings…"), sshCard);
+        openSettingsBtn->setObjectName(QStringLiteral("detailSshOpenSettingsButton"));
+        openSettingsBtn->setProperty("role", QStringLiteral("subtleAction"));
+        disabledRow->addWidget(openSettingsBtn);
+        connect(openSettingsBtn, &QPushButton::clicked, this, &ModernWindow::openApplicationSettings);
+        body->addLayout(disabledRow);
+    }
+
+    sshLayout->addLayout(body);
+    layout->addWidget(sshCard);
+}
+
+namespace
+{
+    // Fetch a private-key attachment, decode UTF-8 if textual, invoke callback, and zero-fill temporary buffers.
+    template <typename Callback>
+    void withDecodedPrivateKeyAttachment(const VaultSession& session,
+                                         const QUuid& id,
+                                         const QString& attName,
+                                         Callback&& callback)
+    {
+        QByteArray raw = session.attachmentData(id, attName);
+        const auto rawGuard = qScopeGuard([&raw] {
+            if (!raw.isEmpty()) {
+                raw.fill('\0');
+            }
+            raw.clear();
+        });
+        QStringDecoder decoder(QStringDecoder::Utf8);
+        QString pem = decoder.decode(raw);
+        const auto pemGuard = qScopeGuard([&pem] {
+            if (!pem.isEmpty()) {
+                pem.fill(QChar(0));
+            }
+            pem.clear();
+        });
+        const bool isValidText = !decoder.hasError() && !raw.contains('\0') && !pem.trimmed().isEmpty();
+        callback(pem, isValidText, raw.size());
+    }
+} // namespace
+
+void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
+                                             QWidget* sshCard,
+                                             QVBoxLayout* body,
+                                             const QUuid& id,
+                                             const QString& attName,
+                                             bool hasAttachment,
+                                             const QString& externalFileName)
+{
+    if (!attName.isEmpty()) {
+        // Render masked private-key attachment row with Reveal, Copy, and Save actions
+        auto* privHdr = new QHBoxLayout;
+        privHdr->setSpacing(6);
+        privHdr->addWidget(label(tr("Private Key"), sshCard, QStringLiteral("fieldLabel")));
+        privHdr->addWidget(label(tr("Attachment · %1").arg(attName), sshCard, QStringLiteral("infoText")), 1);
+        body->addLayout(privHdr);
+
+        auto* privRow = new QHBoxLayout;
+        privRow->setSpacing(6);
+        auto* privValue = wrapLabel(hasAttachment ? MaskedPlaceholder : tr("Missing attachment (%1)").arg(attName),
+                                    sshCard,
+                                    hasAttachment ? QStringLiteral("fieldValue") : QStringLiteral("infoText"));
+        privValue->setObjectName(QStringLiteral("detailSshPrivateKeyValue"));
+        privValue->setTextInteractionFlags(Qt::NoTextInteraction);
+        privRow->addWidget(privValue, 1);
+
+        auto* revealBtn = new QPushButton(tr("Reveal"), sshCard);
+        revealBtn->setObjectName(QStringLiteral("detailSshRevealPrivateKeyButton"));
+        revealBtn->setProperty("role", QStringLiteral("subtleAction"));
+        revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+        revealBtn->setCheckable(true);
+        revealBtn->setEnabled(hasAttachment);
+        privRow->addWidget(revealBtn, 0, Qt::AlignTop);
+
+        auto* copyPrivBtn = new QPushButton(tr("Copy"), sshCard);
+        copyPrivBtn->setObjectName(QStringLiteral("detailSshCopyPrivateKeyButton"));
+        copyPrivBtn->setProperty("role", QStringLiteral("subtleAction"));
+        copyPrivBtn->setIcon(icons()->icon(QStringLiteral("password-copy")));
+        copyPrivBtn->setEnabled(hasAttachment);
+        privRow->addWidget(copyPrivBtn, 0, Qt::AlignTop);
+
+        auto* savePrivBtn = new QPushButton(tr("Save…"), sshCard);
+        savePrivBtn->setObjectName(QStringLiteral("detailSshSavePrivateKeyButton"));
+        savePrivBtn->setProperty("role", QStringLiteral("subtleAction"));
+        savePrivBtn->setIcon(icons()->icon(QStringLiteral("document-save")));
+        savePrivBtn->setEnabled(hasAttachment);
+        privRow->addWidget(savePrivBtn, 0, Qt::AlignTop);
+        body->addLayout(privRow);
+        connect(savePrivBtn, &QPushButton::clicked, this, [this, id, attName] { saveAttachmentToFile(id, attName); });
+
+        // Fetch private key attachment on demand for inline reveal and wipe temporary buffers immediately
+        const auto normalFont = privValue->font();
+        const QPointer<QWidget> panelPtr(panel);
+        connect(revealBtn,
+                &QPushButton::toggled,
+                this,
+                [this, id, attName, privValue, revealBtn, normalFont, panelPtr](bool show) {
+                    if (!panelPtr) {
+                        return;
+                    }
+                    if (show && m_session.isUnlocked() && !m_session.isBusy()) {
+                        withDecodedPrivateKeyAttachment(
+                            m_session,
+                            id,
+                            attName,
+                            [privValue, revealBtn](const QString& pem, bool isValidText, qsizetype rawSize) {
+                                privValue->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                                privValue->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                                privValue->setText(isValidText ? pem.trimmed()
+                                                               : tr("Binary private key (%1 bytes)").arg(rawSize));
+                                revealBtn->setText(tr("Hide"));
+                                revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-off")));
+                            });
+                    } else {
+                        privValue->setTextInteractionFlags(Qt::NoTextInteraction);
+                        privValue->setFont(normalFont);
+                        privValue->setText(MaskedPlaceholder);
+                        revealBtn->setText(tr("Reveal"));
+                        revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+                    }
+                });
+
+        // Copy UTF-8 private key to auto-clearing clipboard without retaining decrypted plaintext
+        connect(copyPrivBtn, &QPushButton::clicked, this, [this, id, attName] {
+            if (!m_session.isUnlocked() || m_session.isBusy()) {
+                return;
+            }
+            withDecodedPrivateKeyAttachment(
+                m_session, id, attName, [this](const QString& pem, bool isValidText, qsizetype) {
+                    if (isValidText) {
+                        clipboard()->setText(pem);
+                        statusBar()->showMessage(tr("Copied private key to clipboard."), 3000);
+                    } else {
+                        statusBar()->showMessage(tr("Private key attachment could not be copied as text."), 4000);
+                    }
+                });
+        });
+
+        // Re-mask any revealed private key immediately when vault locking begins
+        connect(this, &ModernWindow::vaultLocking, sshCard, [privValue, revealBtn, normalFont] {
+            const QSignalBlocker blockReveal(revealBtn);
+            revealBtn->setChecked(false);
+            revealBtn->setText(tr("Reveal"));
+            privValue->setTextInteractionFlags(Qt::NoTextInteraction);
+            privValue->setFont(normalFont);
+            privValue->setText(MaskedPlaceholder);
+        });
+    } else if (!externalFileName.isEmpty()) {
+        // Fallback summary when KeeAgent points to an external key file on disk
+        body->addWidget(label(tr("Key Source"), sshCard, QStringLiteral("fieldLabel")));
+        body->addWidget(
+            wrapLabel(tr("External file · %1").arg(externalFileName), sshCard, QStringLiteral("fieldValue")));
+    } else {
+        // Empty-state guidance for SSH Key entries that have no private key attached yet
+        body->addWidget(
+            wrapLabel(tr("No private key attached yet. Edit this entry to generate, import, or paste an SSH key."),
+                      sshCard,
+                      QStringLiteral("infoText")));
+    }
+}
+
+void ModernWindow::saveSshPublicKeyToFile(const QString& publicKey, const QString& suggestedBaseName)
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || publicKey.trimmed().isEmpty()) {
+        return;
+    }
+    QString stem = Tools::cleanFilename(suggestedBaseName);
+    if (stem.endsWith(QLatin1String(".pub"), Qt::CaseInsensitive)) {
+        stem.chop(4);
+    }
+    if (stem.isEmpty() || stem == QLatin1String(".") || stem == QLatin1String("..")) {
+        stem = QStringLiteral("id_ssh");
+    }
+
+    QString dir = FileDialog::getLastDir(QStringLiteral("ssh_public_key"));
+    if (dir.isEmpty()) {
+        const QString sshDir = QDir::home().filePath(QStringLiteral(".ssh"));
+        dir = QFileInfo(sshDir).isDir() ? sshDir : QDir::homePath();
+    }
+    const QString defaultPath = QDir(dir).filePath(stem + QStringLiteral(".pub"));
+    const auto destPath = fileDialog()->getSaveFileName(
+        this, tr("Save SSH Public Key"), defaultPath, tr("SSH Public Key (*.pub);;All files (*)"));
+    if (destPath.isEmpty() || !m_session.isUnlocked()) {
+        return;
+    }
+    FileDialog::saveLastDir(QStringLiteral("ssh_public_key"), destPath, true);
+
+    const QByteArray payload = (publicKey.trimmed() + QLatin1Char('\n')).toUtf8();
+    QSaveFile out(destPath);
+    out.setDirectWriteFallback(!config()->get(Config::UseAtomicSaves).toBool());
+    if (!out.open(QIODevice::WriteOnly)) {
+        statusBar()->showMessage(tr("Could not write file: %1").arg(out.errorString()), 5000);
+        return;
+    }
+    out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    if (out.write(payload) != payload.size() || !out.commit()) {
+        const QString err = out.errorString();
+        out.cancelWriting();
+        statusBar()->showMessage(tr("Could not write file: %1").arg(err), 5000);
+        return;
+    }
+    QFile::setPermissions(destPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    statusBar()->showMessage(tr("Saved \"%1\".").arg(QFileInfo(destPath).fileName()), 3000);
+}
+#endif
 
 void ModernWindow::updateLiveTotp()
 {
@@ -5937,6 +7447,15 @@ void ModernWindow::updateLiveTotp()
 
 void ModernWindow::startNewEntry()
 {
+    if (m_activeSmartFilter == VaultSession::SmartFilter::Template && !m_activeTemplateId.isEmpty()) {
+        startNewEntryWithTemplate(m_activeTemplateId);
+        return;
+    }
+    if (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter == QuickFilterKind::Template
+        && !m_quickFilterTemplateId.isEmpty()) {
+        startNewEntryWithTemplate(m_quickFilterTemplateId);
+        return;
+    }
     startNewEntryWithTemplate(QString());
 }
 
@@ -5989,8 +7508,7 @@ void ModernWindow::startNewEntryWithTemplate(const QString& templateId)
     connect(editor, &EntryEditorWidget::iconPickRequested, this, &ModernWindow::openEditorIconPicker);
 
     m_search->setEnabled(false);
-    m_filterTotpButton->setEnabled(false);
-    m_filterUrlButton->setEnabled(false);
+    m_quickFilterScroll->setEnabled(false);
     m_clearFiltersButton->setEnabled(false);
     m_sortCombo->setEnabled(false);
     m_detailStack->setCurrentWidget(m_editorContainer);
@@ -6026,8 +7544,23 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
     m_editingTargetGroupId = details.groupId;
 
     const auto autoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
-    auto* editor = new EntryEditorWidget(
-        details, m_session.groups(), m_session.tags(), m_session.templates(), autoSave, m_editorContainer);
+    QHash<QString, QString> initialSecrets;
+    for (const auto& field : details.fields) {
+        if (field.protectedValue && field.hasValue) {
+            initialSecrets.insert(field.key, m_session.fieldValue(id, field.key));
+        }
+    }
+    auto* editor = new EntryEditorWidget(details,
+                                         m_session.groups(),
+                                         m_session.tags(),
+                                         m_session.templates(),
+                                         autoSave,
+                                         m_editorContainer,
+                                         initialSecrets);
+    for (auto it = initialSecrets.begin(); it != initialSecrets.end(); ++it) {
+        it.value().fill(QChar(0));
+    }
+    initialSecrets.clear();
     m_editor = editor;
     m_editorContainer->layout()->addWidget(editor);
     editor->setSelectedIcon(details.iconNumber,
@@ -6039,6 +7572,7 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
         KeeAgentSettings ssh;
         ssh.fromEntry(rawEntry);
         EntryEditorWidget::SshAgentDraft draft;
+        draft.presentOnEntry = ssh.allowUseOfSshKey() || ssh.keyConfigured();
         draft.allowUse = ssh.allowUseOfSshKey();
         draft.addAtOpen = ssh.addAtDatabaseOpen();
         draft.removeAtClose = ssh.removeAtDatabaseClose();
@@ -6048,6 +7582,12 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
         draft.selectedType = ssh.selectedType().isEmpty() ? QStringLiteral("attachment") : ssh.selectedType();
         draft.attachmentName = ssh.attachmentName();
         draft.fileName = ssh.fileName();
+        OpenSSHKey metaKey;
+        if (ssh.keyConfigured() && ssh.toOpenSSHKey(rawEntry, metaKey, false)) {
+            draft.keyType = metaKey.type();
+            draft.keyFingerprint = metaKey.fingerprint();
+            draft.keyEncrypted = metaKey.encrypted();
+        }
         editor->setSshAgentDraft(draft);
     }
 #endif
@@ -6056,8 +7596,7 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
     connect(editor, &EntryEditorWidget::iconPickRequested, this, &ModernWindow::openEditorIconPicker);
 
     m_search->setEnabled(false);
-    m_filterTotpButton->setEnabled(false);
-    m_filterUrlButton->setEnabled(false);
+    m_quickFilterScroll->setEnabled(false);
     m_clearFiltersButton->setEnabled(false);
     m_sortCombo->setEnabled(false);
     m_detailStack->setCurrentWidget(m_editorContainer);
@@ -6098,16 +7637,136 @@ bool ModernWindow::commitEdit()
 
 #ifdef KPXC_FEATURE_SSHAGENT
     const auto sshDraft = m_editor->sshAgentDraft();
-    const auto applySshDraft = [&](const QUuid& targetEntryId) {
-        if (!sshDraft.modified || targetEntryId.isNull()) {
-            return;
+    KeeAgentSettings oldSsh;
+    OpenSSHKey oldSshKey;
+    const auto oldKeyGuard = qScopeGuard([&oldSshKey] { oldSshKey.clearPrivate(); });
+    bool hadOldSshKey = false;
+    bool oldSshLoaded = false;
+    if (!m_editor->isNewEntry() && !m_editingEntryId.isNull()) {
+        if (const auto* preEntry = m_session.legacyEntry(m_editingEntryId)) {
+            if (oldSsh.fromEntry(preEntry) && oldSsh.allowUseOfSshKey() && oldSsh.keyConfigured()) {
+                hadOldSshKey = oldSsh.toOpenSSHKey(preEntry, oldSshKey, false);
+                if (hadOldSshKey && sshAgent()->isEnabled() && sshAgent()->isAgentRunning()) {
+                    sshAgent()->checkIdentity(oldSshKey, oldSshLoaded);
+                }
+            }
         }
-        auto* rawEntry = m_session.legacyEntry(targetEntryId);
-        if (!rawEntry) {
-            return;
+    }
+    const bool sshContentChanged = sshDraft.modified || !edit.attachmentsToAdd.isEmpty()
+                                   || !edit.attachmentsToRemove.isEmpty()
+                                   || edit.standardFields.contains(EntryAttributes::PasswordKey);
+#endif
+
+    QString error;
+    if (m_editor->isNewEntry()) {
+        const auto targetGroup =
+            m_editor->selectedGroupId().isNull() ? m_editingTargetGroupId : m_editor->selectedGroupId();
+        const auto createdId = m_session.createEntry(targetGroup, edit, &error);
+        if (createdId.isNull()) {
+            m_editor->setError(error);
+            return false;
         }
-        KeeAgentSettings ssh;
-        ssh.fromEntry(rawEntry);
+#ifdef KPXC_FEATURE_SSHAGENT
+        applySshDraftAndSyncAgent(createdId, sshContentChanged, oldSsh, oldSshKey, hadOldSshKey, oldSshLoaded);
+#endif
+        cancelEdit(true);
+        const bool staysInFolder =
+            m_activeSmartFilter == VaultSession::SmartFilter::None && m_currentGroupId == targetGroup;
+        const bool hasTemplate = edit.templateId.has_value() && !edit.templateId->isEmpty();
+        QString resolvedCreatedTemplateId;
+        if (hasTemplate) {
+            const auto createdDetails = m_session.details(createdId);
+            if (!createdDetails.templateName.isEmpty()) {
+                for (const auto& tmpl : m_session.templates()) {
+                    if (tmpl.name.compare(createdDetails.templateName, Qt::CaseInsensitive) == 0) {
+                        resolvedCreatedTemplateId = tmpl.id;
+                        break;
+                    }
+                }
+            }
+            if (resolvedCreatedTemplateId.isEmpty()) {
+                resolvedCreatedTemplateId = *edit.templateId;
+            }
+        }
+        const bool staysInTemplate =
+            m_activeSmartFilter == VaultSession::SmartFilter::Template && !m_activeTemplateId.isEmpty() && hasTemplate
+            && (*edit.templateId == m_activeTemplateId || resolvedCreatedTemplateId == m_activeTemplateId);
+        const bool staysInLogins = m_activeSmartFilter == VaultSession::SmartFilter::Logins && !hasTemplate;
+        if (staysInTemplate && !resolvedCreatedTemplateId.isEmpty()) {
+            m_activeTemplateId = resolvedCreatedTemplateId;
+        }
+        if (m_activeSmartFilter != VaultSession::SmartFilter::AllItems && !staysInFolder && !staysInTemplate
+            && !staysInLogins) {
+            m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
+            m_currentGroupId = QUuid();
+            m_activeTag.clear();
+            m_activeTemplateId.clear();
+        }
+        if (m_activeSmartFilter == VaultSession::SmartFilter::AllItems && m_quickFilter != QuickFilterKind::All) {
+            if (m_quickFilter == QuickFilterKind::Template && hasTemplate
+                && (*edit.templateId == m_quickFilterTemplateId
+                    || resolvedCreatedTemplateId == m_quickFilterTemplateId)) {
+                if (!resolvedCreatedTemplateId.isEmpty()) {
+                    m_quickFilterTemplateId = resolvedCreatedTemplateId;
+                }
+            } else if (m_quickFilter != QuickFilterKind::Logins || hasTemplate) {
+                m_quickFilter = QuickFilterKind::All;
+                m_quickFilterTemplateId.clear();
+            }
+        }
+        if (!m_search->text().isEmpty()) {
+            const QSignalBlocker blockSearch(m_search);
+            m_searchDebounceTimer.stop();
+            m_search->clear();
+        }
+        refreshGroups();
+        updateEntries(createdId);
+        updateSaveAction();
+        if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+            scheduleAutoSave();
+        }
+        return true;
+    }
+
+    const auto editedId = m_editingEntryId;
+    if (!m_session.updateEntry(editedId, edit, &error)) {
+        m_editor->setError(error);
+        return false;
+    }
+#ifdef KPXC_FEATURE_SSHAGENT
+    applySshDraftAndSyncAgent(editedId, sshContentChanged, oldSsh, oldSshKey, hadOldSshKey, oldSshLoaded);
+#endif
+    cancelEdit(true);
+    refreshGroups();
+    updateEntries(editedId);
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+    return true;
+}
+
+#ifdef KPXC_FEATURE_SSHAGENT
+void ModernWindow::applySshDraftAndSyncAgent(const QUuid& targetEntryId,
+                                             bool sshContentChanged,
+                                             const KeeAgentSettings& oldSsh,
+                                             OpenSSHKey& oldSshKey,
+                                             bool hadOldSshKey,
+                                             bool oldSshLoaded)
+{
+    if (!m_editor || targetEntryId.isNull()) {
+        return;
+    }
+    auto* rawEntry = m_session.legacyEntry(targetEntryId);
+    if (!rawEntry) {
+        return;
+    }
+
+    // Persist draft KeeAgent settings into the entry's KeeAgent.settings XML attachment
+    const auto sshDraft = m_editor->sshAgentDraft();
+    KeeAgentSettings ssh;
+    ssh.fromEntry(rawEntry);
+    if (sshDraft.modified) {
         if (!sshDraft.allowUse) {
             ssh.reset();
         } else {
@@ -6125,70 +7784,71 @@ bool ModernWindow::commitEdit()
         if (auto db = m_session.legacyDatabase()) {
             db->markAsModified();
         }
-    };
-#endif
-
-    QString error;
-    if (m_editor->isNewEntry()) {
-        const auto targetGroup =
-            m_editor->selectedGroupId().isNull() ? m_editingTargetGroupId : m_editor->selectedGroupId();
-        const auto createdId = m_session.createEntry(targetGroup, edit, &error);
-        if (createdId.isNull()) {
-            m_editor->setError(error);
-            return false;
-        }
-#ifdef KPXC_FEATURE_SSHAGENT
-        applySshDraft(createdId);
-#endif
-        cancelEdit(true);
-        if (m_activeSmartFilter != VaultSession::SmartFilter::AllItems
-            && (m_activeSmartFilter != VaultSession::SmartFilter::None || m_currentGroupId != targetGroup)) {
-            m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
-            m_currentGroupId = QUuid();
-            m_activeTag.clear();
-        }
-        if (!m_search->text().isEmpty() || m_filterTotpButton->isChecked() || m_filterUrlButton->isChecked()) {
-            const QSignalBlocker blockSearch(m_search);
-            const QSignalBlocker blockTotp(m_filterTotpButton);
-            const QSignalBlocker blockUrl(m_filterUrlButton);
-            m_searchDebounceTimer.stop();
-            m_search->clear();
-            m_filterTotpButton->setChecked(false);
-            m_filterUrlButton->setChecked(false);
-        }
-        refreshGroups();
-        updateEntries(createdId);
-        updateSaveAction();
-        if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
-            scheduleAutoSave();
-        }
-        return true;
+        m_session.invalidateSnapshot();
     }
 
-    const auto editedId = m_editingEntryId;
-    if (!m_session.updateEntry(editedId, edit, &error)) {
-        m_editor->setError(error);
-        return false;
+    if (!sshContentChanged || !sshAgent()->isEnabled()) {
+        return;
     }
-#ifdef KPXC_FEATURE_SSHAGENT
-    applySshDraft(editedId);
+#ifndef Q_OS_WIN
+    if (sshAgent()->useManagedAgent() && !sshAgent()->ensureManagedAgentRunning()) {
+        if (!sshAgent()->errorString().isEmpty()) {
+            statusBar()->showMessage(sshAgent()->errorString(), 6000);
+        }
+        return;
+    }
 #endif
-    cancelEdit(true);
-    refreshGroups();
-    updateEntries(editedId);
-    updateSaveAction();
-    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
-        scheduleAutoSave();
+    if (!sshAgent()->isAgentRunning()) {
+        return;
     }
-    return true;
+
+    // Load newly attached/enabled keys or remove replaced/disabled keys from the running agent
+    const auto db = m_session.legacyDatabase();
+    const bool shouldLoad = ssh.allowUseOfSshKey() && ssh.addAtDatabaseOpen() && ssh.keyConfigured();
+    if (!shouldLoad) {
+        if (hadOldSshKey && oldSshLoaded) {
+            sshAgent()->removeIdentity(oldSshKey);
+        }
+        return;
+    }
+
+    OpenSSHKey newKey;
+    const auto newKeyGuard = qScopeGuard([&newKey] { newKey.clearPrivate(); });
+    if (!ssh.toOpenSSHKey(rawEntry, newKey, true)) {
+        statusBar()->showMessage(ssh.errorString(), 6000);
+        return;
+    }
+    if (hadOldSshKey && oldSshLoaded && !(oldSshKey == newKey)) {
+        sshAgent()->removeIdentity(oldSshKey);
+    }
+
+    bool newLoaded = false;
+    sshAgent()->checkIdentity(newKey, newLoaded);
+    const bool constraintsChanged =
+        (oldSsh.useConfirmConstraintWhenAdding() != ssh.useConfirmConstraintWhenAdding())
+        || (oldSsh.useLifetimeConstraintWhenAdding() != ssh.useLifetimeConstraintWhenAdding())
+        || (oldSsh.lifetimeConstraintDuration() != ssh.lifetimeConstraintDuration());
+    if (newLoaded && constraintsChanged) {
+        sshAgent()->removeIdentity(newKey);
+        newLoaded = false;
+    }
+    if (!newLoaded) {
+        if (db && sshAgent()->addIdentity(newKey, ssh, db->uuid())) {
+            statusBar()->showMessage(tr("SSH key loaded into agent."), 3000);
+        } else if (!sshAgent()->errorString().isEmpty()) {
+            statusBar()->showMessage(sshAgent()->errorString(), 6000);
+        }
+    } else {
+        sshAgent()->setAutoRemoveOnLock(newKey, ssh.removeAtDatabaseClose());
+    }
 }
+#endif
 
 void ModernWindow::cancelEdit(bool force)
 {
     const auto restoreListControls = [this] {
         m_search->setEnabled(true);
-        m_filterTotpButton->setEnabled(true);
-        m_filterUrlButton->setEnabled(true);
+        m_quickFilterScroll->setEnabled(true);
         m_clearFiltersButton->setEnabled(true);
         m_sortCombo->setEnabled(true);
     };
@@ -6254,6 +7914,7 @@ void ModernWindow::importPasskeyInteractive(const QUuid& entryId)
 
     auto* targetEntry = entryId.isNull() ? nullptr : m_session.legacyEntry(entryId);
     ClassicBridge::importPasskey(this, m_session.legacyDatabase(), targetEntry);
+    m_session.invalidateSnapshot();
     refreshGroups();
     updateEntries(entryId);
     updateDetail();
@@ -6657,11 +8318,22 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
         const auto editable = m_session.canEdit();
         bool allRecycled = true;
         bool anyRecycled = false;
+        bool allFavorite = !selectedIds.isEmpty();
         for (const auto& entryId : selectedIds) {
             const auto* raw = m_session.legacyEntry(entryId);
             const bool rec = raw && raw->isRecycled();
             allRecycled &= rec;
             anyRecycled |= rec;
+            bool hasFav = false;
+            if (raw) {
+                for (const auto& tag : raw->tagList()) {
+                    if (tag.compare(VaultSession::favoriteTagName(), Qt::CaseInsensitive) == 0) {
+                        hasFav = true;
+                        break;
+                    }
+                }
+            }
+            allFavorite &= hasFav;
         }
 
         auto* menu = new QMenu(m_entries);
@@ -6671,6 +8343,19 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
         auto* headerAction = menu->addAction(tr("%n entries selected", "", selectedIds.size()));
         headerAction->setEnabled(false);
         menu->addSeparator();
+
+        const bool isDark = ModernTheme::colors(QApplication::palette()).dark;
+        auto* favAction =
+            menu->addAction(QIcon(allFavorite ? (isDark ? QStringLiteral(":/modern/icons/star-outline-dark.svg")
+                                                        : QStringLiteral(":/modern/icons/star-outline-light.svg"))
+                                              : QStringLiteral(":/modern/icons/star-filled.svg")),
+                            allFavorite ? tr("Remove %n entry(s) from Favorites", "", selectedIds.size())
+                                        : tr("Add %n entry(s) to Favorites", "", selectedIds.size()));
+        favAction->setObjectName(QStringLiteral("actionToggleFavorite"));
+        favAction->setEnabled(editable && !anyRecycled);
+        connect(favAction, &QAction::triggered, this, [this, selectedIds, nextFav = !allFavorite] {
+            setEntriesFavorite(selectedIds, nextFav);
+        });
 
         auto* moveMenu = menu->addMenu(icons()->icon(QStringLiteral("folder")),
                                        tr("Move %n entry(s) to Group", "", selectedIds.size()));
@@ -6769,6 +8454,20 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     }
 
     menu->addSeparator();
+    if (!details.isTemplateDefinition && !details.recycled) {
+        const bool isDark = ModernTheme::colors(QApplication::palette()).dark;
+        auto* favAction = menu->addAction(QIcon(details.isFavorite
+                                                    ? (isDark ? QStringLiteral(":/modern/icons/star-outline-dark.svg")
+                                                              : QStringLiteral(":/modern/icons/star-outline-light.svg"))
+                                                    : QStringLiteral(":/modern/icons/star-filled.svg")),
+                                          details.isFavorite ? tr("Remove from Favorites") : tr("Add to Favorites"));
+        favAction->setObjectName(QStringLiteral("actionToggleFavorite"));
+        favAction->setEnabled(editable);
+        connect(favAction, &QAction::triggered, this, [this, id, nextFav = !details.isFavorite] {
+            setEntriesFavorite({id}, nextFav);
+        });
+    }
+
     auto* editAction = menu->addAction(icons()->icon(QStringLiteral("entry-edit")), tr("Edit"));
     editAction->setEnabled(editable);
     connect(editAction, &QAction::triggered, this, [this, id] { startEditEntry(id, false); });
@@ -6906,7 +8605,7 @@ void ModernWindow::showTotpQrDialog(const QUuid& id)
     m_totpQrDialog = dlg;
 
     auto* root = new QVBoxLayout(dlg);
-    root->setContentsMargins(18, 16, 18, 16);
+    root->setContentsMargins(16, 16, 16, 16);
     root->setSpacing(12);
 
     const auto titleField =
@@ -7018,7 +8717,7 @@ void ModernWindow::createGroupInteractive(const QUuid& parentGroupId)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(12);
     layout->addWidget(label(tr("New Group"), &dlg, QStringLiteral("entryTitle")));
 
@@ -7155,7 +8854,7 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(12);
     layout->addWidget(label(tr("Edit Group"), &dlg, QStringLiteral("entryTitle")));
 
@@ -7524,6 +9223,7 @@ void ModernWindow::downloadGroupFavicons(const QUuid& groupId)
         [this] {
             m_customIconCache.clear();
             m_resolvedIconCache.clear();
+            m_session.invalidateSnapshot();
             refreshGroups();
             updateEntries();
             updateDetail();
@@ -7566,7 +9266,7 @@ void ModernWindow::moveGroupInteractive(const QUuid& groupId)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(12);
     layout->addWidget(label(tr("Move \"%1\"").arg(group.name), &dlg, QStringLiteral("entryTitle")));
 
@@ -8182,7 +9882,7 @@ void ModernWindow::previewAttachment(const QUuid& id, const QString& key)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(10);
     layout->addWidget(wrapLabel(key, &dlg, QStringLiteral("paneTitle")));
 
@@ -8259,7 +9959,7 @@ void ModernWindow::viewHistorySnapshot(const QUuid& id, int historyIndex)
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
-    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(10);
 
     layout->addWidget(wrapLabel(entryDisplayTitle(snapshot), &dlg, QStringLiteral("entryTitle")));
@@ -8521,6 +10221,35 @@ void ModernWindow::changeEvent(QEvent* event)
 
 bool ModernWindow::eventFilter(QObject* obj, QEvent* event)
 {
+    if (m_quickFilterScroll && obj == m_quickFilterScroll->viewport() && event && event->type() == QEvent::Wheel) {
+        auto* wheel = static_cast<QWheelEvent*>(event);
+        if (auto* hbar = m_quickFilterScroll->horizontalScrollBar()) {
+            const int delta = wheel->angleDelta().x() != 0 ? wheel->angleDelta().x() : wheel->angleDelta().y();
+            if (delta != 0) {
+                hbar->setValue(hbar->value() - delta / 2);
+                return true;
+            }
+        }
+    }
+    if (m_groups && obj == m_groups->viewport() && event && event->type() == QEvent::MouseButtonPress) {
+        auto* mouseEvent = static_cast<QMouseEvent*>(event);
+        if (mouseEvent->button() == Qt::LeftButton) {
+            auto* pressed = m_groups->itemAt(mouseEvent->pos());
+            if (pressed && pressed == m_groups->currentItem()) {
+                const auto kind =
+                    static_cast<ModernTheme::SidebarKind>(pressed->data(0, ModernTheme::KindRole).toInt());
+                if (kind != ModernTheme::SidebarKind::SectionHeader && kind != ModernTheme::SidebarKind::Action) {
+                    m_rootPopCandidate = pressed;
+                } else {
+                    m_rootPopCandidate = nullptr;
+                }
+            } else {
+                m_rootPopCandidate = nullptr;
+            }
+        } else {
+            m_rootPopCandidate = nullptr;
+        }
+    }
     if (obj == m_syncBanner && event && m_syncBannerAutoHideMs > 0) {
         if (event->type() == QEvent::Enter) {
             m_syncBannerTimer.stop();
@@ -8562,8 +10291,13 @@ void ModernWindow::closeEvent(QCloseEvent* event)
     m_searchDebounceTimer.stop();
     m_autoSavePending = false;
     ++m_healthScanGeneration;
+    m_healthScanActive = false;
+    ++m_fileHashGeneration;
+    cancelPendingEntryUpdates();
     m_pendingGlobalAutoType = false;
+    m_relockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    closeQuickUnlockDialog();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
@@ -8594,6 +10328,9 @@ void ModernWindow::closeEvent(QCloseEvent* event)
         sshAgent()->databaseLocked(db);
     }
     sshAgent()->removeAllIdentities();
+#ifndef Q_OS_WIN
+    sshAgent()->stopManagedAgent();
+#endif
 #endif
     syncKeeShareDatabase({});
     m_session.lock();
@@ -8843,6 +10580,28 @@ void ModernWindow::setCompactMode(bool compact)
     }
     if (m_entries) {
         m_entries->setSpacing(compact ? 1 : 2);
+        if (m_session.isUnlocked() && m_entries->count() > 0) {
+            if (const auto snap = m_session.snapshot()) {
+                const QDateTime nowUtc = Clock::currentDateTimeUtc();
+                const QSignalBlocker entryBlocker(m_entries);
+                m_entries->setUpdatesEnabled(false);
+                const auto restoreUpdates = qScopeGuard([this] { m_entries->setUpdatesEnabled(true); });
+                for (int i = 0; i < m_entries->count(); ++i) {
+                    auto* item = m_entries->item(i);
+                    if (!item) {
+                        continue;
+                    }
+                    const auto entryId = item->data(Qt::UserRole).toUuid();
+                    const int recIdx = snap->recordIndexById.value(entryId, -1);
+                    if (recIdx >= 0 && recIdx < snap->records.size()) {
+                        const auto& rec = snap->records.at(recIdx);
+                        const bool expired = rec.hasExpiry ? (rec.expiryTimeUtc < nowUtc) : rec.item.expired;
+                        item->setData(ModernTheme::IconPixmapRole,
+                                      resolveEntryListIcon(rec.item.iconNumber, rec.item.iconUuid, expired));
+                    }
+                }
+            }
+        }
         if (m_entryListDelegate && m_entries->count() > 0 && m_entries->model()) {
             emit m_entryListDelegate->sizeHintChanged(m_entries->model()->index(0, 0));
         }
@@ -8961,9 +10720,9 @@ void ModernWindow::cloneEntryInteractive(const QUuid& id)
 bool ModernWindow::canReorderInCurrentView() const
 {
     if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_editor
-        || m_activeSmartFilter != VaultSession::SmartFilter::None || !m_activeTag.isEmpty() || m_currentGroupId.isNull()
-        || !m_search || !m_search->text().trimmed().isEmpty() || (m_filterTotpButton && m_filterTotpButton->isChecked())
-        || (m_filterUrlButton && m_filterUrlButton->isChecked())) {
+        || m_activeSmartFilter != VaultSession::SmartFilter::None || !m_activeTag.isEmpty()
+        || !m_activeTemplateId.isEmpty() || m_currentGroupId.isNull() || !m_search
+        || !m_search->text().trimmed().isEmpty() || m_quickFilter != QuickFilterKind::All) {
         return false;
     }
     const auto db = m_session.legacyDatabase();
@@ -9001,6 +10760,12 @@ void ModernWindow::populateTagsMenu(QMenu* menu, const QList<QUuid>& entryIds)
     }
 
     auto allTags = m_session.tags();
+    allTags.erase(std::remove_if(allTags.begin(),
+                                 allTags.end(),
+                                 [](const QString& tag) {
+                                     return tag.compare(VaultSession::favoriteTagName(), Qt::CaseInsensitive) == 0;
+                                 }),
+                  allTags.end());
     std::sort(allTags.begin(), allTags.end(), [](const QString& a, const QString& b) {
         return QString::compare(a, b, Qt::CaseInsensitive) < 0;
     });

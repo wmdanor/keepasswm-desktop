@@ -20,6 +20,7 @@
 
 #include "gui/osutils/nixutils/DesktopPortal.h"
 
+#include <QByteArray>
 #include <QHash>
 
 class QDBusServiceWatcher;
@@ -30,6 +31,8 @@ class GlobalShortcutsPortal : public DesktopPortal
 
 public:
     explicit GlobalShortcutsPortal(QObject* parent = nullptr);
+
+    static QByteArray sanitizeActivationToken(const QVariantMap& options);
 
     bool isAvailable() const;
     void configureShortcuts();

@@ -20,6 +20,7 @@
 
 #include "core/VaultSession.h"
 
+#include <QHash>
 #include <QWidget>
 
 class QListWidget;
@@ -31,7 +32,10 @@ class CustomFieldsEditor : public QWidget
     Q_OBJECT
 
 public:
-    explicit CustomFieldsEditor(const QList<VaultSession::Field>& fields, QWidget* parent = nullptr);
+    explicit CustomFieldsEditor(const QList<VaultSession::Field>& fields,
+                                QWidget* parent = nullptr,
+                                const QHash<QString, QString>& initialSecrets = {});
+    ~CustomFieldsEditor() override;
     QList<VaultSession::CustomFieldEdit> edits() const;
     bool orderChanged() const;
     bool isDirty() const;
@@ -41,7 +45,7 @@ signals:
     void modified();
 
 private:
-    void appendField(const VaultSession::Field* field = nullptr);
+    void appendField(const VaultSession::Field* field = nullptr, const QString& initialSecretValue = {});
     void removeField();
     void moveField(int offset);
     void updateSelection();

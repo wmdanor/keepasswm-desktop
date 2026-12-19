@@ -3,6 +3,7 @@
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Entry.h"
+#include "core/EntryAttributes.h"
 #include "core/Group.h"
 #include "core/Metadata.h"
 #include "core/Tools.h"
@@ -17,25 +18,35 @@
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
+#include "gui2/QuickUnlockDialog.h"
 #include "gui2/RemoteSyncState.h"
 #include "gui2/TemplateEditorDialog.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
+#ifdef KPXC_FEATURE_SSHAGENT
+#include "sshagent/KeeAgentSettings.h"
+#include "sshagent/OpenSSHKey.h"
+#include "sshagent/OpenSSHKeyGen.h"
+#endif
 
 #include <QBuffer>
 #include <QCheckBox>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QCursor>
 #include <QDialog>
 #include <QDir>
+#include <QFrame>
 #include <QGroupBox>
 #include <QImage>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
@@ -45,6 +56,8 @@
 #include <QTest>
 #include <QTimer>
 #include <QTreeWidget>
+
+#include <optional>
 
 namespace
 {
@@ -237,10 +250,13 @@ namespace
         github->setPassword(QStringLiteral("v9!K2#mQ7@pL4$xR8zT1wB5^yH3&cJ6*pD0(fG9)sA2_xE7+nM4=uK8/rV5?bC3~"));
         github->setUrl(QStringLiteral("https://github.com/example/demo"));
         github->setNotes(QStringLiteral("Disposable demo entry for KeePassXC Modern."));
-        github->setTags(QStringLiteral("work, dev, 2fa"));
+        github->setTags(QStringLiteral("Favorite, work, dev, 2fa"));
         github->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
         github->attributes()->set(QStringLiteral("Recovery PIN"), QStringLiteral("482910"), true);
         github->attributes()->set(QStringLiteral("SSH Key"), QStringLiteral("ed25519-demo"), false);
+        github->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("github.com"));
+        github->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("dev@example.com"));
+        github->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("pk_demo_gh_01"), true);
         github->attachments()->set(QStringLiteral("recovery-codes.txt"),
                                    QByteArrayLiteral("1142-8839\n5520-7741\n9031-2248\n"));
         github->setGroup(work);
@@ -272,6 +288,34 @@ namespace
         legacy->setTags(QStringLiteral("work, legacy"));
         legacy->setGroup(work);
 
+        auto* stagingSftp = new Entry();
+        stagingSftp->setUuid(QUuid::createUuid());
+        stagingSftp->setTitle(QStringLiteral("Staging SFTP"));
+        stagingSftp->setIcon(1);
+        stagingSftp->setUsername(QStringLiteral("sftp-stage"));
+        stagingSftp->setPassword(QStringLiteral("password123"));
+        stagingSftp->setTags(QStringLiteral("work, legacy"));
+        stagingSftp->setGroup(work);
+
+        auto* expiredVpn = new Entry();
+        expiredVpn->setUuid(QUuid::createUuid());
+        expiredVpn->setTitle(QStringLiteral("Office VPN (Old)"));
+        expiredVpn->setIcon(3);
+        expiredVpn->setUsername(QStringLiteral("alex.demo"));
+        expiredVpn->setPassword(QStringLiteral("VpnToken!847291"));
+        expiredVpn->setExpires(true);
+        expiredVpn->setExpiryTime(QDateTime::currentDateTimeUtc().addDays(-5));
+        expiredVpn->setGroup(work);
+
+        auto* wifiEntry = new Entry();
+        wifiEntry->setUuid(QUuid::createUuid());
+        wifiEntry->setTitle(QStringLiteral("Home Wi-Fi"));
+        wifiEntry->setIcon(1);
+        wifiEntry->setPassword(QStringLiteral("StudioMesh!2026"));
+        wifiEntry->attributes()->set(QStringLiteral("KP2A_TemplateId"), QStringLiteral("builtin:wifi"));
+        wifiEntry->attributes()->set(QStringLiteral("SSID"), QStringLiteral("Studio-5G"), false);
+        wifiEntry->setGroup(personal);
+
         auto* email = new Entry();
         email->setUuid(QUuid::createUuid());
         email->setTitle(QStringLiteral("Email Account"));
@@ -280,6 +324,14 @@ namespace
         email->setPassword(QStringLiteral("P4@sW8!rT2#mN6$vB9xQ"));
         email->setUrl(QStringLiteral("https://mail.example.net"));
         email->setTags(QStringLiteral("personal"));
+        email->attributes()->set(QStringLiteral("73b86_Mother's maiden name"), QStringLiteral("Smith"), false);
+        email->attributes()->set(QStringLiteral("Additional Details_PIN"), QStringLiteral("1234"), true);
+        email->attributes()->set(
+            QStringLiteral("Contact Information_internal_email"), QStringLiteral("internal@example.net"), false);
+        email->attributes()->set(QStringLiteral("c8e4d_cardholder name"), QStringLiteral("Alex Demo"), false);
+        email->attributes()->set(QStringLiteral("c8e4d_expiry date"), QStringLiteral("09/28"), false);
+        email->attributes()->set(QStringLiteral("c8e4d_number"), QStringLiteral("4539 1284 5509 8412"), false);
+        email->attributes()->set(QStringLiteral("c8e4d_verification number"), QStringLiteral("742"), true);
         email->setGroup(personal);
 
         auto* templatesGroup = new Group();
@@ -324,6 +376,61 @@ namespace
         debitCard->attributes()->set(QStringLiteral("PIN"), QStringLiteral("5190"), true);
         debitCard->setTags(QStringLiteral("finance"));
         debitCard->setGroup(finance);
+
+#ifdef KPXC_FEATURE_SSHAGENT
+        auto* sshTemplate = new Entry();
+        sshTemplate->setUuid(QUuid::createUuid());
+        sshTemplate->setTitle(QStringLiteral("SSH Key"));
+        sshTemplate->setIcon(30);
+        sshTemplate->setGroup(templatesGroup);
+        sshTemplate->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_position_Key Type"), QStringLiteral("0"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_title_Key Type"), QStringLiteral("Key Type"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_type_Key Type"), QStringLiteral("Inline"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_position_Fingerprint"), QStringLiteral("1"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_title_Fingerprint"), QStringLiteral("Fingerprint"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_type_Fingerprint"), QStringLiteral("Inline"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_position_Public Key"), QStringLiteral("2"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_title_Public Key"), QStringLiteral("Public Key"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_type_Public Key"), QStringLiteral("Multiline"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_position_Password"), QStringLiteral("3"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_title_Password"), QStringLiteral("Passphrase"));
+        sshTemplate->attributes()->set(QStringLiteral("_etm_type_Password"), QStringLiteral("Protected Inline"));
+
+        OpenSSHKey demoSshKey;
+        if (OpenSSHKeyGen::generateEd25519(demoSshKey)) {
+            demoSshKey.setComment(QStringLiteral("alex@workstation"));
+            QString pemText = demoSshKey.privateKey();
+            QByteArray pemBytes = pemText.toUtf8();
+            pemText.fill(QChar(0));
+
+            auto* deployKey = new Entry();
+            deployKey->setUuid(QUuid::createUuid());
+            deployKey->setTitle(QStringLiteral("GitHub Deploy Key"));
+            deployKey->setIcon(30);
+            deployKey->setUsername(QStringLiteral("git"));
+            deployKey->setUrl(QStringLiteral("https://github.com"));
+            deployKey->setTags(QStringLiteral("work, dev"));
+            deployKey->attributes()->set(QStringLiteral("_etm_template_uuid"),
+                                         Tools::uuidToHex(sshTemplate->uuid()).toUpper());
+            deployKey->attributes()->set(QStringLiteral("Key Type"), demoSshKey.type(), false);
+            deployKey->attributes()->set(QStringLiteral("Fingerprint"), demoSshKey.fingerprint(), false);
+            deployKey->attributes()->set(QStringLiteral("Public Key"), demoSshKey.publicKey().trimmed(), false);
+            deployKey->attachments()->set(QStringLiteral("id_ed25519"), pemBytes);
+            pemBytes.fill('\0');
+
+            KeeAgentSettings sshSettings;
+            sshSettings.setAllowUseOfSshKey(true);
+            sshSettings.setAddAtDatabaseOpen(true);
+            sshSettings.setRemoveAtDatabaseClose(true);
+            sshSettings.setSelectedType(QStringLiteral("attachment"));
+            sshSettings.setAttachmentName(QStringLiteral("id_ed25519"));
+            sshSettings.toEntry(deployKey);
+
+            deployKey->setGroup(work);
+        }
+        demoSshKey.clearPrivate();
+#endif
 
         RemoteSettings remoteSettings(db);
         auto* params = new RemoteParams;
@@ -442,12 +549,105 @@ int main(int argc, char* argv[])
         }
         pumpUi(60);
         if (entries) {
+            entries->clearSelection();
             if (auto* ghItem = findEntryStartingWith(entries, QStringLiteral("GitHub (Demo)"))) {
-                entries->setCurrentItem(ghItem);
+                entries->setCurrentItem(ghItem, QItemSelectionModel::ClearAndSelect);
             }
         }
         pumpUi(80);
     };
+
+    auto captureCustomFieldsEditShot = [&window, &rec](const QString& outPath) {
+        auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+        auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (groups) {
+            groups->expandAll();
+            if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {
+                groups->setCurrentItem(allItems);
+            }
+        }
+        pumpUi(60);
+        if (entries) {
+            entries->clearSelection();
+            if (auto* emailItem = findEntryStartingWith(entries, QStringLiteral("Email Account"))) {
+                entries->setCurrentItem(emailItem, QItemSelectionModel::ClearAndSelect);
+            }
+        }
+        pumpUi(80);
+        if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
+            editBtn->click();
+        }
+        pumpUi(80);
+        if (auto* editor = window.findChild<EntryEditorWidget*>()) {
+            auto* list = editor->findChild<QListWidget*>(QStringLiteral("customFieldsList"));
+            auto* listFrame = editor->findChild<QFrame*>(QStringLiteral("customFieldsListFrame"));
+            if (auto* scroll = editor->findChild<QScrollArea*>()) {
+                if (listFrame) {
+                    scroll->ensureWidgetVisible(listFrame, 0, 24);
+                    scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->value() + 40);
+                }
+            }
+            pumpUi(80);
+            if (list && list->count() >= 2) {
+                list->setCurrentRow(1);
+                pumpUi(40);
+                const QPoint hoverPt = list->visualItemRect(list->item(0)).center();
+                QCursor::setPos(list->viewport()->mapToGlobal(hoverPt));
+                QTest::mouseMove(list->viewport(), hoverPt);
+                list->viewport()->update();
+            }
+        }
+        rec.snap(&window, outPath);
+        if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+            cancelBtn->click();
+        }
+        pumpUi(60);
+    };
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    auto captureSshKeyShots = [&window,
+                               &rec](const QString& detailOut, const QString& cardOut, const QString& editOut) {
+        auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+        auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (groups) {
+            groups->expandAll();
+            if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {
+                groups->setCurrentItem(allItems);
+            }
+        }
+        pumpUi(60);
+        if (entries) {
+            entries->clearSelection();
+            if (auto* sshItem = findEntryStartingWith(entries, QStringLiteral("GitHub Deploy Key"))) {
+                entries->setCurrentItem(sshItem, QItemSelectionModel::ClearAndSelect);
+            }
+        }
+        pumpUi(80);
+        rec.snap(&window, detailOut);
+        if (auto* sshCard = window.findChild<QFrame*>(QStringLiteral("detailSshKeyCard"))) {
+            QWidget* p = sshCard->parentWidget();
+            while (p) {
+                if (auto* scroll = qobject_cast<QScrollArea*>(p)) {
+                    scroll->ensureWidgetVisible(sshCard, 0, 24);
+                    scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
+                    pumpUi(80);
+                    break;
+                }
+                p = p->parentWidget();
+            }
+            rec.snap(&window, cardOut);
+        }
+        if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
+            editBtn->click();
+        }
+        pumpUi(80);
+        rec.snap(&window, editOut);
+        if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+            cancelBtn->click();
+        }
+        pumpUi(60);
+    };
+#endif
 
     if (theme == QStringLiteral("light")) {
         // 1. Unlock screen
@@ -459,6 +659,19 @@ int main(int argc, char* argv[])
         window.openDatabase(vaultPath, QStringLiteral("disposable"));
         selectDemoEntry();
         rec.snap(&window, outDir + QStringLiteral("/modern_02_vault_light.png"));
+        if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
+            if (auto* foldersHdr = findGroupByName(groups, QStringLiteral("Folders"))) {
+                groups->scrollToItem(foldersHdr);
+                const QRect hdrRect = groups->visualItemRect(foldersHdr);
+                if (!hdrRect.isEmpty()) {
+                    QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier, hdrRect.center());
+                    pumpUi(80);
+                    rec.snap(&window, outDir + QStringLiteral("/modern_02b_folders_expanded_light.png"));
+                    QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier, hdrRect.center());
+                    pumpUi(60);
+                }
+            }
+        }
         if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
             if (auto* menu = syncBtn->menu()) {
                 menu->popup(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())));
@@ -492,7 +705,7 @@ int main(int argc, char* argv[])
 
         // Showcase live sidebar filtering in walkthrough video
         if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
-            if (auto* totpFilter = findGroupByName(groups, QStringLiteral("One-time passwords"))) {
+            if (auto* totpFilter = findGroupByName(groups, QStringLiteral("Two-Factor (2FA)"))) {
                 groups->setCurrentItem(totpFilter);
                 rec.record(&window, 5);
             }
@@ -526,6 +739,8 @@ int main(int argc, char* argv[])
             cancelBtn->click();
         }
         pumpUi(60);
+        captureCustomFieldsEditShot(outDir + QStringLiteral("/modern_04b_custom_fields_light.png"));
+        selectDemoEntry();
         if (auto* newBtn = window.findChild<QPushButton*>(QStringLiteral("newEntryButton"))) {
             newBtn->click();
         }
@@ -642,9 +857,26 @@ int main(int argc, char* argv[])
                 }
             }
         }
+#ifdef KPXC_FEATURE_SSHAGENT
+        captureSshKeyShots(outDir + QStringLiteral("/modern_20_ssh_key_detail_light.png"),
+                           outDir + QStringLiteral("/modern_20c_ssh_key_card_light.png"),
+                           outDir + QStringLiteral("/modern_21_ssh_key_edit_light.png"));
+#endif
         if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
             lockBtn->click();
             pumpUi(60);
+        }
+        {
+            QPointer<QuickUnlockDialog> quickDlg = new QuickUnlockDialog(true);
+            quickDlg->configure(
+                vaultPath, QStringLiteral("Unlock database to perform Auto-Type"), {}, {}, std::nullopt, false);
+            quickDlg->show();
+            pumpUi(80);
+            rec.snap(quickDlg.data(), outDir + QStringLiteral("/modern_19_quick_unlock_light.png"));
+            if (quickDlg) {
+                quickDlg->close();
+                pumpUi(40);
+            }
         }
     } else {
         // Dark theme captures
@@ -671,9 +903,6 @@ int main(int argc, char* argv[])
             editBtn->click();
         }
         pumpUi(80);
-        if (auto* replacePw = window.findChild<QCheckBox*>(QStringLiteral("editorReplacePassword"))) {
-            replacePw->click();
-        }
         if (auto* genToggle = window.findChild<QPushButton*>(QStringLiteral("editorGenerateToggle"))) {
             genToggle->click();
         }
@@ -745,6 +974,8 @@ int main(int argc, char* argv[])
             discardTimer.stop();
             pumpUi(80);
         }
+
+        captureCustomFieldsEditShot(outDir + QStringLiteral("/modern_08b_custom_fields_dark.png"));
 
         if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
             if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {
@@ -827,6 +1058,12 @@ int main(int argc, char* argv[])
             }
         }
 
+#ifdef KPXC_FEATURE_SSHAGENT
+        captureSshKeyShots(outDir + QStringLiteral("/modern_20b_ssh_key_detail_dark.png"),
+                           outDir + QStringLiteral("/modern_20d_ssh_key_card_dark.png"),
+                           outDir + QStringLiteral("/modern_21b_ssh_key_edit_dark.png"));
+#endif
+
         if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
             lockBtn->click();
             pumpUi(60);
@@ -844,6 +1081,29 @@ int main(int argc, char* argv[])
             }
         }
         rec.snap(&window, outDir + QStringLiteral("/modern_01b_unlock_error_dark.png"));
+
+        {
+            QPointer<QuickUnlockDialog> quickDlg = new QuickUnlockDialog(true);
+            quickDlg->configure(vaultPath,
+                                QStringLiteral("Unlock database to perform Auto-Type"),
+                                QStringLiteral("/tmp/example-vault.keyx"),
+                                {},
+                                std::nullopt,
+                                false);
+            quickDlg->show();
+            pumpUi(60);
+            if (auto* optBtn = quickDlg->findChild<QPushButton*>(QStringLiteral("quickUnlockOptionsToggle"))) {
+                optBtn->click();
+                pumpUi(40);
+            }
+            quickDlg->setError(QStringLiteral("Invalid credentials were provided, please try again."));
+            pumpUi(80);
+            rec.snap(quickDlg.data(), outDir + QStringLiteral("/modern_19b_quick_unlock_dark.png"));
+            if (quickDlg) {
+                quickDlg->close();
+                pumpUi(40);
+            }
+        }
     }
 
     clipboard()->clearCopiedText();

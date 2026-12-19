@@ -170,6 +170,7 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
     m_entryList->setSelectionMode(QAbstractItemView::SingleSelection);
     m_entryList->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_entryList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_entryList->setUniformItemSizes(true);
     m_entryList->setContextMenuPolicy(Qt::CustomContextMenu);
     m_entryList->setItemDelegate(new EntryListDelegate(m_entryList));
     m_entryList->installEventFilter(this);

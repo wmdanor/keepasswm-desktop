@@ -34,6 +34,7 @@
 
 #include <optional>
 
+class ChallengeResponseKey;
 class Database;
 #ifdef KPXC_FEATURE_FDOSECRETS
 class DatabaseTabWidget;
@@ -44,12 +45,17 @@ class EntryEditorWidget;
 class EntryListDelegate;
 class GuiFrontendHost;
 class InactivityTimer;
+#ifdef KPXC_FEATURE_SSHAGENT
+class KeeAgentSettings;
+class OpenSSHKey;
+#endif
 class QAction;
 class QActionGroup;
 class QCheckBox;
 class QComboBox;
 class QDialog;
 class QFrame;
+class QHBoxLayout;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -61,8 +67,10 @@ class QScrollArea;
 class QSplitter;
 class QStackedWidget;
 class QToolButton;
+class QVBoxLayout;
 class QTreeWidget;
 class QTreeWidgetItem;
+class QuickUnlockDialog;
 
 class ModernWindow : public QMainWindow
 {
@@ -107,6 +115,9 @@ private:
     void applySettingsChanges();
     void registerGlobalAutoTypeShortcut();
     void performGlobalAutoType(const QString& search);
+    void showQuickUnlockDialog(const QString& subtitle);
+    void closeQuickUnlockDialog();
+    void cancelPendingGlobalAutoType();
     void performEntryAutoType(const QUuid& id, const QString& sequence = {});
     void populateAutoTypeMenu(QMenu* menu, const QUuid& id, const VaultSession::EntryDetails& details);
     void connectDatabaseSignals(const QSharedPointer<Database>& db);
@@ -122,11 +133,30 @@ private:
 #ifdef KPXC_FEATURE_BROWSER
     void performBrowserUnlock();
     void cancelPendingBrowserUnlock();
+    void performBrowserOpenEntry(const QUuid& entryUuid);
 #endif
 #ifdef KPXC_FEATURE_SSHAGENT
     void clearSshAgent();
     void addEntryToSshAgent(const QUuid& id);
     void removeEntryFromSshAgent(const QUuid& id);
+    void buildDetailSshKeyCard(QWidget* panel,
+                               QVBoxLayout* layout,
+                               const QUuid& id,
+                               const VaultSession::EntryDetails& details);
+    void buildSshPrivateKeySection(QWidget* panel,
+                                   QWidget* sshCard,
+                                   QVBoxLayout* body,
+                                   const QUuid& id,
+                                   const QString& attName,
+                                   bool hasAttachment,
+                                   const QString& externalFileName);
+    void saveSshPublicKeyToFile(const QString& publicKey, const QString& suggestedBaseName);
+    void applySshDraftAndSyncAgent(const QUuid& targetEntryId,
+                                   bool sshContentChanged,
+                                   const KeeAgentSettings& oldSsh,
+                                   OpenSSHKey& oldSshKey,
+                                   bool hadOldSshKey,
+                                   bool oldSshLoaded);
 #endif
     void updateActionIcons();
     void updateThemeMenu();
@@ -138,6 +168,10 @@ private:
     void recordRecentDatabase(const QString& path);
     void saveLastDatabase();
     void unlock(const QString& password);
+    bool unlockWithCredentials(const QString& password,
+                               const QString& keyFile,
+                               const QSharedPointer<ChallengeResponseKey>& crKey,
+                               bool fromQuickDialog = false);
     void lock();
     void dismissVaultDialogsOnLock();
     bool save();
@@ -150,7 +184,7 @@ private:
     void triggerQuickSync();
     void mergeFromDatabase();
     void refreshRemoteSyncContext();
-    void refreshCurrentDbFileHash();
+    void refreshCurrentDbFileHash(bool allowAsync = true);
     Q_INVOKABLE void updateSyncUi();
     void showSyncBanner(const QString& state,
                         const QString& title,
@@ -183,8 +217,14 @@ private:
 
     void refreshGroups(const QUuid& selectGroupId = {});
     void scheduleAsyncWeakPasswordScan();
-    void selectSidebarItem(VaultSession::SmartFilter smart, const QUuid& groupId = {}, const QString& tag = {});
+    void selectSidebarItem(VaultSession::SmartFilter smart,
+                           const QUuid& groupId = {},
+                           const QString& tag = {},
+                           const QString& templateId = {});
+    void setFoldersSectionExpanded(bool expanded);
+    void onSidebarItemClicked(QTreeWidgetItem* item, int column);
     void onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous);
+    void setEntriesFavorite(const QList<QUuid>& entryIds, bool favorite);
     void onEntryChanged(QListWidgetItem* current, QListWidgetItem* previous);
     void onEntrySelectionChanged();
     QList<QUuid> selectedEntryIds() const;
@@ -194,7 +234,28 @@ private:
     void copyEntryPasswordTotp(const QUuid& id);
     bool isTextInputFocused() const;
     bool canTriggerEntryShortcut() const;
-    void updateEntries(const QUuid& selectEntryId = {});
+    enum class QuickFilterKind
+    {
+        All,
+        Favorites,
+        Logins,
+        Totp,
+        Passkeys,
+        Template
+    };
+
+    void rebuildQuickFilterChips();
+    void setQuickFilter(QuickFilterKind kind, const QString& templateId = {});
+    void updateNewEntryButtonContext();
+    void updateEntries(const QUuid& selectEntryId = {}, bool forceDetailRefresh = true, bool preferAsync = false);
+    QPixmap resolveEntryListIcon(int iconNumber, const QUuid& iconUuid, bool expired);
+    void cancelPendingEntryUpdates();
+    void beginPopulateEntries(quint64 generation,
+                              QList<VaultSession::EntryItem> matches,
+                              const QUuid& targetId,
+                              const QUuid& prevEntryId,
+                              bool forceDetailRefresh);
+    void populateNextEntryBatch();
     void updateDetail();
     void updateLiveTotp();
     void updateSaveAction();
@@ -260,6 +321,9 @@ private:
     VaultSession::SmartFilter m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
     QUuid m_currentGroupId;
     QString m_activeTag;
+    QString m_activeTemplateId;
+    bool m_foldersExpanded = false;
+    QTreeWidgetItem* m_rootPopCandidate = nullptr;
     QUuid m_currentEntryId;
     QUuid m_editingEntryId;
     QUuid m_editingTargetGroupId;
@@ -275,6 +339,7 @@ private:
     bool m_unlocking = false;
     bool m_wasUnlocked = false;
     bool m_pendingGlobalAutoType = false;
+    bool m_relockAfterAutoType = false;
     QString m_pendingGlobalAutoTypeSearch;
     bool m_pendingBrowserUnlock = false;
     bool m_suppressExternalRefresh = false;
@@ -288,7 +353,20 @@ private:
     QHash<QString, QPixmap> m_resolvedIconCache;
     QString m_lastAppliedStylesheet;
     quint64 m_healthScanGeneration = 0;
+    quint64 m_entriesQueryGeneration = 0;
+    quint64 m_fileHashGeneration = 0;
+    bool m_healthScanActive = false;
     QTimer m_searchDebounceTimer;
+    QTimer m_entryBatchTimer;
+    QTimer m_entriesBusyTimer;
+    QList<VaultSession::EntryItem> m_pendingEntryMatches;
+    int m_pendingEntryNextIndex = 0;
+    QUuid m_pendingEntryTargetId;
+    QUuid m_pendingEntryPrevId;
+    bool m_pendingEntryForceDetail = false;
+    bool m_pendingEntryTargetExists = false;
+    bool m_pendingEntrySelectedFound = false;
+    int m_pendingEntryMatchCount = 0;
     bool m_autoSavePending = false;
     bool m_detailShowingMulti = false;
     GuiFrontendHost* m_frontendHost = nullptr;
@@ -319,6 +397,7 @@ private:
     QPointer<QDialog> m_updateCheckDialog;
     QPointer<QDialog> m_totpQrDialog;
     QPointer<QDialog> m_htmlExportDialog;
+    QPointer<QuickUnlockDialog> m_quickUnlockDialog;
     QTimer m_totpTimer;
     QTimer m_externalMutationTimer;
 
@@ -394,6 +473,7 @@ private:
     QPushButton* m_lockButton = nullptr;
     QPushButton* m_saveButton = nullptr;
     QPushButton* m_newGroupButton = nullptr;
+    QFrame* m_newEntrySplitGroup = nullptr;
     QPushButton* m_newEntryButton = nullptr;
     QPushButton* m_newTemplateButton = nullptr;
     QMenu* m_newTemplateMenu = nullptr;
@@ -403,8 +483,11 @@ private:
     QAction* m_searchAction = nullptr;
     QToolButton* m_searchHelpButton = nullptr;
     QFrame* m_searchHelpPopup = nullptr;
-    QPushButton* m_filterTotpButton = nullptr;
-    QPushButton* m_filterUrlButton = nullptr;
+    QuickFilterKind m_quickFilter = QuickFilterKind::All;
+    QString m_quickFilterTemplateId;
+    QScrollArea* m_quickFilterScroll = nullptr;
+    QWidget* m_quickFilterContainer = nullptr;
+    QHBoxLayout* m_quickFilterLayout = nullptr;
     QPushButton* m_clearFiltersButton = nullptr;
     QComboBox* m_sortCombo = nullptr;
     QLabel* m_entriesCountLabel = nullptr;
