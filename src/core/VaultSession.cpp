@@ -37,6 +37,7 @@
 #include "core/Resources.h"
 #include "core/Tools.h"
 #include "core/Totp.h"
+#include "crypto/Random.h"
 #include "format/KeePass2Writer.h"
 #include "keys/ChallengeResponseKey.h"
 #include "keys/FileKey.h"
@@ -48,12 +49,15 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMessageAuthenticationCode>
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QUrl>
+
+#include <botan/mem_ops.h>
 
 #include <algorithm>
 #include <limits>
@@ -1052,21 +1056,27 @@ namespace
                    : rawPassword;
     }
 
-    QByteArray passwordDigest(const QString& effectivePassword)
+    constexpr int PasswordDigestKeySize = 32;
+
+    // Keyed with a random per-unlock secret (see VaultSession::resetPasswordDigestState) so cached digests are
+    // not plain SHA-256(password) values that could be correlated across sessions or brute-forced from a dump.
+    QByteArray passwordDigest(const QByteArray& key, const QString& effectivePassword)
     {
         QByteArray utf8 = effectivePassword.toUtf8();
-        const QByteArray digest = QCryptographicHash::hash(utf8, QCryptographicHash::Sha256);
-        utf8.fill('\0');
+        const QByteArray digest = QMessageAuthenticationCode::hash(utf8, key, QCryptographicHash::Sha256);
+        VaultSession::scrubSecret(utf8);
         return digest;
     }
 
-    QByteArray rawPasswordDigestForReuse(const Entry& entry)
+    QByteArray rawPasswordDigestForReuse(const QByteArray& key, const Entry& entry)
     {
-        const auto rawPassword = entry.password();
+        auto rawPassword = entry.password();
         if (rawPassword.isEmpty() || rawPassword.startsWith(QLatin1String("{REF:"), Qt::CaseInsensitive)) {
             return {};
         }
-        return passwordDigest(rawPassword);
+        auto digest = passwordDigest(key, rawPassword);
+        VaultSession::scrubSecret(rawPassword);
+        return digest;
     }
 
     bool isWeakQuality(VaultSession::PasswordStrength::Quality quality)
@@ -1833,10 +1843,40 @@ namespace
 VaultSession::VaultSession(QObject* parent)
     : QObject(parent)
 {
+    resetPasswordDigestState();
+}
+
+void VaultSession::scrubSecret(QString& value)
+{
+    if (!value.isEmpty() && value.isDetached()) {
+        Botan::secure_scrub_memory(value.data(), static_cast<size_t>(value.size()) * sizeof(QChar));
+    }
+    value.clear();
+}
+
+void VaultSession::scrubSecret(QByteArray& value)
+{
+    if (!value.isEmpty() && value.isDetached()) {
+        Botan::secure_scrub_memory(value.data(), static_cast<size_t>(value.size()));
+    }
+    value.clear();
+}
+
+void VaultSession::resetPasswordDigestState()
+{
+    m_strengthCache.clear();
+    scrubSecret(m_digestKey);
+    m_digestKey = randomGen()->randomArray(PasswordDigestKeySize);
+}
+
+QByteArray VaultSession::sessionPasswordDigest(const QString& password) const
+{
+    return passwordDigest(m_digestKey, password);
 }
 
 VaultSession::~VaultSession()
 {
+    scrubSecret(m_digestKey);
     for (const auto& conn : asConst(m_dbSnapshotConns)) {
         disconnect(conn);
     }
@@ -1894,7 +1934,7 @@ bool VaultSession::unlock(const QString& path,
         return false;
     }
 
-    m_strengthCache.clear();
+    resetPasswordDigestState();
     m_snapshotCache.reset();
     m_database = std::move(database);
     connectDatabaseSnapshotSignals();
@@ -1913,7 +1953,7 @@ bool VaultSession::adoptDatabase(const QSharedPointer<Database>& database, QStri
         setError(error, tr("The database is invalid or has no master key."));
         return false;
     }
-    m_strengthCache.clear();
+    resetPasswordDigestState();
     m_snapshotCache.reset();
     m_database = database;
     connectDatabaseSnapshotSignals();
@@ -1931,7 +1971,7 @@ void VaultSession::lock()
             disconnect(conn);
         }
         m_dbSnapshotConns.clear();
-        m_strengthCache.clear();
+        resetPasswordDigestState();
         m_snapshotCache.reset();
         m_database.reset();
         emit unlockedChanged(false);
@@ -2683,14 +2723,15 @@ QStringList VaultSession::tags() const
 VaultSession::PasswordStrength
 VaultSession::cachedStrengthForEntry(const Entry& entry, bool computeIfMissing, bool* cacheHit) const
 {
-    const auto effective = effectiveEntryPassword(entry);
+    auto effective = effectiveEntryPassword(entry);
+    const auto scrubEffective = qScopeGuard([&effective] { scrubSecret(effective); });
     if (effective.isEmpty()) {
         if (cacheHit) {
             *cacheHit = true;
         }
         return {};
     }
-    const auto digest = passwordDigest(effective);
+    const auto digest = passwordDigest(m_digestKey, effective);
     const auto it = m_strengthCache.constFind(entry.uuid());
     if (it != m_strengthCache.cend() && it->first == digest) {
         if (cacheHit) {
@@ -2787,10 +2828,10 @@ QVector<VaultSession::PasswordHealthTask> VaultSession::uncachedPasswordTasks() 
         if (effective.isEmpty()) {
             continue;
         }
-        auto digest = passwordDigest(effective);
+        auto digest = passwordDigest(m_digestKey, effective);
         const auto it = m_strengthCache.constFind(entry->uuid());
         if (it != m_strengthCache.cend() && it->first == digest) {
-            effective.fill(QChar(0));
+            scrubSecret(effective);
             continue;
         }
         tasks.push_back({entry->uuid(), std::move(digest), std::move(effective)});
@@ -2852,7 +2893,7 @@ QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::buildSnapshot() 
         if (!entry || entry->isRecycled() || tmplIndex.templateSet.contains(entry)) {
             continue;
         }
-        auto digest = rawPasswordDigestForReuse(*entry);
+        auto digest = rawPasswordDigestForReuse(m_digestKey, *entry);
         if (!digest.isEmpty()) {
             reuseCounts[digest] += 1;
             perEntryReuseDigest[i] = std::move(digest);
@@ -2956,7 +2997,7 @@ QSharedPointer<const VaultSession::VaultSnapshot> VaultSession::buildSnapshot() 
         }
 
         // Wipe temporary reuse digest before moving metadata record into snapshot storage.
-        perEntryReuseDigest[i].fill('\0');
+        scrubSecret(perEntryReuseDigest[i]);
         snap->recordIndexById.insert(rec.item.id, snap->records.size());
         snap->records.append(std::move(rec));
     }
@@ -4357,7 +4398,7 @@ VaultSession::ReloadStatus VaultSession::reload(bool mergeLocalChanges, QString*
     }
 
     m_database = std::move(newDb);
-    m_strengthCache.clear();
+    resetPasswordDigestState();
     m_snapshotCache.reset();
     connectDatabaseSnapshotSignals();
     m_database->updateTagList();
@@ -4435,7 +4476,7 @@ QVector<VaultSession::PasswordHealthResult> VaultSession::evaluatePasswordBatch(
     results.reserve(tasks.size());
     for (auto& task : tasks) {
         const auto strength = evaluatePassword(task.effectivePassword);
-        task.effectivePassword.fill(QChar(0));
+        scrubSecret(task.effectivePassword);
         results.push_back({task.entryId, std::move(task.passwordDigest), strength});
     }
     return results;

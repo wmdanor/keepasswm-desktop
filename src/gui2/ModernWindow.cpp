@@ -7255,20 +7255,10 @@ namespace
                                          Callback&& callback)
     {
         QByteArray raw = session.attachmentData(id, attName);
-        const auto rawGuard = qScopeGuard([&raw] {
-            if (!raw.isEmpty()) {
-                raw.fill('\0');
-            }
-            raw.clear();
-        });
+        const auto rawGuard = qScopeGuard([&raw] { VaultSession::scrubSecret(raw); });
         QStringDecoder decoder(QStringDecoder::Utf8);
         QString pem = decoder.decode(raw);
-        const auto pemGuard = qScopeGuard([&pem] {
-            if (!pem.isEmpty()) {
-                pem.fill(QChar(0));
-            }
-            pem.clear();
-        });
+        const auto pemGuard = qScopeGuard([&pem] { VaultSession::scrubSecret(pem); });
         const bool isValidText = !decoder.hasError() && !raw.contains('\0') && !pem.trimmed().isEmpty();
         callback(pem, isValidText, raw.size());
     }
@@ -7574,7 +7564,7 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
                                          m_editorContainer,
                                          initialSecrets);
     for (auto it = initialSecrets.begin(); it != initialSecrets.end(); ++it) {
-        it.value().fill(QChar(0));
+        VaultSession::scrubSecret(it.value());
     }
     initialSecrets.clear();
     m_editor = editor;
@@ -9925,8 +9915,7 @@ void ModernWindow::previewAttachment(const QUuid& id, const QString& key)
         previewEditor->setReadOnly(true);
         previewEditor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
         previewEditor->setPlainText(text);
-        text.fill(QChar(0));
-        text.clear();
+        VaultSession::scrubSecret(text);
         layout->addWidget(previewEditor, 1);
     }
 

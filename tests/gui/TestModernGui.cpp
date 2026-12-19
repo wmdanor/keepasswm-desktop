@@ -344,6 +344,7 @@ private slots:
     void testRemoteProcessPropagatesSshAuthSock();
     void testSshKeyTemplateWorkflow();
     void testManagedSshAgentSettingsAndIntegration();
+    void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -7445,6 +7446,73 @@ void TestModernGui::testManagedSshAgentSettingsAndIntegration()
 #else
     QSKIP("Managed SSH Agent test requires non-Windows SSHAgent support");
 #endif
+}
+
+void TestModernGui::testEditorClearSecretsScrubsDraftsAndStagedAttachments()
+{
+    // SEC-003 (#14): EntryEditorWidget::clearSecrets() must drop cached protected template drafts and staged
+    // attachment bytes so they cannot be resurrected (or linger in memory) after cancel/lock.
+    const auto path = createDisposableVault(QStringLiteral("sec003-editor.kdbx"));
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(pages && entries);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_COMPARE(entries->count(), 1);
+    entries->setCurrentRow(0);
+    QApplication::processEvents();
+
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QApplication::processEvents();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* templateCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    QVERIFY(templateCombo);
+    const int originalIndex = templateCombo->currentIndex();
+    const int cardIndex = templateCombo->findText(QStringLiteral("Credit Card"));
+    QVERIFY(cardIndex >= 0 && cardIndex != originalIndex);
+
+    const QString draftSecret = QStringLiteral("DraftCvv-Sec003");
+    auto cvvEdit = [&]() { return editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_CVV")); };
+
+    templateCombo->setCurrentIndex(cardIndex);
+    QApplication::processEvents();
+    QVERIFY(cvvEdit());
+    cvvEdit()->setFocus();
+    QTest::keyClicks(cvvEdit(), draftSecret);
+    QCOMPARE(cvvEdit()->text(), draftSecret);
+
+    // Positive control: switching away and back restores the protected draft from m_draftTemplateValues.
+    templateCombo->setCurrentIndex(originalIndex);
+    QApplication::processEvents();
+    templateCombo->setCurrentIndex(cardIndex);
+    QApplication::processEvents();
+    QVERIFY(cvvEdit());
+    QCOMPARE(cvvEdit()->text(), draftSecret);
+    templateCombo->setCurrentIndex(originalIndex);
+    QApplication::processEvents();
+
+    editor->addAttachmentData(QStringLiteral("sec003.bin"), QByteArray("SEC003-ATTACHMENT-BYTES"));
+    QVERIFY(editor->buildEdit().attachmentsToAdd.contains(QStringLiteral("sec003.bin")));
+
+    editor->clearSecrets();
+
+    QVERIFY(editor->buildEdit().attachmentsToAdd.isEmpty());
+    templateCombo->setCurrentIndex(cardIndex);
+    QApplication::processEvents();
+    QVERIFY(cvvEdit());
+    QVERIFY2(cvvEdit()->text().isEmpty(), qPrintable(cvvEdit()->text()));
+
+    handleNextMessageBox([](QMessageBox* box) {
+        if (auto* discard = box->button(QMessageBox::Discard)) {
+            discard->click();
+        } else {
+            box->reject();
+        }
+    });
+    editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
 }
 
 #include "TestModernGui.moc"

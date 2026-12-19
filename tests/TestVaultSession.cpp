@@ -91,6 +91,7 @@ private slots:
     void testCrossPlatformFiltersSummaryFavoritesAndSubtitles();
     void testSnapshotQueryParityAndLargeVaultPerformance();
     void testBuiltInSshKeyTemplate();
+    void testSessionKeyedPasswordDigestAndSecretScrubbing();
 
 private:
     QTemporaryDir m_dir;
@@ -3350,6 +3351,84 @@ void TestVaultSession::testBuiltInSshKeyTemplate()
     QCOMPARE(savedEntry->password(), QStringLiteral("KeyPass!999"));
     QCOMPARE(savedEntry->attributes()->value(QStringLiteral("Key Type")), QStringLiteral("ssh-ed25519"));
     QVERIFY(savedEntry->attachments()->hasKey(QStringLiteral("id_ed25519")));
+}
+
+void TestVaultSession::testSessionKeyedPasswordDigestAndSecretScrubbing()
+{
+    // SEC-003 (#14): strength-cache / reuse digests are HMAC-SHA256 keyed per unlock (rotated on lock), and
+    // scrubSecret() zeroes unshared buffers without touching storage still owned by another value.
+    const auto path = m_dir.filePath(QStringLiteral("sec003-digest.kdbx"));
+    const QString reusedPassword = QStringLiteral("Reused-Sec003!pw");
+    QList<QUuid> entryIds;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        for (int i = 0; i < 2; ++i) {
+            auto* entry = new Entry;
+            entry->setUuid(QUuid::createUuid());
+            entryIds.append(entry->uuid());
+            entry->setTitle(QStringLiteral("Reuse %1").arg(i));
+            entry->setPassword(reusedPassword);
+            entry->setGroup(db.rootGroup());
+        }
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    const QByteArray plainSha = QCryptographicHash::hash(reusedPassword.toUtf8(), QCryptographicHash::Sha256);
+    const QByteArray d1 = session.sessionPasswordDigest(reusedPassword);
+    QCOMPARE(d1.size(), 32);
+    QVERIFY(d1 != plainSha);
+    QCOMPARE(session.sessionPasswordDigest(reusedPassword), d1);
+    QVERIFY(session.sessionPasswordDigest(QStringLiteral("different")) != d1);
+    QCOMPARE(session.summary().reusedEntries, 2);
+
+    session.lock();
+    QVERIFY(!session.isUnlocked());
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+    const QByteArray d2 = session.sessionPasswordDigest(reusedPassword);
+    QCOMPARE(d2.size(), 32);
+    QVERIFY(d2 != d1);
+    QVERIFY(d2 != plainSha);
+    // Reuse detection keeps working with the rotated key.
+    QCOMPARE(session.summary().reusedEntries, 2);
+
+    // Independent sessions never share a digest key.
+    VaultSession other;
+    QVERIFY(other.sessionPasswordDigest(reusedPassword) != d2);
+
+    // scrubSecret(): shared copies are released without mutating the owner's buffer.
+    QString owner = QStringLiteral("Owner-") + QString::number(42);
+    QString sharedCopy = owner;
+    VaultSession::scrubSecret(sharedCopy);
+    QVERIFY(sharedCopy.isEmpty());
+    QCOMPARE(owner, QStringLiteral("Owner-42"));
+
+    QByteArray ownerBytes = QByteArray("Bytes-") + QByteArray::number(7);
+    QByteArray sharedBytes = ownerBytes;
+    VaultSession::scrubSecret(sharedBytes);
+    QVERIFY(sharedBytes.isEmpty());
+    QCOMPARE(ownerBytes, QByteArray("Bytes-7"));
+
+    // Unshared buffers are zeroed in place before release.
+    QString unshared = QStringLiteral("Detached-") + QString::number(1);
+    QVERIFY(unshared.isDetached());
+    VaultSession::scrubSecret(unshared);
+    QVERIFY(unshared.isEmpty());
+    QByteArray unsharedBytes = QByteArray("raw-") + QByteArray::number(9);
+    VaultSession::scrubSecret(unsharedBytes);
+    QVERIFY(unsharedBytes.isEmpty());
+
+    // Entry storage stays intact after scrubbing the session's copies of its password.
+    for (const auto& id : std::as_const(entryIds)) {
+        const auto* entry = session.legacyEntry(id);
+        QVERIFY(entry);
+        QCOMPARE(entry->password(), reusedPassword);
+    }
 }
 
 #include "TestVaultSession.moc"
