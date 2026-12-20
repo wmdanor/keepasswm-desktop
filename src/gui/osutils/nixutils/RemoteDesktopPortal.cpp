@@ -18,6 +18,7 @@
 #include "RemoteDesktopPortal.h"
 
 #include "core/Config.h"
+#include "core/Tools.h"
 #include "xdp_clipboard.h"
 #include "xdp_remotedesktop.h"
 
@@ -25,6 +26,12 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QTimer>
+
+namespace
+{
+    constexpr int s_modifierSettleDelayMs = 8;
+    constexpr int s_modifierKeyHoldDelayMs = 5;
+} // namespace
 
 Q_GLOBAL_STATIC_WITH_ARGS(OrgFreedesktopPortalRemoteDesktopInterface,
                           s_remoteDesktopInterface,
@@ -109,48 +116,104 @@ QString RemoteDesktopPortal::errorString() const
     return m_error;
 }
 
-bool RemoteDesktopPortal::sendKeysym(int keysym, const QVector<int>& modifierKeysyms, QString& error)
+bool RemoteDesktopPortal::sendKeyEvents(const std::function<QDBusPendingReply<>(int, uint)>& sendEvent,
+                                        int key,
+                                        const QVector<int>& modifiers,
+                                        QString& error)
 {
     if (!hasSession()) {
         error = tr("Remote desktop session is not active");
         return false;
     }
 
-    auto waitForOkReply = [&](QDBusPendingReply<>& reply) {
+    auto waitForOkReply = [](QDBusPendingReply<>& reply, QString& errOut) {
         reply.waitForFinished();
         if (reply.isError()) {
-            error = reply.error().message();
+            if (errOut.isEmpty()) {
+                errOut = reply.error().message();
+            }
             return false;
         }
         return true;
     };
 
-    QDBusPendingReply<> reply;
-    for (auto modifier : modifierKeysyms) {
-        reply = s_remoteDesktopInterface->NotifyKeyboardKeysym(
-            sessionPath(), {}, modifier, uint(1)); // Assign rvalue to lvalue
-        if (!waitForOkReply(reply)) { // Pass lvalue to lambda
+    QVector<int> pressedModifiers;
+    pressedModifiers.reserve(modifiers.size());
+
+    // Always unwind pressed modifiers in reverse order so an error cannot leave a modifier stuck.
+    auto releasePressedModifiers = [&](bool recordError) {
+        bool allReleased = true;
+        for (int i = pressedModifiers.size() - 1; i >= 0; --i) {
+            QDBusPendingReply<> reply = sendEvent(pressedModifiers.at(i), uint(0));
+            QString releaseError;
+            if (!waitForOkReply(reply, releaseError)) {
+                allReleased = false;
+                if (recordError && error.isEmpty()) {
+                    error = releaseError;
+                }
+            }
+        }
+        return allReleased;
+    };
+
+    for (auto modifier : modifiers) {
+        QDBusPendingReply<> reply = sendEvent(modifier, uint(1));
+        if (!waitForOkReply(reply, error)) {
+            releasePressedModifiers(false);
             return false;
         }
+        pressedModifiers.append(modifier);
     }
 
-    reply = s_remoteDesktopInterface->NotifyKeyboardKeysym(sessionPath(), {}, keysym, uint(1));
-    if (!waitForOkReply(reply)) {
+    if (!pressedModifiers.isEmpty()) {
+        // Give grabbed input methods time to receive the modifier press before the target key.
+        Tools::sleep(s_modifierSettleDelayMs);
+    }
+
+    QDBusPendingReply<> reply = sendEvent(key, uint(1));
+    if (!waitForOkReply(reply, error)) {
+        releasePressedModifiers(false);
         return false;
     }
-    reply = s_remoteDesktopInterface->NotifyKeyboardKeysym(sessionPath(), {}, keysym, uint(0));
-    if (!waitForOkReply(reply)) {
+    reply = sendEvent(key, uint(0));
+    if (!waitForOkReply(reply, error)) {
+        releasePressedModifiers(false);
         return false;
     }
 
-    for (auto modifier : modifierKeysyms) {
-        reply = s_remoteDesktopInterface->NotifyKeyboardKeysym(sessionPath(), {}, modifier, uint(0));
-        if (!waitForOkReply(reply)) {
-            return false;
-        }
+    if (!pressedModifiers.isEmpty()) {
+        Tools::sleep(s_modifierKeyHoldDelayMs);
     }
 
-    return true;
+    const bool released = releasePressedModifiers(true);
+    if (!pressedModifiers.isEmpty()) {
+        // Allow modifier release to settle before the next character even when AutoTypeDelay is 0.
+        Tools::sleep(s_modifierSettleDelayMs);
+    }
+
+    return released;
+}
+
+bool RemoteDesktopPortal::sendKeysym(int keysym, const QVector<int>& modifierKeysyms, QString& error)
+{
+    return sendKeyEvents(
+        [this](int value, uint state) {
+            return s_remoteDesktopInterface->NotifyKeyboardKeysym(sessionPath(), {}, value, state);
+        },
+        keysym,
+        modifierKeysyms,
+        error);
+}
+
+bool RemoteDesktopPortal::sendKeycode(int keycode, const QVector<int>& modifierKeycodes, QString& error)
+{
+    return sendKeyEvents(
+        [this](int value, uint state) {
+            return s_remoteDesktopInterface->NotifyKeyboardKeycode(sessionPath(), {}, value, state);
+        },
+        keycode,
+        modifierKeycodes,
+        error);
 }
 
 bool RemoteDesktopPortal::setClipboardText(const QString& text)

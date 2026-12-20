@@ -23,6 +23,9 @@
 
 #include "autotype/AutoType.h"
 #include "autotype/test/AutoTypeTest.h"
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
+#include "autotype/wayland/WaylandKeymapResolver.h"
+#endif
 #include "core/Config.h"
 #include "core/Group.h"
 #include "core/Totp.h"
@@ -509,3 +512,196 @@ void TestAutoType::testAutoTypeTotp()
     // Verify that the typedchars are all numbers
     QVERIFY(re.match(typedChars).hasMatch());
 }
+
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
+void TestAutoType::testWaylandKeymapParseKxkbrc()
+{
+    const QString cfgWithOptions = QStringLiteral("# Comment line\n"
+                                                  "[OtherSection]\n"
+                                                  "LayoutList=wrong\n"
+                                                  "Options=wrong:opt\n"
+                                                  "\n"
+                                                  "[Layout]\n"
+                                                  "Model=pc105\n"
+                                                  "LayoutList=us,de\n"
+                                                  "VariantList=,nodeadkeys\n"
+                                                  "Options=ctrl:swapcaps\n"
+                                                  "ResetOldOptions=true\n");
+    const auto parsedEnabled = WaylandKeymapResolver::parseKxkbrcContent(cfgWithOptions);
+    QCOMPARE(parsedEnabled.model, QStringLiteral("pc105"));
+    QCOMPARE(parsedEnabled.layout, QStringLiteral("us,de"));
+    QCOMPARE(parsedEnabled.variant, QStringLiteral(",nodeadkeys"));
+    QCOMPARE(parsedEnabled.options, QStringLiteral("ctrl:swapcaps"));
+
+    const QString cfgNoReset = QStringLiteral("[Layout]\n"
+                                              "LayoutList=us,fr\n"
+                                              "Options=ctrl:swapcaps\n"
+                                              "ResetOldOptions=false\n");
+    const auto parsedDisabled = WaylandKeymapResolver::parseKxkbrcContent(cfgNoReset);
+    QCOMPARE(parsedDisabled.model, QStringLiteral("pc104"));
+    QCOMPARE(parsedDisabled.layout, QStringLiteral("us,fr"));
+    QVERIFY(parsedDisabled.options.isEmpty());
+}
+
+void TestAutoType::testWaylandKeymapResolverUsLayout()
+{
+    WaylandKeymapResolver resolver;
+    WaylandKeymapResolver::XkbRuleConfig rules;
+    rules.model = QStringLiteral("pc104");
+    rules.layout = QStringLiteral("us");
+    QVERIFY(resolver.loadFromRules(rules, 0));
+    QVERIFY(resolver.isActive());
+
+    // Verify every character of "wmdanor@gmail.com" resolves cleanly on US layout.
+    const QString email = QStringLiteral("wmdanor@gmail.com");
+    for (QChar ch : email) {
+        const auto resolved = resolver.resolveChar(ch);
+        QVERIFY(resolved.has_value());
+    }
+
+    const auto atKey = resolver.resolveChar(QLatin1Char('@'));
+    QVERIFY(atKey.has_value());
+    QCOMPARE(atKey->evdevKeycode, 3); // KEY_2
+    QCOMPARE(atKey->modifierKeycodes, QVector<int>{42}); // KEY_LEFTSHIFT
+
+    const auto wKey = resolver.resolveChar(QLatin1Char('w'));
+    QVERIFY(wKey.has_value());
+    QCOMPARE(wKey->evdevKeycode, 17);
+    QVERIFY(wKey->modifierKeycodes.isEmpty());
+
+    const auto dotKey = resolver.resolveChar(QLatin1Char('.'));
+    QVERIFY(dotKey.has_value());
+    QCOMPARE(dotKey->evdevKeycode, 52);
+    QVERIFY(dotKey->modifierKeycodes.isEmpty());
+
+    // Verify every character of "Test!123" resolves cleanly.
+    const QString samplePw = QStringLiteral("Test!123");
+    for (QChar ch : samplePw) {
+        const auto resolved = resolver.resolveChar(ch);
+        QVERIFY(resolved.has_value());
+    }
+    const auto capT = resolver.resolveChar(QLatin1Char('T'));
+    QVERIFY(capT.has_value());
+    QCOMPARE(capT->evdevKeycode, 20);
+    QCOMPARE(capT->modifierKeycodes, QVector<int>{42});
+
+    const auto bang = resolver.resolveChar(QLatin1Char('!'));
+    QVERIFY(bang.has_value());
+    QCOMPARE(bang->evdevKeycode, 2);
+    QCOMPARE(bang->modifierKeycodes, QVector<int>{42});
+
+    // Special keys
+    const auto tabKey = resolver.resolveKeysym(0xff09); // XKB_KEY_Tab
+    QVERIFY(tabKey.has_value());
+    QCOMPARE(tabKey->evdevKeycode, 15);
+    QVERIFY(tabKey->modifierKeycodes.isEmpty());
+
+    const auto returnKey = resolver.resolveKeysym(0xff0d); // XKB_KEY_Return
+    QVERIFY(returnKey.has_value());
+    QCOMPARE(returnKey->evdevKeycode, 28);
+    QVERIFY(returnKey->modifierKeycodes.isEmpty());
+
+    const auto shiftEnd = resolver.resolveKeysym(0xff57, Qt::ShiftModifier); // XKB_KEY_End + Shift
+    QVERIFY(shiftEnd.has_value());
+    QCOMPARE(shiftEnd->evdevKeycode, 107);
+    QCOMPARE(shiftEnd->modifierKeycodes, QVector<int>{42});
+
+    // Deduplicate modifier when explicit Shift combines with shifted character.
+    const auto shiftAt = resolver.resolveChar(QLatin1Char('@'), Qt::ShiftModifier);
+    QVERIFY(shiftAt.has_value());
+    QCOMPARE(shiftAt->evdevKeycode, 3);
+    QCOMPARE(shiftAt->modifierKeycodes, QVector<int>{42});
+
+    // Modifier key itself must not add itself as a held modifier.
+    const auto shiftL = resolver.resolveKeysym(0xffe1); // XKB_KEY_Shift_L
+    QVERIFY(shiftL.has_value());
+    QCOMPARE(shiftL->evdevKeycode, 42);
+    QVERIFY(shiftL->modifierKeycodes.isEmpty());
+}
+
+void TestAutoType::testWaylandKeymapResolverIntlAndMultiLayout()
+{
+    WaylandKeymapResolver resolver;
+
+    // German (de): '@' uses KEY_Q (16) + AltGr (100), '!' uses KEY_1 (2) + Shift (42).
+    WaylandKeymapResolver::XkbRuleConfig deRules;
+    deRules.model = QStringLiteral("pc104");
+    deRules.layout = QStringLiteral("de");
+    QVERIFY(resolver.loadFromRules(deRules, 0));
+    const auto deAt = resolver.resolveChar(QLatin1Char('@'));
+    QVERIFY(deAt.has_value());
+    QCOMPARE(deAt->evdevKeycode, 16);
+    QCOMPARE(deAt->modifierKeycodes, QVector<int>{100});
+    const auto deBang = resolver.resolveChar(QLatin1Char('!'));
+    QVERIFY(deBang.has_value());
+    QCOMPARE(deBang->evdevKeycode, 2);
+    QCOMPARE(deBang->modifierKeycodes, QVector<int>{42});
+
+    // French (fr): 'w' -> 44/{}, '@' -> 11/{100}, '.' -> 51/{42}, '1' -> 2/{42}.
+    WaylandKeymapResolver::XkbRuleConfig frRules;
+    frRules.model = QStringLiteral("pc104");
+    frRules.layout = QStringLiteral("fr");
+    QVERIFY(resolver.loadFromRules(frRules, 0));
+    const auto frW = resolver.resolveChar(QLatin1Char('w'));
+    QVERIFY(frW.has_value());
+    QCOMPARE(frW->evdevKeycode, 44);
+    QVERIFY(frW->modifierKeycodes.isEmpty());
+    const auto frAt = resolver.resolveChar(QLatin1Char('@'));
+    QVERIFY(frAt.has_value());
+    QCOMPARE(frAt->evdevKeycode, 11);
+    QCOMPARE(frAt->modifierKeycodes, QVector<int>{100});
+    const auto frDot = resolver.resolveChar(QLatin1Char('.'));
+    QVERIFY(frDot.has_value());
+    QCOMPARE(frDot->evdevKeycode, 51);
+    QCOMPARE(frDot->modifierKeycodes, QVector<int>{42});
+    const auto frOne = resolver.resolveChar(QLatin1Char('1'));
+    QVERIFY(frOne.has_value());
+    QCOMPARE(frOne->evdevKeycode, 2);
+    QCOMPARE(frOne->modifierKeycodes, QVector<int>{42});
+
+    // UK (gb): '@' -> 40/{42}.
+    WaylandKeymapResolver::XkbRuleConfig gbRules;
+    gbRules.model = QStringLiteral("pc104");
+    gbRules.layout = QStringLiteral("gb");
+    QVERIFY(resolver.loadFromRules(gbRules, 0));
+    const auto gbAt = resolver.resolveChar(QLatin1Char('@'));
+    QVERIFY(gbAt.has_value());
+    QCOMPARE(gbAt->evdevKeycode, 40);
+    QCOMPARE(gbAt->modifierKeycodes, QVector<int>{42});
+
+    // Multi-layout (us,ru) with activeLayout=1 (ru): Latin letters fall back, '.' resolves to 53/{}.
+    WaylandKeymapResolver::XkbRuleConfig usRuRules;
+    usRuRules.model = QStringLiteral("pc104");
+    usRuRules.layout = QStringLiteral("us,ru");
+    QVERIFY(resolver.loadFromRules(usRuRules, 1, {QStringLiteral("us"), QStringLiteral("ru")}));
+    QVERIFY(!resolver.resolveChar(QLatin1Char('w')).has_value());
+    QVERIFY(!resolver.resolveChar(QLatin1Char('@')).has_value());
+    const auto ruDot = resolver.resolveChar(QLatin1Char('.'));
+    QVERIFY(ruDot.has_value());
+    QCOMPARE(ruDot->evdevKeycode, 53);
+    QVERIFY(ruDot->modifierKeycodes.isEmpty());
+
+    // ctrl:swapcaps maps Control to KEY_RIGHTCTRL (97), not CapsLock (58) or remapped LeftCtrl (29).
+    WaylandKeymapResolver::XkbRuleConfig swapCapsRules;
+    swapCapsRules.model = QStringLiteral("pc104");
+    swapCapsRules.layout = QStringLiteral("us");
+    swapCapsRules.options = QStringLiteral("ctrl:swapcaps");
+    QVERIFY(resolver.loadFromRules(swapCapsRules, 0));
+    const auto ctrlV = resolver.resolveChar(QLatin1Char('v'), Qt::ControlModifier);
+    QVERIFY(ctrlV.has_value());
+    QCOMPARE(ctrlV->modifierKeycodes, QVector<int>{97});
+
+    // Mismatched expected layout short names must fail closed and deactivate the resolver.
+    WaylandKeymapResolver::XkbRuleConfig usRules;
+    usRules.model = QStringLiteral("pc104");
+    usRules.layout = QStringLiteral("us");
+    QVERIFY(!resolver.loadFromRules(usRules, 0, {QStringLiteral("de")}));
+    QVERIFY(!resolver.isActive());
+
+    // Empty expected short name (KWin default empty LayoutList) is accepted for default "us".
+    WaylandKeymapResolver::XkbRuleConfig emptyRules;
+    emptyRules.model = QStringLiteral("pc104");
+    QVERIFY(resolver.loadFromRules(emptyRules, 0, {QString()}));
+    QVERIFY(resolver.isActive());
+}
+#endif
