@@ -1067,6 +1067,11 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_searchDebounceTimer.setInterval(60);
     connect(&m_searchDebounceTimer, &QTimer::timeout, this, [this] { updateEntries({}, false); });
 
+    m_clearSearchTimer.setObjectName(QStringLiteral("clearSearchTimer"));
+    m_clearSearchTimer.setParent(this);
+    m_clearSearchTimer.setSingleShot(true);
+    connect(&m_clearSearchTimer, &QTimer::timeout, this, [this] { m_search->clear(); });
+
     m_entryBatchTimer.setSingleShot(true);
     m_entryBatchTimer.setInterval(0);
     connect(&m_entryBatchTimer, &QTimer::timeout, this, &ModernWindow::populateNextEntryBatch);
@@ -2140,6 +2145,7 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
                 statusBar()->showMessage(tr("Could not reload database: %1").arg(error), 6000);
                 return;
             }
+            const bool closedDialogs = closeStaleDatabaseDialogs();
 
             const auto prevGroup = m_currentGroupId;
             const auto prevEntry = m_currentEntryId;
@@ -2162,7 +2168,10 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
             updateEntries(prevEntry);
             updateSaveAction();
             refreshRemoteSyncContext();
-            statusBar()->showMessage(tr("Database reloaded from disk."), 4000);
+            statusBar()->showMessage(closedDialogs
+                                         ? tr("Database reloaded from disk. Open database dialogs were closed.")
+                                         : tr("Database reloaded from disk."),
+                                     closedDialogs ? 8000 : 4000);
             shouldSaveAfter = triggeredBySave;
         }
     }
@@ -2869,6 +2878,7 @@ QWidget* ModernWindow::createVaultPage()
     m_search->setPlaceholderText(tr("Search entries"));
     m_search->setAccessibleName(tr("Search entries"));
     m_search->setClearButtonEnabled(true);
+    m_search->installEventFilter(this);
     m_searchAction = m_search->addAction(QIcon(), QLineEdit::LeadingPosition);
 
     m_searchHelpButton = new QToolButton(listPane);
@@ -3183,23 +3193,14 @@ void ModernWindow::importDatabase()
 
 void ModernWindow::adoptNewDatabase(const QSharedPointer<Database>& database, bool promptSavePath)
 {
-    if (!database || m_session.isBusy() || m_confirming) {
+    if (!database || m_session.isBusy() || m_confirming || isSyncBlockingDatabaseChange()) {
         return;
     }
     if (!confirmDiscardDraft() || !confirmChanges()) {
         return;
     }
 
-    m_password->clear();
-    clipboard()->clearCopiedText();
-    delete m_dbSettingsDialog;
-    delete m_reportsDialog;
-    delete m_totpQrDialog;
-    if (m_searchHelpPopup) {
-        m_searchHelpPopup->hide();
-    }
-    syncKeeShareDatabase({});
-    m_session.lock();
+    closeCurrentDatabase();
 
     QString targetPath;
     if (promptSavePath) {
@@ -3521,40 +3522,13 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
     if (m_session.isUnlocked() && m_path == absolutePath) {
         return;
     }
+    if (isSyncBlockingDatabaseChange()) {
+        return;
+    }
     if (!confirmDiscardDraft() || !confirmChanges()) {
         return;
     }
-    m_password->clear();
-    clipboard()->clearCopiedText();
-    delete m_dbSettingsDialog;
-    delete m_reportsDialog;
-    delete m_totpQrDialog;
-    m_externalMutationTimer.stop();
-    m_searchDebounceTimer.stop();
-    m_autoSavePending = false;
-    ++m_healthScanGeneration;
-    m_healthScanActive = false;
-    ++m_fileHashGeneration;
-    cancelPendingEntryUpdates();
-    m_pendingReload = false;
-    m_pendingReloadTriggeredBySave = false;
-    m_pendingGlobalAutoType = false;
-    m_relockAfterAutoType = false;
-    m_pendingGlobalAutoTypeSearch.clear();
-    closeQuickUnlockDialog();
-    if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
-        m_frontendHost->emitDatabaseUnlockFinished(false);
-    }
-#ifdef KPXC_FEATURE_SSHAGENT
-    if (auto db = m_session.legacyDatabase()) {
-        sshAgent()->databaseLocked(db);
-    }
-#endif
-    if (m_searchHelpPopup) {
-        m_searchHelpPopup->hide();
-    }
-    syncKeeShareDatabase({});
-    m_session.lock();
+    closeCurrentDatabase();
     m_path = absolutePath;
     recordRecentDatabase(m_path);
 #ifdef KPXC_FEATURE_FDOSECRETS
@@ -3764,6 +3738,81 @@ void ModernWindow::lock()
     m_session.lock();
     if (discarded) {
         setUnlockStatus(tr("The database locked with unsaved changes. Those changes were discarded."), true);
+    }
+}
+
+// Ends the current session before another database takes its place. Applies the same cleanup as lock().
+void ModernWindow::closeCurrentDatabase()
+{
+    m_password->clear();
+    clipboard()->clearCopiedText();
+    m_externalMutationTimer.stop();
+    m_searchDebounceTimer.stop();
+    m_autoSavePending = false;
+    ++m_healthScanGeneration;
+    m_healthScanActive = false;
+    ++m_fileHashGeneration;
+    cancelPendingEntryUpdates();
+    m_pendingReload = false;
+    m_pendingReloadTriggeredBySave = false;
+    m_pendingGlobalAutoType = false;
+    m_relockAfterAutoType = false;
+    m_pendingGlobalAutoTypeSearch.clear();
+    closeQuickUnlockDialog();
+    AutoTypeQuickDialog::clearRecentState();
+    if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
+        m_frontendHost->emitDatabaseUnlockFinished(false);
+    }
+    if (m_session.isUnlocked()) {
+        dismissVaultDialogsOnLock();
+    }
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (auto db = m_session.legacyDatabase()) {
+        sshAgent()->databaseLocked(db);
+    }
+#endif
+    if (m_searchHelpPopup) {
+        m_searchHelpPopup->hide();
+    }
+    syncKeeShareDatabase({});
+    m_session.lock();
+}
+
+// A reload replaces the Database object, so changes made in these dialogs would be lost without notice.
+bool ModernWindow::closeStaleDatabaseDialogs()
+{
+    bool closedAny = false;
+    for (const auto& dialog : {m_dbSettingsDialog, m_reportsDialog, m_htmlExportDialog}) {
+        if (dialog) {
+            closedAny = true;
+            dialog->reject();
+        }
+        if (dialog) {
+            dialog->close();
+            dialog->deleteLater();
+        }
+    }
+    m_dbSettingsDialog.clear();
+    m_reportsDialog.clear();
+    m_htmlExportDialog.clear();
+    return closedAny;
+}
+
+bool ModernWindow::isSyncBlockingDatabaseChange()
+{
+    if (m_syncing) {
+        statusBar()->showMessage(tr("Wait for the current sync or merge to finish."), 5000);
+    }
+    return m_syncing;
+}
+
+void ModernWindow::updateClearSearchTimer()
+{
+    const int minutes = config()->get(Config::Security_ClearSearchTimeout).toInt();
+    if (config()->get(Config::Security_ClearSearch).toBool() && minutes > 0) {
+        m_clearSearchTimer.start(minutes * 60000);
+    } else {
+        m_clearSearchTimer.stop();
     }
 }
 
@@ -3980,6 +4029,10 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     }
 
     ClassicBridge::RemoteSyncResult result;
+    const auto shareDb = m_session.legacyDatabase();
+    const auto isSessionValid = [this, shareDb] {
+        return m_session.isUnlocked() && m_session.legacyDatabase() == shareDb;
+    };
     {
         QScopedValueRollback<bool> syncGuard(m_syncing, true);
         m_lastSyncError.clear();
@@ -4001,7 +4054,6 @@ void ModernWindow::syncWithRemote(const QString& profileName)
             QStringLiteral("syncing"), tr("Syncing '%1'…").arg(targetProfile), tr("Preparing…"), true, false);
         QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 
-        const auto shareDb = m_session.legacyDatabase();
         const bool sharingPaused = KeeShare::instance()->setSharingEnabled(shareDb, false);
         const auto restoreSharing = qScopeGuard([shareDb, sharingPaused] {
             if (sharingPaused && shareDb) {
@@ -4035,7 +4087,14 @@ void ModernWindow::syncWithRemote(const QString& profileName)
                     repositionSyncBanner();
                 }
                 QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-            });
+            },
+            isSessionValid);
+    }
+
+    if (!isSessionValid()) {
+        hideSyncBanner();
+        updateSyncUi();
+        return;
     }
 
     if (m_session.isUnlocked()) {
@@ -5982,7 +6041,12 @@ void ModernWindow::updateDetail()
         layout->addWidget(batchCard);
     } else if (item && !m_currentEntryId.isNull()) {
         const auto id = item->data(Qt::UserRole).toUuid();
-        const auto details = m_session.details(id);
+        auto details = m_session.details(id);
+        if (config()->get(Config::Security_HideNotes).toBool()) {
+            for (auto& field : details.fields) {
+                field.protectedValue |= !field.custom && field.key == EntryAttributes::NotesKey;
+            }
+        }
         const auto editable = m_session.canEdit() && !m_session.isBusy();
 
         auto* header = new QHBoxLayout;
@@ -6261,6 +6325,8 @@ void ModernWindow::updateDetail()
                                                                     : Qt::TextSelectableByMouse);
                 if (field.key == EntryAttributes::PasswordKey) {
                     value->setObjectName(QStringLiteral("viewPasswordValue"));
+                } else if (!field.custom && field.key == EntryAttributes::NotesKey) {
+                    value->setObjectName(QStringLiteral("viewNotesValue"));
                 } else if (field.custom) {
                     value->setObjectName(QStringLiteral("viewCustomField_%1").arg(field.key));
                 }
@@ -6279,6 +6345,8 @@ void ModernWindow::updateDetail()
                     reveal->setAccessibleName(tr("Reveal %1").arg(field.label));
                     if (field.key == EntryAttributes::PasswordKey) {
                         reveal->setObjectName(QStringLiteral("viewPasswordReveal"));
+                    } else if (!field.custom && field.key == EntryAttributes::NotesKey) {
+                        reveal->setObjectName(QStringLiteral("viewNotesReveal"));
                     } else if (field.custom) {
                         reveal->setObjectName(QStringLiteral("viewCustomReveal_%1").arg(field.key));
                     }
@@ -6378,6 +6446,25 @@ void ModernWindow::updateDetail()
 
                 totpRow->addWidget(m_totpCodeLabel, 1);
                 totpRow->addWidget(m_totpTimerLabel);
+                if (config()->get(Config::Security_HideTotpPreviewPanel).toBool()) {
+                    m_totpCodeLabel->setProperty("concealed", true);
+                    auto* reveal = new QPushButton(tr("Reveal"), card);
+                    reveal->setObjectName(QStringLiteral("viewTotpReveal"));
+                    reveal->setProperty("role", QStringLiteral("subtleAction"));
+                    reveal->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+                    reveal->setCheckable(true);
+                    reveal->setAccessibleName(tr("Reveal one-time password"));
+                    totpRow->addWidget(reveal);
+                    connect(reveal, &QPushButton::toggled, this, [this, reveal](bool show) {
+                        reveal->setText(show ? tr("Hide") : tr("Reveal"));
+                        reveal->setIcon(icons()->icon(show ? QStringLiteral("password-show-off")
+                                                           : QStringLiteral("password-show-on")));
+                        if (m_totpCodeLabel) {
+                            m_totpCodeLabel->setProperty("concealed", !show);
+                            updateLiveTotp();
+                        }
+                    });
+                }
                 totpRow->addWidget(qrTotp);
                 totpRow->addWidget(copyTotp);
                 totpBox->addLayout(totpRow);
@@ -7445,7 +7532,9 @@ void ModernWindow::updateLiveTotp()
         return;
     }
 
-    m_totpCodeLabel->setText(formatTotpForDisplay(code.code, code.steam));
+    m_totpCodeLabel->setText(m_totpCodeLabel->property("concealed").toBool()
+                                 ? MaskedPlaceholder
+                                 : formatTotpForDisplay(code.code, code.steam));
     m_totpTimerLabel->setText(tr("%1s").arg(code.remainingSeconds));
     m_totpProgress->setMaximum(static_cast<int>(code.stepSeconds));
     m_totpProgress->setValue(static_cast<int>(code.remainingSeconds));
@@ -10254,6 +10343,14 @@ bool ModernWindow::eventFilter(QObject* obj, QEvent* event)
             }
         } else {
             m_rootPopCandidate = nullptr;
+        }
+    }
+    if (obj == m_search && event) {
+        // Never clear the search while it has focus
+        if (event->type() == QEvent::FocusOut) {
+            updateClearSearchTimer();
+        } else if (event->type() == QEvent::FocusIn) {
+            m_clearSearchTimer.stop();
         }
     }
     if (obj == m_syncBanner && event && m_syncBannerAutoHideMs > 0) {

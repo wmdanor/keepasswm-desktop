@@ -42,6 +42,9 @@
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
 #include "gui/osutils/OSUtils.h"
 #include "gui/remote/DatabaseSettingsWidgetRemote.h"
+#ifdef KPXC_FEATURE_BROWSER
+#include "gui/passkeys/PasskeyExporter.h"
+#endif
 #include "gui/remote/RemoteHandler.h"
 #include "gui/remote/RemoteProcess.h"
 #include "gui/remote/RemoteSettings.h"
@@ -108,9 +111,11 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QSplitter>
@@ -332,6 +337,14 @@ private slots:
     void testBrowserReliabilityTrayCloseAndTemplateListLayout();
     void testExportAndAttachmentPermissionsAndPathSanitization();
     void testLockClosesAndScrubsAllOpenModalVaultDialogs();
+    void testHtmlExportIsOwnerOnlyAndStopsOnFailure();
+#ifdef KPXC_FEATURE_BROWSER
+    void testPasskeyExportIsOwnerOnly();
+#endif
+    void testDatabaseSwitchClosesVaultDialogs();
+    void testReloadClosesStaleDatabaseDialogs();
+    void testRemoteSyncStopsWhenVaultLocks();
+    void testPrivacySettingsForNotesTotpAndSearch();
     void testTier2PlainTextEscapingAndAutoTypeLockPurge();
     void testAutoTypeLockedQuickUnlockDialog();
     void testCustomFieldsAndRecentListsDelegateLayout();
@@ -5099,6 +5112,307 @@ void TestModernGui::testExportAndAttachmentPermissionsAndPathSanitization()
     }
 }
 
+void TestModernGui::testHtmlExportIsOwnerOnlyAndStopsOnFailure()
+{
+#ifdef Q_OS_UNIX
+    const mode_t prevUmask = ::umask(0022);
+    const auto restoreUmask = qScopeGuard([prevUmask] { ::umask(prevUmask); });
+#endif
+    const auto vaultPath = createDisposableVault(QStringLiteral("html-export.kdbx"));
+    QVERIFY(!vaultPath.isEmpty());
+    auto db = QSharedPointer<Database>::create();
+    QString err;
+    QVERIFY2(db->open(vaultPath, m_key, &err), qPrintable(err));
+
+    const auto exportTo = [&](const QString& path, QString* failure) {
+        QPointer<QDialog> dialog =
+            ClassicBridge::exportDatabaseHtml(m_window.get(), db, [failure](const QString& e) { *failure = e; });
+        QSignalSpy accepted(dialog.data(), &QDialog::accepted);
+        fileDialog()->setNextFileName(path);
+        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+        const int acceptedCount = accepted.count();
+        QApplication::processEvents();
+        return acceptedCount;
+    };
+
+    // A new file and a file that others could already read must both end up owner-only
+    const auto freshPath = m_dir.filePath(QStringLiteral("fresh-export.html"));
+    const auto existingPath = m_dir.filePath(QStringLiteral("existing-export.html"));
+    {
+        QFile seed(existingPath);
+        QVERIFY(seed.open(QIODevice::WriteOnly));
+        seed.write("old");
+        seed.close();
+        QVERIFY(QFile::setPermissions(existingPath,
+                                      QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup
+                                          | QFileDevice::ReadOther));
+    }
+    for (const auto& path : {freshPath, existingPath}) {
+        QString failure;
+        QCOMPARE(exportTo(path, &failure), 1);
+        QVERIFY2(failure.isEmpty(), qPrintable(failure));
+        QFile exported(path);
+        QVERIFY(exported.open(QIODevice::ReadOnly));
+        QVERIFY(exported.readAll().contains("SuperSecret!99"));
+#ifdef Q_OS_UNIX
+        const auto groupOtherMask = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
+                                    | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+        QCOMPARE(int(QFileInfo(path).permissions() & groupOtherMask), 0);
+#endif
+    }
+
+    // A failed export reports the error and does not finish as accepted
+    QString failure;
+    QCOMPARE(exportTo(m_dir.filePath(QStringLiteral("missing-dir/export.html")), &failure), 0);
+    QVERIFY(!failure.isEmpty());
+}
+
+#ifdef KPXC_FEATURE_BROWSER
+void TestModernGui::testPasskeyExportIsOwnerOnly()
+{
+#ifdef Q_OS_UNIX
+    const mode_t prevUmask = ::umask(0022);
+    const auto restoreUmask = qScopeGuard([prevUmask] { ::umask(prevUmask); });
+#endif
+    const auto exportDir = m_dir.filePath(QStringLiteral("passkey-export"));
+    QVERIFY(QDir().mkpath(exportDir));
+
+    Entry entry;
+    entry.setTitle(QStringLiteral("Owner Only Passkey"));
+    entry.attributes()->set(EntryAttributes::KPEX_PASSKEY_PRIVATE_KEY_PEM, QStringLiteral("PASSKEY-PRIVATE-KEY"), true);
+
+    bool confirmed = false;
+    handleNextModalDialog([&](QDialog* dlg) {
+        confirmed = true;
+        fileDialog()->setNextDirectory(exportDir);
+        dlg->accept();
+    });
+    PasskeyExporter exporter(m_window.get());
+    exporter.showExportDialog({&entry});
+    QVERIFY(confirmed);
+
+    const auto exportedPath = QDir(exportDir).filePath(QStringLiteral("Owner Only Passkey.passkey"));
+    QFile exported(exportedPath);
+    QVERIFY(exported.open(QIODevice::ReadOnly));
+    QVERIFY(exported.readAll().contains("PASSKEY-PRIVATE-KEY"));
+#ifdef Q_OS_UNIX
+    const auto groupOtherMask = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
+                                | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+    QCOMPARE(int(QFileInfo(exportedPath).permissions() & groupOtherMask), 0);
+#endif
+}
+#endif
+
+void TestModernGui::testDatabaseSwitchClosesVaultDialogs()
+{
+    const auto firstPath = createDisposableVault(QStringLiteral("switch-first.kdbx"));
+    const auto secondPath = createDisposableVault(QStringLiteral("switch-second.kdbx"));
+    QVERIFY(!firstPath.isEmpty() && !secondPath.isEmpty());
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host);
+
+    const auto openExportDialog = [&]() -> QPointer<QDialog> {
+        auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
+        for (auto* menu : vaultBtn->menu()->findChildren<QMenu*>()) {
+            for (auto* act : menu->actions()) {
+                if (act->text().contains(QStringLiteral("HTML"))) {
+                    act->trigger();
+                }
+            }
+        }
+        return m_window->findChild<QDialog*>(QStringLiteral("classicHtmlExportDialog"));
+    };
+
+    // Opening another file
+    m_window->openDatabase(firstPath, QStringLiteral("disposable"));
+    QTRY_VERIFY(host->isDatabaseOpened());
+    QWeakPointer<Database> firstDb(host->activeDatabase());
+    auto exportDialog = openExportDialog();
+    QVERIFY(exportDialog);
+    QSignalSpy lockingSpy(m_window.get(), &ModernWindow::vaultLocking);
+    m_window->openDatabase(secondPath, QStringLiteral("disposable"));
+    QTRY_VERIFY(host->isDatabaseOpened());
+    QCOMPARE(lockingSpy.count(), 1);
+    QTRY_VERIFY(exportDialog.isNull());
+    QTRY_VERIFY(firstDb.isNull());
+
+    // Creating or importing a database
+    QWeakPointer<Database> secondDb(host->activeDatabase());
+    exportDialog = openExportDialog();
+    QVERIFY(exportDialog);
+    auto newDb = QSharedPointer<Database>::create();
+    QVERIFY(newDb->setKey(m_key));
+    QVERIFY(QMetaObject::invokeMethod(m_window.get(),
+                                      "adoptNewDatabase",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QSharedPointer<Database>, newDb),
+                                      Q_ARG(bool, false)));
+    QCOMPARE(host->activeDatabase(), newDb);
+    QCOMPARE(lockingSpy.count(), 2);
+    QTRY_VERIFY(exportDialog.isNull());
+    QTRY_VERIFY(secondDb.isNull());
+    newDb->markAsClean();
+}
+
+void TestModernGui::testReloadClosesStaleDatabaseDialogs()
+{
+    config()->set(Config::AutoReloadOnChange, true);
+    const auto path = createDisposableVault(QStringLiteral("reload-stale-dialog.kdbx"));
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* host = GuiFrontendHost::activeHost();
+    QTRY_VERIFY(host->isDatabaseOpened());
+    QWeakPointer<Database> initialDb(host->activeDatabase());
+
+    auto* syncMenu = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"))->menu();
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    syncMenu->findChild<QAction*>(QStringLiteral("actionSetupRemoteSync"))->trigger();
+    QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>() != nullptr);
+
+    {
+        Database extDb;
+        QString err;
+        QVERIFY2(extDb.open(path, m_key, &err), qPrintable(err));
+        extDb.metadata()->setName(QStringLiteral("Changed on disk"));
+        QVERIFY2(extDb.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+    QVERIFY(QMetaObject::invokeMethod(
+        initialDb.toStrongRef().data(), "databaseFileChanged", Qt::DirectConnection, Q_ARG(bool, false)));
+
+    // The dialog edited the replaced Database object, so it must not stay open and accept changes
+    QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>() == nullptr);
+    QTRY_VERIFY(initialDb.isNull());
+    QCOMPARE(host->activeDatabase()->metadata()->name(), QStringLiteral("Changed on disk"));
+}
+
+void TestModernGui::testRemoteSyncStopsWhenVaultLocks()
+{
+    const auto remotePath = createDisposableVault(QStringLiteral("sync-lock-remote.kdbx"));
+    const auto otherPath = createDisposableVault(QStringLiteral("sync-lock-other.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("sync-lock-local.kdbx"));
+    const auto uploadedPath = m_dir.filePath(QStringLiteral("sync-lock-uploaded.kdbx"));
+    {
+        auto db = QSharedPointer<Database>::create();
+        QVERIFY(db->setKey(m_key));
+        RemoteSettings remoteSettings(db);
+        auto* params = new RemoteParams;
+        params->name = QStringLiteral("Cloud");
+        params->downloadCommand = QStringLiteral("mock-download");
+        params->downloadTimeoutMsec = 5000;
+        params->uploadCommand = QStringLiteral("mock-upload");
+        params->uploadTimeoutMsec = 5000;
+        remoteSettings.addRemoteParams(params);
+        remoteSettings.saveSettings();
+        QString err;
+        QVERIFY2(db->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
+
+    // The download blocks until the test has acted on the window from the nested event loop
+    QSemaphore downloadGate;
+    const auto resetRemoteHook = qScopeGuard([] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+    });
+    RemoteHandler::setRemoteProcessFunc([&downloadGate, remotePath, uploadedPath](QObject* parent) {
+        downloadGate.tryAcquire(1, 5000);
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, remotePath, uploadedPath));
+    });
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    auto* host = GuiFrontendHost::activeHost();
+    QTRY_VERIFY(host->isDatabaseOpened());
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* syncMenu = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"))->menu();
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
+    QVERIFY(cloudAction);
+
+    bool acted = false;
+    bool switchRefused = false;
+    QTimer::singleShot(50, m_window.get(), [&] {
+        const auto syncingDb = host->activeDatabase();
+        m_window->openDatabase(otherPath, QStringLiteral("disposable"));
+        switchRefused = syncingDb && host->activeDatabase() == syncingDb;
+        emit kpxcApp->lockRequested();
+        acted = true;
+        downloadGate.release();
+    });
+    cloudAction->trigger();
+    downloadGate.release();
+
+    QVERIFY(acted);
+    QVERIFY(switchRefused);
+    QCOMPARE(pages->currentIndex(), 0);
+    QVERIFY(!host->isDatabaseOpened());
+    QVERIFY(!QFileInfo::exists(uploadedPath));
+
+    // The lock must also leave the local file as it was
+    Database localDb;
+    QString err;
+    QVERIFY2(localDb.open(localPath, m_key, &err), qPrintable(err));
+    QVERIFY(localDb.rootGroup()->entriesRecursive().isEmpty());
+}
+
+void TestModernGui::testPrivacySettingsForNotesTotpAndSearch()
+{
+    const auto path = m_dir.filePath(QStringLiteral("privacy-settings.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Private"));
+        entry->setNotes(QStringLiteral("Recovery code 1234"));
+        entry->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
+        entry->setGroup(db.rootGroup());
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+    config()->set(Config::Security_HideNotes, true);
+    config()->set(Config::Security_HideTotpPreviewPanel, true);
+    config()->set(Config::Security_ClearSearch, true);
+    config()->set(Config::Security_ClearSearchTimeout, 1);
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewNotesValue")) != nullptr);
+
+    auto* notes = m_window->findChild<QLabel*>(QStringLiteral("viewNotesValue"));
+    auto* notesReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewNotesReveal"));
+    QVERIFY(notesReveal);
+    QVERIFY(!notes->text().contains(QStringLiteral("1234")));
+    notesReveal->click();
+    QCOMPARE(notes->text(), QStringLiteral("Recovery code 1234"));
+    notesReveal->click();
+    QVERIFY(!notes->text().contains(QStringLiteral("1234")));
+
+    static const QRegularExpression digit(QStringLiteral("[0-9]"));
+    auto* totp = m_window->findChild<QLabel*>(QStringLiteral("viewTotpCode"));
+    auto* totpReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewTotpReveal"));
+    QVERIFY(totp && totpReveal);
+    QVERIFY(!totp->text().contains(digit));
+    totpReveal->click();
+    QVERIFY(totp->text().contains(digit));
+    totpReveal->click();
+    QVERIFY(!totp->text().contains(digit));
+
+    // The search clears a set time after the field loses focus, and never while it is in use
+    auto* search = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    auto* clearTimer = m_window->findChild<QTimer*>(QStringLiteral("clearSearchTimer"));
+    QVERIFY(search && clearTimer);
+    search->setFocus();
+    search->setText(QStringLiteral("Private"));
+    QVERIFY(!clearTimer->isActive());
+    search->clearFocus();
+    QVERIFY(clearTimer->isActive());
+    QCOMPARE(clearTimer->interval(), 60000);
+    search->setFocus();
+    QVERIFY(!clearTimer->isActive());
+    search->clearFocus();
+    clearTimer->setInterval(1);
+    QTRY_VERIFY(search->text().isEmpty());
+}
+
 void TestModernGui::testLockClosesAndScrubsAllOpenModalVaultDialogs()
 {
     const auto vaultPath = m_dir.filePath(QStringLiteral("sec004-modal-lock.kdbx"));
@@ -7415,6 +7729,25 @@ void TestModernGui::testManagedSshAgentSettingsAndIntegration()
     QVERIFY(sshAgent()->checkIdentity(expectedKey, stillLoaded));
     QVERIFY(!stillLoaded);
     QVERIFY(sshAgent()->isManagedAgentRunning());
+
+    // Replacing the vault with a new or imported one also removes its keys
+    m_window->openDatabase(dbPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(sshAgent()->checkIdentity(expectedKey, stillLoaded));
+    QVERIFY(stillLoaded);
+    auto replacementDb = QSharedPointer<Database>::create();
+    QVERIFY(replacementDb->setKey(m_key));
+    QVERIFY(QMetaObject::invokeMethod(m_window.get(),
+                                      "adoptNewDatabase",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QSharedPointer<Database>, replacementDb),
+                                      Q_ARG(bool, false)));
+    QCOMPARE(GuiFrontendHost::activeHost()->activeDatabase(), replacementDb);
+    QVERIFY(sshAgent()->checkIdentity(expectedKey, stillLoaded));
+    QVERIFY(!stillLoaded);
+    replacementDb->markAsClean();
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
 
     // 5. Disabling SSH Agent in Settings stops the managed agent process and unlinks its socket
     enableCheck->setChecked(false);

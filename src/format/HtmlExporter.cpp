@@ -18,7 +18,9 @@
 #include "HtmlExporter.h"
 
 #include <QFile>
+#include <QSaveFile>
 
+#include "core/Config.h"
 #include "core/Group.h"
 #include "core/Metadata.h"
 
@@ -99,12 +101,25 @@ bool HtmlExporter::exportDatabase(const QString& filename,
                                   bool sorted,
                                   bool ascending)
 {
-    QFile file(filename);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    // The export holds every password in plain text, so only the owner may read it.
+    constexpr auto OwnerOnly = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+    QSaveFile file(filename);
+    file.setDirectWriteFallback(!config()->get(Config::UseAtomicSaves).toBool());
+    if (!file.open(QIODevice::WriteOnly)) {
         m_error = file.errorString();
         return false;
     }
-    return exportDatabase(&file, db, sorted, ascending);
+    file.setPermissions(OwnerOnly);
+    if (!exportDatabase(&file, db, sorted, ascending)) {
+        file.cancelWriting();
+        return false;
+    }
+    if (!file.commit()) {
+        m_error = file.errorString();
+        return false;
+    }
+    QFile::setPermissions(filename, OwnerOnly);
+    return true;
 }
 
 QString HtmlExporter::errorString() const
