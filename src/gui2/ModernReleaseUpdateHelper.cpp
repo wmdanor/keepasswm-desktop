@@ -33,6 +33,7 @@
 #include <botan/pubkey.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <vector>
@@ -173,13 +174,18 @@ namespace
             return 0;
         }
         const double d = val.toDouble();
-        if (d < 0.0 || d > 2147483647.0 || static_cast<double>(static_cast<int>(d)) != d) {
+        if (!std::isfinite(d) || d < 0.0 || d > 2147483647.0) {
+            return 0;
+        }
+        const int i = static_cast<int>(d);
+        // Reject fractional JSON numbers without exact floating-point equality comparison.
+        if (std::fabs(d - static_cast<double>(i)) > 1e-9) {
             return 0;
         }
         if (ok) {
             *ok = true;
         }
-        return static_cast<int>(d);
+        return i;
     }
 
     qint64 parseStrictPositiveInt64(const QJsonValue& val, bool* ok)
@@ -191,11 +197,12 @@ namespace
             return 0;
         }
         const double d = val.toDouble();
-        if (d <= 0.0 || d > static_cast<double>(ModernReleaseUpdateHelper::MaxAppImageBytes)) {
+        if (!std::isfinite(d) || d <= 0.0 || d > static_cast<double>(ModernReleaseUpdateHelper::MaxAppImageBytes)) {
             return 0;
         }
         const auto i = static_cast<qint64>(d);
-        if (static_cast<double>(i) != d) {
+        // Reject fractional JSON numbers without exact floating-point equality comparison.
+        if (std::fabs(d - static_cast<double>(i)) > 1e-9) {
             return 0;
         }
         if (ok) {
@@ -463,6 +470,7 @@ bool ModernReleaseUpdateHelper::parseAndVerifySignedManifest(const QByteArray& m
     }
     const QJsonObject obj = doc.object();
 
+    // Parse authenticated manifest fields and reject invalid integer encodings.
     SignedManifest m;
     m.schema = obj.value(QStringLiteral("schema")).toString();
     m.repo = obj.value(QStringLiteral("repo")).toString();
@@ -480,6 +488,7 @@ bool ModernReleaseUpdateHelper::parseAndVerifySignedManifest(const QByteArray& m
     bool sizeOk = false;
     m.assetSize = parseStrictPositiveInt64(obj.value(QStringLiteral("asset_size")), &sizeOk);
 
+    // Bind manifest schema, repository slug, architecture, channel, and tag to expected release.
     const QString expectedRepo =
         QStringLiteral("%1/%2").arg(QLatin1String(RepositoryOwner), QLatin1String(RepositoryName));
     if (m.schema != QLatin1String(ManifestSchema)) {
@@ -512,6 +521,7 @@ bool ModernReleaseUpdateHelper::parseAndVerifySignedManifest(const QByteArray& m
         }
         return false;
     }
+    // Enforce exact asset filename, version/build metadata, and positive bounded byte size.
     if (m.version.isEmpty() || !buildOk) {
         if (errorOut) {
             *errorOut = QStringLiteral("Release manifest is missing version or build number.");
@@ -536,6 +546,7 @@ bool ModernReleaseUpdateHelper::parseAndVerifySignedManifest(const QByteArray& m
         }
         return false;
     }
+    // Verify commit SHA format/prefix and cross-check SHA-256 against GitHub API and release notes.
     if (m.assetSha256.isEmpty()) {
         if (errorOut) {
             *errorOut = QStringLiteral("Release manifest is missing a valid SHA-256 digest.");
@@ -704,6 +715,7 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
                                              const CurrentAppIdentity& identity,
                                              QString* errorOut)
 {
+    // Reject oversized responses and require a top-level JSON array from the Releases API.
     if (jsonBytes.isEmpty() || jsonBytes.size() > MaxApiJsonBytes) {
         if (errorOut) {
             *errorOut = QStringLiteral("GitHub releases response had an unexpected size.");
@@ -725,6 +737,7 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
 
     ReleaseCatalog catalog;
     const QJsonArray releases = doc.array();
+    // Classify each non-draft release as either a stable build or a PR preview.
     for (const auto& entryVal : releases) {
         if (!entryVal.isObject()) {
             continue;
@@ -758,6 +771,7 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
             continue;
         }
 
+        // Enforce repository publisher allowlist (wmdanor or github-actions[bot]).
         const QString authorLogin =
             relObj.value(QStringLiteral("author")).toObject().value(QStringLiteral("login")).toString();
         if (!isTrustedGitHubActor(authorLogin)) {
@@ -778,6 +792,7 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
             info.htmlUrl = htmlUrl;
         }
 
+        // Extract optional structured metadata (PR title, commit SHA, version, build) from release body.
         const QString body = relObj.value(QStringLiteral("body")).toString();
         info.prTitle = extractMetadataLine(body, QStringLiteral("PR Title"));
         const QString bodyCommit = extractMetadataLine(body, QStringLiteral("Commit")).toLower();
@@ -805,6 +820,7 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
             }
         }
 
+        // Filter assets to this architecture plus manifest/signature sidecars from trusted uploaders.
         const QJsonArray assets = relObj.value(QStringLiteral("assets")).toArray();
         QHash<QString, ReleaseAsset> validAssetsByName;
         bool foundUntrustedAsset = false;
@@ -844,6 +860,7 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
             validAssetsByName.insert(aName, asset);
         }
 
+        // Prefer an AppImage asset that has both its .manifest.json and .manifest.json.sig sidecars.
         QString chosenAppImageName;
         for (auto it = validAssetsByName.cbegin(); it != validAssetsByName.cend(); ++it) {
             if (!isAppImageAssetNameForArch(it.key(), identity.arch)) {

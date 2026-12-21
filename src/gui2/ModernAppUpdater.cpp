@@ -224,6 +224,7 @@ void ModernAppUpdater::startInstall(const ModernReleaseUpdateHelper::ReleaseInfo
     if (m_busy) {
         return;
     }
+    // Fail closed unless the build pins an Ed25519 key and the release carries signed metadata.
     const auto identity = ModernReleaseUpdateHelper::CurrentAppIdentity::current();
     if (!identity.hasPinnedKey()) {
         emit installFailed(tr("Release signing key is not configured in this build. Installation is disabled."));
@@ -235,6 +236,7 @@ void ModernAppUpdater::startInstall(const ModernReleaseUpdateHelper::ReleaseInfo
         return;
     }
 
+    // Validate destination path before initiating any network transfer.
     const bool restartInPlace = explicitSavePath.isEmpty();
     const QString targetPath = restartInPlace ? identity.appImagePath : explicitSavePath;
     if (restartInPlace && (!identity.runningFromAppImage || !identity.appImageWritable)) {
@@ -252,10 +254,12 @@ void ModernAppUpdater::startInstall(const ModernReleaseUpdateHelper::ReleaseInfo
         return;
     }
 
+    // Guard async callbacks with a monotonic opId so cancel() invalidates in-flight steps.
     m_busy = true;
     const quint64 opId = ++m_operationId;
     emit progressChanged(5, tr("Downloading signed release manifest…"));
 
+    // Step 1: fetch the bounded manifest JSON before requesting the signature or AppImage.
     startValidatedBufferGet(
         release.manifestAsset.downloadUrl,
         false,
@@ -275,6 +279,7 @@ void ModernAppUpdater::startInstall(const ModernReleaseUpdateHelper::ReleaseInfo
                     error.isEmpty() ? tr("Failed to download release manifest (HTTP %1).").arg(statusCode) : error);
                 return;
             }
+            // Step 2: fetch detached Ed25519 signature and verify all manifest bindings prior to binary download.
             emit progressChanged(10, tr("Downloading Ed25519 signature…"));
             startValidatedBufferGet(
                 release.signatureAsset.downloadUrl,
@@ -304,6 +309,7 @@ void ModernAppUpdater::startInstall(const ModernReleaseUpdateHelper::ReleaseInfo
                         finishInstallFailure(opId, verifyErr);
                         return;
                     }
+                    // Step 3: stream and verify the AppImage against the authenticated manifest.
                     downloadAndVerifyAppImage(release,
                                               manifest,
                                               targetPath,
@@ -350,6 +356,7 @@ bool ModernAppUpdater::atomicInstallVerifiedFile(const QString& stagedFilePath,
         return false;
     }
 
+    // Refuse symlinks or non-regular targets so replacement cannot traverse outside targetDir.
     const QFileInfo targetInfo(targetPath);
     if (targetInfo.isSymLink() || (targetInfo.exists() && !targetInfo.isFile())) {
         if (errorOut) {
@@ -365,6 +372,7 @@ bool ModernAppUpdater::atomicInstallVerifiedFile(const QString& stagedFilePath,
         return false;
     }
 
+    // Open staged binary with O_NOFOLLOW and verify it is a regular file.
     const QByteArray srcBytes = QFile::encodeName(stagedFilePath);
     const int srcFd = ::open(srcBytes.constData(), O_RDONLY | O_NOFOLLOW);
     if (srcFd < 0) {
@@ -394,6 +402,7 @@ bool ModernAppUpdater::atomicInstallVerifiedFile(const QString& stagedFilePath,
         return false;
     }
 
+    // Always remove the temp dotfile if any step fails before rename() commits.
     bool committed = false;
     const auto cleanupPart = qScopeGuard([dstFd, &partBytes, &committed] {
         if (dstFd >= 0 && !committed) {
@@ -401,6 +410,7 @@ bool ModernAppUpdater::atomicInstallVerifiedFile(const QString& stagedFilePath,
         }
     });
 
+    // Copy in fixed 64 KiB chunks while handling EINTR and partial writes.
     std::array<char, 65536> buf = {};
     while (true) {
         const ssize_t n = ::read(srcFd, buf.data(), buf.size());
@@ -427,6 +437,7 @@ bool ModernAppUpdater::atomicInstallVerifiedFile(const QString& stagedFilePath,
         }
     }
 
+    // Flush contents and mark executable before swapping onto the target path.
     if (::fsync(dstFd) != 0) {
         const int err = errno;
         ::close(dstFd);
@@ -450,6 +461,7 @@ bool ModernAppUpdater::atomicInstallVerifiedFile(const QString& stagedFilePath,
         return false;
     }
 
+    // Atomically replace target and fsync parent directory metadata (best effort).
     const QByteArray targetBytes = QFile::encodeName(targetInfo.absoluteFilePath());
     if (::rename(partBytes.constData(), targetBytes.constData()) != 0) {
         const int err = errno;
@@ -481,6 +493,7 @@ void ModernAppUpdater::startValidatedBufferGet(const QUrl& url,
                                                quint64 opId,
                                                BufferCallback callback)
 {
+    // Validate each initial URL and redirect hop against strict HTTPS allowlists.
     const bool validUrl =
         isApiJson ? isTrustedApiUrl(url)
                   : ModernReleaseUpdateHelper::isTrustedDownloadRedirectUrl(url, expectedTag, expectedAssetName);
@@ -489,6 +502,7 @@ void ModernAppUpdater::startValidatedBufferGet(const QUrl& url,
         return;
     }
 
+    // Send GitHub API headers only to GitHub hosts, never to redirected CDN origins.
     const bool isGitHubHost = url.host().compare(QLatin1String("github.com"), Qt::CaseInsensitive) == 0
                               || url.host().compare(QLatin1String("api.github.com"), Qt::CaseInsensitive) == 0;
     QNetworkRequest req = buildSafeRequest(url, isApiJson, isGitHubHost);
@@ -500,6 +514,7 @@ void ModernAppUpdater::startValidatedBufferGet(const QUrl& url,
     auto buffer = std::make_shared<QByteArray>();
     auto oversized = std::make_shared<bool>(false);
 
+    // Abort immediately if the streamed response exceeds the caller-specified byte cap.
     connect(reply, &QNetworkReply::readyRead, this, [reply, buffer, oversized, maxBytes] {
         if (*oversized) {
             reply->readAll();
@@ -539,6 +554,7 @@ void ModernAppUpdater::startValidatedBufferGet(const QUrl& url,
                     callback({}, 0, tr("Server response exceeded maximum allowed size."));
                     return;
                 }
+                // Follow redirects manually with a bounded hop count; block redirects on the API endpoint.
                 const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
                 if (isRedirectStatus(statusCode)) {
                     if (isApiJson) {
@@ -583,6 +599,7 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
                                                  int hopsRemaining,
                                                  quint64 opId)
 {
+    // Validate URL before opening the private staging file.
     if (!ModernReleaseUpdateHelper::isTrustedDownloadRedirectUrl(url, release.tagName, manifest.assetName)) {
         finishInstallFailure(opId, tr("Blocked untrusted AppImage download URL."));
         return;
@@ -595,6 +612,7 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
     finishInstallFailure(opId, tr("AppImage updates are only supported on Linux."));
     return;
 #else
+    // Create a mode-0700 cache dir and exclusive O_NOFOLLOW staging file.
     QString stageErr;
     const QString stagingDir = ensurePrivateStagingDir(&stageErr);
     if (stagingDir.isEmpty()) {
@@ -632,6 +650,7 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
 
     emit progressChanged(18, tr("Downloading AppImage…"));
 
+    // Stream chunks directly to disk while enforcing signed size bounds and updating SHA-256.
     connect(reply,
             &QNetworkReply::readyRead,
             this,
@@ -701,6 +720,7 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
                 }
                 m_activeReply = nullptr;
 
+                // Clean up staging file and recurse on validated CDN redirects.
                 const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
                 if (isRedirectStatus(statusCode)) {
                     file->close();
@@ -758,6 +778,7 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
                 }
                 file->close();
 
+                // Verify exact byte count, Type-2 AppImage magic bytes, and constant-time SHA-256.
                 emit progressChanged(93, tr("Verifying SHA-256 and AppImage format…"));
 
                 if (*bytesReceived != manifest.assetSize) {
@@ -774,6 +795,7 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
                     return;
                 }
 
+                // Atomically swap verified binary into targetPath and unconditionally delete stagedPath.
                 emit progressChanged(97, tr("Installing verified AppImage…"));
 
                 QString installErr;

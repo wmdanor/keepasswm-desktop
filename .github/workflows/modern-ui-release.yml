@@ -167,7 +167,7 @@ jobs:
         run: |
           cmake -S . -B build-appimage -G Ninja \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_BUILD_TYPE=Release \
             -DKPXC_FEATURE_DOCS=OFF \
             -DWITH_TESTS=OFF \
             -DWITH_GUI_TESTS=OFF \

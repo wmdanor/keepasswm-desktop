@@ -453,6 +453,7 @@ QWidget* ModernUpdateDialog::createReleaseCard(const ModernReleaseUpdateHelper::
 
     auto* topRow = new QHBoxLayout();
     topRow->setSpacing(6);
+    // Title row: show PR number/title for preview builds, version tag for stable builds.
     QString heading = release.versionName;
     if (release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Preview && release.prNumber > 0) {
         heading = release.prTitle.isEmpty() ? tr("PR #%1").arg(release.prNumber)
@@ -463,6 +464,7 @@ QWidget* ModernUpdateDialog::createReleaseCard(const ModernReleaseUpdateHelper::
     titleLabel->setWordWrap(true);
     topRow->addWidget(titleLabel, 1);
 
+    // Status pills: latest marker, relative install state, and signature presence.
     auto* badgesRow = new QHBoxLayout();
     badgesRow->setSpacing(4);
     const bool isLatestStable = m_catalog.latestStable.has_value()
@@ -500,6 +502,7 @@ QWidget* ModernUpdateDialog::createReleaseCard(const ModernReleaseUpdateHelper::
     topRow->addLayout(badgesRow);
     layout->addLayout(topRow);
 
+    // Metadata line: UTC timestamp, short commit SHA, asset size, and preview version string.
     QStringList metaParts;
     if (release.publishedAt.isValid()) {
         metaParts.append(release.publishedAt.toUTC().toString(QStringLiteral("yyyy-MM-dd HH:mm 'UTC'")));
@@ -521,6 +524,7 @@ QWidget* ModernUpdateDialog::createReleaseCard(const ModernReleaseUpdateHelper::
         layout->addWidget(summaryLabel);
     }
 
+    // Action row: GitHub link (allowlist-validated) and fail-closed install/download action.
     auto* actionRow = new QHBoxLayout();
     actionRow->setSpacing(8);
     actionRow->addStretch(1);
@@ -543,6 +547,7 @@ QWidget* ModernUpdateDialog::createReleaseCard(const ModernReleaseUpdateHelper::
         release.installState == ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable && isLatestStable;
     actionBtn->setProperty("role", isPrimary ? QStringLiteral("primaryAction") : QStringLiteral("subtleAction"));
 
+    // Fail closed unless both a pinned Ed25519 key and signed manifest assets are present.
     const bool canInstall = m_identity.hasPinnedKey() && release.hasSigningAssets;
     actionBtn->setProperty("canInstall", canInstall);
     actionBtn->setEnabled(canInstall && !m_isBusy);
