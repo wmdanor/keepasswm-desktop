@@ -17,6 +17,8 @@
 
 #include "ModernAppUpdater.h"
 
+#include "crypto/Random.h"
+
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
@@ -25,7 +27,6 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
-#include <QRandomGenerator>
 #include <QScopeGuard>
 #include <QStandardPaths>
 
@@ -51,8 +52,7 @@ namespace
 
     QString randomHex16()
     {
-        const quint64 hi = QRandomGenerator::system()->generate64();
-        return QStringLiteral("%1").arg(hi, 16, 16, QLatin1Char('0'));
+        return QString::fromLatin1(randomGen()->randomArray(8).toHex());
     }
 
     bool writeAllFd(int fd, const char* data, ssize_t len, int* errOut)
@@ -588,6 +588,13 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
         return;
     }
 
+#if !defined(Q_OS_UNIX)
+    Q_UNUSED(targetPath);
+    Q_UNUSED(restartInPlace);
+    Q_UNUSED(hopsRemaining);
+    finishInstallFailure(opId, tr("AppImage updates are only supported on Linux."));
+    return;
+#else
     QString stageErr;
     const QString stagingDir = ensurePrivateStagingDir(&stageErr);
     if (stagingDir.isEmpty()) {
@@ -781,6 +788,7 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
                 emit progressChanged(100, tr("Verified AppImage installed."));
                 emit installCompleted(release, targetPath, restartInPlace);
             });
+#endif
 }
 
 void ModernAppUpdater::finishInstallFailure(quint64 opId, const QString& message)

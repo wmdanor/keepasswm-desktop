@@ -45,6 +45,7 @@ class EntryEditorWidget;
 class EntryListDelegate;
 class GuiFrontendHost;
 class InactivityTimer;
+class ModernAppUpdater;
 #ifdef KPXC_FEATURE_SSHAGENT
 class KeeAgentSettings;
 class OpenSSHKey;
@@ -206,6 +207,10 @@ private:
     void openAboutDialog();
 #ifdef KPXC_FEATURE_UPDATES
     void checkForUpdates();
+    void maybeRunStartupUpdateCheck();
+    Q_INVOKABLE void showUpdateBanner(const QString& tagName, const QString& versionLabel, const QString& detail);
+    void hideUpdateBanner();
+    void repositionUpdateBanner();
 #endif
     void setAlwaysOnTop(bool alwaysOnTop);
     void setAllowScreenCapture(bool allow);
@@ -447,6 +452,15 @@ private:
     QPushButton* m_syncBannerRetryButton = nullptr;
     QPushButton* m_syncBannerDetailsButton = nullptr;
     QPushButton* m_syncBannerDismissButton = nullptr;
+#ifdef KPXC_FEATURE_UPDATES
+    QPointer<ModernAppUpdater> m_startupUpdater;
+    QFrame* m_updateBanner = nullptr;
+    QLabel* m_updateBannerTitle = nullptr;
+    QLabel* m_updateBannerDetail = nullptr;
+    QPushButton* m_updateBannerOpenButton = nullptr;
+    QPushButton* m_updateBannerDismissButton = nullptr;
+    QString m_pendingUpdateBannerTag;
+#endif
     QPushButton* m_themeMenuButton = nullptr;
     QMenu* m_themeMenu = nullptr;
     QActionGroup* m_interfaceActions = nullptr;
