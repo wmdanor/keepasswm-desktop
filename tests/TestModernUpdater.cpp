@@ -15,6 +15,7 @@
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "config-keepassx.h"
 #include "crypto/Random.h"
 #include "gui2/ModernAppUpdater.h"
 #include "gui2/ModernReleaseUpdateHelper.h"
@@ -141,6 +142,7 @@ private slots:
     void testAutoCheckThrottleAndBannerLogic();
     void testAppImageHeaderValidation();
     void testAtomicInstallVerifiedFile();
+    void testPinnedReleaseSigningKey();
 };
 
 void TestModernUpdater::testUrlAndActorAllowlists()
@@ -560,6 +562,18 @@ void TestModernUpdater::testAtomicInstallVerifiedFile()
     QFile stillGood(targetPath);
     QVERIFY(stillGood.open(QIODevice::ReadOnly));
     QCOMPARE(stillGood.readAll(), QByteArray("new-verified-appimage-payload"));
+}
+
+void TestModernUpdater::testPinnedReleaseSigningKey()
+{
+    const QByteArray parsed =
+        ModernReleaseUpdateHelper::parseEd25519PublicKeyHex(QStringLiteral(KEEPASSXC_MODERN_UPDATE_PUBKEY));
+    QCOMPARE(parsed.size(), 32);
+
+    const auto identity = ModernReleaseUpdateHelper::CurrentAppIdentity::current();
+    QVERIFY(identity.hasPinnedKey());
+    QCOMPARE(identity.pinnedEd25519PubKey, parsed);
+    QVERIFY(!ModernReleaseUpdateHelper::formatPublicKeyFingerprint(parsed).isEmpty());
 }
 
 QTEST_GUILESS_MAIN(TestModernUpdater)
