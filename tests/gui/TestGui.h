@@ -74,6 +74,7 @@ private slots:
     void testMenuActionStates();
     void testDeleteEntryDuringModalDialog();
     void testGuiFrontendRegistryAndThemeSettings();
+    void testManagedSettingsWidgetsRoundTrip();
 
 private:
     void addCannedEntries();
