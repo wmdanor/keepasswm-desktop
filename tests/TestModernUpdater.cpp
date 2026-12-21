@@ -462,6 +462,9 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
     QCOMPARE(catalog->previewReleases.at(0).prNumber, 34);
     QCOMPARE(catalog->previewReleases.at(0).prTitle, QStringLiteral("Fix Wayland Auto-Type Shift Latch"));
     QCOMPARE(catalog->previewReleases.at(0).buildNumber, 42);
+    // A preview stays uninstallable even when it carries manifest and signature files
+    QVERIFY(!catalog->previewReleases.at(0).hasSigningAssets);
+    QVERIFY(catalog->stableReleases.at(0).hasSigningAssets);
     QCOMPARE(catalog->previewReleases.at(0).installState,
              ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel);
 

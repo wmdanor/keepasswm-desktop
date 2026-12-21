@@ -553,6 +553,8 @@ QWidget* ModernUpdateDialog::createReleaseCard(const ModernReleaseUpdateHelper::
     actionBtn->setEnabled(canInstall && !m_isBusy);
     if (!m_identity.hasPinnedKey()) {
         actionBtn->setToolTip(tr("Disabled: no pinned Ed25519 release signing key in this build."));
+    } else if (release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Preview) {
+        actionBtn->setToolTip(tr("PR previews are unsigned. Download them from GitHub instead."));
     } else if (!release.hasSigningAssets) {
         actionBtn->setToolTip(tr("Disabled: release is missing signed manifest or signature assets."));
     }
@@ -605,18 +607,6 @@ void ModernUpdateDialog::onReleaseActionClicked(const ModernReleaseUpdateHelper:
             this,
             tr("Rollback Release?"),
             tr("Replace the current AppImage with older stable release %1 and restart?").arg(release.versionName),
-            MessageBox::Yes | MessageBox::No,
-            MessageBox::No);
-        if (ans != MessageBox::Yes) {
-            return;
-        }
-    } else if (release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Preview
-               && release.installState != ModernReleaseUpdateHelper::ReleaseInstallState::Installed) {
-        const auto ans = MessageBox::question(
-            this,
-            tr("Switch to PR Preview?"),
-            tr("PR preview builds may contain unfinished changes. Replace the current AppImage with %1 and restart?")
-                .arg(release.tagName),
             MessageBox::Yes | MessageBox::No,
             MessageBox::No);
         if (ans != MessageBox::Yes) {

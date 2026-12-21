@@ -887,7 +887,9 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
         info.appImageAsset = validAssetsByName.value(chosenAppImageName);
         const QString manifestName = chosenAppImageName + QStringLiteral(".manifest.json");
         const QString sigName = manifestName + QStringLiteral(".sig");
-        if (validAssetsByName.contains(manifestName) && validAssetsByName.contains(sigName)) {
+        // Previews contain unreviewed code and are never signed, so the app must not install one.
+        if (info.channel == ReleaseChannel::Stable && validAssetsByName.contains(manifestName)
+            && validAssetsByName.contains(sigName)) {
             info.manifestAsset = validAssetsByName.value(manifestName);
             info.signatureAsset = validAssetsByName.value(sigName);
             info.hasSigningAssets =

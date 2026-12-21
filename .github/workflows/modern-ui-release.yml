@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - modern-ui
-    tags:
-      - "2.8.0-modern-gui.*"
   pull_request:
     branches:
       - modern-ui
@@ -18,93 +16,60 @@ concurrency:
 permissions:
   contents: read
 
+# The build job runs pull request code, so it gets no secrets and a read-only token.
+# Only sign-and-publish-stable can read the signing key, through the `release` environment,
+# which must be limited to the modern-ui branch in the repository settings.
 jobs:
-  build-sign-publish:
-    name: Build, Sign & Publish AppImage
+  build:
+    name: Build AppImage
     if: >-
       github.repository == 'wmdanor/keepassxc' &&
       github.repository_owner == 'wmdanor' &&
       github.actor == 'wmdanor' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository ||
+       github.event_name != 'pull_request' && github.ref == 'refs/heads/modern-ui')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    permissions:
-      contents: write
+    outputs:
+      channel: ${{ steps.meta.outputs.channel }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      asset_name: ${{ steps.meta.outputs.asset_name }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      sha256: ${{ steps.package.outputs.sha256 }}
     steps:
-      - name: Check signing secret availability (fail closed)
-        id: check_secret
-        env:
-          SIGNING_KEY_B64: ${{ secrets.MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 }}
-        run: |
-          if [ -z "${SIGNING_KEY_B64}" ]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            {
-              echo "### AppImage Release Skipped (Signing Key Not Configured)"
-              echo "Secret \`MODERN_RELEASE_ED25519_PRIVATE_KEY_B64\` is not configured on this repository."
-              echo "Run \`./scripts/dev/generate-release-signing-key.sh --set-secret\` locally and pin the printed 64-hex public key in \`CMakeLists.txt\`."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          echo "enabled=true" >> "$GITHUB_OUTPUT"
-
       - name: Checkout repository
-        if: steps.check_secret.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Verify signing key matches pinned CMakeLists.txt public key & compute release metadata
-        if: steps.check_secret.outputs.enabled == 'true'
+      - name: Compute release metadata
         id: meta
         env:
-          MODERN_RELEASE_ED25519_PRIVATE_KEY_B64: ${{ secrets.MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 }}
           EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          DERIVED_PUB="$(python3 scripts/dev/sign-release-manifest.py --print-pubkey-only)"
-          PINNED_PUB="$(python3 -c '
-          import re
-          text = open("CMakeLists.txt", encoding="utf-8").read()
-          m = re.search(r"set\(KEEPASSXC_MODERN_UPDATE_PUBKEY\s+\"([0-9a-fA-F]*)\"", text)
-          print(m.group(1).strip().lower() if m else "")
-          ')"
-          if [ -n "$PINNED_PUB" ] && [ "$DERIVED_PUB" != "$PINNED_PUB" ]; then
-            echo "ERROR: derived signing public key ($DERIVED_PUB) does not match pinned CMakeLists.txt key ($PINNED_PUB)." >&2
-            exit 1
-          fi
-          echo "pubkey=$DERIVED_PUB" >> "$GITHUB_OUTPUT"
           echo "commit_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
             TAG="pr-${PR_NUMBER}"
             VERSION="2.8.0-modern-gui.0-pr.${PR_NUMBER}.${RUN_NUMBER}"
             echo "channel=preview" >> "$GITHUB_OUTPUT"
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "tag=$TAG" >> "$GITHUB_OUTPUT"
             echo "version=$VERSION" >> "$GITHUB_OUTPUT"
             echo "build_number=$RUN_NUMBER" >> "$GITHUB_OUTPUT"
-            echo "asset_name=KeePassXC-Modern-${TAG}-x86_64.AppImage" >> "$GITHUB_OUTPUT"
-          elif [ "$REF_TYPE" = "tag" ]; then
-            TAG="$REF_NAME"
-            BUILD_NUM="${TAG##*.}"
-            echo "channel=stable" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "version=$TAG" >> "$GITHUB_OUTPUT"
-            echo "build_number=$BUILD_NUM" >> "$GITHUB_OUTPUT"
             echo "asset_name=KeePassXC-Modern-${TAG}-x86_64.AppImage" >> "$GITHUB_OUTPUT"
           else
             MAX_N="$(git tag -l '2.8.0-modern-gui.*' | awk -F. '{if ($NF ~ /^[0-9]+$/ && $NF > m) m = $NF} END {print (m > 3 ? m : 3)}')"
             NEXT_N="$((MAX_N + 1))"
             TAG="2.8.0-modern-gui.${NEXT_N}"
             echo "channel=stable" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
             echo "tag=$TAG" >> "$GITHUB_OUTPUT"
             echo "version=$TAG" >> "$GITHUB_OUTPUT"
             echo "build_number=$NEXT_N" >> "$GITHUB_OUTPUT"
@@ -112,7 +77,6 @@ jobs:
           fi
 
       - name: Install Ubuntu 24.04 build & AppImage packaging dependencies
-        if: steps.check_secret.outputs.enabled == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -146,8 +110,7 @@ jobs:
             xauth
 
       - name: Restore ccache
-        if: steps.check_secret.outputs.enabled == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/ccache
           key: ccache-modern-release-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/CMakeLists.txt') }}
@@ -156,13 +119,11 @@ jobs:
             ccache-modern-ui-${{ runner.os }}-
 
       - name: Configure & build AppImage target
-        if: steps.check_secret.outputs.enabled == 'true'
         env:
           BUILD_CHANNEL: ${{ steps.meta.outputs.channel }}
           BUILD_NUM: ${{ steps.meta.outputs.build_number }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-          UPDATE_PUBKEY: ${{ steps.meta.outputs.pubkey }}
           COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
         run: |
           cmake -S . -B build-appimage -G Ninja \
@@ -175,13 +136,12 @@ jobs:
             -DKEEPASSXC_MODERN_CHANNEL="$BUILD_CHANNEL" \
             -DKEEPASSXC_MODERN_BUILD_NUMBER="$BUILD_NUM" \
             -DKEEPASSXC_MODERN_RELEASE_TAG="$RELEASE_TAG" \
-            -DKEEPASSXC_MODERN_UPDATE_PUBKEY="$UPDATE_PUBKEY" \
             -DOVERRIDE_VERSION="$RELEASE_VERSION" \
             -DGIT_HEAD_OVERRIDE="$COMMIT_SHA"
           cmake --build build-appimage -j"$(nproc)"
 
       - name: Package & smoke-test x86_64 AppImage
-        if: steps.check_secret.outputs.enabled == 'true'
+        id: package
         env:
           ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
         run: |
@@ -189,83 +149,132 @@ jobs:
           ./scripts/dev/build-appimage.sh \
             --build-dir build-appimage \
             --output "dist/${ASSET_NAME}"
+          echo "sha256=$(sha256sum "dist/${ASSET_NAME}" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: appimage
+          path: dist/${{ steps.meta.outputs.asset_name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-preview:
+    name: Publish Unsigned PR Preview
+    needs: build
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download AppImage
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: appimage
+          path: dist
+
+      - name: Publish GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          BUILD_NUM: ${{ needs.build.outputs.build_number }}
+          COMMIT_SHA: ${{ needs.build.outputs.commit_sha }}
+          ASSET_NAME: ${{ needs.build.outputs.asset_name }}
+          APP_SHA: ${{ needs.build.outputs.sha256 }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          echo "${APP_SHA}  dist/${ASSET_NAME}" | sha256sum -c -
+          NOTES_FILE="$(mktemp)"
+          printf '**PR Title:** %s\n**PR:** #%s\n**Version:** `%s`\n**Build:** `%s`\n**Commit:** `%s`\n**SHA-256:** `%s`\n\nUnsigned PR preview of unreviewed code. The in-app updater does not install it; download it here and use it with a test database.\n' \
+            "$PR_TITLE" "$PR_NUMBER" "$RELEASE_VERSION" "$BUILD_NUM" "$COMMIT_SHA" "$APP_SHA" >"$NOTES_FILE"
+          TITLE="PR #${PR_NUMBER} Preview — ${PR_TITLE}"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # Keep only the latest build on a preview release.
+            gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | while IFS= read -r old_name; do
+              gh release delete-asset "$RELEASE_TAG" "$old_name" --yes
+            done
+            gh release upload "$RELEASE_TAG" "dist/${ASSET_NAME}" --clobber
+            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA" --prerelease
+          else
+            gh release create "$RELEASE_TAG" "dist/${ASSET_NAME}" \
+              --title "$TITLE" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA" --prerelease
+          fi
+
+  sign-and-publish-stable:
+    name: Sign & Publish Stable Release
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/modern-ui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout signing script
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download AppImage
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: appimage
+          path: dist
 
       - name: Sign release manifest with Ed25519
-        if: steps.check_secret.outputs.enabled == 'true'
-        id: sign
         env:
           MODERN_RELEASE_ED25519_PRIVATE_KEY_B64: ${{ secrets.MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 }}
-          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
-          BUILD_CHANNEL: ${{ steps.meta.outputs.channel }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-          BUILD_NUM: ${{ steps.meta.outputs.build_number }}
-          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
-          UPDATE_PUBKEY: ${{ steps.meta.outputs.pubkey }}
+          ASSET_NAME: ${{ needs.build.outputs.asset_name }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          BUILD_NUM: ${{ needs.build.outputs.build_number }}
+          COMMIT_SHA: ${{ needs.build.outputs.commit_sha }}
+          APP_SHA: ${{ needs.build.outputs.sha256 }}
         run: |
+          set -euo pipefail
+          if [ -z "$MODERN_RELEASE_ED25519_PRIVATE_KEY_B64" ]; then
+            echo "::error::The release environment has no signing key. Run scripts/dev/generate-release-signing-key.sh and pin its public key."
+            exit 1
+          fi
+          echo "${APP_SHA}  dist/${ASSET_NAME}" | sha256sum -c -
+          # The app only trusts the key pinned in CMakeLists.txt, so signing with any other key must fail.
+          PINNED_PUB="$(sed -nE 's/^set\(KEEPASSXC_MODERN_UPDATE_PUBKEY "([0-9a-fA-F]{64})" CACHE.*/\1/p' CMakeLists.txt)"
+          if [ -z "$PINNED_PUB" ]; then
+            echo "::error::CMakeLists.txt does not pin a release public key."
+            exit 1
+          fi
           python3 scripts/dev/sign-release-manifest.py \
             --appimage "dist/${ASSET_NAME}" \
-            --channel "$BUILD_CHANNEL" \
+            --channel stable \
             --tag "$RELEASE_TAG" \
             --version "$RELEASE_VERSION" \
             --build-number "$BUILD_NUM" \
             --commit-sha "$COMMIT_SHA" \
             --arch x86_64 \
-            --expected-pubkey "$UPDATE_PUBKEY"
-          APP_SHA="$(sha256sum "dist/${ASSET_NAME}" | awk '{print $1}')"
-          echo "sha256=$APP_SHA" >> "$GITHUB_OUTPUT"
+            --expected-pubkey "$PINNED_PUB"
 
-      - name: Publish GitHub Release
-        if: steps.check_secret.outputs.enabled == 'true'
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-          BUILD_NUM: ${{ steps.meta.outputs.build_number }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
-          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
-          APP_SHA: ${{ steps.sign.outputs.sha256 }}
-          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          BUILD_NUM: ${{ needs.build.outputs.build_number }}
+          COMMIT_SHA: ${{ needs.build.outputs.commit_sha }}
+          ASSET_NAME: ${{ needs.build.outputs.asset_name }}
+          APP_SHA: ${{ needs.build.outputs.sha256 }}
         run: |
           set -euo pipefail
           NOTES_FILE="$(mktemp)"
-          trap 'rm -f "$NOTES_FILE"' EXIT
-          SHORT_SHA="${COMMIT_SHA:0:7}"
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            printf '**PR Title:** %s\n**PR:** #%s\n**Version:** `%s`\n**Build:** `%s`\n**Commit:** `%s`\n**SHA-256:** `%s`\n\nVerified Ed25519-signed PR preview AppImage for commit `%s`.\n' \
-              "$PR_TITLE" "$PR_NUMBER" "$RELEASE_VERSION" "$BUILD_NUM" "$COMMIT_SHA" "$APP_SHA" "$SHORT_SHA" \
-              >"$NOTES_FILE"
-            TITLE="PR #${PR_NUMBER} Preview — ${PR_TITLE}"
-          else
-            printf '**Version:** `%s`\n**Build:** `%s`\n**Commit:** `%s`\n**SHA-256:** `%s`\n\nVerified Ed25519-signed KeePassXC Modern stable AppImage release.\n' \
-              "$RELEASE_VERSION" "$BUILD_NUM" "$COMMIT_SHA" "$APP_SHA" \
-              >"$NOTES_FILE"
-            TITLE="KeePassXC Modern ${RELEASE_TAG}"
-          fi
-
-          MANIFEST_PATH="dist/${ASSET_NAME}.manifest.json"
-          SIG_PATH="${MANIFEST_PATH}.sig"
+          printf '**Version:** `%s`\n**Build:** `%s`\n**Commit:** `%s`\n**SHA-256:** `%s`\n\nVerified Ed25519-signed KeePassXC Modern stable AppImage release.\n' \
+            "$RELEASE_VERSION" "$BUILD_NUM" "$COMMIT_SHA" "$APP_SHA" >"$NOTES_FILE"
           APP_PATH="dist/${ASSET_NAME}"
-
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            # Prune previous assets so preview releases only keep the latest triplet.
-            OLD_ASSETS="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
-            while IFS= read -r old_name; do
-              [ -n "$old_name" ] && gh release delete-asset "$RELEASE_TAG" "$old_name" --yes
-            done <<< "$OLD_ASSETS"
-            gh release upload "$RELEASE_TAG" "$APP_PATH" "$MANIFEST_PATH" "$SIG_PATH" --clobber
-            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA"
-          else
-            EXTRA_ARGS=()
-            if [ "$PRERELEASE" = "true" ]; then
-              EXTRA_ARGS+=(--prerelease)
-            fi
-            gh release create "$RELEASE_TAG" "$APP_PATH" "$MANIFEST_PATH" "$SIG_PATH" \
-              --title "$TITLE" \
-              --notes-file "$NOTES_FILE" \
-              --target "$COMMIT_SHA" \
-              "${EXTRA_ARGS[@]}"
-          fi
+          # Fails if the release exists, so a published stable build is never replaced.
+          gh release create "$RELEASE_TAG" "$APP_PATH" "$APP_PATH.manifest.json" "$APP_PATH.manifest.json.sig" \
+            --title "KeePassXC Modern ${RELEASE_TAG}" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA"

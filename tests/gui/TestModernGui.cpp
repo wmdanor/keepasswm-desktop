@@ -7260,7 +7260,7 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/pull/34"));
     preview.appImageAsset.name = QStringLiteral("KeePassXC-Modern-pr-34-x86_64.AppImage");
     preview.appImageAsset.size = 55 * 1024 * 1024;
-    preview.hasSigningAssets = true;
+    preview.hasSigningAssets = false;
     preview.installState = ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel;
     preview.bodyPlainSummary = QStringLiteral("Resolves Shift-latching on KDE/KWin Wayland portals.");
 
@@ -7306,6 +7306,7 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     QCOMPARE(installedBtn->text(), QStringLiteral("Reinstall"));
     QCOMPARE(rollbackBtn->text(), QStringLiteral("Rollback && Restart"));
     QCOMPARE(previewBtn->text(), QStringLiteral("Switch && Restart"));
+    QVERIFY(!previewBtn->isEnabled());
 
     // 3. Opt-in auto-check toggle persists
     auto* autoCheck = dlg->findChild<QCheckBox*>(QStringLiteral("updateAutoCheckBox"));

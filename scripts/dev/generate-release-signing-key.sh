@@ -29,9 +29,11 @@ Generates a new Ed25519 release-signing keypair using OpenSSL and prints the
 (KEEPASSXC_MODERN_UPDATE_PUBKEY).
 
 Options:
-  --set-secret      Upload the base64 raw 32-byte Ed25519 seed directly to
-                    GitHub Actions secret MODERN_RELEASE_ED25519_PRIVATE_KEY_B64
-                    without printing the private key.
+  --set-secret      Upload the base64 raw 32-byte Ed25519 seed directly to the
+                    secret MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 of the GitHub
+                    environment "release" without printing the private key.
+                    Create that environment first and limit it to the modern-ui
+                    branch. A repository secret would be readable by every branch.
   --out-key <path>  Save the base64 raw 32-byte seed to a chmod 0600 file
                     outside this repository for offline backup.
   --repo <o/r>      Target GitHub repository (default: wmdanor/keepassxc).
@@ -97,14 +99,14 @@ if [[ -n "$OUT_KEY_FILE" ]]; then
 fi
 
 if [[ "$SET_SECRET" -eq 1 ]]; then
-    gh secret set MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 --repo "$REPO" <"$TMPDIR_WORK/seed.b64"
-    echo "Uploaded secret MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 to $REPO."
+    gh secret set MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 --env release --repo "$REPO" <"$TMPDIR_WORK/seed.b64"
+    echo "Uploaded secret MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 to the release environment of $REPO."
 else
     echo ""
     echo "To upload the private key to GitHub Actions WITHOUT printing it, re-run:"
     echo "  ./scripts/dev/generate-release-signing-key.sh --set-secret --out-key \"\$HOME/.config/keepassxc-modern-signing/release-ed25519.seed.b64\""
     echo "Or upload an existing saved seed file:"
-    echo "  gh secret set MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 --repo $REPO < \"\$HOME/.config/keepassxc-modern-signing/release-ed25519.seed.b64\""
+    echo "  gh secret set MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 --env release --repo $REPO < \"\$HOME/.config/keepassxc-modern-signing/release-ed25519.seed.b64\""
 fi
 
 echo ""

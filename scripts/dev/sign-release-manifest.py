@@ -83,8 +83,9 @@ def _sign_and_verify(
     arch: str,
     expected_pubkey: str = "",
 ) -> tuple[str, str, str]:
-    if channel not in ("stable", "preview"):
-        raise ValueError(f"Invalid channel: {channel}")
+    # Previews contain unreviewed code, so the release key must never sign one
+    if channel != "stable":
+        raise ValueError(f"Refusing to sign channel: {channel}")
     if not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit_sha):
         raise ValueError(f"Invalid commit SHA: {commit_sha}")
     if build_number < 0:
@@ -285,7 +286,7 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true", help="Run offline Ed25519 sign/verify self-test.")
     parser.add_argument("--print-pubkey-only", action="store_true", help="Print derived 64-hex public key and exit.")
     parser.add_argument("--appimage", help="Path to AppImage file.")
-    parser.add_argument("--channel", choices=("stable", "preview"))
+    parser.add_argument("--channel", choices=("stable",))
     parser.add_argument("--tag")
     parser.add_argument("--version")
     parser.add_argument("--build-number", type=int)
