@@ -16,11 +16,16 @@
  */
 
 #include "crypto/Random.h"
+#include "gui2/ModernAppUpdater.h"
 #include "gui2/ModernReleaseUpdateHelper.h"
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
 
@@ -135,6 +140,7 @@ private slots:
     void testReleasesJsonParsingAndState();
     void testAutoCheckThrottleAndBannerLogic();
     void testAppImageHeaderValidation();
+    void testAtomicInstallVerifiedFile();
 };
 
 void TestModernUpdater::testUrlAndActorAllowlists()
@@ -500,6 +506,60 @@ void TestModernUpdater::testAppImageHeaderValidation()
                         "ELF",
                         4);
     QVERIFY(!ModernReleaseUpdateHelper::verifyAppImageHeader(tooShort));
+}
+
+void TestModernUpdater::testAtomicInstallVerifiedFile()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+
+    const QString targetPath = tempDir.filePath(QStringLiteral("KeePassXC-Modern.AppImage"));
+    const QString stagedPath = tempDir.filePath(QStringLiteral("verified.staged"));
+
+    {
+        QFile oldFile(targetPath);
+        QVERIFY(oldFile.open(QIODevice::WriteOnly));
+        QCOMPARE(oldFile.write("old-version-payload"), 19);
+    }
+    {
+        QFile stagedFile(stagedPath);
+        QVERIFY(stagedFile.open(QIODevice::WriteOnly));
+        QCOMPARE(stagedFile.write("new-verified-appimage-payload"), 29);
+    }
+
+    QString err;
+    QVERIFY2(ModernAppUpdater::atomicInstallVerifiedFile(stagedPath, targetPath, &err), qPrintable(err));
+
+    QFile updated(targetPath);
+    QVERIFY(updated.open(QIODevice::ReadOnly));
+    QCOMPARE(updated.readAll(), QByteArray("new-verified-appimage-payload"));
+    const auto perms = QFileInfo(targetPath).permissions();
+    QVERIFY(perms.testFlag(QFileDevice::ExeOwner));
+    QVERIFY(perms.testFlag(QFileDevice::ReadOwner));
+    QVERIFY(perms.testFlag(QFileDevice::WriteOwner));
+    QVERIFY(perms.testFlag(QFileDevice::ExeGroup));
+    QVERIFY(perms.testFlag(QFileDevice::ExeOther));
+
+    // Ensure zero leftover .part files exist in target directory
+    const QDir dir(tempDir.path());
+    const auto leftovers =
+        dir.entryList({QStringLiteral(".keepassxc-modern-update-*.part")}, QDir::Files | QDir::Hidden);
+    QVERIFY(leftovers.isEmpty());
+
+    // Refuse symlink destination
+    const QString symlinkPath = tempDir.filePath(QStringLiteral("link.AppImage"));
+    QVERIFY(QFile::link(targetPath, symlinkPath));
+    QVERIFY(!ModernAppUpdater::atomicInstallVerifiedFile(stagedPath, symlinkPath, &err));
+
+    // Refuse directory destination
+    QVERIFY(!ModernAppUpdater::atomicInstallVerifiedFile(stagedPath, tempDir.path(), &err));
+
+    // Unreadable/missing staged file leaves original target untouched
+    QVERIFY(!ModernAppUpdater::atomicInstallVerifiedFile(
+        tempDir.filePath(QStringLiteral("missing.staged")), targetPath, &err));
+    QFile stillGood(targetPath);
+    QVERIFY(stillGood.open(QIODevice::ReadOnly));
+    QCOMPARE(stillGood.readAll(), QByteArray("new-verified-appimage-payload"));
 }
 
 QTEST_GUILESS_MAIN(TestModernUpdater)

@@ -19,6 +19,9 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QThreadPool>
 #include <QWindow>
 
@@ -329,7 +332,33 @@ int main(int argc, char** argv)
         if (parser.isSet(allowScreenCaptureOption)) {
             restartArgs << QStringLiteral("--allow-screencapture");
         }
+#if defined(Q_OS_LINUX)
+        const QString appImagePath = qEnvironmentVariable("APPIMAGE").trimmed();
+        const QFileInfo appImageInfo(appImagePath);
+        if (!appImagePath.isEmpty() && appImageInfo.exists() && appImageInfo.isFile() && !appImageInfo.isSymLink()
+            && appImageInfo.isExecutable()) {
+            QProcessEnvironment cleanEnv = QProcessEnvironment::systemEnvironment();
+            for (const QString& key : {QStringLiteral("APPIMAGE"),
+                                       QStringLiteral("APPDIR"),
+                                       QStringLiteral("OWD"),
+                                       QStringLiteral("ARGV0"),
+                                       QStringLiteral("LD_LIBRARY_PATH"),
+                                       QStringLiteral("QT_PLUGIN_PATH"),
+                                       QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH"),
+                                       QStringLiteral("QML2_IMPORT_PATH")}) {
+                cleanEnv.remove(key);
+            }
+            QProcess proc;
+            proc.setProgram(appImageInfo.absoluteFilePath());
+            proc.setArguments(restartArgs);
+            proc.setProcessEnvironment(cleanEnv);
+            proc.startDetached();
+        } else {
+            QProcess::startDetached(QCoreApplication::applicationFilePath(), restartArgs);
+        }
+#else
         QProcess::startDetached(QCoreApplication::applicationFilePath(), restartArgs);
+#endif
     }
 
 #ifdef KPXC_FEATURE_BROWSER
