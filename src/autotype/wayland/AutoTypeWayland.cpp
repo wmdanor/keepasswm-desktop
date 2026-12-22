@@ -79,6 +79,8 @@ namespace
             return XKB_KEY_Control_L;
         case Qt::Key_Alt:
             return XKB_KEY_Alt_L;
+        case Qt::Key_Meta:
+            return XKB_KEY_Super_L;
         default:
             if (key >= Qt::Key_F1 && key <= Qt::Key_F16) {
                 return XKB_KEY_F1 + (key - Qt::Key_F1);
@@ -109,6 +111,11 @@ void AutoTypePlatformWayland::prepareAutoType()
 void AutoTypePlatformWayland::finishAutoType()
 {
     nixUtils()->remoteDesktopPortal()->finishSession();
+}
+
+void AutoTypePlatformWayland::refreshKeymap()
+{
+    m_keymapResolver.refreshFromKWin();
 }
 
 bool AutoTypePlatformWayland::isAvailable()
@@ -159,6 +166,18 @@ AutoTypeAction::Result AutoTypePlatformWayland::sendKey(const AutoTypeKey* actio
         }
     }
 
+    QString error;
+    if (m_keymapResolver.isActive()) {
+        const auto resolved = m_keymapResolver.resolveKeysym(static_cast<quint32>(keysym), action->modifiers);
+        if (resolved.has_value()) {
+            if (!nixUtils()->remoteDesktopPortal()->sendKeycode(
+                    resolved->evdevKeycode, resolved->modifierKeycodes, error)) {
+                return AutoTypeAction::Result::Failed(error);
+            }
+            return AutoTypeAction::Result::Ok();
+        }
+    }
+
     QVector<int> modKeys{};
     if (action->modifiers & Qt::ShiftModifier) {
         modKeys.append(XKB_KEY_Shift_L);
@@ -173,7 +192,6 @@ AutoTypeAction::Result AutoTypePlatformWayland::sendKey(const AutoTypeKey* actio
         modKeys.append(XKB_KEY_Meta_L);
     }
 
-    QString error;
     if (!nixUtils()->remoteDesktopPortal()->sendKeysym(keysym, modKeys, error)) {
         return AutoTypeAction::Result::Failed(error);
     }
@@ -203,6 +221,7 @@ AutoTypeAction::Result AutoTypeExecutorWayland::execBegin(const AutoTypeBegin* a
         return AutoTypeAction::Result::Failed(error);
     }
 
+    m_platform->refreshKeymap();
     return AutoTypeAction::Result::Ok();
 }
 
