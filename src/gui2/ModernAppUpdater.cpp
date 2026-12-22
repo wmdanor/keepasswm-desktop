@@ -113,7 +113,7 @@ namespace
         QNetworkRequest req(url);
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
         req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
-        req.setRawHeader("User-Agent", QByteArray("KeePassXC-Modern/") + KEEPASSXC_VERSION);
+        req.setRawHeader("User-Agent", QByteArray("KeePassWM/") + KEEPASSXC_VERSION);
         if (isApiJson && sendApiHeaders) {
             req.setRawHeader("Accept", "application/vnd.github+json");
             req.setRawHeader("X-GitHub-Api-Version", "2022-11-28");

@@ -89,7 +89,7 @@ Canonical skill definitions live in [`.agents/skills/`](.agents/skills/) (and ar
 | :--- | :--- | :--- | :--- |
 | `quota-checkpoint-delivery` | `.agents/skills/quota-checkpoint-delivery/SKILL.md` | **Auto-apply** | Any multi-step feature, refactor, or task spanning 3+ files or >1 milestone, or when quota/session resumability helps. |
 | `keepassxc-sync-upstream` | `.agents/skills/keepassxc-sync-upstream/SKILL.md` | **Auto-apply** | Any upstream KeePassXC sync, merge, or upstream drift inspection (`develop` or release tags) into a `sync/*` PR branch off `modern-ui`. |
-| `keepassxc-fork-release` | `.agents/skills/keepassxc-fork-release/SKILL.md` | **Auto-apply** | Preparing a verified milestone release, updating `RELEASE_NOTES.md` via PR into `modern-ui`, or cutting an annotated `2.8.0-modern-gui.<N>` tag. |
+| `keepassxc-fork-release` | `.agents/skills/keepassxc-fork-release/SKILL.md` | **Auto-apply** | Preparing a verified milestone release, updating `RELEASE_NOTES.md` via PR into `modern-ui`, or cutting an annotated `2.8.0-wm.<N>` tag. |
 | `gui-visual-ux-audit` | `.agents/skills/gui-visual-ux-audit/SKILL.md` | **Auto-apply** | Any visual, layout, widget, icon, QSS, or theme-token edit in `src/gui2/` (or diagnosing wrapping, horizontal scrollbars, clipping, contrast, or focus bugs). |
 | `keepassxc-local-build-install` | `.agents/skills/keepassxc-local-build-install/SKILL.md` | **Auto-apply** | When the user asks how to compile, update, or locally install the latest version of the fork (including side-by-side installation and desktop launcher setup), or asks for the latest build/install command. |
 | `deep-security-audit` | `.agents/skills/deep-security-audit/SKILL.md` | **Explicit request ONLY (never auto-apply)** | Deep security audits are token-/quota-expensive. Invoke **only** when the user explicitly requests a security audit (or asks to resume an existing security audit checkpoint). |
@@ -140,7 +140,7 @@ Canonical skill definitions live in [`.agents/skills/`](.agents/skills/) (and ar
 ## Versioning & Release Notes
 
 - Document releases and fork changes in [`RELEASE_NOTES.md`](RELEASE_NOTES.md) on `modern-ui` (via PR); never modify upstream [`CHANGELOG.md`](CHANGELOG.md).
-- Use annotated SemVer 2.0 prerelease tags (`2.8.0-modern-gui.<N>`) at verified tips of `modern-ui`.
+- Use annotated SemVer 2.0 prerelease tags (`2.8.0-wm.<N>`) at verified tips of `modern-ui`.
 - `CMakeLists.txt` automatically reads `git tag --points-at HEAD` when a tag contains `[0-9]+\.[0-9]+\.[0-9]+`, preserves `KEEPASSXC_BUILD_TYPE=Snapshot` due to the prerelease suffix, and strips `-.*$` for `KEEPASSXC_VERSION_CLEAN`.
 
 ---

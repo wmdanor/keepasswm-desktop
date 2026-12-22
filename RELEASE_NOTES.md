@@ -2,13 +2,20 @@
 
 All active fork additions now live on the protected **`modern-ui`** branch off upstream KeePassXC `develop` (`2bc4c18`), versioned with SemVer 2.0 prerelease tags *(moved from `feature/alternative-gui` after stabilizing the feature set)*:
 
-- **`2.8.0-modern-gui.<N>`** (`modern-ui`, formerly `feature/alternative-gui`): Includes the runtime GUI frontend registry / interface & theme switcher, `VaultSession` core layer, `ClassicBridge`, the Modern Qt Widgets frontend (`src/gui2/`), regression test suites, CI / transparent PR security audit gates, and agentic development tooling.
+- **`2.8.0-wm.<N>`** (`modern-ui`, `2.8.0-modern-gui.<N>` before the rename to KeePassWM, formerly `feature/alternative-gui`): Includes the runtime GUI frontend registry / interface & theme switcher, `VaultSession` core layer, `ClassicBridge`, the Modern Qt Widgets frontend (`src/gui2/`), regression test suites, CI / transparent PR security audit gates, and agentic development tooling.
 
 Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin/develop` stay low-conflict.
 
 ---
 
 ## Unreleased
+
+### Renamed to KeePassWM
+- The app name, app ID (`io.github.wmdanor.KeePassWM`), settings folder (`~/.config/keepasswm`), SSH agent socket (`keepasswm-ssh-agent.sock`), AppImage file name and release tags (`2.8.0-wm.<N>`) are new. Build numbers continue from the last `modern-gui` release.
+- The first start copies the settings from `~/.config/keepassxc-modern`, which stays as it was.
+- **Action needed if you use the built-in SSH agent:** replace `keepassxc-modern-ssh-agent.sock` with `keepasswm-ssh-agent.sock` in `IdentityAgent` in `~/.ssh/config` and in `SSH_AUTH_SOCK` in your shell profile. With the old `IdentityAgent`, SSH and remote database sync over `scp` fail with `Permission denied (publickey)`.
+- KeePassXC Modern AppImages do not offer this release in the in-app updater, because it only accepts files with the old name. Download the first KeePassWM AppImage by hand.
+- Database fields, `keepassxc-cli`, `keepassxc-proxy`, the browser server socket and the names in the source code are unchanged.
 
 ### Upstream Sync
 - Synced upstream KeePassXC `develop` `2bc4c18..2413eac` (2 commits, 0 conflicts): browser extension apt install docs (#14107) and policy-managed Auto-Type delay / start delay / retype time, Browser Integration, and SSH Agent enable settings are now locked in Settings (#14288). Modern GUI inherits the enforcement through the Classic settings pages bridged by `ClassicBridge`; a `TestGui` regression test covers the settings round-trip.
@@ -111,7 +118,7 @@ Branch: `feature/ui-switcher` (upstream PR candidate off `develop`)
 
 ## Versioning & Tagging Convention
 
-- **Active fork track (`modern-ui`)**: `2.8.0-modern-gui.<N>` *(moved from `feature/alternative-gui`)*
+- **Active fork track (`modern-ui`)**: `2.8.0-wm.<N>`, `2.8.0-modern-gui.<N>` before the rename *(moved from `feature/alternative-gui`)*
 - **Historical switcher baseline**: `2.8.0-ui-switcher.1` (preserved as tag; `feature/ui-switcher` and `feature/alternative-gui` history consolidated into `modern-ui`)
 - KeePassXC's `CMakeLists.txt` automatically reads `git tag --points-at HEAD` when a tag matches `[0-9]+\.[0-9]+\.[0-9]+`, retains `KEEPASSXC_BUILD_TYPE=Snapshot` when a `-<prerelease>` suffix is present, and strips `-.*$` to `KEEPASSXC_VERSION_CLEAN=2.8.0` for packaging and version comparisons.
 - Do **not** edit upstream `CHANGELOG.md` for fork releases; append new sections here via Pull Request into `modern-ui`.

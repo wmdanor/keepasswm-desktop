@@ -57,7 +57,7 @@ QuickUnlockDialog::QuickUnlockDialog(bool allowScreenCapture, QWidget* parent)
     setAttribute(Qt::WA_DeleteOnClose);
     setAttribute(Qt::WA_X11BypassTransientForHint);
     setWindowFlags((windowFlags() | Qt::Dialog | Qt::WindowStaysOnTopHint) & ~Qt::WindowContextHelpButtonHint);
-    setWindowTitle(tr("Unlock for Auto-Type — KeePassXC"));
+    setWindowTitle(tr("Unlock for Auto-Type — KeePassWM"));
     setWindowIcon(icons()->applicationIcon());
     setMinimumWidth(450);
     setMaximumWidth(560);
@@ -103,7 +103,7 @@ QuickUnlockDialog::QuickUnlockDialog(bool allowScreenCapture, QWidget* parent)
     m_openAppButton->setObjectName(QStringLiteral("quickUnlockOpenAppButton"));
     m_openAppButton->setProperty("role", QStringLiteral("subtleAction"));
     m_openAppButton->setAutoDefault(false);
-    m_openAppButton->setToolTip(tr("Open the full KeePassXC window instead"));
+    m_openAppButton->setToolTip(tr("Open the full KeePassWM window instead"));
     headerRow->addWidget(m_openAppButton, 0, Qt::AlignTop);
 
     cardLayout->addLayout(headerRow);

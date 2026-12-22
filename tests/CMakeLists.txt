@@ -157,6 +157,9 @@ add_unit_test(NAME testdatabase SOURCES TestDatabase.cpp
 add_unit_test(NAME testvaultsession SOURCES TestVaultSession.cpp
         LIBS testsupport ${TEST_LIBRARIES})
 
+add_unit_test(NAME testtranslator SOURCES TestTranslator.cpp
+        LIBS ${TEST_LIBRARIES})
+
 add_unit_test(NAME testtools SOURCES TestTools.cpp
         LIBS testsupport ${TEST_LIBRARIES})
 

@@ -320,6 +320,9 @@ QString ManagedSSHAgent::socketFileNameForCurrentApp()
     const QString appId = QCoreApplication::instance()
                               ? QCoreApplication::instance()->property("KPXC_QUALIFIED_APPNAME").toString().trimmed()
                               : QString();
+    if (appId == QLatin1String("io.github.wmdanor.KeePassWM")) {
+        return QStringLiteral("keepasswm-ssh-agent.sock");
+    }
     const QString suffix = sanitizedAppSocketSuffix(appId);
     if (suffix.isEmpty()) {
         return QStringLiteral("keepassxc-ssh-agent.sock");

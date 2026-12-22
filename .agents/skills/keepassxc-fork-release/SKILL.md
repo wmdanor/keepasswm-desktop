@@ -1,9 +1,9 @@
 ---
 name: keepassxc-fork-release
-description: Verify, document, and tag a release milestone on the KeePassXC modern-ui fork (2.8.0-modern-gui.<N>). Enforces full build, line-scoped clang-format, static security hygiene, unit/Xvfb GUI/smoke test suite, headless Light/Dark screenshot inspection, PR-merged RELEASE_NOTES.md update with transparent Security Audit, and annotated SemVer 2.0 prerelease tagging without touching upstream CHANGELOG.md.
+description: Verify, document, and tag a release milestone on the KeePassXC modern-ui fork (2.8.0-wm.<N>). Enforces full build, line-scoped clang-format, static security hygiene, unit/Xvfb GUI/smoke test suite, headless Light/Dark screenshot inspection, PR-merged RELEASE_NOTES.md update with transparent Security Audit, and annotated SemVer 2.0 prerelease tagging without touching upstream CHANGELOG.md.
 ---
 
-# KeePassXC Modern UI Fork Release Workflow
+# KeePassWM Fork Release Workflow
 
 Cut a verified, cleanly documented prerelease milestone on protected **`modern-ui`** following all repository conventions in `AGENTS.md` and `RELEASE_NOTES.md`.
 
@@ -16,8 +16,8 @@ Cut a verified, cleanly documented prerelease milestone on protected **`modern-u
    - Verify upstream `CHANGELOG.md` has zero fork edits (`git diff 2bc4c18 -- CHANGELOG.md` is empty, or clean relative to upstream base).
    - Never rewrite shared upstream history on `develop`.
 2. **Tag Naming Convention:**
-   - Inspect existing tags: `git tag -l '*-modern-gui.*' --sort=-v:refname | head -n 5`.
-   - Next tag uses annotated SemVer 2.0 prerelease format: `<upstream-version>-modern-gui.<N>` (currently `2.8.0-modern-gui.<N>`).
+   - Inspect existing tags: `git tag -l '*-wm.*' '*-modern-gui.*' --sort=-v:refname | head -n 5`.
+   - Next tag uses annotated SemVer 2.0 prerelease format: `<upstream-version>-wm.<N>` (currently `2.8.0-wm.<N>`).
    - Why this format matters: KeePassXC's `CMakeLists.txt` automatically reads `git tag --points-at HEAD` when it matches `[0-9]+\.[0-9]+\.[0-9]+`, retains `KEEPASSXC_BUILD_TYPE=Snapshot` due to the `-<prerelease>` suffix, and strips `-.*$` for `KEEPASSXC_VERSION_CLEAN`.
 
 ---
@@ -76,7 +76,7 @@ Run all checks in order before finalizing release notes or creating the tag:
 3. **Create Annotated Tag at Verified `origin/modern-ui` Tip:**
    ```bash
    git checkout modern-ui && git pull --ff-only origin modern-ui
-   git tag -a <new-tag> -m "KeePassXC Modern UI <new-tag>"
+   git tag -a <new-tag> -m "KeePassWM <new-tag>"
    ```
 4. **Sanity-Check Tag & Repo State:**
    ```bash

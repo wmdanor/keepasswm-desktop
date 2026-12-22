@@ -1,6 +1,6 @@
 ---
 name: gui-visual-ux-audit
-description: Visually and programmatically audit the KeePassXC Modern GUI (src/gui2/) across Light and Dark themes and varying viewport sizes under headless Xvfb. Catches horizontal scrollbars, unwrapped long secrets/values, clipped text, low contrast, broken QSS/palette tokens, Phantom style QMenu header regressions, and keyboard/focus issues.
+description: Visually and programmatically audit the KeePassWM GUI (src/gui2/) across Light and Dark themes and varying viewport sizes under headless Xvfb. Catches horizontal scrollbars, unwrapped long secrets/values, clipped text, low contrast, broken QSS/palette tokens, Phantom style QMenu header regressions, and keyboard/focus issues.
 ---
 
 # Modern GUI Visual & UX Quality Audit (`src/gui2/`)
