@@ -17,6 +17,7 @@
 
 #include "ModernAppUpdater.h"
 
+#include "core/Tools.h"
 #include "crypto/Random.h"
 
 #include <QCryptographicHash>
@@ -27,11 +28,11 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <QStandardPaths>
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <cstring>
 #include <memory>
@@ -53,25 +54,6 @@ namespace
     QString randomHex16()
     {
         return QString::fromLatin1(randomGen()->randomArray(8).toHex());
-    }
-
-    bool writeAllFd(int fd, const char* data, ssize_t len, int* errOut)
-    {
-        ssize_t written = 0;
-        while (written < len) {
-            const ssize_t n = ::write(fd, data + written, static_cast<size_t>(len - written));
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                if (errOut) {
-                    *errOut = errno;
-                }
-                return false;
-            }
-            written += n;
-        }
-        return true;
     }
 
     QString ensurePrivateStagingDir(QString* errorOut)
@@ -372,112 +354,63 @@ bool ModernAppUpdater::atomicInstallVerifiedFile(const QString& stagedFilePath,
         return false;
     }
 
-    // Open staged binary with O_NOFOLLOW and verify it is a regular file.
-    const QByteArray srcBytes = QFile::encodeName(stagedFilePath);
-    const int srcFd = ::open(srcBytes.constData(), O_RDONLY | O_NOFOLLOW);
-    if (srcFd < 0) {
-        if (errorOut) {
-            *errorOut = errnoMessage(QStringLiteral("Failed to open verified staged AppImage"), errno);
-        }
-        return false;
-    }
-    const auto closeSrc = qScopeGuard([srcFd] { ::close(srcFd); });
-
-    struct stat srcStat = {};
-    if (::fstat(srcFd, &srcStat) != 0 || !S_ISREG(srcStat.st_mode)) {
+    const QFileInfo stagedInfo(stagedFilePath);
+    if (stagedInfo.isSymLink() || !stagedInfo.isFile()) {
         if (errorOut) {
             *errorOut = QStringLiteral("Staged update file is not a regular file.");
         }
         return false;
     }
-
-    // Use a hidden dotfile without .AppImage suffix so watched folders never see partial files.
-    const QString partPath = parentDir.filePath(QStringLiteral(".keepassxc-modern-update-%1.part").arg(randomHex16()));
-    const QByteArray partBytes = QFile::encodeName(partPath);
-    const int dstFd = ::open(partBytes.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (dstFd < 0) {
+    QFile staged(stagedFilePath);
+    if (!staged.open(QIODevice::ReadOnly)) {
         if (errorOut) {
-            *errorOut = errnoMessage(QStringLiteral("Failed to create temporary update file"), errno);
+            *errorOut = QStringLiteral("Failed to open verified staged AppImage: %1").arg(staged.errorString());
         }
         return false;
     }
 
-    // Always remove the temp dotfile if any step fails before rename() commits.
-    bool committed = false;
-    const auto cleanupPart = qScopeGuard([dstFd, &partBytes, &committed] {
-        if (dstFd >= 0 && !committed) {
-            ::unlink(partBytes.constData());
+    // QSaveFile writes to a temporary file next to the target, syncs it, and renames it over the target on commit.
+    // The target is untouched, and the temporary file is removed, if anything fails before that.
+    QSaveFile target(targetInfo.absoluteFilePath());
+    if (!target.open(QIODevice::WriteOnly)) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed to create temporary update file: %1").arg(target.errorString());
         }
-    });
+        return false;
+    }
 
-    // Copy in fixed 64 KiB chunks while handling EINTR and partial writes.
-    std::array<char, 65536> buf = {};
-    while (true) {
-        const ssize_t n = ::read(srcFd, buf.data(), buf.size());
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            ::close(dstFd);
+    QByteArray chunk(65536, Qt::Uninitialized);
+    qint64 bytesRead = 0;
+    while ((bytesRead = staged.read(chunk.data(), chunk.size())) > 0) {
+        if (target.write(chunk.constData(), bytesRead) != bytesRead) {
             if (errorOut) {
-                *errorOut = errnoMessage(QStringLiteral("Failed reading staged update file"), errno);
-            }
-            return false;
-        }
-        if (n == 0) {
-            break;
-        }
-        int writeErr = 0;
-        if (!writeAllFd(dstFd, buf.data(), n, &writeErr)) {
-            ::close(dstFd);
-            if (errorOut) {
-                *errorOut = errnoMessage(QStringLiteral("Failed writing temporary update file"), writeErr);
+                *errorOut = QStringLiteral("Failed writing temporary update file: %1").arg(target.errorString());
             }
             return false;
         }
     }
-
-    // Flush contents and mark executable before swapping onto the target path.
-    if (::fsync(dstFd) != 0) {
-        const int err = errno;
-        ::close(dstFd);
+    if (bytesRead < 0) {
         if (errorOut) {
-            *errorOut = errnoMessage(QStringLiteral("Failed flushing temporary update file"), err);
-        }
-        return false;
-    }
-    if (::fchmod(dstFd, 0755) != 0) {
-        const int err = errno;
-        ::close(dstFd);
-        if (errorOut) {
-            *errorOut = errnoMessage(QStringLiteral("Failed setting executable permissions on update"), err);
-        }
-        return false;
-    }
-    if (::close(dstFd) != 0) {
-        if (errorOut) {
-            *errorOut = errnoMessage(QStringLiteral("Failed closing temporary update file"), errno);
+            *errorOut = QStringLiteral("Failed reading staged update file: %1").arg(staged.errorString());
         }
         return false;
     }
 
-    // Atomically replace target and fsync parent directory metadata (best effort).
-    const QByteArray targetBytes = QFile::encodeName(targetInfo.absoluteFilePath());
-    if (::rename(partBytes.constData(), targetBytes.constData()) != 0) {
-        const int err = errno;
-        ::unlink(partBytes.constData());
+    // Mark executable (0755) before the new file becomes visible at the target path.
+    constexpr auto permissions = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner
+                                 | QFileDevice::ReadGroup | QFileDevice::ExeGroup | QFileDevice::ReadOther
+                                 | QFileDevice::ExeOther;
+    if (!target.setPermissions(permissions)) {
         if (errorOut) {
-            *errorOut = errnoMessage(QStringLiteral("Failed to atomically replace AppImage"), err);
+            *errorOut = QStringLiteral("Failed setting executable permissions on update: %1").arg(target.errorString());
         }
         return false;
     }
-    committed = true;
-
-    const QByteArray parentBytes = QFile::encodeName(parentDir.absolutePath());
-    const int dirFd = ::open(parentBytes.constData(), O_RDONLY | O_DIRECTORY);
-    if (dirFd >= 0) {
-        ::fsync(dirFd);
-        ::close(dirFd);
+    if (!target.commit()) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed to atomically replace AppImage: %1").arg(target.errorString());
+        }
+        return false;
     }
     return true;
 #endif
@@ -690,8 +623,8 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
                                     : 50;
                 emit progressChanged(pct,
                                      tr("Downloading AppImage (%1 / %2)…")
-                                         .arg(ModernReleaseUpdateHelper::formatFileSize(*bytesReceived),
-                                              ModernReleaseUpdateHelper::formatFileSize(expectedSize)));
+                                         .arg(Tools::humanReadableFileSize(*bytesReceived, 1),
+                                              Tools::humanReadableFileSize(expectedSize, 1)));
             });
 
     connect(reply,
@@ -790,7 +723,7 @@ void ModernAppUpdater::downloadAndVerifyAppImage(const ModernReleaseUpdateHelper
                     return;
                 }
                 const QString actualSha256 = QString::fromLatin1(hasher->result().toHex());
-                if (!ModernReleaseUpdateHelper::constantTimeHexEquals(actualSha256, manifest.assetSha256)) {
+                if (!ModernReleaseUpdateHelper::sha256HexEquals(actualSha256, manifest.assetSha256)) {
                     finishInstallFailure(opId, tr("Downloaded AppImage SHA-256 failed verification."));
                     return;
                 }

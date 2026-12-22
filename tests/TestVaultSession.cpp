@@ -28,6 +28,7 @@
 #include "core/VaultSession.h"
 #include "crypto/Crypto.h"
 #include "format/BitwardenReader.h"
+#include "format/HtmlExporter.h"
 #include "format/OPUXReader.h"
 #include "keys/ChallengeResponseKey.h"
 #include "keys/FileKey.h"
@@ -92,6 +93,7 @@ private slots:
     void testSnapshotQueryParityAndLargeVaultPerformance();
     void testBuiltInSshKeyTemplate();
     void testSessionKeyedPasswordDigestAndSecretScrubbing();
+    void testHtmlExportLinksOnlySafeSchemes();
 
 private:
     QTemporaryDir m_dir;
@@ -1549,7 +1551,18 @@ void TestVaultSession::testPassphraseCustomWordList()
     QVERIFY(!importedValue.isEmpty());
     // Overwrite false refuses duplicate, overwrite true succeeds
     QVERIFY(!VaultSession::importCustomWordList(validPath, &importedValue, &error, false));
+    {
+        QFile f(validPath);
+        QVERIFY(f.open(QIODevice::Append | QIODevice::Text));
+        QVERIFY(f.write("cwordadded\n") > 0);
+    }
     QVERIFY2(VaultSession::importCustomWordList(validPath, &importedValue, &error, true), qPrintable(error));
+    {
+        QFile source(validPath);
+        QFile imported(importedValue);
+        QVERIFY(source.open(QIODevice::ReadOnly) && imported.open(QIODevice::ReadOnly));
+        QCOMPARE(imported.readAll(), source.readAll());
+    }
 
     const auto lists = VaultSession::availableWordLists();
     bool foundCustom = false;
@@ -3428,6 +3441,35 @@ void TestVaultSession::testSessionKeyedPasswordDigestAndSecretScrubbing()
         const auto* entry = session.legacyEntry(id);
         QVERIFY(entry);
         QCOMPARE(entry->password(), reusedPassword);
+    }
+}
+
+void TestVaultSession::testHtmlExportLinksOnlySafeSchemes()
+{
+    const auto exportUrl = [](const QString& url) {
+        auto db = QSharedPointer<Database>::create();
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setUrl(url);
+        entry->setGroup(db->rootGroup());
+        return HtmlExporter().exportDatabase(db);
+    };
+
+    QVERIFY(exportUrl(QStringLiteral("https://example.com/a?b=1&c=2"))
+                .contains(QStringLiteral("<a href=\"https://example.com/a?b=1&amp;c=2\">")));
+    QVERIFY(exportUrl(QStringLiteral("ssh://host.example:2222")).contains(QStringLiteral("<a href=\"ssh://")));
+
+    // Anything else is still exported, but as plain text
+    const QStringList unsafeUrls{QStringLiteral("javascript:alert(1)"),
+                                 QStringLiteral("JavaScript:alert(1)"),
+                                 QStringLiteral(" javascript:alert(1)"),
+                                 QStringLiteral("java\nscript:alert(1)"),
+                                 QStringLiteral("data:text/html,x"),
+                                 QStringLiteral("cmd://program")};
+    for (const auto& url : unsafeUrls) {
+        const auto html = exportUrl(url);
+        QVERIFY2(!html.contains(QStringLiteral("<a "), Qt::CaseInsensitive), qPrintable(url));
+        QVERIFY2(html.contains(url), qPrintable(url));
     }
 }
 

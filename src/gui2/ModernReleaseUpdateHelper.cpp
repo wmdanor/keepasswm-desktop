@@ -337,18 +337,11 @@ QString ModernReleaseUpdateHelper::normalizeSha256Hex(const QString& raw)
     return s.toLower();
 }
 
-bool ModernReleaseUpdateHelper::constantTimeHexEquals(const QString& a, const QString& b)
+bool ModernReleaseUpdateHelper::sha256HexEquals(const QString& a, const QString& b)
 {
     const QString na = normalizeSha256Hex(a);
     const QString nb = normalizeSha256Hex(b);
-    if (na.isEmpty() || nb.isEmpty() || na.size() != nb.size()) {
-        return false;
-    }
-    unsigned char diff = 0;
-    for (int i = 0; i < na.size(); ++i) {
-        diff |= static_cast<unsigned char>(na.at(i).toLatin1() ^ nb.at(i).toLatin1());
-    }
-    return diff == 0;
+    return !na.isEmpty() && na == nb;
 }
 
 bool ModernReleaseUpdateHelper::commitsMatch(const QString& a, const QString& b)
@@ -566,14 +559,14 @@ bool ModernReleaseUpdateHelper::parseAndVerifySignedManifest(const QByteArray& m
         return false;
     }
     if (!expectedRelease.appImageAsset.sha256Digest.isEmpty()
-        && !constantTimeHexEquals(m.assetSha256, expectedRelease.appImageAsset.sha256Digest)) {
+        && !sha256HexEquals(m.assetSha256, expectedRelease.appImageAsset.sha256Digest)) {
         if (errorOut) {
             *errorOut = QStringLiteral("Signed manifest SHA-256 disagrees with GitHub asset digest.");
         }
         return false;
     }
     if (!expectedRelease.bodyExpectedSha256.isEmpty()
-        && !constantTimeHexEquals(m.assetSha256, expectedRelease.bodyExpectedSha256)) {
+        && !sha256HexEquals(m.assetSha256, expectedRelease.bodyExpectedSha256)) {
         if (errorOut) {
             *errorOut = QStringLiteral("Signed manifest SHA-256 disagrees with release notes checksum.");
         }
@@ -950,20 +943,4 @@ bool ModernReleaseUpdateHelper::shouldShowUpdateBanner(const ReleaseCatalog& cat
         return false;
     }
     return catalog.latestStable->tagName != dismissedTag.trimmed();
-}
-
-QString ModernReleaseUpdateHelper::formatFileSize(qint64 bytes)
-{
-    if (bytes <= 0) {
-        return QStringLiteral("0 B");
-    }
-    constexpr double kKiB = 1024.0;
-    constexpr double kMiB = kKiB * 1024.0;
-    if (static_cast<double>(bytes) >= kMiB) {
-        return QStringLiteral("%1 MB").arg(static_cast<double>(bytes) / kMiB, 0, 'f', 1);
-    }
-    if (static_cast<double>(bytes) >= kKiB) {
-        return QStringLiteral("%1 KB").arg(static_cast<double>(bytes) / kKiB, 0, 'f', 0);
-    }
-    return QStringLiteral("%1 B").arg(bytes);
 }
