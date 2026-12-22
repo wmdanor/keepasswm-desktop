@@ -1549,7 +1549,18 @@ void TestVaultSession::testPassphraseCustomWordList()
     QVERIFY(!importedValue.isEmpty());
     // Overwrite false refuses duplicate, overwrite true succeeds
     QVERIFY(!VaultSession::importCustomWordList(validPath, &importedValue, &error, false));
+    {
+        QFile f(validPath);
+        QVERIFY(f.open(QIODevice::Append | QIODevice::Text));
+        QVERIFY(f.write("cwordadded\n") > 0);
+    }
     QVERIFY2(VaultSession::importCustomWordList(validPath, &importedValue, &error, true), qPrintable(error));
+    {
+        QFile source(validPath);
+        QFile imported(importedValue);
+        QVERIFY(source.open(QIODevice::ReadOnly) && imported.open(QIODevice::ReadOnly));
+        QCOMPARE(imported.readAll(), source.readAll());
+    }
 
     const auto lists = VaultSession::availableWordLists();
     bool foundCustom = false;

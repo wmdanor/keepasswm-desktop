@@ -229,8 +229,11 @@ namespace
                                   const QString& customSocketPath)
     {
         const QString rawUrl = detailFieldText(details, EntryAttributes::URLKey).trimmed();
-        const QString urlHost =
-            rawUrl.isEmpty() ? QString() : sanitizeSshConfigToken(QUrl::fromUserInput(rawUrl).host());
+        const QUrl url = rawUrl.isEmpty() ? QUrl() : QUrl::fromUserInput(rawUrl);
+        const QString urlHost = sanitizeSshConfigToken(url.host());
+        // The port of a website address says nothing about SSH, so only use it for ssh://, sftp:// or a bare host:port
+        const bool isSshAddress = !rawUrl.contains(QLatin1String("://")) || url.scheme() == QLatin1String("ssh")
+                                  || url.scheme() == QLatin1String("sftp");
         const QString safeStem = sanitizeSshConfigToken(stem);
         const QString alias =
             urlHost.isEmpty() ? (safeStem.isEmpty() ? QStringLiteral("ssh-host") : safeStem) : urlHost;
@@ -247,6 +250,9 @@ namespace
         lines << QStringLiteral("Host %1").arg(alias);
         if (!urlHost.isEmpty() && urlHost != alias) {
             lines << QStringLiteral("    HostName %1").arg(urlHost);
+        }
+        if (isSshAddress && url.port() > 0) {
+            lines << QStringLiteral("    Port %1").arg(url.port());
         }
         if (!user.isEmpty()) {
             lines << QStringLiteral("    User %1").arg(user);
@@ -7096,13 +7102,13 @@ void ModernWindow::updateDetail()
                 const auto headline = rev.title.isEmpty() ? stamp : QStringLiteral("%1 · %2").arg(stamp, rev.title);
                 infoCol->addWidget(wrapLabel(headline, histCard, QStringLiteral("fieldValue")));
 
-                QStringList metaParts;
+                QStringList revisionMeta;
                 if (!rev.changedFields.isEmpty()) {
-                    metaParts.append(rev.changedFields.join(QStringLiteral(", ")));
+                    revisionMeta.append(rev.changedFields.join(QStringLiteral(", ")));
                 }
-                metaParts.append(locale.formattedDataSize(rev.size));
+                revisionMeta.append(locale.formattedDataSize(rev.size));
                 infoCol->addWidget(
-                    wrapLabel(metaParts.join(QStringLiteral(" · ")), histCard, QStringLiteral("infoText")));
+                    wrapLabel(revisionMeta.join(QStringLiteral(" · ")), histCard, QStringLiteral("infoText")));
                 row->addLayout(infoCol, 1);
 
                 auto* viewBtn = new QPushButton(tr("View"), histCard);

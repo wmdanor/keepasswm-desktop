@@ -4742,6 +4742,24 @@ void TestModernGui::testSecurityPlainTextLockAndLockedShortcuts()
         dupBtn->click();
         QVERIFY(selectByPrefix(QStringLiteral("BadTmpl Copy  —")));
 
+        // Markup in a template name is shown literally in the delete confirmation
+        handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
+            auto* nameEdit = ed->findChild<QLineEdit*>(QStringLiteral("templateNameEdit"));
+            auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+            QVERIFY(nameEdit && saveBtn);
+            nameEdit->setText(QStringLiteral("<b>Markup</b>"));
+            saveBtn->click();
+        });
+        dupBtn->click();
+        QVERIFY(selectByPrefix(QStringLiteral("<b>Markup</b>  —")));
+        QString confirmText;
+        handleNextMessageBox([&confirmText](QMessageBox* box) {
+            confirmText = box->text();
+            box->reject();
+        });
+        deleteBtn->click();
+        QVERIFY2(confirmText.contains(QStringLiteral("&lt;b&gt;Markup&lt;/b&gt;")), qPrintable(confirmText));
+
         QVERIFY(selectByPrefix(QStringLiteral("BadTmpl  —")));
         bool clickedYes = false;
         handleNextMessageBox([&clickedYes](QMessageBox* box) {
@@ -7469,6 +7487,7 @@ void TestModernGui::testSshKeyTemplateWorkflow()
 
     titleEdit->setFocus();
     QTest::keyClicks(titleEdit, QStringLiteral("Deploy SSH Key"));
+    urlEdit->setText(QStringLiteral("ssh://deploy.example.com:8022"));
     auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
     QVERIFY(saveEditor);
     saveEditor->click();
@@ -7522,6 +7541,8 @@ void TestModernGui::testSshKeyTemplateWorkflow()
     copyCfgBtn->click();
     QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentityFile ~/.ssh/")));
     QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentitiesOnly yes")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("Host deploy.example.com\n")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("    Port 8022\n")));
 
     copyPrivBtn->click();
     QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("-----BEGIN OPENSSH PRIVATE KEY-----")));

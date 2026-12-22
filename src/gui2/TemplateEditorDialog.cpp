@@ -1021,7 +1021,7 @@ void TemplateManagerDialog::createNewTemplate()
     QString error;
     const auto createdId = m_session->createTemplate(dlg.templateEdit(), &error);
     if (createdId.isNull()) {
-        MessageBox::warning(this, tr("Unable to Create Template"), error);
+        MessageBox::warning(this, tr("Unable to Create Template"), error.toHtmlEscaped());
         return;
     }
 
@@ -1060,13 +1060,13 @@ void TemplateManagerDialog::editSelectedTemplate()
     if (tmpl->builtIn || targetUuid.isNull()) {
         targetUuid = m_session->materializeBuiltInTemplate(tmpl->id, &error);
         if (targetUuid.isNull()) {
-            MessageBox::warning(this, tr("Unable to Customize Template"), error);
+            MessageBox::warning(this, tr("Unable to Customize Template"), error.toHtmlEscaped());
             return;
         }
     }
 
     if (!m_session->updateTemplate(targetUuid, dlg.templateEdit(), &error)) {
-        MessageBox::warning(this, tr("Unable to Update Template"), error);
+        MessageBox::warning(this, tr("Unable to Update Template"), error.toHtmlEscaped());
         return;
     }
 
@@ -1106,7 +1106,7 @@ void TemplateManagerDialog::duplicateSelectedTemplate()
     QString error;
     const auto createdId = m_session->createTemplate(dlg.templateEdit(), &error);
     if (createdId.isNull()) {
-        MessageBox::warning(this, tr("Unable to Duplicate Template"), error);
+        MessageBox::warning(this, tr("Unable to Duplicate Template"), error.toHtmlEscaped());
         return;
     }
 
@@ -1127,7 +1127,8 @@ void TemplateManagerDialog::deleteSelectedTemplate()
     const int answer = MessageBox::question(
         this,
         tr("Delete Template"),
-        tr("Delete template \"%1\"?\nExisting entries keep their values but lose their linked schema.").arg(tmpl->name),
+        tr("Delete template \"%1\"?\nExisting entries keep their values but lose their linked schema.")
+            .arg(tmpl->name.toHtmlEscaped()),
         MessageBox::Yes | MessageBox::No,
         MessageBox::No);
     if (answer != MessageBox::Yes) {
@@ -1140,7 +1141,7 @@ void TemplateManagerDialog::deleteSelectedTemplate()
             ? m_session->recycleEntry(tmpl->entryUuid, &error)
             : m_session->deleteEntryPermanently(tmpl->entryUuid, VaultSession::ReferenceHandling::Keep, &error);
     if (!ok) {
-        MessageBox::warning(this, tr("Unable to Delete Template"), error);
+        MessageBox::warning(this, tr("Unable to Delete Template"), error.toHtmlEscaped());
         return;
     }
 
