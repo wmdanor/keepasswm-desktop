@@ -114,7 +114,7 @@ cases = [
     ("invalid_app_id_sanitized", "modern", ["--app-id", "bad/id;rm -rf"], "[GUI]\nInterface=modern\n", True),
     ("oversized_app_id_sanitized", "modern", ["--app-id", "org.keepassxc." + ("a" * 90)], "[GUI]\nInterface=modern\n", True),
     ("dotdot_app_id_sanitized", "modern", ["--app-id", ".."], "[GUI]\nInterface=modern\n", True),
-    ("valid_custom_app_id_ipc", "modern", ["--app-id", "org.keepassxc.KeePassXC.Modern"], "[GUI]\nInterface=modern\n", True),
+    ("valid_custom_app_id_ipc", "modern", ["--app-id", "io.github.wmdanor.KeePassWM"], "[GUI]\nInterface=modern\n", True),
 ]
 
 for name, env_override, extra_args, ini_content, verify_lock_ipc in cases:

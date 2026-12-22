@@ -113,14 +113,9 @@ int main(int argc, char** argv)
     // QStandardPaths::writableLocation(QDesktopServices::DataLocation)
     Application::setApplicationName("KeePassXC");
     Application::setApplicationVersion(KEEPASSXC_VERSION);
-    if (appId != QLatin1String("org.keepassxc.KeePassXC")) {
-        const QString customDisplayName = qEnvironmentVariable("KEEPASSXC_APP_NAME").trimmed();
-        if (!customDisplayName.isEmpty()) {
-            QGuiApplication::setApplicationDisplayName(customDisplayName);
-        } else if (appId.endsWith(QLatin1String(".Modern"), Qt::CaseInsensitive)) {
-            QGuiApplication::setApplicationDisplayName(QStringLiteral("KeePassXC Modern"));
-        }
-    }
+    const QString customDisplayName = qEnvironmentVariable("KEEPASSXC_APP_NAME").trimmed();
+    QGuiApplication::setApplicationDisplayName(customDisplayName.isEmpty() ? QStringLiteral("KeePassWM")
+                                                                           : customDisplayName);
     app.setProperty("KPXC_QUALIFIED_APPNAME", appId);
 
     // HACK: Prevent long-running threads from deadlocking the program with only 1 CPU

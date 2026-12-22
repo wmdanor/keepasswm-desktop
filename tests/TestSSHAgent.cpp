@@ -356,6 +356,11 @@ void TestSSHAgent::testManagedAgentLifecycle()
         }
     });
 
+    const QVariant oldAppId = qApp->property("KPXC_QUALIFIED_APPNAME");
+    qApp->setProperty("KPXC_QUALIFIED_APPNAME", QStringLiteral("io.github.wmdanor.KeePassWM"));
+    const auto restoreAppId = qScopeGuard([oldAppId] { qApp->setProperty("KPXC_QUALIFIED_APPNAME", oldAppId); });
+    QCOMPARE(ManagedSSHAgent::socketFileNameForCurrentApp(), QStringLiteral("keepasswm-ssh-agent.sock"));
+
     SSHAgent agent;
     const auto cleanupAgent = qScopeGuard([&agent] {
         agent.setEnabled(false);

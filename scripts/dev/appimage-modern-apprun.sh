@@ -27,15 +27,16 @@ if [[ "${1:-}" == "cli" ]] || [[ "$base_argv0" == "keepassxc-cli" ]] || [[ "$bas
 elif [[ "${1:-}" == "proxy" ]] || [[ "$base_argv0" == "keepassxc-proxy" ]] || [[ "$base_argv0" == "keepassxc-proxy.AppImage" ]]; then
     [[ "${1:-}" == "proxy" ]] && shift
     exec "${APPDIR}/usr/bin/keepassxc-proxy" "$@"
-elif [[ -v CHROME_WRAPPER ]] || [[ -v MOZ_LAUNCHED_CHILD ]] || [[ "${2:-}" == "keepassxc-browser@keepassxc.org" ]] || [[ "${2:-}" == "keepassxc-modern@wmdanor.dev" ]]; then
+elif [[ -v CHROME_WRAPPER ]] || [[ -v MOZ_LAUNCHED_CHILD ]] || [[ "${2:-}" == "keepassxc-browser@keepassxc.org" ]] || [[ "${2:-}" == "keepasswm@wmdanor.dev" ]] || [[ "${2:-}" == "keepassxc-modern@wmdanor.dev" ]]; then
     exec "${APPDIR}/usr/bin/keepassxc-proxy" "$@"
 fi
 
 export QT_QPA_PLATFORMTHEME="${KEEPASSXC_QT_PLATFORMTHEME:-xdgdesktopportal}"
-export KEEPASSXC_APP_ID="${KEEPASSXC_APP_ID:-org.keepassxc.KeePassXC.Modern}"
-export KEEPASSXC_APP_NAME="${KEEPASSXC_APP_NAME:-KeePassXC Modern}"
+export KEEPASSXC_APP_ID="${KEEPASSXC_APP_ID:-io.github.wmdanor.KeePassWM}"
+export KEEPASSXC_APP_NAME="${KEEPASSXC_APP_NAME:-KeePassWM}"
 
-cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/keepassxc-modern"
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/keepasswm"
+old_cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/keepassxc-modern"
 cfg_file="${cfg_dir}/keepassxc.ini"
 local_cfg_file="${cfg_dir}/keepassxc-local.ini"
 
@@ -49,6 +50,13 @@ for arg in "$@"; do
     --localconfig | --localconfig=*) has_localconfig=1 ;;
     esac
 done
+
+# On the first start, take over the settings from before the app was renamed. The old folder stays as it was.
+if [[ "$has_config" -eq 0 && ! -e "$cfg_dir" && -f "${old_cfg_dir}/keepassxc.ini" ]]; then
+    tmp_cfg_dir="$(mktemp -d "${cfg_dir}.XXXXXX")"
+    cp -a "${old_cfg_dir}/." "$tmp_cfg_dir"
+    mv -T "$tmp_cfg_dir" "$cfg_dir"
+fi
 
 extra_args=()
 if [[ "$has_app_id" -eq 0 ]]; then

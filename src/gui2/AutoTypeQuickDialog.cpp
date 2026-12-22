@@ -112,7 +112,7 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
     setAttribute(Qt::WA_DeleteOnClose);
     setAttribute(Qt::WA_X11BypassTransientForHint);
     setWindowFlags((windowFlags() | Qt::WindowStaysOnTopHint) & ~Qt::WindowContextHelpButtonHint);
-    setWindowTitle(tr("Quick Auto-Type — KeePassXC"));
+    setWindowTitle(tr("Quick Auto-Type — KeePassWM"));
     setWindowIcon(icons()->applicationIcon());
 
     auto* outerLayout = new QVBoxLayout(this);

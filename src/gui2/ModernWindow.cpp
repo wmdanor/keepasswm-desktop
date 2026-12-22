@@ -861,7 +861,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         kpxcApp->setActiveGuiInterface(QStringLiteral("modern"));
     }
     m_startupTheme = config()->get(Config::GUI_ApplicationTheme).toString();
-    setWindowTitle(tr("KeePassXC Modern"));
+    setWindowTitle(tr("KeePassWM"));
     setWindowIcon(icons()->applicationIcon());
     resize(1140, 720);
 
@@ -873,7 +873,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 
     auto* toolbar = new QHBoxLayout;
     toolbar->setSpacing(8);
-    m_fileLabel = label(tr("KeePassXC"), m_body, QStringLiteral("paneTitle"));
+    m_fileLabel = label(tr("KeePassWM"), m_body, QStringLiteral("paneTitle"));
     m_fileLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_fileLabel->setMinimumWidth(80);
     toolbar->addWidget(m_fileLabel, 1);
@@ -1379,7 +1379,7 @@ void ModernWindow::buildVaultMenu()
     m_checkUpdatesAction = m_vaultMenu->addAction(tr("Updates & Previews…"), this, &ModernWindow::checkForUpdates);
     m_checkUpdatesAction->setObjectName(QStringLiteral("actionCheckForUpdates"));
 #endif
-    m_aboutAction = m_vaultMenu->addAction(tr("About KeePassXC…"), this, &ModernWindow::openAboutDialog);
+    m_aboutAction = m_vaultMenu->addAction(tr("About KeePassWM…"), this, &ModernWindow::openAboutDialog);
     m_aboutAction->setObjectName(QStringLiteral("actionAbout"));
     m_vaultMenu->addSeparator();
     m_quitAction = m_vaultMenu->addAction(
@@ -2283,7 +2283,7 @@ void ModernWindow::updateTrayIcon()
             m_trayLockAction->setObjectName(QStringLiteral("actionTrayLock"));
             m_trayMenu->addSeparator();
 #ifdef Q_OS_MACOS
-            m_trayMenu->addAction(tr("Quit KeePassXC"), this, &ModernWindow::quitApplication);
+            m_trayMenu->addAction(tr("Quit KeePassWM"), this, &ModernWindow::quitApplication);
 #else
             m_trayMenu->addAction(m_quitAction);
 #endif
@@ -4026,7 +4026,7 @@ bool ModernWindow::saveAs()
         syncFdoSecretsBridge();
 #endif
         const auto labelText = QFileInfo(m_path).fileName();
-        setWindowTitle(tr("%1[*] — KeePassXC Modern").arg(labelText));
+        setWindowTitle(tr("%1[*] — KeePassWM").arg(labelText));
         m_fileLabel->setText(labelText);
         updateSaveAction();
         refreshRemoteSyncContext();
@@ -5502,9 +5502,9 @@ void ModernWindow::updateSession(bool unlocked)
     cancelEdit(true);
     const auto selected = !m_path.isEmpty();
     const auto dbTitle = selected ? QFileInfo(m_path).fileName() : tr("New vault");
-    setWindowTitle(unlocked ? tr("%1[*] — KeePassXC Modern").arg(dbTitle)
-                            : (selected ? tr("%1[*] — KeePassXC Modern").arg(dbTitle) : tr("KeePassXC Modern")));
-    m_fileLabel->setText((unlocked || selected) ? dbTitle : tr("KeePassXC"));
+    setWindowTitle(unlocked ? tr("%1[*] — KeePassWM").arg(dbTitle)
+                            : (selected ? tr("%1[*] — KeePassWM").arg(dbTitle) : tr("KeePassWM")));
+    m_fileLabel->setText((unlocked || selected) ? dbTitle : tr("KeePassWM"));
     m_lockButton->setEnabled(unlocked);
     const bool canEdit = unlocked && m_session.canEdit() && !m_session.isBusy();
     m_syncButton->setEnabled(canEdit && !m_syncing);
@@ -10574,7 +10574,7 @@ void ModernWindow::initFdoSecretsBridge()
             this,
             [this](const QString& msg, const QString& title, int msTimeoutHint) {
                 if (m_trayIcon && m_trayIcon->isVisible()) {
-                    m_trayIcon->showMessage(title.isEmpty() ? QStringLiteral("KeePassXC") : title,
+                    m_trayIcon->showMessage(title.isEmpty() ? QStringLiteral("KeePassWM") : title,
                                             msg,
                                             QSystemTrayIcon::Information,
                                             msTimeoutHint > 0 ? msTimeoutHint : 5000);

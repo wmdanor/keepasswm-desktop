@@ -64,16 +64,15 @@ namespace
         return QByteArray(reinterpret_cast<const char*>(sig.data()), static_cast<int>(sig.size())).toBase64();
     }
 
-    QByteArray
-    makeManifestJson(const QString& channel = QStringLiteral("stable"),
-                     const QString& tag = QStringLiteral("2.8.0-modern-gui.4"),
-                     const QString& version = QStringLiteral("2.8.0-modern-gui.4"),
-                     int buildNumber = 4,
-                     const QString& commitSha = QStringLiteral("0123456789abcdef0123456789abcdef01234567"),
-                     const QString& arch = QStringLiteral("x86_64"),
-                     const QString& assetName = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage"),
-                     qint64 assetSize = 12345678,
-                     const QString& assetSha256 = QString(64, QLatin1Char('a')))
+    QByteArray makeManifestJson(const QString& channel = QStringLiteral("stable"),
+                                const QString& tag = QStringLiteral("2.8.0-wm.4"),
+                                const QString& version = QStringLiteral("2.8.0-wm.4"),
+                                int buildNumber = 4,
+                                const QString& commitSha = QStringLiteral("0123456789abcdef0123456789abcdef01234567"),
+                                const QString& arch = QStringLiteral("x86_64"),
+                                const QString& assetName = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage"),
+                                qint64 assetSize = 12345678,
+                                const QString& assetSha256 = QString(64, QLatin1Char('a')))
     {
         QJsonObject obj;
         obj.insert(QStringLiteral("schema"), QString::fromLatin1(ModernReleaseUpdateHelper::ManifestSchema));
@@ -91,15 +90,14 @@ namespace
         return QJsonDocument(obj).toJson(QJsonDocument::Indented);
     }
 
-    ModernReleaseUpdateHelper::CurrentAppIdentity
-    makeTestIdentity(const QByteArray& pubKey,
-                     const QString& channel = QStringLiteral("stable"),
-                     int buildNumber = 3,
-                     const QString& tag = QStringLiteral("2.8.0-modern-gui.3"),
-                     const QString& commitSha = QStringLiteral("aaaaaaa"))
+    ModernReleaseUpdateHelper::CurrentAppIdentity makeTestIdentity(const QByteArray& pubKey,
+                                                                   const QString& channel = QStringLiteral("stable"),
+                                                                   int buildNumber = 3,
+                                                                   const QString& tag = QStringLiteral("2.8.0-wm.3"),
+                                                                   const QString& commitSha = QStringLiteral("aaaaaaa"))
     {
         ModernReleaseUpdateHelper::CurrentAppIdentity id;
-        id.version = QStringLiteral("2.8.0-modern-gui.3");
+        id.version = QStringLiteral("2.8.0-wm.3");
         id.buildNumber = buildNumber;
         id.channel = channel;
         id.releaseTag = tag;
@@ -113,17 +111,17 @@ namespace
     {
         ModernReleaseUpdateHelper::ReleaseInfo rel;
         rel.channel = ModernReleaseUpdateHelper::ReleaseChannel::Stable;
-        rel.tagName = QStringLiteral("2.8.0-modern-gui.4");
-        rel.versionName = QStringLiteral("2.8.0-modern-gui.4");
+        rel.tagName = QStringLiteral("2.8.0-wm.4");
+        rel.versionName = QStringLiteral("2.8.0-wm.4");
         rel.buildNumber = 4;
         rel.commitSha = QStringLiteral("0123456789abcdef0123456789abcdef01234567");
         rel.authorLogin = QStringLiteral("github-actions[bot]");
-        rel.appImageAsset.name = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage");
+        rel.appImageAsset.name = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage");
         rel.appImageAsset.size = 12345678;
         rel.appImageAsset.sha256Digest = QString(64, QLatin1Char('a'));
         rel.appImageAsset.uploaderLogin = QStringLiteral("github-actions[bot]");
         rel.appImageAsset.downloadUrl =
-            QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/download/2.8.0-modern-gui.4/%1")
+            QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/download/2.8.0-wm.4/%1")
                      .arg(rel.appImageAsset.name));
         rel.bodyExpectedSha256 = QString(64, QLatin1Char('a'));
         rel.hasSigningAssets = true;
@@ -153,8 +151,8 @@ void TestModernUpdater::testUrlAndActorAllowlists()
     QVERIFY(!ModernReleaseUpdateHelper::isTrustedGitHubActor(QStringLiteral("evil-user")));
     QVERIFY(!ModernReleaseUpdateHelper::isTrustedGitHubActor(QStringLiteral("wmdanor-evil")));
 
-    const QString tag = QStringLiteral("2.8.0-modern-gui.4");
-    const QString asset = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage");
+    const QString tag = QStringLiteral("2.8.0-wm.4");
+    const QString asset = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage");
     const QUrl goodUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/download/%1/%2").arg(tag, asset));
     QVERIFY(ModernReleaseUpdateHelper::isTrustedReleaseAssetUrl(goodUrl, tag, asset));
     QVERIFY(ModernReleaseUpdateHelper::isTrustedDownloadRedirectUrl(goodUrl, tag, asset));
@@ -209,7 +207,7 @@ void TestModernUpdater::testUrlAndActorAllowlists()
     QVERIFY(ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(
         QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases"))));
     QVERIFY(ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(
-        QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-modern-gui.4"))));
+        QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-wm.4"))));
     QVERIFY(ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(
         QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/pull/34"))));
     QVERIFY(!ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(
@@ -263,7 +261,7 @@ void TestModernUpdater::testEd25519ManifestVerificationAndBindings()
         previewManifest, signBase64(kp, previewManifest), rel, id, nullptr, &err));
 
     // Tag swap fails
-    const QByteArray wrongTag = makeManifestJson(QStringLiteral("stable"), QStringLiteral("2.8.0-modern-gui.9"));
+    const QByteArray wrongTag = makeManifestJson(QStringLiteral("stable"), QStringLiteral("2.8.0-wm.9"));
     QVERIFY(!ModernReleaseUpdateHelper::parseAndVerifySignedManifest(
         wrongTag, signBase64(kp, wrongTag), rel, id, nullptr, &err));
 
@@ -337,11 +335,11 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
 
     // Stable build 4 (newer)
     {
-        const QString tag = QStringLiteral("2.8.0-modern-gui.4");
-        const QString app = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage");
+        const QString tag = QStringLiteral("2.8.0-wm.4");
+        const QString app = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage");
         QJsonObject r;
         r.insert(QStringLiteral("tag_name"), tag);
-        r.insert(QStringLiteral("name"), QStringLiteral("KeePassXC Modern 2.8.0-modern-gui.4"));
+        r.insert(QStringLiteral("name"), QStringLiteral("KeePassWM 2.8.0-wm.4"));
         r.insert(QStringLiteral("prerelease"), false);
         r.insert(QStringLiteral("draft"), false);
         r.insert(QStringLiteral("published_at"), QStringLiteral("2026-12-20T12:00:00Z"));
@@ -365,8 +363,8 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
 
     // Stable build 3 (installed same commit)
     {
-        const QString tag = QStringLiteral("2.8.0-modern-gui.3");
-        const QString app = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.3-x86_64.AppImage");
+        const QString tag = QStringLiteral("2.8.0-wm.3");
+        const QString app = QStringLiteral("KeePassWM-2.8.0-wm.3-x86_64.AppImage");
         QJsonObject r;
         r.insert(QStringLiteral("tag_name"), tag);
         r.insert(QStringLiteral("prerelease"), false);
@@ -383,8 +381,8 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
 
     // Stable build 2 (rollback)
     {
-        const QString tag = QStringLiteral("2.8.0-modern-gui.2");
-        const QString app = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.2-x86_64.AppImage");
+        const QString tag = QStringLiteral("2.8.0-wm.2");
+        const QString app = QStringLiteral("KeePassWM-2.8.0-wm.2-x86_64.AppImage");
         QJsonObject r;
         r.insert(QStringLiteral("tag_name"), tag);
         r.insert(QStringLiteral("prerelease"), false);
@@ -401,8 +399,8 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
 
     // Untrusted author release (must be skipped)
     {
-        const QString tag = QStringLiteral("2.8.0-modern-gui.99");
-        const QString app = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.99-x86_64.AppImage");
+        const QString tag = QStringLiteral("2.8.0-wm.99");
+        const QString app = QStringLiteral("KeePassWM-2.8.0-wm.99-x86_64.AppImage");
         QJsonObject r;
         r.insert(QStringLiteral("tag_name"), tag);
         r.insert(QStringLiteral("prerelease"), false);
@@ -415,7 +413,7 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
     // PR Preview release
     {
         const QString tag = QStringLiteral("pr-34");
-        const QString app = QStringLiteral("KeePassXC-Modern-pr-34-x86_64.AppImage");
+        const QString app = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
         QJsonObject r;
         r.insert(QStringLiteral("tag_name"), tag);
         r.insert(QStringLiteral("name"), QStringLiteral("PR #34 Preview"));
@@ -438,11 +436,8 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
         arr.append(r);
     }
 
-    const auto id = makeTestIdentity(QByteArray(32, '\x11'),
-                                     QStringLiteral("stable"),
-                                     3,
-                                     QStringLiteral("2.8.0-modern-gui.3"),
-                                     QStringLiteral("aaaaaaa"));
+    const auto id = makeTestIdentity(
+        QByteArray(32, '\x11'), QStringLiteral("stable"), 3, QStringLiteral("2.8.0-wm.3"), QStringLiteral("aaaaaaa"));
     QString err;
     const auto catalog = ModernReleaseUpdateHelper::parseReleasesJson(QJsonDocument(arr).toJson(), id, &err);
     QVERIFY2(catalog.has_value(), qPrintable(err));
@@ -451,7 +446,7 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
     QCOMPARE(catalog->previewReleases.size(), 1);
     QVERIFY(catalog->hasStableUpdate);
     QVERIFY(catalog->latestStable.has_value());
-    QCOMPARE(catalog->latestStable->tagName, QStringLiteral("2.8.0-modern-gui.4"));
+    QCOMPARE(catalog->latestStable->tagName, QStringLiteral("2.8.0-wm.4"));
     QCOMPARE(catalog->stableReleases.at(0).installState,
              ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable);
     QVERIFY(!catalog->stableReleases.at(0).bodyPlainSummary.contains(QLatin1String("<script>")));
@@ -488,7 +483,7 @@ void TestModernUpdater::testAutoCheckThrottleAndBannerLogic()
     catalog.latestStable = makeStableRelease();
     catalog.hasStableUpdate = true;
     QVERIFY(ModernReleaseUpdateHelper::shouldShowUpdateBanner(catalog, {}));
-    QVERIFY(!ModernReleaseUpdateHelper::shouldShowUpdateBanner(catalog, QStringLiteral("2.8.0-modern-gui.4")));
+    QVERIFY(!ModernReleaseUpdateHelper::shouldShowUpdateBanner(catalog, QStringLiteral("2.8.0-wm.4")));
     catalog.latestStable->hasSigningAssets = false;
     QVERIFY(!ModernReleaseUpdateHelper::shouldShowUpdateBanner(catalog, {}));
 }
@@ -517,7 +512,7 @@ void TestModernUpdater::testAtomicInstallVerifiedFile()
     QTemporaryDir tempDir;
     QVERIFY(tempDir.isValid());
 
-    const QString targetPath = tempDir.filePath(QStringLiteral("KeePassXC-Modern.AppImage"));
+    const QString targetPath = tempDir.filePath(QStringLiteral("KeePassWM.AppImage"));
     const QString stagedPath = tempDir.filePath(QStringLiteral("verified.staged"));
 
     {
@@ -547,7 +542,7 @@ void TestModernUpdater::testAtomicInstallVerifiedFile()
     // Ensure no temporary files are left in the target directory
     const QDir dir(tempDir.path());
     QCOMPARE(dir.entryList(QDir::Files | QDir::Hidden, QDir::Name),
-             QStringList({QStringLiteral("KeePassXC-Modern.AppImage"), QStringLiteral("verified.staged")}));
+             QStringList({QStringLiteral("KeePassWM.AppImage"), QStringLiteral("verified.staged")}));
 
     // Refuse symlink destination
     const QString symlinkPath = tempDir.filePath(QStringLiteral("link.AppImage"));

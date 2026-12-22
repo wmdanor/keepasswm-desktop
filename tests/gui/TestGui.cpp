@@ -2742,8 +2742,8 @@ void TestGui::testGuiFrontendRegistryAndThemeSettings()
     QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QString()), defaultId);
     QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral("   ")), defaultId);
     QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral("org.keepassxc.KeePassXC")), defaultId);
-    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral(" org.keepassxc.KeePassXC.Modern ")),
-             QStringLiteral("org.keepassxc.KeePassXC.Modern"));
+    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral(" io.github.wmdanor.KeePassWM ")),
+             QStringLiteral("io.github.wmdanor.KeePassWM"));
     QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral("io.github.wmdanor.keepassxc_modern-dev1")),
              QStringLiteral("io.github.wmdanor.keepassxc_modern-dev1"));
     // Exactly 64 ASCII chars passes; 65 ASCII chars falls back to defaultId

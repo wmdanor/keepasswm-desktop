@@ -35,8 +35,8 @@ while [[ $# -gt 0 ]]; do
         cat <<'EOF'
 Usage: ./scripts/dev/build-appimage.sh [--build-dir <dir>] [--output <path>] [--cache-dir <dir>] [--skip-gui-smoke]
 
-Packages a built KeePassXC Modern tree into a self-contained single-file x86_64
-Type-2 AppImage with isolated org.keepassxc.KeePassXC.Modern desktop metadata,
+Packages a built KeePassWM tree into a self-contained single-file x86_64
+Type-2 AppImage with isolated io.github.wmdanor.KeePassWM desktop metadata,
 Qt6 Wayland + XCB plugins, and pinned SHA-256-verified appimagetool/runtime.
 EOF
         exit 0
@@ -49,7 +49,7 @@ EOF
 done
 
 if [[ -z "$OUTPUT" ]]; then
-    OUTPUT="$REPO_ROOT/KeePassXC-Modern-local-x86_64.AppImage"
+    OUTPUT="$REPO_ROOT/KeePassWM-local-x86_64.AppImage"
 fi
 OUTPUT="$(realpath -m "$OUTPUT")"
 BUILD_DIR="$(realpath "$BUILD_DIR")"
@@ -97,15 +97,15 @@ cmake --install "$BUILD_DIR" --prefix "$APPDIR/usr"
 rm -f "$APPDIR/usr/share/applications/org.keepassxc.KeePassXC.desktop"
 mkdir -p "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
 
-cat >"$APPDIR/org.keepassxc.KeePassXC.Modern.desktop" <<'EOF'
+cat >"$APPDIR/io.github.wmdanor.KeePassWM.desktop" <<'EOF'
 [Desktop Entry]
-Name=KeePassXC Modern
+Name=KeePassWM
 GenericName=Password Manager
-Comment=KeePassXC Modern UI password manager (isolated side-by-side AppImage)
+Comment=KeePassWM password manager (isolated side-by-side AppImage)
 Exec=AppRun %f
 TryExec=AppRun
-Icon=keepassxc-modern
-StartupWMClass=org.keepassxc.KeePassXC.Modern
+Icon=keepasswm
+StartupWMClass=io.github.wmdanor.KeePassWM
 StartupNotify=true
 Terminal=false
 Type=Application
@@ -117,19 +117,19 @@ X-GNOME-SingleWindow=true
 Keywords=security;privacy;password-manager;yubikey;password;keepass;modern;
 EOF
 
-cp "$APPDIR/org.keepassxc.KeePassXC.Modern.desktop" "$APPDIR/usr/share/applications/org.keepassxc.KeePassXC.Modern.desktop"
+cp "$APPDIR/io.github.wmdanor.KeePassWM.desktop" "$APPDIR/usr/share/applications/io.github.wmdanor.KeePassWM.desktop"
 if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "$APPDIR/org.keepassxc.KeePassXC.Modern.desktop"
+    desktop-file-validate "$APPDIR/io.github.wmdanor.KeePassWM.desktop"
 fi
 
 ICON_SVG="$REPO_ROOT/share/icons/application/scalable/apps/keepassxc.svg"
-cp "$ICON_SVG" "$APPDIR/keepassxc-modern.svg"
+cp "$ICON_SVG" "$APPDIR/keepasswm.svg"
 cp "$ICON_SVG" "$APPDIR/.DirIcon"
-cp "$ICON_SVG" "$APPDIR/usr/share/icons/hicolor/scalable/apps/keepassxc-modern.svg"
+cp "$ICON_SVG" "$APPDIR/usr/share/icons/hicolor/scalable/apps/keepasswm.svg"
 if [[ -f "$APPDIR/usr/share/icons/hicolor/256x256/apps/keepassxc.png" ]]; then
     mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
     cp "$APPDIR/usr/share/icons/hicolor/256x256/apps/keepassxc.png" \
-        "$APPDIR/usr/share/icons/hicolor/256x256/apps/keepassxc-modern.png"
+        "$APPDIR/usr/share/icons/hicolor/256x256/apps/keepasswm.png"
 fi
 
 install -m 0755 "$SCRIPT_DIR/appimage-modern-apprun.sh" "$APPDIR/AppRun"
@@ -347,7 +347,7 @@ mkdir -p "$STUB_DIR/usr/bin"
 printf '#!/bin/sh\necho proxy\n' >"$STUB_DIR/usr/bin/keepassxc-proxy"
 printf '#!/bin/sh\necho gui\n' >"$STUB_DIR/usr/bin/keepassxc"
 chmod 0755 "$STUB_DIR/usr/bin/keepassxc-proxy" "$STUB_DIR/usr/bin/keepassxc"
-for ext_id in keepassxc-browser@keepassxc.org keepassxc-modern@wmdanor.dev; do
+for ext_id in keepassxc-browser@keepassxc.org keepasswm@wmdanor.dev keepassxc-modern@wmdanor.dev; do
     target="$(env -u CHROME_WRAPPER -u MOZ_LAUNCHED_CHILD -u ARGV0 -u XDG_RUNTIME_DIR \
         HOME="$STUB_DIR" XDG_CONFIG_HOME="$STUB_DIR" APPDIR="$STUB_DIR" \
         "$APPDIR/AppRun" /path/to/native-host.json "$ext_id")"
@@ -357,6 +357,28 @@ for ext_id in keepassxc-browser@keepassxc.org keepassxc-modern@wmdanor.dev; do
     fi
 done
 echo "OK [launcher]: browser extensions reach the proxy."
+
+# The first start copies the settings from before the app was renamed. Later starts must not copy them again.
+run_launcher_stub() {
+    env -u CHROME_WRAPPER -u MOZ_LAUNCHED_CHILD -u ARGV0 -u XDG_RUNTIME_DIR \
+        HOME="$STUB_DIR" XDG_CONFIG_HOME="$STUB_DIR/config" APPDIR="$STUB_DIR" "$APPDIR/AppRun" >/dev/null
+}
+mkdir -p "$STUB_DIR/config/keepassxc-modern/wordlists"
+echo "old settings" >"$STUB_DIR/config/keepassxc-modern/keepassxc.ini"
+echo "words" >"$STUB_DIR/config/keepassxc-modern/wordlists/custom.txt"
+run_launcher_stub
+if ! diff -r "$STUB_DIR/config/keepassxc-modern" "$STUB_DIR/config/keepasswm"; then
+    echo "ERROR: AppRun did not copy the settings from before the rename." >&2
+    exit 1
+fi
+echo "new settings" >"$STUB_DIR/config/keepasswm/keepassxc.ini"
+run_launcher_stub
+if [[ "$(cat "$STUB_DIR/config/keepasswm/keepassxc.ini")" != "new settings" ]] \
+    || [[ "$(cat "$STUB_DIR/config/keepassxc-modern/keepassxc.ini")" != "old settings" ]]; then
+    echo "ERROR: AppRun changed settings that were already in use." >&2
+    exit 1
+fi
+echo "OK [launcher]: settings from before the rename are copied once."
 
 mkdir -p "$(dirname "$OUTPUT")"
 rm -f "$OUTPUT"

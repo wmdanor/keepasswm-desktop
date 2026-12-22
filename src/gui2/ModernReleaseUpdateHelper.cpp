@@ -101,8 +101,7 @@ namespace
         if (arch.isEmpty()) {
             return false;
         }
-        static const QRegularExpression re(
-            QStringLiteral("^KeePassXC-Modern-[A-Za-z0-9._-]+-([A-Za-z0-9_]+)\\.AppImage$"));
+        static const QRegularExpression re(QStringLiteral("^KeePassWM-[A-Za-z0-9._-]+-([A-Za-z0-9_]+)\\.AppImage$"));
         const auto m = re.match(name);
         return m.hasMatch() && m.captured(1) == arch;
     }
@@ -725,7 +724,7 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
         return std::nullopt;
     }
 
-    static const QRegularExpression stableTagRe(QStringLiteral("^([0-9]+\\.[0-9]+\\.[0-9]+)-modern-gui\\.([0-9]+)$"));
+    static const QRegularExpression stableTagRe(QStringLiteral("^([0-9]+\\.[0-9]+\\.[0-9]+)-wm\\.([0-9]+)$"));
     static const QRegularExpression previewTagRe(QStringLiteral("^pr-([1-9][0-9]*)$"));
 
     ReleaseCatalog catalog;
