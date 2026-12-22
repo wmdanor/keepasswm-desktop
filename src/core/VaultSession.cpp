@@ -4631,21 +4631,26 @@ bool VaultSession::importCustomWordList(const QString& sourcePath,
         return true;
     }
 
-    if (QFile::exists(destPath)) {
-        if (!overwrite) {
-            setError(error, tr("A custom word list named \"%1\" already exists.").arg(sourceInfo.fileName()));
-            return false;
-        }
-        QFile existingFile(destPath);
-        if (!existingFile.remove()) {
-            setError(error, tr("Failed to replace existing word list: %1").arg(existingFile.errorString()));
-            return false;
-        }
+    if (QFile::exists(destPath) && !overwrite) {
+        setError(error, tr("A custom word list named \"%1\" already exists.").arg(sourceInfo.fileName()));
+        return false;
     }
 
     QFile srcFile(sourceInfo.absoluteFilePath());
-    if (!srcFile.copy(destPath)) {
+    if (!srcFile.open(QIODevice::ReadOnly)) {
         setError(error, tr("Failed to copy word list: %1").arg(srcFile.errorString()));
+        return false;
+    }
+    const QByteArray contents = srcFile.readAll();
+    if (srcFile.error() != QFileDevice::NoError) {
+        setError(error, tr("Failed to copy word list: %1").arg(srcFile.errorString()));
+        return false;
+    }
+
+    // Keep any existing list intact until the new one is completely written
+    QSaveFile destFile(destPath);
+    if (!destFile.open(QIODevice::WriteOnly) || destFile.write(contents) != contents.size() || !destFile.commit()) {
+        setError(error, tr("Failed to copy word list: %1").arg(destFile.errorString()));
         return false;
     }
 

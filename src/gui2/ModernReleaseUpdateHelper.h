@@ -148,7 +148,7 @@ public:
     static bool isTrustedGitHubWebUrl(const QUrl& url);
 
     static QString normalizeSha256Hex(const QString& raw);
-    static bool constantTimeHexEquals(const QString& a, const QString& b);
+    static bool sha256HexEquals(const QString& a, const QString& b);
     static bool commitsMatch(const QString& a, const QString& b);
 
     static QByteArray parseEd25519PublicKeyHex(const QString& hex);
@@ -177,7 +177,6 @@ public:
     static bool shouldRunAutoCheck(bool autoCheckEnabled, qint64 lastCheckMs, qint64 nowMs);
     static bool shouldShowUpdateBanner(const ReleaseCatalog& catalog, const QString& dismissedTag);
     static QString sanitizePlainSummary(const QString& markdownBody);
-    static QString formatFileSize(qint64 bytes);
 };
 
 #endif // KEEPASSXC_MODERNRELEASEUPDATEHELPER_H

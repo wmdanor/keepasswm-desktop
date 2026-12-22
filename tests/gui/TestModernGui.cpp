@@ -84,6 +84,9 @@
 #include "sshagent/OpenSSHKey.h"
 #include "sshagent/OpenSSHKeyGen.h"
 #include "sshagent/SSHAgent.h"
+
+#include <botan/rsa.h>
+#include <botan/system_rng.h>
 #endif
 #include "util/TemporaryFile.h"
 
@@ -359,6 +362,7 @@ private slots:
     void testEditableProtectedPasswordTemplateAndCustomFields();
     void testRemoteProcessPropagatesSshAuthSock();
     void testSshKeyTemplateWorkflow();
+    void testMalformedPemKeysAreRejected();
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
@@ -4742,6 +4746,24 @@ void TestModernGui::testSecurityPlainTextLockAndLockedShortcuts()
         dupBtn->click();
         QVERIFY(selectByPrefix(QStringLiteral("BadTmpl Copy  —")));
 
+        // Markup in a template name is shown literally in the delete confirmation
+        handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
+            auto* nameEdit = ed->findChild<QLineEdit*>(QStringLiteral("templateNameEdit"));
+            auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+            QVERIFY(nameEdit && saveBtn);
+            nameEdit->setText(QStringLiteral("<b>Markup</b>"));
+            saveBtn->click();
+        });
+        dupBtn->click();
+        QVERIFY(selectByPrefix(QStringLiteral("<b>Markup</b>  —")));
+        QString confirmText;
+        handleNextMessageBox([&confirmText](QMessageBox* box) {
+            confirmText = box->text();
+            box->reject();
+        });
+        deleteBtn->click();
+        QVERIFY2(confirmText.contains(QStringLiteral("&lt;b&gt;Markup&lt;/b&gt;")), qPrintable(confirmText));
+
         QVERIFY(selectByPrefix(QStringLiteral("BadTmpl  —")));
         bool clickedYes = false;
         handleNextMessageBox([&clickedYes](QMessageBox* box) {
@@ -7376,6 +7398,43 @@ void TestModernGui::testRemoteProcessPropagatesSshAuthSock()
 #endif
 }
 
+void TestModernGui::testMalformedPemKeysAreRejected()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    const auto toPem = [](const QByteArray& der, const QByteArray& type) {
+        return "-----BEGIN " + type + " PRIVATE KEY-----\n" + der.toBase64() + "\n-----END " + type
+               + " PRIVATE KEY-----\n";
+    };
+    const auto accepted = [&toPem](const QByteArray& der, const QByteArray& type) {
+        OpenSSHKey key;
+        return key.parsePKCS1PEM(toPem(der, type));
+    };
+
+    const Botan::RSA_PrivateKey rsa(Botan::system_rng(), 2048);
+    const auto bits = rsa.private_key_bits();
+    const QByteArray der(reinterpret_cast<const char*>(bits.data()), static_cast<int>(bits.size()));
+    QVERIFY(accepted(der, "RSA"));
+
+    // Every truncated copy of a valid key is refused
+    for (int size = 1; size < der.size(); size += 7) {
+        QVERIFY2(!accepted(der.left(size), "RSA"), qPrintable(QString::number(size)));
+    }
+
+    // Integers claiming to be far larger than the data are refused without allocating that much
+    const auto hugeInteger = QByteArray::fromHex("300e02010002847fffffff4142");
+    QVERIFY(!accepted(hugeInteger, "RSA"));
+    QVERIFY(!accepted(hugeInteger, "DSA"));
+
+    // Too few integers, and a negative integer
+    QVERIFY(!accepted(QByteArray::fromHex("3006020100020103"), "RSA"));
+    QVERIFY(!accepted(QByteArray::fromHex("3012020100020103020103020103020103020181"), "DSA"));
+    // The same structure is fine for DSA when all five integers are positive
+    QVERIFY(accepted(QByteArray::fromHex("3012020100020103020103020103020103020103"), "DSA"));
+#else
+    QSKIP("Requires SSH Agent support");
+#endif
+}
+
 void TestModernGui::testSshKeyTemplateWorkflow()
 {
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -7469,6 +7528,7 @@ void TestModernGui::testSshKeyTemplateWorkflow()
 
     titleEdit->setFocus();
     QTest::keyClicks(titleEdit, QStringLiteral("Deploy SSH Key"));
+    urlEdit->setText(QStringLiteral("ssh://deploy.example.com:8022"));
     auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
     QVERIFY(saveEditor);
     saveEditor->click();
@@ -7522,6 +7582,8 @@ void TestModernGui::testSshKeyTemplateWorkflow()
     copyCfgBtn->click();
     QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentityFile ~/.ssh/")));
     QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentitiesOnly yes")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("Host deploy.example.com\n")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("    Port 8022\n")));
 
     copyPrivBtn->click();
     QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("-----BEGIN OPENSSH PRIVATE KEY-----")));

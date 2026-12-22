@@ -64,8 +64,8 @@ import sys
 base_ref = sys.argv[1]
 has_base = subprocess.run(["git", "rev-parse", "--verify", "--quiet", base_ref], capture_output=True).returncode == 0
 diff_cmd = ["git", "diff", "--unified=0", base_ref] if has_base else ["git", "diff", "--unified=0", "HEAD"]
-proc = subprocess.run(diff_cmd, capture_output=True, text=True, check=False)
-diff_text = proc.stdout
+proc = subprocess.run(diff_cmd, capture_output=True, check=False)
+diff_text = proc.stdout.decode("utf-8", errors="replace")
 
 current_file = None
 current_func = ""
@@ -74,7 +74,7 @@ violations = []
 suppressed = []
 file_cache = {}
 
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 # Bare ::system(/popen( or std::system(; never QLocale::system(), obj.system(, or ptr->system(.
 SHELL_SINK_RE = re.compile(r"(?<![\w.:>])(?:std::|::)?(?:system|popen)\s*\(")
 MAINWINDOW_DEREF_RE = re.compile(r"\bgetMainWindow\s*\(\s*\)\s*->")
@@ -88,8 +88,8 @@ QLABEL_LOOKAHEAD = 40
 def new_file_lines(path):
     if path not in file_cache:
         try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                file_cache[path] = fh.read().splitlines()
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
+                file_cache[path] = fh.read().split("\n")
         except OSError:
             file_cache[path] = []
     return file_cache[path]
@@ -114,19 +114,32 @@ def qlabel_violation(path, lineno, added):
     return None
 
 
-for raw_line in diff_text.splitlines():
-    if raw_line.startswith("+++ "):
+# The hunk header says how many lines follow, so an added line such as "++ x;" (shown as "+++ x;") is never mistaken
+# for a file header. Split on "\n" only: splitlines() would also break a line at a form feed or a bare "\r".
+old_left = 0
+new_left = 0
+for raw_line in diff_text.split("\n"):
+    in_hunk = old_left > 0 or new_left > 0
+    if in_hunk and raw_line.startswith("-"):
+        old_left -= 1
+        continue
+    if not in_hunk and raw_line.startswith("+++ "):
         current_file = raw_line[6:] if raw_line.startswith("+++ b/") else None
         current_func = ""
         continue
-    if raw_line.startswith("@@ "):
+    if not in_hunk and raw_line.startswith("@@ "):
         # Track hunk context for polish() checks and new-file line numbers for look-ahead checks
         idx = raw_line.find("@@", 3)
         current_func = raw_line[idx + 2:].strip() if idx != -1 else ""
         m = HUNK_RE.match(raw_line)
-        new_lineno = int(m.group(1)) if m else 0
+        old_left = int(m.group(1) or 1) if m else 0
+        new_lineno = int(m.group(2)) if m else 0
+        new_left = int(m.group(3) or 1) if m else 0
         continue
-    if not current_file or not raw_line.startswith("+") or raw_line.startswith("+++"):
+    if not in_hunk or not raw_line.startswith("+"):
+        continue
+    new_left -= 1
+    if not current_file:
         continue
 
     lineno = new_lineno

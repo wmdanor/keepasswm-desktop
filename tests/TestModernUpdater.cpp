@@ -304,12 +304,11 @@ void TestModernUpdater::testEd25519ManifestVerificationAndBindings()
     badCommitRel.commitSha = QStringLiteral("fedcba9876543210fedcba9876543210fedcba98");
     QVERIFY(!ModernReleaseUpdateHelper::parseAndVerifySignedManifest(manifest, sig, badCommitRel, id, nullptr, &err));
 
-    // Constant-time hex equality
-    QVERIFY(ModernReleaseUpdateHelper::constantTimeHexEquals(QStringLiteral("sha256:") + QString(64, QLatin1Char('A')),
-                                                             QString(64, QLatin1Char('a'))));
-    QVERIFY(!ModernReleaseUpdateHelper::constantTimeHexEquals(QString(64, QLatin1Char('a')),
-                                                              QString(64, QLatin1Char('b'))));
-    QVERIFY(!ModernReleaseUpdateHelper::constantTimeHexEquals(QStringLiteral("abcd"), QStringLiteral("abcd")));
+    // SHA-256 hex equality
+    QVERIFY(ModernReleaseUpdateHelper::sha256HexEquals(QStringLiteral("sha256:") + QString(64, QLatin1Char('A')),
+                                                       QString(64, QLatin1Char('a'))));
+    QVERIFY(!ModernReleaseUpdateHelper::sha256HexEquals(QString(64, QLatin1Char('a')), QString(64, QLatin1Char('b'))));
+    QVERIFY(!ModernReleaseUpdateHelper::sha256HexEquals(QStringLiteral("abcd"), QStringLiteral("abcd")));
 }
 
 void TestModernUpdater::testReleasesJsonParsingAndState()
@@ -545,16 +544,20 @@ void TestModernUpdater::testAtomicInstallVerifiedFile()
     QVERIFY(perms.testFlag(QFileDevice::ExeGroup));
     QVERIFY(perms.testFlag(QFileDevice::ExeOther));
 
-    // Ensure zero leftover .part files exist in target directory
+    // Ensure no temporary files are left in the target directory
     const QDir dir(tempDir.path());
-    const auto leftovers =
-        dir.entryList({QStringLiteral(".keepassxc-modern-update-*.part")}, QDir::Files | QDir::Hidden);
-    QVERIFY(leftovers.isEmpty());
+    QCOMPARE(dir.entryList(QDir::Files | QDir::Hidden, QDir::Name),
+             QStringList({QStringLiteral("KeePassXC-Modern.AppImage"), QStringLiteral("verified.staged")}));
 
     // Refuse symlink destination
     const QString symlinkPath = tempDir.filePath(QStringLiteral("link.AppImage"));
     QVERIFY(QFile::link(targetPath, symlinkPath));
     QVERIFY(!ModernAppUpdater::atomicInstallVerifiedFile(stagedPath, symlinkPath, &err));
+
+    // Refuse symlink source
+    const QString stagedLink = tempDir.filePath(QStringLiteral("link.staged"));
+    QVERIFY(QFile::link(stagedPath, stagedLink));
+    QVERIFY(!ModernAppUpdater::atomicInstallVerifiedFile(stagedLink, targetPath, &err));
 
     // Refuse directory destination
     QVERIFY(!ModernAppUpdater::atomicInstallVerifiedFile(stagedPath, tempDir.path(), &err));
