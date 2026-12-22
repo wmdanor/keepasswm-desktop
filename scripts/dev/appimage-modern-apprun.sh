@@ -27,7 +27,7 @@ if [[ "${1:-}" == "cli" ]] || [[ "$base_argv0" == "keepassxc-cli" ]] || [[ "$bas
 elif [[ "${1:-}" == "proxy" ]] || [[ "$base_argv0" == "keepassxc-proxy" ]] || [[ "$base_argv0" == "keepassxc-proxy.AppImage" ]]; then
     [[ "${1:-}" == "proxy" ]] && shift
     exec "${APPDIR}/usr/bin/keepassxc-proxy" "$@"
-elif [[ -v CHROME_WRAPPER ]] || [[ -v MOZ_LAUNCHED_CHILD ]] || [[ "${2:-}" == "keepassxc-browser@keepassxc.org" ]]; then
+elif [[ -v CHROME_WRAPPER ]] || [[ -v MOZ_LAUNCHED_CHILD ]] || [[ "${2:-}" == "keepassxc-browser@keepassxc.org" ]] || [[ "${2:-}" == "keepassxc-modern@wmdanor.dev" ]]; then
     exec "${APPDIR}/usr/bin/keepassxc-proxy" "$@"
 fi
 

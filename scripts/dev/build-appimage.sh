@@ -253,6 +253,7 @@ EXCLUDED_RE = re.compile(
     r"libcom_err\.so\..*|"
     r"libk5crypto\.so\..*|"
     r"libkrb5\.so\..*|"
+    r"libkrb5support\.so\..*|"
     r"libgssapi_krb5\.so\..*|"
     r"libpcsclite\.so\..*|"
     r"libusb-1\.0\.so\..*|"
@@ -332,8 +333,30 @@ if os.path.isdir(kpxc_plugin_dir):
             if os.path.isfile(p):
                 subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/..", p], check=True)
 
+# Kerberos libraries share a private, versioned ABI. Mixing bundled and host copies breaks startup on other distros.
+mixed = sorted(n for n in os.listdir(usr_lib) if re.match(r"lib(krb5|k5crypto|gssapi_krb5|com_err)", n))
+if mixed:
+    sys.exit(f"ERROR: Kerberos libraries must come from the host, but these were bundled: {', '.join(mixed)}")
+
 print(f"Bundled {len([n for n in os.listdir(usr_lib) if '.so' in n])} shared libraries into usr/lib/.")
 PY
+
+# Firefox starts the AppImage with <manifest path> <extension ID>, which must reach the proxy and not the GUI.
+STUB_DIR="$WORK_DIR/launcher-test"
+mkdir -p "$STUB_DIR/usr/bin"
+printf '#!/bin/sh\necho proxy\n' >"$STUB_DIR/usr/bin/keepassxc-proxy"
+printf '#!/bin/sh\necho gui\n' >"$STUB_DIR/usr/bin/keepassxc"
+chmod 0755 "$STUB_DIR/usr/bin/keepassxc-proxy" "$STUB_DIR/usr/bin/keepassxc"
+for ext_id in keepassxc-browser@keepassxc.org keepassxc-modern@wmdanor.dev; do
+    target="$(env -u CHROME_WRAPPER -u MOZ_LAUNCHED_CHILD -u ARGV0 -u XDG_RUNTIME_DIR \
+        HOME="$STUB_DIR" XDG_CONFIG_HOME="$STUB_DIR" APPDIR="$STUB_DIR" \
+        "$APPDIR/AppRun" /path/to/native-host.json "$ext_id")"
+    if [[ "$target" != "proxy" ]]; then
+        echo "ERROR: AppRun sent browser extension $ext_id to '$target' instead of the proxy." >&2
+        exit 1
+    fi
+done
+echo "OK [launcher]: browser extensions reach the proxy."
 
 mkdir -p "$(dirname "$OUTPUT")"
 rm -f "$OUTPUT"
