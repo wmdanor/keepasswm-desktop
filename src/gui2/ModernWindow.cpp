@@ -24,6 +24,10 @@
 #include "IconPickerDialog.h"
 #include "ModernFrontend.h"
 #include "ModernTheme.h"
+#ifdef KPXC_FEATURE_UPDATES
+#include "ModernAppUpdater.h"
+#include "ModernUpdateDialog.h"
+#endif
 #include "PasswordGeneratorPanel.h"
 #include "QuickUnlockDialog.h"
 #include "RemoteSyncState.h"
@@ -961,6 +965,59 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_syncBanner->setVisible(false);
     m_syncBanner->installEventFilter(this);
 
+#ifdef KPXC_FEATURE_UPDATES
+    m_updateBanner = new QFrame(m_body);
+    m_updateBanner->setObjectName(QStringLiteral("updateAvailableBanner"));
+    m_updateBanner->setAutoFillBackground(false);
+    auto* updateBannerShadow = new QGraphicsDropShadowEffect(m_updateBanner);
+    updateBannerShadow->setBlurRadius(18);
+    updateBannerShadow->setOffset(0, 4);
+    updateBannerShadow->setColor(QColor(0, 0, 0, 85));
+    m_updateBanner->setGraphicsEffect(updateBannerShadow);
+    auto* updateBannerLayout = new QHBoxLayout(m_updateBanner);
+    updateBannerLayout->setContentsMargins(14, 10, 12, 10);
+    updateBannerLayout->setSpacing(12);
+
+    auto* updateBannerTextCol = new QVBoxLayout();
+    updateBannerTextCol->setContentsMargins(0, 0, 0, 0);
+    updateBannerTextCol->setSpacing(2);
+
+    m_updateBannerTitle = new QLabel(m_updateBanner);
+    m_updateBannerTitle->setObjectName(QStringLiteral("updateBannerTitle"));
+    m_updateBannerTitle->setTextFormat(Qt::PlainText);
+
+    m_updateBannerDetail = new QLabel(m_updateBanner);
+    m_updateBannerDetail->setObjectName(QStringLiteral("updateBannerDetail"));
+    m_updateBannerDetail->setTextFormat(Qt::PlainText);
+    m_updateBannerDetail->setWordWrap(true);
+
+    updateBannerTextCol->addWidget(m_updateBannerTitle);
+    updateBannerTextCol->addWidget(m_updateBannerDetail);
+
+    m_updateBannerOpenButton = new QPushButton(tr("Updates…"), m_updateBanner);
+    m_updateBannerOpenButton->setObjectName(QStringLiteral("updateBannerOpenButton"));
+
+    m_updateBannerDismissButton = new QPushButton(tr("Dismiss"), m_updateBanner);
+    m_updateBannerDismissButton->setObjectName(QStringLiteral("updateBannerDismissButton"));
+
+    updateBannerLayout->addLayout(updateBannerTextCol, 1);
+    updateBannerLayout->addWidget(m_updateBannerOpenButton, 0, Qt::AlignVCenter);
+    updateBannerLayout->addWidget(m_updateBannerDismissButton, 0, Qt::AlignVCenter);
+    m_updateBanner->setVisible(false);
+
+    connect(m_updateBannerOpenButton, &QPushButton::clicked, this, [this] {
+        hideUpdateBanner();
+        checkForUpdates();
+    });
+    connect(m_updateBannerDismissButton, &QPushButton::clicked, this, [this] {
+        if (!m_pendingUpdateBannerTag.isEmpty()) {
+            config()->set(Config::GUI_ModernUpdateDismissedTag, m_pendingUpdateBannerTag);
+            config()->sync();
+        }
+        hideUpdateBanner();
+    });
+#endif
+
     m_pages = new QStackedWidget(m_body);
     m_pages->addWidget(createUnlockPage());
     m_pages->addWidget(createVaultPage());
@@ -1237,6 +1294,9 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     if (!savedGeometry.isEmpty()) {
         restoreGeometry(savedGeometry);
     }
+#ifdef KPXC_FEATURE_UPDATES
+    QTimer::singleShot(4000, this, &ModernWindow::maybeRunStartupUpdateCheck);
+#endif
 }
 
 ModernWindow::~ModernWindow()
@@ -1310,7 +1370,7 @@ void ModernWindow::buildVaultMenu()
 
     m_vaultMenu->addSeparator();
 #ifdef KPXC_FEATURE_UPDATES
-    m_checkUpdatesAction = m_vaultMenu->addAction(tr("Check for Updates…"), this, &ModernWindow::checkForUpdates);
+    m_checkUpdatesAction = m_vaultMenu->addAction(tr("Updates & Previews…"), this, &ModernWindow::checkForUpdates);
     m_checkUpdatesAction->setObjectName(QStringLiteral("actionCheckForUpdates"));
 #endif
     m_aboutAction = m_vaultMenu->addAction(tr("About KeePassXC…"), this, &ModernWindow::openAboutDialog);
@@ -1685,6 +1745,17 @@ void ModernWindow::applyThemeStyles()
             repositionSyncBanner();
         }
     }
+#ifdef KPXC_FEATURE_UPDATES
+    if (m_updateBanner) {
+        if (auto* shadow = qobject_cast<QGraphicsDropShadowEffect*>(m_updateBanner->graphicsEffect())) {
+            const bool dark = ModernTheme::colors(palette()).dark;
+            shadow->setColor(QColor(0, 0, 0, dark ? 130 : 55));
+        }
+        if (m_updateBanner->isVisible()) {
+            repositionUpdateBanner();
+        }
+    }
+#endif
 }
 
 void ModernWindow::applySettingsChanges()
@@ -4437,6 +4508,9 @@ void ModernWindow::hideSyncBanner()
         m_syncBanner->setProperty("autoHideActive", false);
         m_syncBanner->setVisible(false);
     }
+#ifdef KPXC_FEATURE_UPDATES
+    repositionUpdateBanner();
+#endif
 }
 
 void ModernWindow::repositionSyncBanner()
@@ -4466,6 +4540,9 @@ void ModernWindow::repositionSyncBanner()
     const int y = std::max(Margin, m_body->height() - targetH - 14);
     m_syncBanner->move(x, y);
     m_syncBanner->raise();
+#ifdef KPXC_FEATURE_UPDATES
+    repositionUpdateBanner();
+#endif
 }
 
 void ModernWindow::showSyncErrorDetails()
@@ -10369,6 +10446,9 @@ void ModernWindow::resizeEvent(QResizeEvent* event)
 {
     QMainWindow::resizeEvent(event);
     repositionSyncBanner();
+#ifdef KPXC_FEATURE_UPDATES
+    repositionUpdateBanner();
+#endif
 }
 
 void ModernWindow::closeEvent(QCloseEvent* event)
@@ -10423,6 +10503,11 @@ void ModernWindow::closeEvent(QCloseEvent* event)
     delete m_appSettingsDialog;
     delete m_aboutDialog;
     delete m_updateCheckDialog;
+#ifdef KPXC_FEATURE_UPDATES
+    if (m_startupUpdater) {
+        m_startupUpdater->cancel();
+    }
+#endif
     cancelEdit(true);
     m_totpTimer.stop();
     clipboard()->clearCopiedText();
@@ -10637,7 +10722,105 @@ void ModernWindow::checkForUpdates()
         m_updateCheckDialog->activateWindow();
         return;
     }
-    m_updateCheckDialog = ClassicBridge::showUpdateCheckDialog(this);
+    const bool autoFetch = !qEnvironmentVariableIsSet("KEEPASSXC_DISABLE_AUTO_UPDATE_CHECK");
+    auto* dlg = new ModernUpdateDialog(this, autoFetch);
+    dlg->setAttribute(Qt::WA_DeleteOnClose, true);
+    // Queue restart so ModernUpdateDialog::accept() finishes before closeEvent() deletes m_updateCheckDialog.
+    connect(
+        dlg,
+        &ModernUpdateDialog::restartRequested,
+        this,
+        [this](const QString&) {
+            m_restartRequested = true;
+            close();
+        },
+        Qt::QueuedConnection);
+    m_updateCheckDialog = dlg;
+    dlg->show();
+}
+
+void ModernWindow::maybeRunStartupUpdateCheck()
+{
+    if (qEnvironmentVariableIsSet("KEEPASSXC_DISABLE_AUTO_UPDATE_CHECK")
+        || QGuiApplication::platformName() == QLatin1String("offscreen")) {
+        return;
+    }
+    const bool enabled = config()->get(Config::GUI_ModernUpdateAutoCheck).toBool();
+    const qint64 lastCheckMs = config()->get(Config::GUI_ModernUpdateLastCheckUtc).toLongLong();
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (!ModernReleaseUpdateHelper::shouldRunAutoCheck(enabled, lastCheckMs, nowMs)) {
+        return;
+    }
+    if (!m_startupUpdater) {
+        m_startupUpdater = new ModernAppUpdater(this);
+        connect(m_startupUpdater,
+                &ModernAppUpdater::releasesFetched,
+                this,
+                [this](const ModernReleaseUpdateHelper::ReleaseCatalog& catalog, bool) {
+                    config()->set(Config::GUI_ModernUpdateLastCheckUtc, QDateTime::currentMSecsSinceEpoch());
+                    config()->sync();
+                    const QString dismissed = config()->get(Config::GUI_ModernUpdateDismissedTag).toString();
+                    if (ModernReleaseUpdateHelper::shouldShowUpdateBanner(catalog, dismissed)
+                        && catalog.latestStable.has_value()) {
+                        const auto& rel = *catalog.latestStable;
+                        showUpdateBanner(rel.tagName,
+                                         rel.versionName,
+                                         rel.bodyPlainSummary.isEmpty()
+                                             ? tr("A signed stable AppImage update is available.")
+                                             : rel.bodyPlainSummary);
+                    }
+                });
+    }
+    m_startupUpdater->fetchReleases(true);
+}
+
+void ModernWindow::showUpdateBanner(const QString& tagName, const QString& versionLabel, const QString& detail)
+{
+    if (!m_updateBanner) {
+        return;
+    }
+    m_pendingUpdateBannerTag = tagName;
+    m_updateBannerTitle->setText(tr("Update %1 available").arg(versionLabel));
+    m_updateBannerDetail->setText(detail);
+    m_updateBanner->setVisible(true);
+    repositionUpdateBanner();
+}
+
+void ModernWindow::hideUpdateBanner()
+{
+    if (m_updateBanner) {
+        m_updateBanner->setVisible(false);
+    }
+}
+
+void ModernWindow::repositionUpdateBanner()
+{
+    if (!m_updateBanner || !m_body || !m_updateBanner->isVisible()) {
+        return;
+    }
+
+    constexpr int Margin = 16;
+    const int availW = std::max(240, m_body->width() - Margin * 2);
+    const int maxW = std::min(availW, 540);
+
+    m_updateBanner->ensurePolished();
+    m_updateBanner->setMaximumWidth(maxW);
+    if (auto* bl = m_updateBanner->layout()) {
+        bl->activate();
+    }
+
+    const QSize hint = m_updateBanner->sizeHint();
+    const int targetW = std::min(maxW, std::max(280, hint.width()));
+    const int targetH = m_updateBanner->hasHeightForWidth()
+                            ? std::max(hint.height(), m_updateBanner->heightForWidth(targetW))
+                            : hint.height();
+    m_updateBanner->resize(targetW, targetH);
+
+    const int bottomOffset = (m_syncBanner && m_syncBanner->isVisible()) ? (m_syncBanner->height() + 24) : 14;
+    const int x = std::max(Margin, m_body->width() - targetW - Margin);
+    const int y = std::max(Margin, m_body->height() - targetH - bottomOffset);
+    m_updateBanner->move(x, y);
+    m_updateBanner->raise();
 }
 #endif
 

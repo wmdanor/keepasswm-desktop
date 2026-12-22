@@ -166,6 +166,12 @@ for raw_line in diff_text.splitlines():
         if SHELL_SINK_RE.search(added):
             violations.append(f"{current_file}: shell process execution sink added: {added.strip()}")
 
+    if current_file.startswith("src/gui2/Modern") and "Update" in current_file and current_file.endswith((".cpp", ".h")):
+        if not added.lstrip().startswith(("*", "//", "/*")) and re.search(r"http://", added, re.IGNORECASE):
+            violations.append(f"{current_file}: cleartext http:// literal added in updater code: {added.strip()}")
+        if re.search(r"\b(NoLessSafeRedirectPolicy|UserVerifiedRedirectPolicy)\b", added):
+            violations.append(f"{current_file}: unsafe redirect policy added in updater code: {added.strip()}")
+
     if current_file.startswith("src/gui2/") or current_file.startswith("src/core/VaultSession."):
         if re.search(r"\b(qDebug|qInfo|qWarning|qCritical)\b", added) and re.search(
             r"\b(password|masterKey|totpSecret|privateKey)\b", added, re.IGNORECASE
@@ -217,7 +223,11 @@ python3 - <<'PY' || fail "Workflow action pinning check failed."
 import re
 import sys
 
-FORK_WORKFLOWS = (".github/workflows/modern-ui-ci.yml", ".github/workflows/security-audit-gate.yml")
+FORK_WORKFLOWS = (
+    ".github/workflows/modern-ui-ci.yml",
+    ".github/workflows/modern-ui-release.yml",
+    ".github/workflows/security-audit-gate.yml",
+)
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 errors = []
 checked = 0
@@ -244,6 +254,11 @@ if errors:
     sys.exit(1)
 print(f"OK [workflows]: {checked} action references pinned to commit SHAs.")
 PY
+
+# 4. Verify Ed25519 manifest signer self-test
+if [[ -f "scripts/dev/sign-release-manifest.py" ]]; then
+    python3 scripts/dev/sign-release-manifest.py --self-test || fail "Ed25519 manifest signer self-test failed."
+fi
 
 if [[ "$failures" -ne 0 ]]; then
     exit 1

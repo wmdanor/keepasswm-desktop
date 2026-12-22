@@ -411,8 +411,11 @@ add_library(keepassxc_gui_2 STATIC
         gui2/CustomFieldsEditor.cpp
         gui2/EntryEditorWidget.cpp
         gui2/IconPickerDialog.cpp
+        gui2/ModernAppUpdater.cpp
         gui2/ModernFrontend.cpp
+        gui2/ModernReleaseUpdateHelper.cpp
         gui2/ModernTheme.cpp
+        gui2/ModernUpdateDialog.cpp
         gui2/ModernWindow.cpp
         gui2/PasswordGeneratorPanel.cpp
         gui2/QuickUnlockDialog.cpp

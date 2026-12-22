@@ -4,5 +4,6 @@
 #define KEEPASSXC_GIT_INFO_H
 
 #define GIT_HEAD "@GIT_HEAD@"
+#define GIT_COMMIT_SHA "@GIT_COMMIT_SHA@"
 
 #endif // KEEPASSXC_GIT_INFO_H
