@@ -20,6 +20,7 @@
 #include "config-keepassx.h"
 
 #include <QDir>
+#include <QJsonDocument>
 #include <QStandardPaths>
 #if defined(KEEPASSXC_DIST_SNAP)
 #include <QProcessEnvironment>
@@ -48,6 +49,25 @@ namespace BrowserShared
         }
 #endif
         return QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    }
+
+    QByteArrayList takeCompleteMessages(QByteArray& buffer)
+    {
+        QByteArrayList messages;
+        while (!buffer.isEmpty()) {
+            QJsonParseError error;
+            QJsonDocument::fromJson(buffer, &error);
+            qsizetype length = buffer.size();
+            if (error.error == QJsonParseError::GarbageAtEnd && error.offset > 0) {
+                // The next message starts where the parser stopped
+                length = error.offset;
+            } else if (error.error != QJsonParseError::NoError) {
+                break;
+            }
+            messages << buffer.first(length);
+            buffer.remove(0, length);
+        }
+        return messages;
     }
 
     QString localServerPath()

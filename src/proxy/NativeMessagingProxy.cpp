@@ -106,14 +106,23 @@ void NativeMessagingProxy::setupLocalSocket()
 
 void NativeMessagingProxy::transferSocketMessage()
 {
-    auto msg = m_localSocket->readAll();
-    if (!msg.isEmpty()) {
+    m_socketBuffer.append(m_localSocket->readAll());
+
+    // The browser closes the connection when it receives anything other than one whole JSON message
+    const auto messages = BrowserShared::takeCompleteMessages(m_socketBuffer);
+    for (const auto& msg : messages) {
         // Explicitly write the message length as 1 byte chunks
         uint len = msg.size();
         std::cout.write(reinterpret_cast<char*>(&len), sizeof(len));
 
         // Write the message and flush the stream
-        std::cout << msg.toStdString() << std::flush;
+        std::cout.write(msg.constData(), msg.size());
+        std::cout.flush();
+    }
+
+    // Browsers accept at most 1 MiB, so the rest of this message could never be delivered
+    if (m_socketBuffer.size() > 2 * BrowserShared::SOCKET_BUFFER_SIZE) {
+        QCoreApplication::quit();
     }
 }
 
