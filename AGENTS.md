@@ -33,6 +33,35 @@ origin/develop                # Upstream KeePassXC history (unchanged)
 
 ---
 
+## Use Built-In and Proven Code First
+
+If a problem is already solved by the language's standard library, the platform, or a well-reviewed library already in this repository, **use that. Do not write your own version.** That code has been reviewed and attacked by far more people than ours ever will be. This applies to every change, including tests, scripts, and small helpers, and matters most for anything that touches untrusted input or secrets.
+
+Choose in this order:
+1. The standard library or the platform.
+2. What this repository already links or contains: Qt, Botan, and existing helpers such as `UrlTools` and `Random` (`randomGen()`).
+3. A new dependency, only when 1 and 2 cannot do the job and writing it by hand would be risky. It must be widely used, actively maintained, and license-compatible. Justify it in the PR description. Do not add a dependency for something a few clear lines can do.
+4. Hand-written code, only when none of the above fits. Say why in the PR description and cover edge cases and malformed input with tests.
+
+**Never hand-write these:**
+
+| Need | Use |
+| :--- | :--- |
+| URLs, hosts, query strings | `QUrl`, `QUrlQuery`, and `UrlTools` for domain matching |
+| Encryption, key derivation, signatures, secret comparison | Botan, through the existing code in `src/crypto/` |
+| Random values for secrets, tokens, or nonces | `randomGen()` |
+| Hashes, Base64, hex | `QCryptographicHash`, `QByteArray::fromBase64Encoding()`, `QByteArray::toHex()` |
+| JSON, XML, HTML escaping | `QJsonDocument`, `QXmlStreamReader` / `QXmlStreamWriter`, `QString::toHtmlEscaped()` |
+| Paths, temporary files, atomic saves | `QDir` / `QFileInfo`, `QTemporaryFile`, `QSaveFile` |
+| Dates, versions, command-line arguments | `QDateTime`, `QVersionNumber`, `QCommandLineParser` |
+
+- Do not take structured formats apart with `split`, `indexOf`, `substring`, or a regex when a parser exists. Reject what the parser rejects instead of falling back to string handling.
+- Never build a shell command line from strings. Pass arguments to `QProcess` as a list.
+- When you touch code that breaks this rule, replace the hand-written part if it is in scope. Otherwise mention it in the PR description.
+- When reviewing or auditing, treat a hand-written version of any of the above as a finding.
+
+---
+
 ## Quick Commands
 
 | Task | Command |
@@ -60,7 +89,7 @@ Canonical skill definitions live in [`.agents/skills/`](.agents/skills/) (and ar
 | :--- | :--- | :--- | :--- |
 | `quota-checkpoint-delivery` | `.agents/skills/quota-checkpoint-delivery/SKILL.md` | **Auto-apply** | Any multi-step feature, refactor, or task spanning 3+ files or >1 milestone, or when quota/session resumability helps. |
 | `keepassxc-sync-upstream` | `.agents/skills/keepassxc-sync-upstream/SKILL.md` | **Auto-apply** | Any upstream KeePassXC sync, merge, or upstream drift inspection (`develop` or release tags) into a `sync/*` PR branch off `modern-ui`. |
-| `keepassxc-fork-release` | `.agents/skills/keepassxc-fork-release/SKILL.md` | **Auto-apply** | Preparing a verified milestone release, updating `RELEASE_NOTES.md` via PR into `modern-ui`, or cutting an annotated `2.8.0-modern-gui.<N>` tag. |
+| `keepassxc-fork-release` | `.agents/skills/keepassxc-fork-release/SKILL.md` | **Auto-apply** | Preparing a verified milestone release, updating `RELEASE_NOTES.md` via PR into `modern-ui`, or cutting an annotated `2.8.0-wm.<N>` tag. |
 | `gui-visual-ux-audit` | `.agents/skills/gui-visual-ux-audit/SKILL.md` | **Auto-apply** | Any visual, layout, widget, icon, QSS, or theme-token edit in `src/gui2/` (or diagnosing wrapping, horizontal scrollbars, clipping, contrast, or focus bugs). |
 | `keepassxc-local-build-install` | `.agents/skills/keepassxc-local-build-install/SKILL.md` | **Auto-apply** | When the user asks how to compile, update, or locally install the latest version of the fork (including side-by-side installation and desktop launcher setup), or asks for the latest build/install command. |
 | `deep-security-audit` | `.agents/skills/deep-security-audit/SKILL.md` | **Explicit request ONLY (never auto-apply)** | Deep security audits are token-/quota-expensive. Invoke **only** when the user explicitly requests a security audit (or asks to resume an existing security audit checkpoint). |
@@ -111,13 +140,14 @@ Canonical skill definitions live in [`.agents/skills/`](.agents/skills/) (and ar
 ## Versioning & Release Notes
 
 - Document releases and fork changes in [`RELEASE_NOTES.md`](RELEASE_NOTES.md) on `modern-ui` (via PR); never modify upstream [`CHANGELOG.md`](CHANGELOG.md).
-- Use annotated SemVer 2.0 prerelease tags (`2.8.0-modern-gui.<N>`) at verified tips of `modern-ui`.
+- Use annotated SemVer 2.0 prerelease tags (`2.8.0-wm.<N>`) at verified tips of `modern-ui`.
 - `CMakeLists.txt` automatically reads `git tag --points-at HEAD` when a tag contains `[0-9]+\.[0-9]+\.[0-9]+`, preserves `KEEPASSXC_BUILD_TYPE=Snapshot` due to the prerelease suffix, and strips `-.*$` for `KEEPASSXC_VERSION_CLEAN`.
 
 ---
 
 ## Definition of Done
 
+- [ ] Nothing hand-written duplicates a built-in or already-used library (see [Use Built-In and Proven Code First](#use-built-in-and-proven-code-first)); any exception or new dependency is justified in the PR description.
 - [ ] Changes are on a PR branch targeting protected `modern-ui` (never direct push).
 - [ ] Code compiles cleanly with `cmake --build build -j"$(nproc)"` with zero new warnings.
 - [ ] `./scripts/dev/format.sh --check --base origin/modern-ui` and `./scripts/dev/security-hygiene.sh --base origin/modern-ui` pass cleanly.

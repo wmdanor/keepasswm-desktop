@@ -19,6 +19,7 @@
 
 #include <QFile>
 #include <QSaveFile>
+#include <QUrl>
 
 #include "core/Config.h"
 #include "core/Group.h"
@@ -54,9 +55,13 @@ namespace
         if (!r.isEmpty()) {
             item.append("<tr><th>");
             item.append(QObject::tr("URL"));
-            item.append("</th><td class=\"url\"><a href=\"");
-            item.append(r.toHtmlEscaped());
-            item.append("\">");
+            item.append("</th><td class=\"url\">");
+            // Only link to schemes that cannot run code in the exported page
+            static const QStringList linkSchemes{"http", "https", "ftp", "sftp", "ssh"};
+            const bool isLink = linkSchemes.contains(QUrl(r).scheme());
+            if (isLink) {
+                item.append("<a href=\"" + r.toHtmlEscaped() + "\">");
+            }
 
             // Restrict the length of what we display of the URL -
             // even from a paper backup, nobody will every type in
@@ -69,7 +74,7 @@ namespace
                 item.append("&hellip;");
             }
 
-            item.append("</a></td></tr>");
+            item.append(isLink ? "</a></td></tr>" : "</td></tr>");
         }
 
         // Now add the attributes (if there are any)

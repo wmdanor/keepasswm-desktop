@@ -84,6 +84,9 @@
 #include "sshagent/OpenSSHKey.h"
 #include "sshagent/OpenSSHKeyGen.h"
 #include "sshagent/SSHAgent.h"
+
+#include <botan/rsa.h>
+#include <botan/system_rng.h>
 #endif
 #include "util/TemporaryFile.h"
 
@@ -359,6 +362,7 @@ private slots:
     void testEditableProtectedPasswordTemplateAndCustomFields();
     void testRemoteProcessPropagatesSshAuthSock();
     void testSshKeyTemplateWorkflow();
+    void testMalformedPemKeysAreRejected();
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
@@ -4755,6 +4759,24 @@ void TestModernGui::testSecurityPlainTextLockAndLockedShortcuts()
         dupBtn->click();
         QVERIFY(selectByPrefix(QStringLiteral("BadTmpl Copy  —")));
 
+        // Markup in a template name is shown literally in the delete confirmation
+        handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
+            auto* nameEdit = ed->findChild<QLineEdit*>(QStringLiteral("templateNameEdit"));
+            auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+            QVERIFY(nameEdit && saveBtn);
+            nameEdit->setText(QStringLiteral("<b>Markup</b>"));
+            saveBtn->click();
+        });
+        dupBtn->click();
+        QVERIFY(selectByPrefix(QStringLiteral("<b>Markup</b>  —")));
+        QString confirmText;
+        handleNextMessageBox([&confirmText](QMessageBox* box) {
+            confirmText = box->text();
+            box->reject();
+        });
+        deleteBtn->click();
+        QVERIFY2(confirmText.contains(QStringLiteral("&lt;b&gt;Markup&lt;/b&gt;")), qPrintable(confirmText));
+
         QVERIFY(selectByPrefix(QStringLiteral("BadTmpl  —")));
         bool clickedYes = false;
         handleNextMessageBox([&clickedYes](QMessageBox* box) {
@@ -7389,6 +7411,43 @@ void TestModernGui::testRemoteProcessPropagatesSshAuthSock()
 #endif
 }
 
+void TestModernGui::testMalformedPemKeysAreRejected()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    const auto toPem = [](const QByteArray& der, const QByteArray& type) {
+        return "-----BEGIN " + type + " PRIVATE KEY-----\n" + der.toBase64() + "\n-----END " + type
+               + " PRIVATE KEY-----\n";
+    };
+    const auto accepted = [&toPem](const QByteArray& der, const QByteArray& type) {
+        OpenSSHKey key;
+        return key.parsePKCS1PEM(toPem(der, type));
+    };
+
+    const Botan::RSA_PrivateKey rsa(Botan::system_rng(), 2048);
+    const auto bits = rsa.private_key_bits();
+    const QByteArray der(reinterpret_cast<const char*>(bits.data()), static_cast<int>(bits.size()));
+    QVERIFY(accepted(der, "RSA"));
+
+    // Every truncated copy of a valid key is refused
+    for (int size = 1; size < der.size(); size += 7) {
+        QVERIFY2(!accepted(der.left(size), "RSA"), qPrintable(QString::number(size)));
+    }
+
+    // Integers claiming to be far larger than the data are refused without allocating that much
+    const auto hugeInteger = QByteArray::fromHex("300e02010002847fffffff4142");
+    QVERIFY(!accepted(hugeInteger, "RSA"));
+    QVERIFY(!accepted(hugeInteger, "DSA"));
+
+    // Too few integers, and a negative integer
+    QVERIFY(!accepted(QByteArray::fromHex("3006020100020103"), "RSA"));
+    QVERIFY(!accepted(QByteArray::fromHex("3012020100020103020103020103020103020181"), "DSA"));
+    // The same structure is fine for DSA when all five integers are positive
+    QVERIFY(accepted(QByteArray::fromHex("3012020100020103020103020103020103020103"), "DSA"));
+#else
+    QSKIP("Requires SSH Agent support");
+#endif
+}
+
 void TestModernGui::testSshKeyTemplateWorkflow()
 {
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -7482,6 +7541,7 @@ void TestModernGui::testSshKeyTemplateWorkflow()
 
     titleEdit->setFocus();
     QTest::keyClicks(titleEdit, QStringLiteral("Deploy SSH Key"));
+    urlEdit->setText(QStringLiteral("ssh://deploy.example.com:8022"));
     auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
     QVERIFY(saveEditor);
     saveEditor->click();
@@ -7535,6 +7595,8 @@ void TestModernGui::testSshKeyTemplateWorkflow()
     copyCfgBtn->click();
     QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentityFile ~/.ssh/")));
     QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentitiesOnly yes")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("Host deploy.example.com\n")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("    Port 8022\n")));
 
     copyPrivBtn->click();
     QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("-----BEGIN OPENSSH PRIVATE KEY-----")));
@@ -7883,28 +7945,28 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     ModernReleaseUpdateHelper::ReleaseCatalog catalog;
     ModernReleaseUpdateHelper::ReleaseInfo stableNew;
     stableNew.channel = ModernReleaseUpdateHelper::ReleaseChannel::Stable;
-    stableNew.tagName = QStringLiteral("2.8.0-modern-gui.4");
-    stableNew.versionName = QStringLiteral("2.8.0-modern-gui.4");
+    stableNew.tagName = QStringLiteral("2.8.0-wm.4");
+    stableNew.versionName = QStringLiteral("2.8.0-wm.4");
     stableNew.buildNumber = 4;
     stableNew.commitSha = QStringLiteral("1111111222222233333333444444445555555566");
     stableNew.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T12:00:00Z"), Qt::ISODate).toUTC();
-    stableNew.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-modern-gui.4"));
-    stableNew.appImageAsset.name = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage");
+    stableNew.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-wm.4"));
+    stableNew.appImageAsset.name = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage");
     stableNew.appImageAsset.size = 54 * 1024 * 1024;
     stableNew.hasSigningAssets = true;
     stableNew.installState = ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable;
     stableNew.bodyPlainSummary = QStringLiteral("Adds signed Ed25519 AppImage updates and PR previews.");
 
     ModernReleaseUpdateHelper::ReleaseInfo stableCur = stableNew;
-    stableCur.tagName = QStringLiteral("2.8.0-modern-gui.3");
-    stableCur.versionName = QStringLiteral("2.8.0-modern-gui.3");
+    stableCur.tagName = QStringLiteral("2.8.0-wm.3");
+    stableCur.versionName = QStringLiteral("2.8.0-wm.3");
     stableCur.buildNumber = 3;
     stableCur.installState = ModernReleaseUpdateHelper::ReleaseInstallState::Installed;
     stableCur.bodyPlainSummary = QStringLiteral("Current installed build.");
 
     ModernReleaseUpdateHelper::ReleaseInfo stableOld = stableNew;
-    stableOld.tagName = QStringLiteral("2.8.0-modern-gui.2");
-    stableOld.versionName = QStringLiteral("2.8.0-modern-gui.2");
+    stableOld.tagName = QStringLiteral("2.8.0-wm.2");
+    stableOld.versionName = QStringLiteral("2.8.0-wm.2");
     stableOld.buildNumber = 2;
     stableOld.installState = ModernReleaseUpdateHelper::ReleaseInstallState::OlderBuild;
     stableOld.bodyPlainSummary = QStringLiteral("Previous stable release.");
@@ -7914,12 +7976,12 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     preview.tagName = QStringLiteral("pr-34");
     preview.prNumber = 34;
     preview.prTitle = QStringLiteral("Fix Wayland Auto-Type Shift Latch");
-    preview.versionName = QStringLiteral("2.8.0-modern-gui.0-pr.34.12");
+    preview.versionName = QStringLiteral("2.8.0-wm.0-pr.34.12");
     preview.buildNumber = 12;
     preview.commitSha = QStringLiteral("764d22d");
     preview.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T14:00:00Z"), Qt::ISODate).toUTC();
     preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/pull/34"));
-    preview.appImageAsset.name = QStringLiteral("KeePassXC-Modern-pr-34-x86_64.AppImage");
+    preview.appImageAsset.name = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
     preview.appImageAsset.size = 55 * 1024 * 1024;
     preview.hasSigningAssets = false;
     preview.installState = ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel;
@@ -7932,13 +7994,13 @@ void TestModernGui::testModernUpdateDialogAndBanner()
 
     // 1. Unconfigured signing key fails closed (install buttons disabled)
     ModernReleaseUpdateHelper::CurrentAppIdentity noKeyId;
-    noKeyId.version = QStringLiteral("2.8.0-modern-gui.3");
+    noKeyId.version = QStringLiteral("2.8.0-wm.3");
     noKeyId.buildNumber = 3;
     noKeyId.channel = QStringLiteral("stable");
     noKeyId.commitSha = QStringLiteral("aaaaaaa");
     noKeyId.runningFromAppImage = true;
     noKeyId.appImageWritable = true;
-    noKeyId.appImagePath = QStringLiteral("/home/user/Applications/KeePassXC-Modern.AppImage");
+    noKeyId.appImagePath = QStringLiteral("/home/user/Applications/KeePassWM.AppImage");
     noKeyId.arch = QStringLiteral("x86_64");
     dlg->setCatalogForTesting(catalog, noKeyId);
 
@@ -7950,16 +8012,16 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     QCOMPARE(tabs->tabText(0), QStringLiteral("Stable"));
     QCOMPARE(tabs->tabText(1), QStringLiteral("Previews (1)"));
 
-    auto* updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.4"));
+    auto* updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-wm.4"));
     QVERIFY(updateBtn && !updateBtn->isEnabled());
 
     // 2. Configured key enables writable AppImage install actions with channel-aware labels
     auto keyId = noKeyId;
     keyId.pinnedEd25519PubKey = QByteArray(32, '\x42');
     dlg->setCatalogForTesting(catalog, keyId);
-    updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.4"));
-    auto* installedBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.3"));
-    auto* rollbackBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.2"));
+    updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-wm.4"));
+    auto* installedBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-wm.3"));
+    auto* rollbackBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-wm.2"));
     auto* previewBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_pr-34"));
     QVERIFY(updateBtn && installedBtn && rollbackBtn && previewBtn);
     QVERIFY(updateBtn->isEnabled());
@@ -7987,8 +8049,8 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     QVERIFY(QMetaObject::invokeMethod(m_window.get(),
                                       "showUpdateBanner",
                                       Qt::DirectConnection,
-                                      Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
-                                      Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
+                                      Q_ARG(QString, QStringLiteral("2.8.0-wm.4")),
+                                      Q_ARG(QString, QStringLiteral("2.8.0-wm.4")),
                                       Q_ARG(QString, QStringLiteral("Signed stable update available."))));
     auto* banner = m_window->findChild<QFrame*>(QStringLiteral("updateAvailableBanner"));
     auto* dismissBtn = m_window->findChild<QPushButton*>(QStringLiteral("updateBannerDismissButton"));
@@ -7998,7 +8060,7 @@ void TestModernGui::testModernUpdateDialogAndBanner()
 
     dismissBtn->click();
     QTRY_VERIFY(!banner->isVisible());
-    QCOMPARE(config()->get(Config::GUI_ModernUpdateDismissedTag).toString(), QStringLiteral("2.8.0-modern-gui.4"));
+    QCOMPARE(config()->get(Config::GUI_ModernUpdateDismissedTag).toString(), QStringLiteral("2.8.0-wm.4"));
 #endif
 }
 

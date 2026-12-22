@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sign and verify KeePassXC Modern AppImage release manifests using Ed25519 (OpenSSL CLI)."""
+"""Sign and verify KeePassWM AppImage release manifests using Ed25519 (OpenSSL CLI)."""
 
 import argparse
 import base64
@@ -204,7 +204,7 @@ def _run_self_test() -> int:
         pub_raw = _derive_pub_raw(priv_path, pub_path)
         pub_hex = pub_raw.hex().lower()
 
-        app_path = os.path.join(tmpdir, "KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage")
+        app_path = os.path.join(tmpdir, "KeePassWM-2.8.0-wm.4-x86_64.AppImage")
         with open(app_path, "wb") as fh:
             fh.write(b"\x7fELF\x02\x01\x01\x00AI\x02" + b"\x00" * 64)
 
@@ -212,8 +212,8 @@ def _run_self_test() -> int:
             priv_der=priv_der,
             appimage_path=app_path,
             channel="stable",
-            tag="2.8.0-modern-gui.4",
-            version="2.8.0-modern-gui.4",
+            tag="2.8.0-wm.4",
+            version="2.8.0-wm.4",
             build_number=4,
             commit_sha="0123456789abcdef0123456789abcdef01234567",
             arch="x86_64",
@@ -258,8 +258,8 @@ def _run_self_test() -> int:
                 priv_der=priv_der,
                 appimage_path=app_path,
                 channel="stable",
-                tag="2.8.0-modern-gui.4",
-                version="2.8.0-modern-gui.4",
+                tag="2.8.0-wm.4",
+                version="2.8.0-wm.4",
                 build_number=4,
                 commit_sha="0123456789abcdef0123456789abcdef01234567",
                 arch="x86_64",
@@ -282,7 +282,7 @@ def _run_self_test() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sign KeePassXC Modern AppImage release manifest with Ed25519.")
+    parser = argparse.ArgumentParser(description="Sign KeePassWM AppImage release manifest with Ed25519.")
     parser.add_argument("--self-test", action="store_true", help="Run offline Ed25519 sign/verify self-test.")
     parser.add_argument("--print-pubkey-only", action="store_true", help="Print derived 64-hex public key and exit.")
     parser.add_argument("--appimage", help="Path to AppImage file.")

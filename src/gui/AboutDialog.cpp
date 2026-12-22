@@ -334,6 +334,13 @@ AboutDialog::AboutDialog(QWidget* parent)
     nameLabelFont.setPointSize(nameLabelFont.pointSize() + 4);
     m_ui->nameLabel->setFont(nameLabelFont);
 
+    m_ui->label_2->setText(tr("KeePassWM is an independent fork of <a href=\"https://keepassxc.org/\">KeePassXC</a>. "
+                              "It is not made or endorsed by the KeePassXC team."));
+    m_ui->label_2->setWordWrap(true);
+    // The fork's bugs are not for the upstream issue tracker. Keep the translated text and change only the link.
+    m_ui->label_5->setText(
+        m_ui->label_5->text().replace(QLatin1String("keepassxreboot/keepassxc"), QLatin1String("wmdanor/keepassxc")));
+
     m_ui->iconLabel->setPixmap(icons()->applicationIcon().pixmap(48));
 
     QString debugInfo = Tools::debugInfo().append("\n").append(Crypto::debugInfo());

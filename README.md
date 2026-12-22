@@ -1,3 +1,13 @@
+# KeePassWM
+
+KeePassWM is an independent fork of [KeePassXC](https://keepassxc.org), built from the `modern-ui` branch and released as an [AppImage for Linux](https://github.com/wmdanor/keepassxc/releases). It is not made or endorsed by the KeePassXC team. Report problems with it in [this repository](https://github.com/wmdanor/keepassxc/issues), not to KeePassXC.
+
+Until version `2.8.0-modern-gui.<N>` it was called KeePassXC Modern. The first start of KeePassWM copies the settings from `~/.config/keepassxc-modern` to `~/.config/keepasswm`. The source code, `keepassxc-cli` and `keepassxc-proxy` keep their original names.
+
+The original KeePassXC README follows.
+
+---
+
 # <img src="https://keepassxc.org/assets/img/keepassxc.svg" width="40" height="40"/> KeePassXC
 
 [![OpenSSF Best Practices](https://bestpractices.coreinfrastructure.org/projects/6326/badge)](https://bestpractices.coreinfrastructure.org/projects/6326)

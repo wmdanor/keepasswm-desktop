@@ -2742,8 +2742,8 @@ void TestGui::testGuiFrontendRegistryAndThemeSettings()
     QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QString()), defaultId);
     QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral("   ")), defaultId);
     QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral("org.keepassxc.KeePassXC")), defaultId);
-    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral(" org.keepassxc.KeePassXC.Modern ")),
-             QStringLiteral("org.keepassxc.KeePassXC.Modern"));
+    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral(" io.github.wmdanor.KeePassWM ")),
+             QStringLiteral("io.github.wmdanor.KeePassWM"));
     QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral("io.github.wmdanor.keepassxc_modern-dev1")),
              QStringLiteral("io.github.wmdanor.keepassxc_modern-dev1"));
     // Exactly 64 ASCII chars passes; 65 ASCII chars falls back to defaultId
@@ -2810,4 +2810,59 @@ void TestGui::testGuiFrontendRegistryAndThemeSettings()
     config()->set(Config::GUI_ApplicationTheme, QStringLiteral("auto"));
     kpxcApp->applyTheme();
     QMetaObject::invokeMethod(menuView, "aboutToShow");
+}
+
+void TestGui::testManagedSettingsWidgetsRoundTrip()
+{
+    // Upstream #14288 moved the Auto-Type delay / start delay / retype-time spin boxes into the generic
+    // managed-widget map and made Browser / SSH Agent enable toggles honor Config::isManaged().
+    // Guard that unmanaged values still load and save through the map and the toggles stay editable.
+    const auto oldDelay = config()->get(Config::AutoTypeDelay);
+    const auto oldStartDelay = config()->get(Config::AutoTypeStartDelay);
+    const auto oldRetype = config()->get(Config::GlobalAutoTypeRetypeTime);
+
+    config()->set(Config::AutoTypeDelay, 40);
+    config()->set(Config::AutoTypeStartDelay, 700);
+    config()->set(Config::GlobalAutoTypeRetypeTime, 20);
+
+    triggerAction("actionSettings");
+    auto* settingsWidget = m_mainWindow->findChild<ApplicationSettingsWidget*>();
+    QVERIFY(settingsWidget);
+    QTRY_VERIFY(settingsWidget->isVisible());
+
+    auto* delaySpin = settingsWidget->findChild<QSpinBox*>(QStringLiteral("autoTypeDelaySpinBox"));
+    auto* startDelaySpin = settingsWidget->findChild<QSpinBox*>(QStringLiteral("autoTypeStartDelaySpinBox"));
+    auto* retypeSpin = settingsWidget->findChild<QSpinBox*>(QStringLiteral("autoTypeRetypeTimeSpinBox"));
+    QVERIFY(delaySpin && startDelaySpin && retypeSpin);
+
+    QCOMPARE(delaySpin->value(), 40);
+    QCOMPARE(startDelaySpin->value(), 700);
+    QCOMPARE(retypeSpin->value(), 20);
+    QCOMPARE(delaySpin->isEnabled(), !config()->isManaged(Config::AutoTypeDelay));
+    QCOMPARE(startDelaySpin->isEnabled(), !config()->isManaged(Config::AutoTypeStartDelay));
+    QCOMPARE(retypeSpin->isEnabled(), !config()->isManaged(Config::GlobalAutoTypeRetypeTime));
+
+    if (auto* browserCheck = settingsWidget->findChild<QCheckBox*>(QStringLiteral("enableBrowserSupport"))) {
+        QCOMPARE(browserCheck->isEnabled(), !config()->isManaged(Config::Browser_Enabled));
+    }
+    if (auto* sshCheck = settingsWidget->findChild<QCheckBox*>(QStringLiteral("enableSSHAgentCheckBox"))) {
+        QCOMPARE(sshCheck->isEnabled(), !config()->isManaged(Config::SSHAgent_Enabled));
+    }
+
+    delaySpin->setValue(55);
+    startDelaySpin->setValue(900);
+    retypeSpin->setValue(30);
+
+    auto* buttonBox = settingsWidget->findChild<QDialogButtonBox*>();
+    QVERIFY(buttonBox && buttonBox->button(QDialogButtonBox::Ok));
+    buttonBox->button(QDialogButtonBox::Ok)->click();
+    QTRY_VERIFY(!settingsWidget->isVisible());
+
+    QCOMPARE(config()->get(Config::AutoTypeDelay).toInt(), 55);
+    QCOMPARE(config()->get(Config::AutoTypeStartDelay).toInt(), 900);
+    QCOMPARE(config()->get(Config::GlobalAutoTypeRetypeTime).toInt(), 30);
+
+    config()->set(Config::AutoTypeDelay, oldDelay);
+    config()->set(Config::AutoTypeStartDelay, oldStartDelay);
+    config()->set(Config::GlobalAutoTypeRetypeTime, oldRetype);
 }

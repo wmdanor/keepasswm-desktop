@@ -20,6 +20,7 @@
 #include "ModernAppUpdater.h"
 #include "ModernTheme.h"
 #include "core/Config.h"
+#include "core/Tools.h"
 #include "gui/MessageBox.h"
 
 #include <QCheckBox>
@@ -510,7 +511,7 @@ QWidget* ModernUpdateDialog::createReleaseCard(const ModernReleaseUpdateHelper::
     if (!release.commitSha.isEmpty()) {
         metaParts.append(shortCommit(release.commitSha));
     }
-    metaParts.append(ModernReleaseUpdateHelper::formatFileSize(release.appImageAsset.size));
+    metaParts.append(Tools::humanReadableFileSize(release.appImageAsset.size, 1));
     if (release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Preview && !release.versionName.isEmpty()) {
         metaParts.append(release.versionName);
     }

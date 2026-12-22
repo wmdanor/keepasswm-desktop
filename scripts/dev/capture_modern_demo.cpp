@@ -252,7 +252,7 @@ namespace
         github->setUsername(QStringLiteral("dev@example.com"));
         github->setPassword(QStringLiteral("v9!K2#mQ7@pL4$xR8zT1wB5^yH3&cJ6*pD0(fG9)sA2_xE7+nM4=uK8/rV5?bC3~"));
         github->setUrl(QStringLiteral("https://github.com/example/demo"));
-        github->setNotes(QStringLiteral("Disposable demo entry for KeePassXC Modern."));
+        github->setNotes(QStringLiteral("Disposable demo entry for KeePassWM."));
         github->setTags(QStringLiteral("Favorite, work, dev, 2fa"));
         github->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
         github->attributes()->set(QStringLiteral("Recovery PIN"), QStringLiteral("482910"), true);
@@ -270,7 +270,7 @@ namespace
 
         // Record one clean history revision on GitHub (Demo)
         github->beginUpdate();
-        github->setNotes(QStringLiteral("Disposable demo entry for KeePassXC Modern (updated)."));
+        github->setNotes(QStringLiteral("Disposable demo entry for KeePassWM (updated)."));
         github->endUpdate();
 
         auto* cloud = new Entry();
@@ -466,30 +466,29 @@ namespace
         ModernReleaseUpdateHelper::ReleaseCatalog catalog;
         ModernReleaseUpdateHelper::ReleaseInfo stableNew;
         stableNew.channel = ModernReleaseUpdateHelper::ReleaseChannel::Stable;
-        stableNew.tagName = QStringLiteral("2.8.0-modern-gui.4");
-        stableNew.versionName = QStringLiteral("2.8.0-modern-gui.4");
+        stableNew.tagName = QStringLiteral("2.8.0-wm.4");
+        stableNew.versionName = QStringLiteral("2.8.0-wm.4");
         stableNew.buildNumber = 4;
         stableNew.commitSha = QStringLiteral("1111111222222233333333444444445555555566");
         stableNew.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T12:00:00Z"), Qt::ISODate).toUTC();
-        stableNew.htmlUrl =
-            QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-modern-gui.4"));
-        stableNew.appImageAsset.name = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage");
+        stableNew.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-wm.4"));
+        stableNew.appImageAsset.name = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage");
         stableNew.appImageAsset.size = 54 * 1024 * 1024;
         stableNew.hasSigningAssets = true;
         stableNew.installState = ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable;
         stableNew.bodyPlainSummary = QStringLiteral("Adds signed Ed25519 AppImage updates and PR preview installs.");
 
         ModernReleaseUpdateHelper::ReleaseInfo stableCur = stableNew;
-        stableCur.tagName = QStringLiteral("2.8.0-modern-gui.3");
-        stableCur.versionName = QStringLiteral("2.8.0-modern-gui.3");
+        stableCur.tagName = QStringLiteral("2.8.0-wm.3");
+        stableCur.versionName = QStringLiteral("2.8.0-wm.3");
         stableCur.buildNumber = 3;
         stableCur.commitSha = QStringLiteral("9704bf1");
         stableCur.installState = ModernReleaseUpdateHelper::ReleaseInstallState::Installed;
         stableCur.bodyPlainSummary = QStringLiteral("Current installed stable build.");
 
         ModernReleaseUpdateHelper::ReleaseInfo stableOld = stableNew;
-        stableOld.tagName = QStringLiteral("2.8.0-modern-gui.2");
-        stableOld.versionName = QStringLiteral("2.8.0-modern-gui.2");
+        stableOld.tagName = QStringLiteral("2.8.0-wm.2");
+        stableOld.versionName = QStringLiteral("2.8.0-wm.2");
         stableOld.buildNumber = 2;
         stableOld.commitSha = QStringLiteral("c487072");
         stableOld.installState = ModernReleaseUpdateHelper::ReleaseInstallState::OlderBuild;
@@ -500,12 +499,12 @@ namespace
         preview.tagName = QStringLiteral("pr-34");
         preview.prNumber = 34;
         preview.prTitle = QStringLiteral("Fix Wayland Auto-Type Shift Latch");
-        preview.versionName = QStringLiteral("2.8.0-modern-gui.0-pr.34.12");
+        preview.versionName = QStringLiteral("2.8.0-wm.0-pr.34.12");
         preview.buildNumber = 12;
         preview.commitSha = QStringLiteral("764d22d");
         preview.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T14:00:00Z"), Qt::ISODate).toUTC();
         preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/pull/34"));
-        preview.appImageAsset.name = QStringLiteral("KeePassXC-Modern-pr-34-x86_64.AppImage");
+        preview.appImageAsset.name = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
         preview.appImageAsset.size = 55 * 1024 * 1024;
         preview.hasSigningAssets = true;
         preview.installState = ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel;
@@ -517,14 +516,14 @@ namespace
         catalog.hasStableUpdate = true;
 
         ModernReleaseUpdateHelper::CurrentAppIdentity id;
-        id.version = QStringLiteral("2.8.0-modern-gui.3");
+        id.version = QStringLiteral("2.8.0-wm.3");
         id.buildNumber = 3;
         id.channel = QStringLiteral("stable");
-        id.releaseTag = QStringLiteral("2.8.0-modern-gui.3");
+        id.releaseTag = QStringLiteral("2.8.0-wm.3");
         id.commitSha = QStringLiteral("9704bf1");
         id.runningFromAppImage = true;
         id.appImageWritable = true;
-        id.appImagePath = QStringLiteral("/home/user/Applications/KeePassXC-Modern.AppImage");
+        id.appImagePath = QStringLiteral("/home/user/Applications/KeePassWM.AppImage");
         id.pinnedEd25519PubKey = QByteArray(32, '\x42');
         id.arch = QStringLiteral("x86_64");
 
@@ -545,8 +544,8 @@ namespace
         QMetaObject::invokeMethod(&window,
                                   "showUpdateBanner",
                                   Qt::DirectConnection,
-                                  Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
-                                  Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
+                                  Q_ARG(QString, QStringLiteral("2.8.0-wm.4")),
+                                  Q_ARG(QString, QStringLiteral("2.8.0-wm.4")),
                                   Q_ARG(QString, QStringLiteral("Signed stable AppImage update is ready to install.")));
         pumpUi(100);
         rec.snap(&window, bannerPng);

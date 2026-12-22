@@ -3,7 +3,7 @@ name: keepassxc-local-build-install
 description: Inspect the current KeePassXC alternative-gui fork state and CMakeLists.txt, then print up-to-date, copy-pasteable commands to build the latest version locally and install it side-by-side with standard KeePassXC (including a searchable desktop launcher entry and quick update/uninstall commands).
 ---
 
-# KeePassXC Modern GUI — Local Build & Side-by-Side Install Command Printer
+# KeePassWM GUI — Local Build & Side-by-Side Install Command Printer
 
 Generate fresh, verified, copy-pasteable local build, side-by-side install, update, and uninstall commands grounded in the current repository state.
 
@@ -14,9 +14,9 @@ Generate fresh, verified, copy-pasteable local build, side-by-side install, upda
 1. **Always inspect live repo state first** — never rely on memorized commit SHAs, branch URLs, or stale CMake flags.
 2. **Do NOT execute the local install on the remote dev VM** unless the user explicitly asks you to test `cmake --install` locally. This skill outputs ready-to-run commands for the user's own workstation.
 3. **Preserve side-by-side isolation by default:**
-   - Install into `~/.local/opt/keepassxc-modern` (never `/usr` or `/usr/local`), so system KeePassXC stays untouched.
-   - Launch via a wrapper in `~/.local/bin/keepassxc-modern` passing `--config` and `--localconfig` under `~/.config/keepassxc-modern` (`GUI/Interface=modern` seeded only on first install so the runtime Interface switcher still works).
-   - Expand absolute paths (no unexpanded `$HOME` or `~`) in `~/.local/share/applications/keepassxc-modern.desktop` so desktop application launchers find it immediately.
+   - Install into `~/.local/opt/keepasswm` (never `/usr` or `/usr/local`), so system KeePassXC stays untouched.
+   - Launch via a wrapper in `~/.local/bin/keepasswm` passing `--config` and `--localconfig` under `~/.config/keepasswm` (`GUI/Interface=modern` seeded only on first install so the runtime Interface switcher still works).
+   - Expand absolute paths (no unexpanded `$HOME` or `~`) in `~/.local/share/applications/io.github.wmdanor.KeePassWM.desktop` so desktop application launchers find it immediately.
 
 ---
 
@@ -28,7 +28,7 @@ Run a single quick read-only shell/file verification before printing commands:
    ```bash
    git rev-parse --abbrev-ref HEAD
    git log -1 --format='%h %s'
-   git tag -l '*-modern-gui.*' --sort=-v:refname | head -n 1
+   git tag -l '*-wm.*' --sort=-v:refname | head -n 1
    git remote get-url origin
    ```
    *(If `origin` is SSH/authenticated or unreachable locally, normalize public HTTPS URL `https://github.com/wmdanor/keepassxc.git`.)*
@@ -58,8 +58,8 @@ REPO_URL="https://github.com/wmdanor/keepassxc.git"
 BRANCH="modern-ui"
 SRC_DIR="${SRC_DIR:-$HOME/src/keepassxc-modern}"
 BUILD_DIR="$SRC_DIR/build-install"
-PREFIX="$HOME/.local/opt/keepassxc-modern"
-CFG_DIR="$HOME/.config/keepassxc-modern"
+PREFIX="$HOME/.local/opt/keepasswm"
+CFG_DIR="$HOME/.config/keepasswm"
 
 # 1. Clone or fast-forward update
 if [ -d "$SRC_DIR/.git" ]; then
@@ -103,16 +103,20 @@ cmake --build "$BUILD_DIR" -j"$(nproc)"
 cmake --install "$BUILD_DIR"
 
 # 4. Isolated config defaulting to Modern UI (only seeded on first install)
+if [ ! -e "$CFG_DIR" ] && [ -d "$HOME/.config/keepassxc-modern" ]; then
+    # Take over the settings from before the app was renamed
+    cp -a "$HOME/.config/keepassxc-modern" "$CFG_DIR"
+fi
 mkdir -p "$CFG_DIR" "$HOME/.local/bin" "$HOME/.local/share/applications"
 if [ ! -f "$CFG_DIR/keepassxc.ini" ]; then
     printf '[GUI]\nInterface=modern\n' > "$CFG_DIR/keepassxc.ini"
 fi
 
 # 5. CLI / desktop wrapper script (isolated app ID, systemd app scope, and OS shortcuts identity)
-cat > "$HOME/.local/bin/keepassxc-modern" <<EOF
+cat > "$HOME/.local/bin/keepasswm" <<EOF
 #!/usr/bin/env bash
-export KEEPASSXC_APP_ID="org.keepassxc.KeePassXC.Modern"
-export KEEPASSXC_APP_NAME="KeePassXC Modern"
+export KEEPASSXC_APP_ID="io.github.wmdanor.KeePassWM"
+export KEEPASSXC_APP_NAME="KeePassWM"
 CMD=(
   "$PREFIX/bin/keepassxc"
   --app-id "\$KEEPASSXC_APP_ID"
@@ -122,24 +126,24 @@ CMD=(
 )
 if command -v systemd-run >/dev/null 2>&1 \
    && [ -n "\${DBUS_SESSION_BUS_ADDRESS:-}" ] \
-   && ! grep -q "app-org.keepassxc.KeePassXC.Modern" /proc/self/cgroup 2>/dev/null; then
-  exec systemd-run --user --scope --quiet --unit="app-org.keepassxc.KeePassXC.Modern-\$\$" -- "\${CMD[@]}"
+   && ! grep -q "app-io.github.wmdanor.KeePassWM" /proc/self/cgroup 2>/dev/null; then
+  exec systemd-run --user --scope --quiet --unit="app-io.github.wmdanor.KeePassWM-\$\$" -- "\${CMD[@]}"
 fi
 exec "\${CMD[@]}"
 EOF
-chmod +x "$HOME/.local/bin/keepassxc-modern"
+chmod +x "$HOME/.local/bin/keepasswm"
 
 # 6. Searchable desktop entry matching KEEPASSXC_APP_ID (clean up legacy filename if present)
 rm -f "$HOME/.local/share/applications/keepassxc-modern.desktop"
-cat > "$HOME/.local/share/applications/org.keepassxc.KeePassXC.Modern.desktop" <<EOF
+cat > "$HOME/.local/share/applications/io.github.wmdanor.KeePassWM.desktop" <<EOF
 [Desktop Entry]
-Name=KeePassXC Modern
+Name=KeePassWM
 GenericName=Password Manager
 Comment=KeePassXC with Modern Qt Widgets frontend (side-by-side local build)
-Exec=$HOME/.local/bin/keepassxc-modern %f
-TryExec=$HOME/.local/bin/keepassxc-modern
+Exec=$HOME/.local/bin/keepasswm %f
+TryExec=$HOME/.local/bin/keepasswm
 Icon=$PREFIX/share/icons/hicolor/scalable/apps/keepassxc.svg
-StartupWMClass=org.keepassxc.KeePassXC.Modern
+StartupWMClass=io.github.wmdanor.KeePassWM
 StartupNotify=true
 Terminal=false
 Type=Application
@@ -150,7 +154,7 @@ EOF
 
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 kbuildsycoca6 --noincremental 2>/dev/null || kbuildsycoca5 --noincremental 2>/dev/null || true
-echo "Installed KeePassXC Modern ($(git -C "$SRC_DIR" rev-parse --short HEAD)) -> $HOME/.local/bin/keepassxc-modern"
+echo "Installed KeePassWM ($(git -C "$SRC_DIR" rev-parse --short HEAD)) -> $HOME/.local/bin/keepasswm"
 ````
 
 ### 2. Fast Subsequent Update One-Liner
@@ -191,20 +195,19 @@ git -C "$HOME/src/keepassxc-modern" pull --ff-only origin modern-ui \
 
 ### 4. Side-by-Side Usage Notes & Clean Uninstall
 
-- **Desktop launcher & PATH:** Launch **KeePassXC Modern** from your app launcher/search immediately; for terminal usage (`keepassxc-modern`), ensure `~/.local/bin` is on `$PATH`.
-- **Single-instance & OS shortcut identity:** `keepassxc-modern` sets `KEEPASSXC_APP_ID=org.keepassxc.KeePassXC.Modern`, so it runs side-by-side with stock KeePassXC (`org.keepassxc.KeePassXC`) and appears as its own **KeePassXC Modern** entry in desktop OS shortcut settings.
+- **Desktop launcher & PATH:** Launch **KeePassWM** from your app launcher/search immediately; for terminal usage (`keepasswm`), ensure `~/.local/bin` is on `$PATH`.
+- **Single-instance & OS shortcut identity:** `keepasswm` sets `KEEPASSXC_APP_ID=io.github.wmdanor.KeePassWM`, so it runs side-by-side with stock KeePassXC (`org.keepassxc.KeePassXC`) and appears as its own **KeePassWM** entry in desktop OS shortcut settings.
 - **Sharing existing settings (optional):** To launch with your regular `~/.config/keepassxc` instead of the isolated Modern profile:
   ```bash
-  KEEPASSXC_GUI=modern KEEPASSXC_APP_ID=org.keepassxc.KeePassXC.Modern "$HOME/.local/opt/keepassxc-modern/bin/keepassxc"
+  KEEPASSXC_GUI=modern KEEPASSXC_APP_ID=io.github.wmdanor.KeePassWM "$HOME/.local/opt/keepasswm/bin/keepassxc"
   ```
 - **Browser extension note:** Only one KeePassXC binary path should own the browser native messaging manifest (`keepassxc-proxy`) at a time—toggle Browser Integration in whichever build you want extensions to talk to.
 - **Clean uninstall (leaves system KeePassXC untouched):**
   ```bash
-  rm -rf "$HOME/.local/opt/keepassxc-modern" \
-         "$HOME/.local/bin/keepassxc-modern" \
-         "$HOME/.local/share/applications/org.keepassxc.KeePassXC.Modern.desktop" \
-         "$HOME/.local/share/applications/keepassxc-modern.desktop"
+  rm -rf "$HOME/.local/opt/keepasswm" \
+         "$HOME/.local/bin/keepasswm" \
+         "$HOME/.local/share/applications/io.github.wmdanor.KeePassWM.desktop"
   update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
   # Optional: also remove isolated Modern config dir:
-  # rm -rf "$HOME/.config/keepassxc-modern"
+  # rm -rf "$HOME/.config/keepasswm"
   ```

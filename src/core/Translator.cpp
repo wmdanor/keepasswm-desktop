@@ -27,6 +27,36 @@
 
 #include "core/Resources.h"
 
+namespace
+{
+    /**
+     * Shows the fork's name in inherited strings. The sources keep the upstream text, so upstream
+     * merges stay small and the existing translations still match.
+     */
+    class BrandedTranslator : public QTranslator
+    {
+    public:
+        using QTranslator::QTranslator;
+
+        QString translate(const char* context, const char* sourceText, const char* disambiguation, int n) const override
+        {
+            QString text = QTranslator::translate(context, sourceText, disambiguation, n);
+            const auto source = QByteArray::fromRawData(sourceText, static_cast<int>(qstrlen(sourceText)));
+            // These name the upstream project itself: its team and the releases on keepassxc.org
+            if (!source.contains("KeePassXC") || source.contains("KeePassXC team")
+                || qstrcmp(context, "UpdateCheckDialog") == 0) {
+                return text;
+            }
+            if (text.isNull()) {
+                text = QString::fromUtf8(source);
+            }
+            // KeePassXC-Browser is the upstream browser extension
+            static const QRegularExpression appName(QStringLiteral("KeePassXC(?!-Browser)"));
+            return text.replace(appName, QStringLiteral("KeePassWM"));
+        }
+    };
+} // namespace
+
 /**
  * Install all KeePassXC and Qt translators.
  */
@@ -65,7 +95,7 @@ bool Translator::installTranslator(const QStringList& languages, const QString& 
 {
     for (const auto& language : languages) {
         QLocale locale(language);
-        QScopedPointer<QTranslator> translator(new QTranslator(qApp));
+        QScopedPointer<QTranslator> translator(new BrandedTranslator(qApp));
         if (translator->load(locale, "keepassxc_", "", path)) {
             return QCoreApplication::installTranslator(translator.take());
         } else if (translator->load(locale, "keepassxc_", "", QLibraryInfo::location(QLibraryInfo::TranslationsPath))) {

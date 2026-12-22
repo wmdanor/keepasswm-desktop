@@ -19,6 +19,7 @@
 #define KEEPASSXC_AUTOTYPEWAYLAND_H
 
 #include "autotype/AutoTypePlatform.h"
+#include "autotype/wayland/WaylandKeymapResolver.h"
 
 class AutoTypeExecutorWayland;
 class NixUtils;
@@ -42,6 +43,7 @@ public:
 
     void prepareAutoType() override;
     void finishAutoType() override;
+    void refreshKeymap();
 
     AutoTypeExecutor& executor() const override;
     AutoTypeAction::Result sendKey(const AutoTypeKey*);
@@ -50,6 +52,7 @@ private:
     friend class AutoTypeExecutorWayland;
 
     AutoTypeExecutor* m_executor = nullptr;
+    WaylandKeymapResolver m_keymapResolver;
 };
 
 class AutoTypeExecutorWayland : public AutoTypeExecutor
