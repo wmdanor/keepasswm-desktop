@@ -52,6 +52,11 @@ private slots:
     void testAutoTypeEffectiveSequences();
     void testAutoTypeEmptyWindowAssociation();
     void testAutoTypeTotp();
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
+    void testWaylandKeymapParseKxkbrc();
+    void testWaylandKeymapResolverUsLayout();
+    void testWaylandKeymapResolverIntlAndMultiLayout();
+#endif
 
 private:
     AutoType* m_autoType;

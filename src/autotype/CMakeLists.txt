@@ -16,7 +16,8 @@ if(UNIX AND NOT APPLE AND NOT HAIKU)
     pkg_check_modules(Xkbcommon REQUIRED IMPORTED_TARGET xkbcommon)
 
     list(APPEND autotype_SOURCES
-            wayland/AutoTypeWayland.cpp)
+            wayland/AutoTypeWayland.cpp
+            wayland/WaylandKeymapResolver.cpp)
 
     if(WITH_X11)
         find_package(X11 REQUIRED COMPONENTS Xi XTest)

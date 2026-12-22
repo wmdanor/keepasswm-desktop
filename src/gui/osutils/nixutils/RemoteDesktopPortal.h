@@ -20,6 +20,7 @@
 
 #include "gui/osutils/nixutils/DesktopPortal.h"
 
+#include <QDBusPendingReply>
 #include <QVector>
 #include <optional>
 
@@ -41,6 +42,7 @@ public:
     QString errorString() const;
 
     bool sendKeysym(int keysym, const QVector<int>& modifierKeysyms, QString& error);
+    bool sendKeycode(int keycode, const QVector<int>& modifierKeycodes, QString& error);
 
     bool setClipboardText(const QString& text);
     bool clearClipboardText();
@@ -66,6 +68,10 @@ private:
     void resetClipboard();
     void scheduleCloseSession();
     void finishStartup();
+    bool sendKeyEvents(const std::function<QDBusPendingReply<>(int, uint)>& sendEvent,
+                       int key,
+                       const QVector<int>& modifiers,
+                       QString& error);
 
     void handleSelectionTransfer(const QDBusObjectPath& sessionHandle, const QString& mimeType, uint serial);
     void handleSelectionOwnerChanged(const QDBusObjectPath& sessionHandle, const QVariantMap& options);
