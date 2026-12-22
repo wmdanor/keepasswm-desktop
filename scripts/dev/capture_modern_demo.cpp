@@ -257,6 +257,10 @@ namespace
         github->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
         github->attributes()->set(QStringLiteral("Recovery PIN"), QStringLiteral("482910"), true);
         github->attributes()->set(QStringLiteral("SSH Key"), QStringLiteral("ed25519-demo"), false);
+        github->attributes()->set(QStringLiteral("KP2A_URL_1"),
+                                  QStringLiteral("https://gist.github.com/login?return_to=https%3A%2F%2Fgist.github.com"
+                                                 "%2Fdemo%2F0123456789abcdef0123456789abcdef"));
+        github->attributes()->set(QStringLiteral("AndroidApp1"), QStringLiteral("androidapp://com.github.android"));
         github->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("github.com"));
         github->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("dev@example.com"));
         github->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("pk_demo_gh_01"), true);
@@ -667,6 +671,39 @@ int main(int argc, char* argv[])
         pumpUi(80);
     };
 
+    // Websites & apps card in the detail view and in the editor
+    auto captureLinkShots = [&window, &rec](const QString& detailOut, const QString& editOut) {
+        const auto snapScrolledTo = [&](const QString& name, const QString& outPath) {
+            auto* target = window.findChild<QWidget*>(name);
+            for (auto* p = target ? target->parentWidget() : nullptr; p; p = p->parentWidget()) {
+                if (auto* scroll = qobject_cast<QScrollArea*>(p)) {
+                    scroll->ensureWidgetVisible(target, 0, 220);
+                    pumpUi(80);
+                    break;
+                }
+            }
+            rec.snap(&window, outPath);
+        };
+        auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (entries) {
+            entries->clearSelection();
+            if (auto* item = findEntryStartingWith(entries, QStringLiteral("GitHub (Demo)"))) {
+                entries->setCurrentItem(item, QItemSelectionModel::ClearAndSelect);
+            }
+        }
+        pumpUi(80);
+        snapScrolledTo(QStringLiteral("viewLinkValue"), detailOut);
+        if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
+            editBtn->click();
+        }
+        pumpUi(80);
+        snapScrolledTo(QStringLiteral("editorLinkInput"), editOut);
+        if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+            cancelBtn->click();
+        }
+        pumpUi(60);
+    };
+
     auto captureCustomFieldsEditShot = [&window, &rec](const QString& outPath) {
         auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"));
         auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
@@ -850,6 +887,8 @@ int main(int argc, char* argv[])
         }
         pumpUi(60);
         captureCustomFieldsEditShot(outDir + QStringLiteral("/modern_04b_custom_fields_light.png"));
+        captureLinkShots(outDir + QStringLiteral("/modern_04c_links_light.png"),
+                         outDir + QStringLiteral("/modern_04d_links_edit_light.png"));
         selectDemoEntry();
         if (auto* newBtn = window.findChild<QPushButton*>(QStringLiteral("newEntryButton"))) {
             newBtn->click();
@@ -1091,6 +1130,8 @@ int main(int argc, char* argv[])
         }
 
         captureCustomFieldsEditShot(outDir + QStringLiteral("/modern_08b_custom_fields_dark.png"));
+        captureLinkShots(outDir + QStringLiteral("/modern_08c_links_dark.png"),
+                         outDir + QStringLiteral("/modern_08d_links_edit_dark.png"));
 
         if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
             if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {

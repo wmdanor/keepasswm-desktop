@@ -535,6 +535,23 @@ void TestBrowser::testSearchEntriesWithAdditionalURLs()
     QCOMPARE(additionalResult[0]->url(), QString("https://github.com/"));
 }
 
+void TestBrowser::testListedUrl()
+{
+    Entry entry;
+    QCOMPARE(m_browserService->listedUrl(&entry), QString());
+
+    entry.setUrl("androidapp://com.example.app");
+    entry.attributes()->set("KP2A_URL_1", "https://*.example.com");
+    entry.attributes()->set("KP2A_URL_2", "androidapp://com.example.other");
+    QCOMPARE(m_browserService->listedUrl(&entry), QString("androidapp://com.example.app"));
+
+    entry.attributes()->set("KP2A_URL_3", "https://example.com");
+    QCOMPARE(m_browserService->listedUrl(&entry), QString("https://example.com"));
+
+    entry.setUrl("https://main.example.com");
+    QCOMPARE(m_browserService->listedUrl(&entry), QString("https://main.example.com"));
+}
+
 // Tests wildcards through the whole entry search pipeline using searchEntries()
 void TestBrowser::testSearchEntriesWithWildcardURLs()
 {

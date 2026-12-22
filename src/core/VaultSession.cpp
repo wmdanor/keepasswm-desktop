@@ -50,6 +50,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMessageAuthenticationCode>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QScopedValueRollback>
@@ -73,6 +74,9 @@ namespace
     const auto TemplateTitle = QStringLiteral("_etm_title_");
     const auto TemplateType = QStringLiteral("_etm_type_");
     const auto CustomFieldOrder = QStringLiteral("KeePassXC.CustomFieldOrder");
+    const auto AppKey = QStringLiteral("AndroidApp");
+    const auto AppSignatureKey = QStringLiteral("AndroidApp Signature");
+    const auto AppScheme = QStringLiteral("androidapp://");
     const auto FavoriteTagName = QStringLiteral("Favorite");
 
     void setError(QString* error, const QString& message)
@@ -156,14 +160,118 @@ namespace
 
     bool isAdditionalUrlAttribute(const QString& key)
     {
-        return !EntryAttributes::isDefaultAttribute(key) && key.contains(EntryAttributes::AdditionalUrlAttribute);
+        return key.startsWith(EntryAttributes::AdditionalUrlAttribute);
+    }
+
+    // "AndroidApp1" is written by Keepass2Android, "AndroidApp" and "AndroidApp_1" by KeePassDX and for passkeys
+    bool isAppAttribute(const QString& key)
+    {
+        static const QRegularExpression regex(QStringLiteral("^AndroidApp(_?[0-9]+)?$"));
+        return regex.match(key).hasMatch();
+    }
+
+    bool isAppSignatureAttribute(const QString& key)
+    {
+        static const QRegularExpression regex(QStringLiteral("^AndroidApp Signature(_[0-9]+)?$"));
+        return regex.match(key).hasMatch();
+    }
+
+    bool isLinkAttribute(const QString& key)
+    {
+        return isAdditionalUrlAttribute(key) || isAppAttribute(key);
+    }
+
+    // "AndroidApp_1" belongs to "AndroidApp Signature_1". Apps linked by Keepass2Android have no signature.
+    QString appSignatureKey(const QString& appKey)
+    {
+        if (appKey != AppKey && !appKey.startsWith(AppKey + QLatin1Char('_'))) {
+            return {};
+        }
+        return AppSignatureKey + appKey.mid(AppKey.size());
+    }
+
+    QString nextFreeKey(const EntryAttributes* attributes, const QString& prefix)
+    {
+        int number = 1;
+        while (attributes->hasKey(prefix + QString::number(number))) {
+            ++number;
+        }
+        return prefix + QString::number(number);
+    }
+
+    QList<VaultSession::LinkItem> readLinks(const EntryAttributes* attributes)
+    {
+        QStringList keys;
+        for (const auto& key : attributes->customKeys()) {
+            if (isLinkAttribute(key) && !attributes->isProtected(key)) {
+                keys.append(key);
+            }
+        }
+        // KP2A_URL_2 comes before KP2A_URL_10
+        const auto sortKey = [](const QString& key) {
+            static const QRegularExpression number(QStringLiteral("[0-9]+$"));
+            const auto match = number.match(key);
+            return match.hasMatch() ? std::make_pair(key.left(match.capturedStart()), match.captured().toULongLong())
+                                    : std::make_pair(key, 0ULL);
+        };
+        std::sort(keys.begin(), keys.end(), [&](const QString& left, const QString& right) {
+            return sortKey(left) < sortKey(right);
+        });
+
+        QList<VaultSession::LinkItem> websites;
+        QList<VaultSession::LinkItem> apps;
+        for (const auto& key : asConst(keys)) {
+            auto link = VaultSession::parseLink(attributes->value(key));
+            if (link.value.isEmpty()) {
+                continue;
+            }
+            link.key = key;
+            link.app = link.app || isAppAttribute(key);
+            const auto signatureKey = appSignatureKey(key);
+            link.verified = !signatureKey.isEmpty() && !attributes->value(signatureKey).isEmpty();
+            (link.app ? apps : websites).append(link);
+        }
+        return websites + apps;
+    }
+
+    void writeLinks(EntryAttributes* attributes, const QList<VaultSession::LinkItem>& links)
+    {
+        QSet<QString> keysToKeep;
+        for (const auto& link : links) {
+            // Older Keepass2Android versions show a link without a number as a custom field, so it gets a new name
+            if (link.key != EntryAttributes::AdditionalUrlAttribute) {
+                keysToKeep.insert(link.key);
+            }
+        }
+        for (const auto& existing : readLinks(attributes)) {
+            if (keysToKeep.contains(existing.key)) {
+                continue;
+            }
+            attributes->remove(existing.key);
+            const auto signatureKey = appSignatureKey(existing.key);
+            if (!signatureKey.isEmpty()) {
+                attributes->remove(signatureKey);
+            }
+        }
+        for (const auto& link : links) {
+            const auto value = link.value.trimmed();
+            if (value.isEmpty() || (keysToKeep.contains(link.key) && attributes->hasKey(link.key))) {
+                continue;
+            }
+            if (link.app) {
+                attributes->set(nextFreeKey(attributes, AppKey), AppScheme + value);
+            } else {
+                attributes->set(nextFreeKey(attributes, EntryAttributes::AdditionalUrlAttribute + QLatin1Char('_')),
+                                value);
+            }
+        }
     }
 
     bool isFieldVisible(const QString& key)
     {
         return !key.startsWith(TemplatePrefix) && key != Kp2aTemplateIdKey && !EntryAttributes::isPasskeyAttribute(key)
-               && key != EntryAttributes::RememberCmdExecAttr && !isTotpAttribute(key)
-               && !isAdditionalUrlAttribute(key);
+               && key != EntryAttributes::RememberCmdExecAttr && !isTotpAttribute(key) && !isLinkAttribute(key)
+               && !isAppSignatureAttribute(key);
     }
 
     bool isMasked(const EntryAttributes* attributes, const QString& key)
@@ -1608,28 +1716,9 @@ namespace
             setBrowserFlag(BrowserSkipAutoSubmitKey, edit.browserSkipAutoSubmit);
             setBrowserFlag(BrowserOnlyHttpAuthKey, edit.browserOnlyHttpAuth);
             setBrowserFlag(BrowserNotHttpAuthKey, edit.browserNotHttpAuth);
-
-            for (const auto& attrKey : attributes->customKeys()) {
-                if (isAdditionalUrlAttribute(attrKey) && !attributes->isProtected(attrKey)) {
-                    attributes->remove(attrKey);
-                }
-            }
-            int urlIdx = 0;
-            for (const auto& rawUrl : edit.browserAdditionalUrls) {
-                const auto cleaned = rawUrl.trimmed();
-                if (cleaned.isEmpty()) {
-                    continue;
-                }
-                QString targetKey =
-                    (urlIdx == 0) ? EntryAttributes::AdditionalUrlAttribute
-                                  : QStringLiteral("%1_%2").arg(EntryAttributes::AdditionalUrlAttribute).arg(urlIdx);
-                while (attributes->hasKey(targetKey)) {
-                    ++urlIdx;
-                    targetKey = QStringLiteral("%1_%2").arg(EntryAttributes::AdditionalUrlAttribute).arg(urlIdx);
-                }
-                attributes->set(targetKey, cleaned, false);
-                ++urlIdx;
-            }
+        }
+        if (edit.updateLinks) {
+            writeLinks(attributes, edit.links);
         }
     }
 
@@ -1665,14 +1754,7 @@ namespace
             result.browserOnlyHttpAuth = (customData->value(BrowserOnlyHttpAuthKey) == TrueValue);
             result.browserNotHttpAuth = (customData->value(BrowserNotHttpAuthKey) == TrueValue);
         }
-        for (const auto& key : entry.attributes()->customKeys()) {
-            if (isAdditionalUrlAttribute(key) && !entry.attributes()->isProtected(key)) {
-                const auto val = entry.attributes()->value(key);
-                if (!val.isEmpty()) {
-                    result.browserAdditionalUrls.append(val);
-                }
-            }
-        }
+        result.links = readLinks(entry.attributes());
         result.tags = entry.tagList();
         result.isFavorite = isFavoriteEntry(entry);
         result.expiringSoon =
@@ -1839,6 +1921,20 @@ namespace
         return result;
     }
 } // namespace
+
+VaultSession::LinkItem VaultSession::parseLink(const QString& text)
+{
+    LinkItem link;
+    link.value = text.trimmed();
+    if (link.value.startsWith(AppScheme, Qt::CaseInsensitive)) {
+        link.app = true;
+        link.value.remove(0, AppScheme.size());
+        while (link.value.endsWith(QLatin1Char('/'))) {
+            link.value.chop(1);
+        }
+    }
+    return link;
+}
 
 VaultSession::VaultSession(QObject* parent)
     : QObject(parent)
@@ -2384,7 +2480,7 @@ namespace
             }
             if (key == EntryAttributes::TitleKey || key.startsWith(TemplatePrefix) || isTotpAttribute(key)
                 || EntryAttributes::isPasskeyAttribute(key) || key == EntryAttributes::RememberCmdExecAttr
-                || key == EntryAttributes::AdditionalUrlAttribute) {
+                || isLinkAttribute(key) || isAppSignatureAttribute(key)) {
                 setError(error, VaultSession::tr("The field key \"%1\" is reserved.").arg(key));
                 return false;
             }

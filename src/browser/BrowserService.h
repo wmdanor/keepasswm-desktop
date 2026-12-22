@@ -131,6 +131,7 @@ public:
     bool deleteEntry(const QString& uuid);
     bool openEntry(const QString& uuid);
     void removePluginData(Entry* entry) const;
+    QString listedUrl(const Entry* entry) const;
     QJsonArray findEntries(const EntryParameters& entryParameters, const StringPairList& keyList, bool* entriesFound);
     void requestGlobalAutoType(const QString& search);
 
