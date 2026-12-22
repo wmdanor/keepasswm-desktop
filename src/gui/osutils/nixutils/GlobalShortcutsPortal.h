@@ -33,6 +33,7 @@ public:
     explicit GlobalShortcutsPortal(QObject* parent = nullptr);
 
     static QByteArray sanitizeActivationToken(const QVariantMap& options);
+    static QString unavailableMessage(bool portalAvailable, const QString& error, const QString& appId);
 
     bool isAvailable() const;
     void configureShortcuts();
@@ -52,6 +53,7 @@ private:
 
     QHash<QString, QString> m_shortcutDescriptions;
     bool m_shortcutsBound = false;
+    QString m_sessionError;
     QDBusServiceWatcher* m_portalWatcher = nullptr;
 };
 

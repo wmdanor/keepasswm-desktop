@@ -6080,6 +6080,18 @@ void TestModernGui::testAutoTypeLockedQuickUnlockDialog()
     QCOMPARE(GlobalShortcutsPortal::sanitizeActivationToken(
                  {{QStringLiteral("activation_token"), QString(1024, QLatin1Char('x'))}}),
              QByteArray(1024, 'x'));
+
+    // A portal that refuses the app must not be reported as missing
+    const QString reason = QStringLiteral("An app id is required");
+    const QString appId = QStringLiteral("io.github.wmdanor.KeePassWM");
+    QVERIFY(GlobalShortcutsPortal::unavailableMessage(false, reason, appId).contains(QStringLiteral("not available")));
+    const QString refused = GlobalShortcutsPortal::unavailableMessage(true, reason, appId);
+    QVERIFY(refused.contains(reason));
+    QVERIFY(refused.contains(QStringLiteral("io.github.wmdanor.KeePassWM.desktop")));
+    QVERIFY(!refused.contains(QStringLiteral("not available")));
+    // The message box shows rich text, so text from the portal must be escaped
+    QVERIFY(!GlobalShortcutsPortal::unavailableMessage(true, QStringLiteral("<b>x</b>"), appId)
+                 .contains(QStringLiteral("<b>")));
 #endif
 }
 
