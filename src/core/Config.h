@@ -124,6 +124,10 @@ public:
         GUI_GroupSplitterState,
         GUI_AutoTypeSelectDialogSize,
         GUI_CheckForUpdatesNextCheck,
+        GUI_ModernUpdateAutoCheck,
+        GUI_ModernUpdateLastCheckUtc,
+        GUI_ModernUpdateDismissedTag,
+        GUI_ModernUpdateDownloadDir,
 
         Security_ClearClipboard,
         Security_ClearClipboardTimeout,

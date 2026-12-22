@@ -104,11 +104,26 @@ execute_process(COMMAND git rev-parse --short=7 HEAD
         OUTPUT_VARIABLE GIT_HEAD
         ERROR_QUIET)
 string(STRIP "${GIT_HEAD}" GIT_HEAD)
+execute_process(COMMAND git rev-parse HEAD
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        OUTPUT_VARIABLE GIT_COMMIT_SHA
+        ERROR_QUIET)
+string(STRIP "${GIT_COMMIT_SHA}" GIT_COMMIT_SHA)
 if(GIT_HEAD STREQUAL "" AND NOT GIT_HEAD_OVERRIDE STREQUAL "")
     string(SUBSTRING "${GIT_HEAD_OVERRIDE}" 0 7 GIT_HEAD)
+    string(LENGTH "${GIT_HEAD_OVERRIDE}" _git_override_len)
+    if(_git_override_len EQUAL 40 AND GIT_HEAD_OVERRIDE MATCHES "^[0-9a-fA-F]+$")
+        string(TOLOWER "${GIT_HEAD_OVERRIDE}" GIT_COMMIT_SHA)
+    endif()
 elseif(EXISTS ${CMAKE_SOURCE_DIR}/.gitrev)
     file(READ ${CMAKE_SOURCE_DIR}/.gitrev GIT_HEAD)
+    string(STRIP "${GIT_HEAD}" GIT_HEAD)
 endif()
+string(LENGTH "${GIT_COMMIT_SHA}" _git_sha_len)
+if(NOT (_git_sha_len EQUAL 40 AND GIT_COMMIT_SHA MATCHES "^[0-9a-fA-F]+$"))
+    set(GIT_COMMIT_SHA "${GIT_HEAD}")
+endif()
+string(TOLOWER "${GIT_COMMIT_SHA}" GIT_COMMIT_SHA)
 message(STATUS "Found Git HEAD Revision: ${GIT_HEAD}\n")
 
 # KeePassXC Versioning and Build Type
@@ -159,6 +174,35 @@ elseif(KEEPASSXC_DIST_TYPE STREQUAL "AppImage")
     set(KEEPASSXC_DIST_APPIMAGE ON)
 elseif(KEEPASSXC_DIST_TYPE STREQUAL "Flatpak")
     set(KEEPASSXC_DIST_FLATPAK ON)
+endif()
+
+# Modern GUI updater metadata & pinned Ed25519 release signing public key (64-char hex)
+set(KEEPASSXC_MODERN_BUILD_NUMBER "0" CACHE STRING "Monotonic Modern GUI release build number")
+if(NOT KEEPASSXC_MODERN_BUILD_NUMBER MATCHES "^[0-9]+$")
+    set(KEEPASSXC_MODERN_BUILD_NUMBER "0")
+endif()
+
+set(KEEPASSXC_MODERN_CHANNEL "local" CACHE STRING "Modern GUI release channel (stable, preview, local)")
+if(NOT KEEPASSXC_MODERN_CHANNEL MATCHES "^(stable|preview|local)$")
+    set(KEEPASSXC_MODERN_CHANNEL "local")
+endif()
+
+set(KEEPASSXC_MODERN_RELEASE_TAG "" CACHE STRING "Modern GUI release tag embedded at build time")
+if(NOT KEEPASSXC_MODERN_RELEASE_TAG MATCHES "^[A-Za-z0-9._-]*$")
+    message(WARNING "Ignoring invalid KEEPASSXC_MODERN_RELEASE_TAG value")
+    set(KEEPASSXC_MODERN_RELEASE_TAG "")
+endif()
+
+set(KEEPASSXC_MODERN_UPDATE_PUBKEY "6d51b6094eacf41dff39dfa990f361811457a5189d009ba5679f921c4d766477" CACHE STRING "Pinned 32-byte Ed25519 release signing public key (64 hex chars)")
+string(STRIP "${KEEPASSXC_MODERN_UPDATE_PUBKEY}" KEEPASSXC_MODERN_UPDATE_PUBKEY)
+if(NOT KEEPASSXC_MODERN_UPDATE_PUBKEY STREQUAL "")
+    string(LENGTH "${KEEPASSXC_MODERN_UPDATE_PUBKEY}" _modern_pubkey_len)
+    if(_modern_pubkey_len EQUAL 64 AND KEEPASSXC_MODERN_UPDATE_PUBKEY MATCHES "^[0-9a-fA-F]+$")
+        string(TOLOWER "${KEEPASSXC_MODERN_UPDATE_PUBKEY}" KEEPASSXC_MODERN_UPDATE_PUBKEY)
+    else()
+        message(WARNING "Ignoring invalid KEEPASSXC_MODERN_UPDATE_PUBKEY (expected 64 hex chars)")
+        set(KEEPASSXC_MODERN_UPDATE_PUBKEY "")
+    endif()
 endif()
 
 # Standards

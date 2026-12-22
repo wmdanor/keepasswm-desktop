@@ -308,7 +308,8 @@ void QuickUnlockDialog::configure(const QString& databasePath,
     const QString fileName = fi.fileName().isEmpty() ? databasePath : fi.fileName();
     const QString elidedName = QFontMetrics(m_dbLabel->font()).elidedText(fileName, Qt::ElideMiddle, 320);
     m_dbLabel->setText(elidedName);
-    m_dbLabel->setToolTip(QDir::toNativeSeparators(databasePath));
+    const QString nativePath = QDir::toNativeSeparators(databasePath);
+    m_dbLabel->setToolTip(ModernTheme::plainToolTip(nativePath));
 
     const QString trimmedSubtitle = subtitle.trimmed();
     m_subtitleLabel->setText(trimmedSubtitle);

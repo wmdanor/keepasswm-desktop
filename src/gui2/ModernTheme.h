@@ -98,6 +98,8 @@ namespace ModernTheme
     QString strengthPillStylesheet(const ModernColors& c, VaultSession::PasswordStrength::Quality quality);
     QString strengthProgressBarStylesheet(const ModernColors& c, VaultSession::PasswordStrength::Quality quality);
     QString buildStylesheet(const ModernColors& c);
+    // QToolTip auto-detects rich text. Wrap vault/file-derived strings with this so markup is shown literally.
+    QString plainToolTip(const QString& text);
 } // namespace ModernTheme
 
 class SidebarDelegate : public QStyledItemDelegate

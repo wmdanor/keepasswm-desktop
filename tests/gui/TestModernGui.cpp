@@ -42,6 +42,9 @@
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
 #include "gui/osutils/OSUtils.h"
 #include "gui/remote/DatabaseSettingsWidgetRemote.h"
+#ifdef KPXC_FEATURE_BROWSER
+#include "gui/passkeys/PasskeyExporter.h"
+#endif
 #include "gui/remote/RemoteHandler.h"
 #include "gui/remote/RemoteProcess.h"
 #include "gui/remote/RemoteSettings.h"
@@ -51,12 +54,15 @@
 #include "gui2/CustomFieldsEditor.h"
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/IconPickerDialog.h"
+#include "gui2/ModernReleaseUpdateHelper.h"
 #include "gui2/ModernTheme.h"
+#include "gui2/ModernUpdateDialog.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
 #include "gui2/QuickUnlockDialog.h"
 #include "gui2/RemoteSyncState.h"
 #include "gui2/TemplateEditorDialog.h"
+#include <QTabWidget>
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
 #include "gui/osutils/nixutils/GlobalShortcutsPortal.h"
 #endif
@@ -78,6 +84,9 @@
 #include "sshagent/OpenSSHKey.h"
 #include "sshagent/OpenSSHKeyGen.h"
 #include "sshagent/SSHAgent.h"
+
+#include <botan/rsa.h>
+#include <botan/system_rng.h>
 #endif
 #include "util/TemporaryFile.h"
 
@@ -108,9 +117,11 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QSplitter>
@@ -332,6 +343,15 @@ private slots:
     void testBrowserReliabilityTrayCloseAndTemplateListLayout();
     void testExportAndAttachmentPermissionsAndPathSanitization();
     void testLockClosesAndScrubsAllOpenModalVaultDialogs();
+    void testHtmlExportIsOwnerOnlyAndStopsOnFailure();
+#ifdef KPXC_FEATURE_BROWSER
+    void testPasskeyExportIsOwnerOnly();
+#endif
+    void testDatabaseSwitchClosesVaultDialogs();
+    void testReloadClosesStaleDatabaseDialogs();
+    void testRemoteSyncStopsWhenVaultLocks();
+    void testPrivacySettingsForNotesTotpAndSearch();
+    void testTier2PlainTextEscapingAndAutoTypeLockPurge();
     void testAutoTypeLockedQuickUnlockDialog();
     void testCustomFieldsAndRecentListsDelegateLayout();
     void testRedesignedTypeTemplateSidebarAndWatchtower();
@@ -342,7 +362,10 @@ private slots:
     void testEditableProtectedPasswordTemplateAndCustomFields();
     void testRemoteProcessPropagatesSshAuthSock();
     void testSshKeyTemplateWorkflow();
+    void testMalformedPemKeysAreRejected();
     void testManagedSshAgentSettingsAndIntegration();
+    void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
+    void testModernUpdateDialogAndBanner();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -355,6 +378,7 @@ private:
 
 int main(int argc, char* argv[])
 {
+    qputenv("KEEPASSXC_DISABLE_AUTO_UPDATE_CHECK", "1");
     Application app(argc, argv);
     app.setApplicationName(QStringLiteral("KeePassXC"));
     app.setApplicationVersion(KEEPASSXC_VERSION);
@@ -4722,6 +4746,24 @@ void TestModernGui::testSecurityPlainTextLockAndLockedShortcuts()
         dupBtn->click();
         QVERIFY(selectByPrefix(QStringLiteral("BadTmpl Copy  —")));
 
+        // Markup in a template name is shown literally in the delete confirmation
+        handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
+            auto* nameEdit = ed->findChild<QLineEdit*>(QStringLiteral("templateNameEdit"));
+            auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+            QVERIFY(nameEdit && saveBtn);
+            nameEdit->setText(QStringLiteral("<b>Markup</b>"));
+            saveBtn->click();
+        });
+        dupBtn->click();
+        QVERIFY(selectByPrefix(QStringLiteral("<b>Markup</b>  —")));
+        QString confirmText;
+        handleNextMessageBox([&confirmText](QMessageBox* box) {
+            confirmText = box->text();
+            box->reject();
+        });
+        deleteBtn->click();
+        QVERIFY2(confirmText.contains(QStringLiteral("&lt;b&gt;Markup&lt;/b&gt;")), qPrintable(confirmText));
+
         QVERIFY(selectByPrefix(QStringLiteral("BadTmpl  —")));
         bool clickedYes = false;
         handleNextMessageBox([&clickedYes](QMessageBox* box) {
@@ -5097,6 +5139,307 @@ void TestModernGui::testExportAndAttachmentPermissionsAndPathSanitization()
     }
 }
 
+void TestModernGui::testHtmlExportIsOwnerOnlyAndStopsOnFailure()
+{
+#ifdef Q_OS_UNIX
+    const mode_t prevUmask = ::umask(0022);
+    const auto restoreUmask = qScopeGuard([prevUmask] { ::umask(prevUmask); });
+#endif
+    const auto vaultPath = createDisposableVault(QStringLiteral("html-export.kdbx"));
+    QVERIFY(!vaultPath.isEmpty());
+    auto db = QSharedPointer<Database>::create();
+    QString err;
+    QVERIFY2(db->open(vaultPath, m_key, &err), qPrintable(err));
+
+    const auto exportTo = [&](const QString& path, QString* failure) {
+        QPointer<QDialog> dialog =
+            ClassicBridge::exportDatabaseHtml(m_window.get(), db, [failure](const QString& e) { *failure = e; });
+        QSignalSpy accepted(dialog.data(), &QDialog::accepted);
+        fileDialog()->setNextFileName(path);
+        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+        const int acceptedCount = accepted.count();
+        QApplication::processEvents();
+        return acceptedCount;
+    };
+
+    // A new file and a file that others could already read must both end up owner-only
+    const auto freshPath = m_dir.filePath(QStringLiteral("fresh-export.html"));
+    const auto existingPath = m_dir.filePath(QStringLiteral("existing-export.html"));
+    {
+        QFile seed(existingPath);
+        QVERIFY(seed.open(QIODevice::WriteOnly));
+        seed.write("old");
+        seed.close();
+        QVERIFY(QFile::setPermissions(existingPath,
+                                      QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup
+                                          | QFileDevice::ReadOther));
+    }
+    for (const auto& path : {freshPath, existingPath}) {
+        QString failure;
+        QCOMPARE(exportTo(path, &failure), 1);
+        QVERIFY2(failure.isEmpty(), qPrintable(failure));
+        QFile exported(path);
+        QVERIFY(exported.open(QIODevice::ReadOnly));
+        QVERIFY(exported.readAll().contains("SuperSecret!99"));
+#ifdef Q_OS_UNIX
+        const auto groupOtherMask = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
+                                    | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+        QCOMPARE(int(QFileInfo(path).permissions() & groupOtherMask), 0);
+#endif
+    }
+
+    // A failed export reports the error and does not finish as accepted
+    QString failure;
+    QCOMPARE(exportTo(m_dir.filePath(QStringLiteral("missing-dir/export.html")), &failure), 0);
+    QVERIFY(!failure.isEmpty());
+}
+
+#ifdef KPXC_FEATURE_BROWSER
+void TestModernGui::testPasskeyExportIsOwnerOnly()
+{
+#ifdef Q_OS_UNIX
+    const mode_t prevUmask = ::umask(0022);
+    const auto restoreUmask = qScopeGuard([prevUmask] { ::umask(prevUmask); });
+#endif
+    const auto exportDir = m_dir.filePath(QStringLiteral("passkey-export"));
+    QVERIFY(QDir().mkpath(exportDir));
+
+    Entry entry;
+    entry.setTitle(QStringLiteral("Owner Only Passkey"));
+    entry.attributes()->set(EntryAttributes::KPEX_PASSKEY_PRIVATE_KEY_PEM, QStringLiteral("PASSKEY-PRIVATE-KEY"), true);
+
+    bool confirmed = false;
+    handleNextModalDialog([&](QDialog* dlg) {
+        confirmed = true;
+        fileDialog()->setNextDirectory(exportDir);
+        dlg->accept();
+    });
+    PasskeyExporter exporter(m_window.get());
+    exporter.showExportDialog({&entry});
+    QVERIFY(confirmed);
+
+    const auto exportedPath = QDir(exportDir).filePath(QStringLiteral("Owner Only Passkey.passkey"));
+    QFile exported(exportedPath);
+    QVERIFY(exported.open(QIODevice::ReadOnly));
+    QVERIFY(exported.readAll().contains("PASSKEY-PRIVATE-KEY"));
+#ifdef Q_OS_UNIX
+    const auto groupOtherMask = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
+                                | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+    QCOMPARE(int(QFileInfo(exportedPath).permissions() & groupOtherMask), 0);
+#endif
+}
+#endif
+
+void TestModernGui::testDatabaseSwitchClosesVaultDialogs()
+{
+    const auto firstPath = createDisposableVault(QStringLiteral("switch-first.kdbx"));
+    const auto secondPath = createDisposableVault(QStringLiteral("switch-second.kdbx"));
+    QVERIFY(!firstPath.isEmpty() && !secondPath.isEmpty());
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host);
+
+    const auto openExportDialog = [&]() -> QPointer<QDialog> {
+        auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
+        for (auto* menu : vaultBtn->menu()->findChildren<QMenu*>()) {
+            for (auto* act : menu->actions()) {
+                if (act->text().contains(QStringLiteral("HTML"))) {
+                    act->trigger();
+                }
+            }
+        }
+        return m_window->findChild<QDialog*>(QStringLiteral("classicHtmlExportDialog"));
+    };
+
+    // Opening another file
+    m_window->openDatabase(firstPath, QStringLiteral("disposable"));
+    QTRY_VERIFY(host->isDatabaseOpened());
+    QWeakPointer<Database> firstDb(host->activeDatabase());
+    auto exportDialog = openExportDialog();
+    QVERIFY(exportDialog);
+    QSignalSpy lockingSpy(m_window.get(), &ModernWindow::vaultLocking);
+    m_window->openDatabase(secondPath, QStringLiteral("disposable"));
+    QTRY_VERIFY(host->isDatabaseOpened());
+    QCOMPARE(lockingSpy.count(), 1);
+    QTRY_VERIFY(exportDialog.isNull());
+    QTRY_VERIFY(firstDb.isNull());
+
+    // Creating or importing a database
+    QWeakPointer<Database> secondDb(host->activeDatabase());
+    exportDialog = openExportDialog();
+    QVERIFY(exportDialog);
+    auto newDb = QSharedPointer<Database>::create();
+    QVERIFY(newDb->setKey(m_key));
+    QVERIFY(QMetaObject::invokeMethod(m_window.get(),
+                                      "adoptNewDatabase",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QSharedPointer<Database>, newDb),
+                                      Q_ARG(bool, false)));
+    QCOMPARE(host->activeDatabase(), newDb);
+    QCOMPARE(lockingSpy.count(), 2);
+    QTRY_VERIFY(exportDialog.isNull());
+    QTRY_VERIFY(secondDb.isNull());
+    newDb->markAsClean();
+}
+
+void TestModernGui::testReloadClosesStaleDatabaseDialogs()
+{
+    config()->set(Config::AutoReloadOnChange, true);
+    const auto path = createDisposableVault(QStringLiteral("reload-stale-dialog.kdbx"));
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* host = GuiFrontendHost::activeHost();
+    QTRY_VERIFY(host->isDatabaseOpened());
+    QWeakPointer<Database> initialDb(host->activeDatabase());
+
+    auto* syncMenu = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"))->menu();
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    syncMenu->findChild<QAction*>(QStringLiteral("actionSetupRemoteSync"))->trigger();
+    QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>() != nullptr);
+
+    {
+        Database extDb;
+        QString err;
+        QVERIFY2(extDb.open(path, m_key, &err), qPrintable(err));
+        extDb.metadata()->setName(QStringLiteral("Changed on disk"));
+        QVERIFY2(extDb.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+    QVERIFY(QMetaObject::invokeMethod(
+        initialDb.toStrongRef().data(), "databaseFileChanged", Qt::DirectConnection, Q_ARG(bool, false)));
+
+    // The dialog edited the replaced Database object, so it must not stay open and accept changes
+    QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>() == nullptr);
+    QTRY_VERIFY(initialDb.isNull());
+    QCOMPARE(host->activeDatabase()->metadata()->name(), QStringLiteral("Changed on disk"));
+}
+
+void TestModernGui::testRemoteSyncStopsWhenVaultLocks()
+{
+    const auto remotePath = createDisposableVault(QStringLiteral("sync-lock-remote.kdbx"));
+    const auto otherPath = createDisposableVault(QStringLiteral("sync-lock-other.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("sync-lock-local.kdbx"));
+    const auto uploadedPath = m_dir.filePath(QStringLiteral("sync-lock-uploaded.kdbx"));
+    {
+        auto db = QSharedPointer<Database>::create();
+        QVERIFY(db->setKey(m_key));
+        RemoteSettings remoteSettings(db);
+        auto* params = new RemoteParams;
+        params->name = QStringLiteral("Cloud");
+        params->downloadCommand = QStringLiteral("mock-download");
+        params->downloadTimeoutMsec = 5000;
+        params->uploadCommand = QStringLiteral("mock-upload");
+        params->uploadTimeoutMsec = 5000;
+        remoteSettings.addRemoteParams(params);
+        remoteSettings.saveSettings();
+        QString err;
+        QVERIFY2(db->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
+
+    // The download blocks until the test has acted on the window from the nested event loop
+    QSemaphore downloadGate;
+    const auto resetRemoteHook = qScopeGuard([] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+    });
+    RemoteHandler::setRemoteProcessFunc([&downloadGate, remotePath, uploadedPath](QObject* parent) {
+        downloadGate.tryAcquire(1, 5000);
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, remotePath, uploadedPath));
+    });
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    auto* host = GuiFrontendHost::activeHost();
+    QTRY_VERIFY(host->isDatabaseOpened());
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* syncMenu = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"))->menu();
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
+    QVERIFY(cloudAction);
+
+    bool acted = false;
+    bool switchRefused = false;
+    QTimer::singleShot(50, m_window.get(), [&] {
+        const auto syncingDb = host->activeDatabase();
+        m_window->openDatabase(otherPath, QStringLiteral("disposable"));
+        switchRefused = syncingDb && host->activeDatabase() == syncingDb;
+        emit kpxcApp->lockRequested();
+        acted = true;
+        downloadGate.release();
+    });
+    cloudAction->trigger();
+    downloadGate.release();
+
+    QVERIFY(acted);
+    QVERIFY(switchRefused);
+    QCOMPARE(pages->currentIndex(), 0);
+    QVERIFY(!host->isDatabaseOpened());
+    QVERIFY(!QFileInfo::exists(uploadedPath));
+
+    // The lock must also leave the local file as it was
+    Database localDb;
+    QString err;
+    QVERIFY2(localDb.open(localPath, m_key, &err), qPrintable(err));
+    QVERIFY(localDb.rootGroup()->entriesRecursive().isEmpty());
+}
+
+void TestModernGui::testPrivacySettingsForNotesTotpAndSearch()
+{
+    const auto path = m_dir.filePath(QStringLiteral("privacy-settings.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Private"));
+        entry->setNotes(QStringLiteral("Recovery code 1234"));
+        entry->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
+        entry->setGroup(db.rootGroup());
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+    config()->set(Config::Security_HideNotes, true);
+    config()->set(Config::Security_HideTotpPreviewPanel, true);
+    config()->set(Config::Security_ClearSearch, true);
+    config()->set(Config::Security_ClearSearchTimeout, 1);
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewNotesValue")) != nullptr);
+
+    auto* notes = m_window->findChild<QLabel*>(QStringLiteral("viewNotesValue"));
+    auto* notesReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewNotesReveal"));
+    QVERIFY(notesReveal);
+    QVERIFY(!notes->text().contains(QStringLiteral("1234")));
+    notesReveal->click();
+    QCOMPARE(notes->text(), QStringLiteral("Recovery code 1234"));
+    notesReveal->click();
+    QVERIFY(!notes->text().contains(QStringLiteral("1234")));
+
+    static const QRegularExpression digit(QStringLiteral("[0-9]"));
+    auto* totp = m_window->findChild<QLabel*>(QStringLiteral("viewTotpCode"));
+    auto* totpReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewTotpReveal"));
+    QVERIFY(totp && totpReveal);
+    QVERIFY(!totp->text().contains(digit));
+    totpReveal->click();
+    QVERIFY(totp->text().contains(digit));
+    totpReveal->click();
+    QVERIFY(!totp->text().contains(digit));
+
+    // The search clears a set time after the field loses focus, and never while it is in use
+    auto* search = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    auto* clearTimer = m_window->findChild<QTimer*>(QStringLiteral("clearSearchTimer"));
+    QVERIFY(search && clearTimer);
+    search->setFocus();
+    search->setText(QStringLiteral("Private"));
+    QVERIFY(!clearTimer->isActive());
+    search->clearFocus();
+    QVERIFY(clearTimer->isActive());
+    QCOMPARE(clearTimer->interval(), 60000);
+    search->setFocus();
+    QVERIFY(!clearTimer->isActive());
+    search->clearFocus();
+    clearTimer->setInterval(1);
+    QTRY_VERIFY(search->text().isEmpty());
+}
+
 void TestModernGui::testLockClosesAndScrubsAllOpenModalVaultDialogs()
 {
     const auto vaultPath = m_dir.filePath(QStringLiteral("sec004-modal-lock.kdbx"));
@@ -5289,6 +5632,252 @@ void TestModernGui::testLockClosesAndScrubsAllOpenModalVaultDialogs()
         QTRY_VERIFY(mergeGuard.isNull());
         QTRY_VERIFY(weakDb.isNull());
         QVERIFY(QApplication::activeModalWidget() == nullptr);
+    }
+}
+
+void TestModernGui::testTier2PlainTextEscapingAndAutoTypeLockPurge()
+{
+    const auto origAutoReload = config()->get(Config::AutoReloadOnChange);
+    const auto restoreConfig = qScopeGuard([&] {
+        config()->set(Config::AutoReloadOnChange, origAutoReload);
+        AutoTypeQuickDialog::clearRecentState();
+    });
+
+    const QString htmlEntryTitle = QStringLiteral("<b style=\"color:red\"><img src=\"x\">CloneMe</b>");
+    const QString vaultPath = m_dir.filePath(QStringLiteral("sec005-<img src=x><b style=color:red>ext.kdbx"));
+    {
+        Database db;
+        QString err;
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setGroup(db.rootGroup());
+        entry->setTitle(htmlEntryTitle);
+        entry->setUsername(QStringLiteral("sec005-user"));
+        entry->setPassword(QStringLiteral("Sec005Secret!9"));
+        entry->setUrl(QStringLiteral("https://sec005.example"));
+        QVERIFY(db.setKey(m_key));
+        QVERIFY2(db.saveAs(vaultPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host && host->isDatabaseOpened());
+
+    // 1. SEC-005 (#8): cloneEntryInteractive subtitle enforces Qt::PlainText on entry titles with HTML tags
+    {
+        auto* moreBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton"));
+        QVERIFY(moreBtn && moreBtn->menu());
+        auto* cloneOptAct = moreBtn->menu()->findChild<QAction*>(QStringLiteral("actionCloneWithOptions"));
+        QVERIFY(cloneOptAct && cloneOptAct->isEnabled());
+
+        bool sawCloneDialog = false;
+        handleModalDialogByName(QStringLiteral("cloneEntryDialog"), [&](QDialog* dlg) {
+            auto* subtitle = dlg->findChild<QLabel*>(QStringLiteral("cloneDialogSubtitle"));
+            QVERIFY(subtitle);
+            QCOMPARE(subtitle->textFormat(), Qt::PlainText);
+            QVERIFY(subtitle->text().contains(htmlEntryTitle));
+            sawCloneDialog = true;
+            dlg->reject();
+        });
+        cloneOptAct->trigger();
+        QApplication::processEvents();
+        QVERIFY(sawCloneDialog);
+    }
+
+    // 2. SEC-005 (#8): IconPickerDialog title, selection, and status labels enforce Qt::PlainText
+    {
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* iconBtn = editor->findChild<QPushButton*>(QStringLiteral("editorIconButton"));
+        auto* cancelBtn = editor->findChild<QPushButton*>(QStringLiteral("editorCancel"));
+        QVERIFY(iconBtn && cancelBtn);
+
+        bool sawPicker = false;
+        handleModalDialogByName(QStringLiteral("iconPickerDialog"), [&](QDialog* dlg) {
+            auto* picker = qobject_cast<IconPickerDialog*>(dlg);
+            auto* selLabel = dlg->findChild<QLabel*>(QStringLiteral("iconPickerSelection"));
+            auto* statusLabel = dlg->findChild<QLabel*>(QStringLiteral("iconPickerStatus"));
+            QVERIFY(picker && selLabel && statusLabel);
+            QCOMPARE(selLabel->textFormat(), Qt::PlainText);
+            QCOMPARE(statusLabel->textFormat(), Qt::PlainText);
+            for (const auto* lbl : dlg->findChildren<QLabel*>()) {
+                if (!lbl->text().isEmpty()) {
+                    QCOMPARE(lbl->textFormat(), Qt::PlainText);
+                }
+            }
+
+            QString importErr;
+            QVERIFY(!picker->importCustomIconFromFile(m_dir.filePath(QStringLiteral("<b>missing.png")), &importErr));
+            QVERIFY(statusLabel->isVisible());
+            QCOMPARE(statusLabel->textFormat(), Qt::PlainText);
+            sawPicker = true;
+            dlg->reject();
+        });
+        iconBtn->click();
+        QApplication::processEvents();
+        QVERIFY(sawPicker);
+        cancelBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    }
+
+    // 3. SEC-005 (#8): handleDatabaseFileChanged HTML-escapes vault filename in both RichText MessageBox prompts
+    {
+        config()->set(Config::AutoReloadOnChange, false);
+        auto activeDb = host->activeDatabase();
+        QVERIFY(activeDb);
+
+        bool sawNonDirtyPrompt = false;
+        QString nonDirtyPromptText;
+        handleNextMessageBox([&](QMessageBox* box) {
+            sawNonDirtyPrompt = true;
+            nonDirtyPromptText = box->text();
+            for (auto* btn : box->buttons()) {
+                if (box->buttonRole(btn) == QMessageBox::NoRole) {
+                    btn->click();
+                    return;
+                }
+            }
+            box->reject();
+        });
+        QVERIFY(QMetaObject::invokeMethod(
+            activeDb.data(), "databaseFileChanged", Qt::DirectConnection, Q_ARG(bool, false)));
+        QVERIFY(sawNonDirtyPrompt);
+        QVERIFY(nonDirtyPromptText.contains(QStringLiteral("&lt;img src=x&gt;&lt;b style=color:red&gt;ext.kdbx")));
+        QVERIFY(!nonDirtyPromptText.contains(QStringLiteral("<img src=x>")));
+
+        bool sawDirtySavePrompt = false;
+        QString dirtySavePromptText;
+        handleNextMessageBox([&](QMessageBox* box) {
+            sawDirtySavePrompt = true;
+            dirtySavePromptText = box->text();
+            for (auto* btn : box->buttons()) {
+                if (box->buttonRole(btn) == QMessageBox::RejectRole) {
+                    btn->click();
+                    return;
+                }
+            }
+            box->reject();
+        });
+        QVERIFY(
+            QMetaObject::invokeMethod(activeDb.data(), "databaseFileChanged", Qt::DirectConnection, Q_ARG(bool, true)));
+        QVERIFY(sawDirtySavePrompt);
+        QVERIFY(dirtySavePromptText.contains(QStringLiteral("&lt;img src=x&gt;&lt;b style=color:red&gt;ext.kdbx")));
+        QVERIFY(!dirtySavePromptText.contains(QStringLiteral("<img src=x>")));
+    }
+
+    // 3b. SEC-005 (#8): delete/recycle confirmations interpolating vault-controlled entry titles use Qt::PlainText,
+    //     and ModernTheme::plainToolTip() neutralizes markup in vault/file-derived tooltips.
+    {
+        const auto origNoConfirm = config()->get(Config::Security_NoConfirmMoveEntryToRecycleBin);
+        config()->set(Config::Security_NoConfirmMoveEntryToRecycleBin, false);
+        const auto restoreNoConfirm =
+            qScopeGuard([&] { config()->set(Config::Security_NoConfirmMoveEntryToRecycleBin, origNoConfirm); });
+
+        auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+        QVERIFY(entries);
+        QTRY_COMPARE(entries->count(), 1);
+        entries->setCurrentRow(0);
+
+        auto* moreBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton"));
+        QVERIFY(moreBtn && moreBtn->menu());
+        QAction* deleteAct = nullptr;
+        for (auto* act : moreBtn->menu()->actions()) {
+            if (act->text() == QStringLiteral("Move to Recycle Bin")
+                || act->text() == QStringLiteral("Delete permanently…")) {
+                deleteAct = act;
+            }
+        }
+        QVERIFY(deleteAct);
+
+        bool sawDeletePrompt = false;
+        handleNextMessageBox([&](QMessageBox* box) {
+            sawDeletePrompt = true;
+            QCOMPARE(box->textFormat(), Qt::PlainText);
+            QVERIFY2(box->text().contains(htmlEntryTitle), qPrintable(box->text()));
+            box->reject();
+        });
+        deleteAct->trigger();
+        QTRY_VERIFY(sawDeletePrompt);
+        QApplication::processEvents();
+        QCOMPARE(entries->count(), 1);
+
+        QCOMPARE(ModernTheme::plainToolTip(QStringLiteral("/plain/path.kdbx")), QStringLiteral("/plain/path.kdbx"));
+        const auto safeTip = ModernTheme::plainToolTip(QStringLiteral("<b>x</b><img src=\"y\">\nline2"));
+        QVERIFY(!safeTip.contains(QStringLiteral("<img")));
+        QVERIFY(safeTip.contains(QStringLiteral("&lt;img")));
+        QVERIFY(safeTip.contains(QStringLiteral("<br")));
+    }
+
+    // 4. SEC-008 (#11) & SEC-009 (#15): AutoTypeQuickDialog enforces Qt::PlainText + escaped tooltip,
+    //    closes & drops QSharedPointer<Database> on lock, and never repopulates s_recentState via hideEvent()
+    {
+        AutoTypeQuickDialog::clearRecentState();
+        const QString spoofWindowTitle = QStringLiteral("<b style=\"color:red\"><img src=\"x\">SpoofBank</b>");
+
+        QWeakPointer<Database> weakDb;
+        QPointer<AutoTypeQuickDialog> dlgGuard;
+        {
+            auto activeDb = host->activeDatabase();
+            QVERIFY(activeDb);
+            weakDb = activeDb;
+            auto* entry = activeDb->rootGroup()->entries().value(0, nullptr);
+            QVERIFY(entry);
+
+            QList<QPair<Entry*, QString>> matches{{entry, entry->defaultAutoTypeSequence()}};
+            auto* rawDialog = host->createAutoTypeDialog(
+                matches, {activeDb}, {}, spoofWindowTitle, QString(), [](const QPair<Entry*, QString>&, bool) {});
+            auto* dlg = qobject_cast<AutoTypeQuickDialog*>(rawDialog);
+            QVERIFY(dlg);
+            dlgGuard = dlg;
+
+            auto* contextLabel = dlg->findChild<QLabel*>(QStringLiteral("autoTypeWindowContextLabel"));
+            auto* searchInput = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+            QVERIFY(contextLabel && searchInput);
+            QCOMPARE(contextLabel->textFormat(), Qt::PlainText);
+            QVERIFY(contextLabel->toolTip().contains(QStringLiteral("&lt;b")));
+            QVERIFY(!contextLabel->toolTip().contains(QStringLiteral("<img")));
+            for (const auto* lbl : dlg->findChildren<QLabel*>()) {
+                QCOMPARE(lbl->textFormat(), Qt::PlainText);
+            }
+
+            dlg->show();
+            QApplication::processEvents();
+            QVERIFY(dlg->isVisible());
+            searchInput->setText(QStringLiteral("TopSecretSearchQuery"));
+            QApplication::processEvents();
+        }
+
+        // Trigger lock while AutoTypeQuickDialog is still open on screen
+        emit kpxcApp->lockRequested();
+        QApplication::processEvents();
+
+        QCOMPARE(pages->currentIndex(), 0);
+        QTRY_VERIFY(dlgGuard.isNull());
+        QTRY_VERIFY(weakDb.isNull());
+
+        // Re-unlock within recent-state TTL and confirm "TopSecretSearchQuery" was NOT saved on lock
+        m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+        auto reopenedDb = host->activeDatabase();
+        QVERIFY(reopenedDb);
+        auto* reopenedEntry = reopenedDb->rootGroup()->entries().value(0, nullptr);
+        QVERIFY(reopenedEntry);
+
+        QList<QPair<Entry*, QString>> reopenedMatches{{reopenedEntry, reopenedEntry->defaultAutoTypeSequence()}};
+        auto* freshRaw = host->createAutoTypeDialog(
+            reopenedMatches, {reopenedDb}, {}, spoofWindowTitle, QString(), [](const QPair<Entry*, QString>&, bool) {});
+        QPointer<AutoTypeQuickDialog> freshDlg(qobject_cast<AutoTypeQuickDialog*>(freshRaw));
+        QVERIFY(freshDlg);
+        auto* freshSearch = freshDlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        QVERIFY(freshSearch);
+        QVERIFY2(freshSearch->text().isEmpty(), qPrintable(freshSearch->text()));
+        freshDlg->close();
+        QTRY_VERIFY(freshDlg.isNull());
     }
 }
 
@@ -6809,6 +7398,43 @@ void TestModernGui::testRemoteProcessPropagatesSshAuthSock()
 #endif
 }
 
+void TestModernGui::testMalformedPemKeysAreRejected()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    const auto toPem = [](const QByteArray& der, const QByteArray& type) {
+        return "-----BEGIN " + type + " PRIVATE KEY-----\n" + der.toBase64() + "\n-----END " + type
+               + " PRIVATE KEY-----\n";
+    };
+    const auto accepted = [&toPem](const QByteArray& der, const QByteArray& type) {
+        OpenSSHKey key;
+        return key.parsePKCS1PEM(toPem(der, type));
+    };
+
+    const Botan::RSA_PrivateKey rsa(Botan::system_rng(), 2048);
+    const auto bits = rsa.private_key_bits();
+    const QByteArray der(reinterpret_cast<const char*>(bits.data()), static_cast<int>(bits.size()));
+    QVERIFY(accepted(der, "RSA"));
+
+    // Every truncated copy of a valid key is refused
+    for (int size = 1; size < der.size(); size += 7) {
+        QVERIFY2(!accepted(der.left(size), "RSA"), qPrintable(QString::number(size)));
+    }
+
+    // Integers claiming to be far larger than the data are refused without allocating that much
+    const auto hugeInteger = QByteArray::fromHex("300e02010002847fffffff4142");
+    QVERIFY(!accepted(hugeInteger, "RSA"));
+    QVERIFY(!accepted(hugeInteger, "DSA"));
+
+    // Too few integers, and a negative integer
+    QVERIFY(!accepted(QByteArray::fromHex("3006020100020103"), "RSA"));
+    QVERIFY(!accepted(QByteArray::fromHex("3012020100020103020103020103020103020181"), "DSA"));
+    // The same structure is fine for DSA when all five integers are positive
+    QVERIFY(accepted(QByteArray::fromHex("3012020100020103020103020103020103020103"), "DSA"));
+#else
+    QSKIP("Requires SSH Agent support");
+#endif
+}
+
 void TestModernGui::testSshKeyTemplateWorkflow()
 {
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -6902,6 +7528,7 @@ void TestModernGui::testSshKeyTemplateWorkflow()
 
     titleEdit->setFocus();
     QTest::keyClicks(titleEdit, QStringLiteral("Deploy SSH Key"));
+    urlEdit->setText(QStringLiteral("ssh://deploy.example.com:8022"));
     auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
     QVERIFY(saveEditor);
     saveEditor->click();
@@ -6955,6 +7582,8 @@ void TestModernGui::testSshKeyTemplateWorkflow()
     copyCfgBtn->click();
     QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentityFile ~/.ssh/")));
     QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("IdentitiesOnly yes")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("Host deploy.example.com\n")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("    Port 8022\n")));
 
     copyPrivBtn->click();
     QTRY_VERIFY(QApplication::clipboard()->text().contains(QStringLiteral("-----BEGIN OPENSSH PRIVATE KEY-----")));
@@ -7168,6 +7797,25 @@ void TestModernGui::testManagedSshAgentSettingsAndIntegration()
     QVERIFY(!stillLoaded);
     QVERIFY(sshAgent()->isManagedAgentRunning());
 
+    // Replacing the vault with a new or imported one also removes its keys
+    m_window->openDatabase(dbPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(sshAgent()->checkIdentity(expectedKey, stillLoaded));
+    QVERIFY(stillLoaded);
+    auto replacementDb = QSharedPointer<Database>::create();
+    QVERIFY(replacementDb->setKey(m_key));
+    QVERIFY(QMetaObject::invokeMethod(m_window.get(),
+                                      "adoptNewDatabase",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QSharedPointer<Database>, replacementDb),
+                                      Q_ARG(bool, false)));
+    QCOMPARE(GuiFrontendHost::activeHost()->activeDatabase(), replacementDb);
+    QVERIFY(sshAgent()->checkIdentity(expectedKey, stillLoaded));
+    QVERIFY(!stillLoaded);
+    replacementDb->markAsClean();
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+
     // 5. Disabling SSH Agent in Settings stops the managed agent process and unlinks its socket
     enableCheck->setChecked(false);
     settingsWidget.saveSettings();
@@ -7197,6 +7845,209 @@ void TestModernGui::testManagedSshAgentSettingsAndIntegration()
     QVERIFY(!sshAgent()->isManagedAgentRunning());
 #else
     QSKIP("Managed SSH Agent test requires non-Windows SSHAgent support");
+#endif
+}
+
+void TestModernGui::testEditorClearSecretsScrubsDraftsAndStagedAttachments()
+{
+    // SEC-003 (#14): EntryEditorWidget::clearSecrets() must drop cached protected template drafts and staged
+    // attachment bytes so they cannot be resurrected (or linger in memory) after cancel/lock.
+    const auto path = createDisposableVault(QStringLiteral("sec003-editor.kdbx"));
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(pages && entries);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_COMPARE(entries->count(), 1);
+    entries->setCurrentRow(0);
+    QApplication::processEvents();
+
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QApplication::processEvents();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* templateCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    QVERIFY(templateCombo);
+    const int originalIndex = templateCombo->currentIndex();
+    const int cardIndex = templateCombo->findText(QStringLiteral("Credit Card"));
+    QVERIFY(cardIndex >= 0 && cardIndex != originalIndex);
+
+    const QString draftSecret = QStringLiteral("DraftCvv-Sec003");
+    auto cvvEdit = [&]() { return editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_CVV")); };
+
+    templateCombo->setCurrentIndex(cardIndex);
+    QApplication::processEvents();
+    QVERIFY(cvvEdit());
+    cvvEdit()->setFocus();
+    QTest::keyClicks(cvvEdit(), draftSecret);
+    QCOMPARE(cvvEdit()->text(), draftSecret);
+
+    // Positive control: switching away and back restores the protected draft from m_draftTemplateValues.
+    templateCombo->setCurrentIndex(originalIndex);
+    QApplication::processEvents();
+    templateCombo->setCurrentIndex(cardIndex);
+    QApplication::processEvents();
+    QVERIFY(cvvEdit());
+    QCOMPARE(cvvEdit()->text(), draftSecret);
+    templateCombo->setCurrentIndex(originalIndex);
+    QApplication::processEvents();
+
+    editor->addAttachmentData(QStringLiteral("sec003.bin"), QByteArray("SEC003-ATTACHMENT-BYTES"));
+    QVERIFY(editor->buildEdit().attachmentsToAdd.contains(QStringLiteral("sec003.bin")));
+
+    editor->clearSecrets();
+
+    QVERIFY(editor->buildEdit().attachmentsToAdd.isEmpty());
+    templateCombo->setCurrentIndex(cardIndex);
+    QApplication::processEvents();
+    QVERIFY(cvvEdit());
+    QVERIFY2(cvvEdit()->text().isEmpty(), qPrintable(cvvEdit()->text()));
+
+    handleNextMessageBox([](QMessageBox* box) {
+        if (auto* discard = box->button(QMessageBox::Discard)) {
+            discard->click();
+        } else {
+            box->reject();
+        }
+    });
+    editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+}
+
+void TestModernGui::testModernUpdateDialogAndBanner()
+{
+#ifndef KPXC_FEATURE_UPDATES
+    QSKIP("Update checks are disabled in this build");
+#else
+    auto* action = m_window->findChild<QAction*>(QStringLiteral("actionCheckForUpdates"));
+    QVERIFY(action);
+    QCOMPARE(action->text(), QStringLiteral("Updates & Previews…"));
+    action->trigger();
+
+    QPointer<ModernUpdateDialog> dlg;
+    QTRY_VERIFY((dlg = m_window->findChild<ModernUpdateDialog*>()) != nullptr);
+    QVERIFY(dlg->isVisible());
+
+    ModernReleaseUpdateHelper::ReleaseCatalog catalog;
+    ModernReleaseUpdateHelper::ReleaseInfo stableNew;
+    stableNew.channel = ModernReleaseUpdateHelper::ReleaseChannel::Stable;
+    stableNew.tagName = QStringLiteral("2.8.0-modern-gui.4");
+    stableNew.versionName = QStringLiteral("2.8.0-modern-gui.4");
+    stableNew.buildNumber = 4;
+    stableNew.commitSha = QStringLiteral("1111111222222233333333444444445555555566");
+    stableNew.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T12:00:00Z"), Qt::ISODate).toUTC();
+    stableNew.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-modern-gui.4"));
+    stableNew.appImageAsset.name = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage");
+    stableNew.appImageAsset.size = 54 * 1024 * 1024;
+    stableNew.hasSigningAssets = true;
+    stableNew.installState = ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable;
+    stableNew.bodyPlainSummary = QStringLiteral("Adds signed Ed25519 AppImage updates and PR previews.");
+
+    ModernReleaseUpdateHelper::ReleaseInfo stableCur = stableNew;
+    stableCur.tagName = QStringLiteral("2.8.0-modern-gui.3");
+    stableCur.versionName = QStringLiteral("2.8.0-modern-gui.3");
+    stableCur.buildNumber = 3;
+    stableCur.installState = ModernReleaseUpdateHelper::ReleaseInstallState::Installed;
+    stableCur.bodyPlainSummary = QStringLiteral("Current installed build.");
+
+    ModernReleaseUpdateHelper::ReleaseInfo stableOld = stableNew;
+    stableOld.tagName = QStringLiteral("2.8.0-modern-gui.2");
+    stableOld.versionName = QStringLiteral("2.8.0-modern-gui.2");
+    stableOld.buildNumber = 2;
+    stableOld.installState = ModernReleaseUpdateHelper::ReleaseInstallState::OlderBuild;
+    stableOld.bodyPlainSummary = QStringLiteral("Previous stable release.");
+
+    ModernReleaseUpdateHelper::ReleaseInfo preview;
+    preview.channel = ModernReleaseUpdateHelper::ReleaseChannel::Preview;
+    preview.tagName = QStringLiteral("pr-34");
+    preview.prNumber = 34;
+    preview.prTitle = QStringLiteral("Fix Wayland Auto-Type Shift Latch");
+    preview.versionName = QStringLiteral("2.8.0-modern-gui.0-pr.34.12");
+    preview.buildNumber = 12;
+    preview.commitSha = QStringLiteral("764d22d");
+    preview.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T14:00:00Z"), Qt::ISODate).toUTC();
+    preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/pull/34"));
+    preview.appImageAsset.name = QStringLiteral("KeePassXC-Modern-pr-34-x86_64.AppImage");
+    preview.appImageAsset.size = 55 * 1024 * 1024;
+    preview.hasSigningAssets = false;
+    preview.installState = ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel;
+    preview.bodyPlainSummary = QStringLiteral("Resolves Shift-latching on KDE/KWin Wayland portals.");
+
+    catalog.stableReleases = {stableNew, stableCur, stableOld};
+    catalog.previewReleases = {preview};
+    catalog.latestStable = stableNew;
+    catalog.hasStableUpdate = true;
+
+    // 1. Unconfigured signing key fails closed (install buttons disabled)
+    ModernReleaseUpdateHelper::CurrentAppIdentity noKeyId;
+    noKeyId.version = QStringLiteral("2.8.0-modern-gui.3");
+    noKeyId.buildNumber = 3;
+    noKeyId.channel = QStringLiteral("stable");
+    noKeyId.commitSha = QStringLiteral("aaaaaaa");
+    noKeyId.runningFromAppImage = true;
+    noKeyId.appImageWritable = true;
+    noKeyId.appImagePath = QStringLiteral("/home/user/Applications/KeePassXC-Modern.AppImage");
+    noKeyId.arch = QStringLiteral("x86_64");
+    dlg->setCatalogForTesting(catalog, noKeyId);
+
+    for (auto* label : dlg->findChildren<QLabel*>()) {
+        QCOMPARE(label->textFormat(), Qt::PlainText);
+    }
+    auto* tabs = dlg->findChild<QTabWidget*>(QStringLiteral("updateChannelTabs"));
+    QVERIFY(tabs);
+    QCOMPARE(tabs->tabText(0), QStringLiteral("Stable"));
+    QCOMPARE(tabs->tabText(1), QStringLiteral("Previews (1)"));
+
+    auto* updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.4"));
+    QVERIFY(updateBtn && !updateBtn->isEnabled());
+
+    // 2. Configured key enables writable AppImage install actions with channel-aware labels
+    auto keyId = noKeyId;
+    keyId.pinnedEd25519PubKey = QByteArray(32, '\x42');
+    dlg->setCatalogForTesting(catalog, keyId);
+    updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.4"));
+    auto* installedBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.3"));
+    auto* rollbackBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.2"));
+    auto* previewBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_pr-34"));
+    QVERIFY(updateBtn && installedBtn && rollbackBtn && previewBtn);
+    QVERIFY(updateBtn->isEnabled());
+    QCOMPARE(updateBtn->text(), QStringLiteral("Install && Restart"));
+    QCOMPARE(installedBtn->text(), QStringLiteral("Reinstall"));
+    QCOMPARE(rollbackBtn->text(), QStringLiteral("Rollback && Restart"));
+    QCOMPARE(previewBtn->text(), QStringLiteral("Switch && Restart"));
+    QVERIFY(!previewBtn->isEnabled());
+
+    // 3. Opt-in auto-check toggle persists
+    auto* autoCheck = dlg->findChild<QCheckBox*>(QStringLiteral("updateAutoCheckBox"));
+    QVERIFY(autoCheck);
+    autoCheck->setChecked(true);
+    QVERIFY(config()->get(Config::GUI_ModernUpdateAutoCheck).toBool());
+    autoCheck->setChecked(false);
+    QVERIFY(!config()->get(Config::GUI_ModernUpdateAutoCheck).toBool());
+
+    dlg->close();
+    QTRY_VERIFY(dlg.isNull());
+
+    // 4. Floating update banner does not shift main stacked widget geometry and Dismiss persists tag
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    const QRect beforeGeom = pages->geometry();
+    QVERIFY(QMetaObject::invokeMethod(m_window.get(),
+                                      "showUpdateBanner",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
+                                      Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
+                                      Q_ARG(QString, QStringLiteral("Signed stable update available."))));
+    auto* banner = m_window->findChild<QFrame*>(QStringLiteral("updateAvailableBanner"));
+    auto* dismissBtn = m_window->findChild<QPushButton*>(QStringLiteral("updateBannerDismissButton"));
+    QVERIFY(banner && dismissBtn);
+    QTRY_VERIFY(banner->isVisible());
+    QCOMPARE(pages->geometry(), beforeGeom);
+
+    dismissBtn->click();
+    QTRY_VERIFY(!banner->isVisible());
+    QCOMPARE(config()->get(Config::GUI_ModernUpdateDismissedTag).toString(), QStringLiteral("2.8.0-modern-gui.4"));
 #endif
 }
 

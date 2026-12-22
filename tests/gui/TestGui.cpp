@@ -2736,6 +2736,40 @@ void TestGui::testGuiFrontendRegistryAndThemeSettings()
     QCOMPARE(GuiFrontendRegistry::resolveId(QStringLiteral("unknown"), QStringLiteral("alt")), QStringLiteral("alt"));
     QCOMPARE(GuiFrontendRegistry::resolveId({}, QStringLiteral("unknown")), QStringLiteral("classic"));
 
+    // SEC-001 (#13): --app-id / KEEPASSXC_APP_ID reverse-DNS format & 64-byte bound validation
+    const QString defaultId = GuiFrontendRegistry::defaultAppId();
+    QCOMPARE(defaultId, QStringLiteral("org.keepassxc.KeePassXC"));
+    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QString()), defaultId);
+    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral("   ")), defaultId);
+    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral("org.keepassxc.KeePassXC")), defaultId);
+    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral(" org.keepassxc.KeePassXC.Modern ")),
+             QStringLiteral("org.keepassxc.KeePassXC.Modern"));
+    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(QStringLiteral("io.github.wmdanor.keepassxc_modern-dev1")),
+             QStringLiteral("io.github.wmdanor.keepassxc_modern-dev1"));
+    // Exactly 64 ASCII chars passes; 65 ASCII chars falls back to defaultId
+    const QString exact64 = QStringLiteral("org.keepassxc.") + QString(50, QLatin1Char('a'));
+    QCOMPARE(exact64.size(), 64);
+    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(exact64), exact64);
+    QCOMPARE(GuiFrontendRegistry::sanitizeAppId(exact64 + QLatin1Char('b')), defaultId);
+    // Reject path traversal / malformed segments / leading digits or hyphens / non-ASCII / single segment
+    for (const QString& badId : {
+             QStringLiteral(".."),
+             QStringLiteral("."),
+             QStringLiteral(".org.keepassxc"),
+             QStringLiteral("org.keepassxc."),
+             QStringLiteral("org..keepassxc"),
+             QStringLiteral("-org.keepassxc"),
+             QStringLiteral("org.-keepassxc"),
+             QStringLiteral("org.keepassxc-"),
+             QStringLiteral("1org.keepassxc"),
+             QStringLiteral("org.1keepassxc"),
+             QStringLiteral("single_segment_only"),
+             QStringLiteral("bad/id;rm -rf"),
+             QStringLiteral("org.keepassxc.Äpp"),
+         }) {
+        QCOMPARE(GuiFrontendRegistry::sanitizeAppId(badId), defaultId);
+    }
+
     triggerAction("actionSettings");
     QVERIFY(settingsWidget->isVisible());
     auto* interfaceCombo = settingsWidget->findChild<QComboBox*>(QStringLiteral("interfaceComboBox"));
