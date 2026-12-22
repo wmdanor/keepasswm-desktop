@@ -121,6 +121,18 @@ QByteArray GlobalShortcutsPortal::sanitizeActivationToken(const QVariantMap& opt
     return bytes;
 }
 
+QString GlobalShortcutsPortal::unavailableMessage(bool portalAvailable, const QString& error, const QString& appId)
+{
+    if (!portalAvailable) {
+        return tr("The XDG Desktop Portal for global shortcuts is not available on this system.");
+    }
+    // The portal looks up host apps by the file name of their desktop entry
+    return tr("The XDG Desktop Portal refused to set up global shortcuts: %1\n\n"
+              "It only accepts apps with a menu entry file named after their app ID. "
+              "Check that %2 exists in ~/.local/share/applications, then restart KeePassXC.")
+        .arg(error.toHtmlEscaped(), QStringLiteral("%1.desktop").arg(appId).toHtmlEscaped());
+}
+
 bool GlobalShortcutsPortal::isAvailable() const
 {
     return s_shortcutsInterface->version() > 0;
@@ -145,7 +157,7 @@ void GlobalShortcutsPortal::configureShortcuts()
     if (!isAvailable() || !hasSession()) {
         MessageBox::warning(parentWidget,
                             tr("KeePassXC - Global Shortcuts"),
-                            tr("The XDG Desktop Portal for global shortcuts is not available on this system."));
+                            unavailableMessage(isAvailable(), m_sessionError, QGuiApplication::desktopFileName()));
         return;
     }
 
@@ -212,6 +224,7 @@ void GlobalShortcutsPortal::createSession()
         if (createSessionResponse != 0) {
             qWarning() << "GlobalShortcutsPortal::createSession CreateSession got unexpected response from portal:"
                        << createSessionResponse;
+            m_sessionError = tr("unexpected response %1").arg(createSessionResponse);
             closeSession();
             return;
         }
@@ -233,7 +246,8 @@ void GlobalShortcutsPortal::createSession()
     });
     reply.waitForFinished();
     if (reply.isError()) {
-        qWarning() << "Failed to create Global Shortcuts session" << reply.error().message();
+        m_sessionError = reply.error().message();
+        qWarning() << "Failed to create Global Shortcuts session" << m_sessionError;
         if (isCurrentSession(expectedSessionPath)) {
             closeSession();
         }
