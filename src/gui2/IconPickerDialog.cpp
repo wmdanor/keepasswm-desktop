@@ -99,6 +99,7 @@ IconPickerDialog::IconPickerDialog(VaultSession* session,
     auto* tileLayout = new QHBoxLayout(iconTile);
     tileLayout->setContentsMargins(4, 4, 4, 4);
     m_previewLabel = new QLabel(iconTile);
+    m_previewLabel->setTextFormat(Qt::PlainText);
     m_previewLabel->setObjectName(QStringLiteral("iconPickerPreview"));
     m_previewLabel->setAlignment(Qt::AlignCenter);
     m_previewLabel->setFixedSize(36, 36);
@@ -108,8 +109,11 @@ IconPickerDialog::IconPickerDialog(VaultSession* session,
     auto* headingCol = new QVBoxLayout;
     headingCol->setSpacing(2);
     auto* titleLabel = new QLabel(tr("Choose Icon"), this);
+    titleLabel->setTextFormat(Qt::PlainText);
     titleLabel->setProperty("role", QStringLiteral("entryTitle"));
     m_selectionLabel = new QLabel(this);
+    m_selectionLabel->setObjectName(QStringLiteral("iconPickerSelection"));
+    m_selectionLabel->setTextFormat(Qt::PlainText);
     m_selectionLabel->setProperty("role", QStringLiteral("infoText"));
     headingCol->addWidget(titleLabel);
     headingCol->addWidget(m_selectionLabel);
@@ -219,6 +223,7 @@ IconPickerDialog::IconPickerDialog(VaultSession* session,
 
     m_statusLabel = new QLabel(this);
     m_statusLabel->setObjectName(QStringLiteral("iconPickerStatus"));
+    m_statusLabel->setTextFormat(Qt::PlainText);
     m_statusLabel->setProperty("role", QStringLiteral("infoText"));
     m_statusLabel->setWordWrap(true);
     m_statusLabel->setVisible(false);
@@ -431,8 +436,8 @@ void IconPickerDialog::populateCustomIcons(const QUuid& selectUuid)
         pixmap.loadFromData(custom.at(i).data);
         auto* item = new QListWidgetItem(QIcon(pixmap), QString(), m_customList);
         item->setData(Qt::UserRole, custom.at(i).id);
-        item->setToolTip(custom.at(i).name.isEmpty() ? custom.at(i).id.toString(QUuid::WithoutBraces)
-                                                     : custom.at(i).name);
+        item->setToolTip(ModernTheme::plainToolTip(
+            custom.at(i).name.isEmpty() ? custom.at(i).id.toString(QUuid::WithoutBraces) : custom.at(i).name));
         if (!selectUuid.isNull() && custom.at(i).id == selectUuid) {
             selectRow = i;
         }

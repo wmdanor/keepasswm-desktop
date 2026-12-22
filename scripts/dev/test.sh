@@ -108,13 +108,16 @@ import time
 
 bin_path = sys.argv[1]
 cases = [
-    ("default_classic", None, [], ""),
-    ("config_modern", None, [], "[GUI]\nInterface=modern\n"),
-    ("env_override_classic", "classic", [], "[GUI]\nInterface=modern\n"),
-    ("invalid_app_id_sanitized", "modern", ["--app-id", "bad/id;rm -rf"], "[GUI]\nInterface=modern\n"),
+    ("default_classic", None, [], "", False),
+    ("config_modern", None, [], "[GUI]\nInterface=modern\n", False),
+    ("env_override_classic", "classic", [], "[GUI]\nInterface=modern\n", False),
+    ("invalid_app_id_sanitized", "modern", ["--app-id", "bad/id;rm -rf"], "[GUI]\nInterface=modern\n", True),
+    ("oversized_app_id_sanitized", "modern", ["--app-id", "org.keepassxc." + ("a" * 90)], "[GUI]\nInterface=modern\n", True),
+    ("dotdot_app_id_sanitized", "modern", ["--app-id", ".."], "[GUI]\nInterface=modern\n", True),
+    ("valid_custom_app_id_ipc", "modern", ["--app-id", "org.keepassxc.KeePassXC.Modern"], "[GUI]\nInterface=modern\n", True),
 ]
 
-for name, env_override, extra_args, ini_content in cases:
+for name, env_override, extra_args, ini_content, verify_lock_ipc in cases:
     root = tempfile.mkdtemp(prefix=f"kpxc_smoke_{name}_")
     try:
         for sub in ("home", "cfg", "run", "tmp"):
@@ -156,6 +159,25 @@ for name, env_override, extra_args, ini_content in cases:
             print(f"FAIL [{name}]: exited early with code {early}\nstdout:\n{out}\nstderr:\n{err}", file=sys.stderr)
             sys.exit(1)
 
+        if verify_lock_ipc:
+            lock_res = subprocess.run(
+                [bin_path, "--config", cfg_file, "--localconfig", local_cfg, *extra_args, "--lock"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            combined = f"{lock_res.stdout}\n{lock_res.stderr}"
+            if lock_res.returncode != 0 or "Databases have been locked." not in combined:
+                proc.kill()
+                proc.wait()
+                print(
+                    f"FAIL [{name}]: --lock IPC failed (rc={lock_res.returncode})\noutput:\n{combined}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
         proc.terminate()
         try:
             rc = proc.wait(timeout=10)
@@ -169,7 +191,7 @@ for name, env_override, extra_args, ini_content in cases:
         if rc != 0:
             print(f"FAIL [{name}]: exited on SIGTERM with rc={rc}\nstderr:\n{err}", file=sys.stderr)
             sys.exit(1)
-        print(f"PASS smoke [{name}]: alive >2.0s, clean SIGTERM rc=0")
+        print(f"PASS smoke [{name}]: alive >2.0s{', --lock IPC ok' if verify_lock_ipc else ''}, clean SIGTERM rc=0")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 PY

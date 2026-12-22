@@ -164,6 +164,46 @@ void GuiFrontendRegistry::persistId(const QString& id)
     qunsetenv("KEEPASSXC_GUI");
 }
 
+QString GuiFrontendRegistry::defaultAppId()
+{
+    return QStringLiteral("org.keepassxc.KeePassXC");
+}
+
+QString GuiFrontendRegistry::sanitizeAppId(const QString& candidate)
+{
+    const QString fallback = defaultAppId();
+    const QString trimmed = candidate.trimmed();
+    if (trimmed.isEmpty() || trimmed.size() > 64) {
+        return fallback;
+    }
+
+    const QStringList segments = trimmed.split(QLatin1Char('.'));
+    if (segments.size() < 2) {
+        return fallback;
+    }
+
+    for (const QString& segment : segments) {
+        if (segment.isEmpty()) {
+            return fallback;
+        }
+        const ushort first = segment.front().unicode();
+        const bool firstIsAsciiAlpha = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z');
+        if (!firstIsAsciiAlpha || segment.back() == QLatin1Char('-')) {
+            return fallback;
+        }
+        for (const QChar ch : segment) {
+            const ushort u = ch.unicode();
+            const bool isAsciiAlpha = (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z');
+            const bool isAsciiDigit = (u >= '0' && u <= '9');
+            if (!isAsciiAlpha && !isAsciiDigit && u != '_' && u != '-') {
+                return fallback;
+            }
+        }
+    }
+
+    return trimmed;
+}
+
 GuiFrontendHost::GuiFrontendHost(Callbacks callbacks, QObject* parent)
     : QObject(parent)
     , m_callbacks(std::move(callbacks))

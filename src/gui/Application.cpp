@@ -27,6 +27,7 @@
 #include "gui/styles/dark/DarkStyle.h"
 #include "gui/styles/light/LightStyle.h"
 
+#include <QCryptographicHash>
 #include <QFileInfo>
 #include <QFileOpenEvent>
 #include <QLocalSocket>
@@ -45,6 +46,7 @@
 namespace
 {
     constexpr int WaitTimeoutMSec = 150;
+    constexpr int MaxUnixSocketPathBytes = 96;
     const char BlockSizeProperty[] = "blockSize";
     int g_OriginalFontSize = 0;
 } // namespace
@@ -66,6 +68,7 @@ Application::Application(int& argc, char** argv)
 #endif
 
     // Build identifier
+    const QString tempDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
     auto identifier = QStringLiteral("keepassxc");
     auto username = Tools::cleanUsername();
     if (!username.isEmpty()) {
@@ -75,6 +78,18 @@ Application::Application(int& argc, char** argv)
     if (!desktopName.isEmpty() && desktopName != QLatin1String("org.keepassxc.KeePassXC")) {
         auto appSuffix = desktopName;
         appSuffix.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("_"));
+#ifdef QT_DEBUG
+        const QString candidateSocket =
+            tempDir + QLatin1Char('/') + identifier + QLatin1Char('-') + appSuffix + QStringLiteral("-DEBUG.socket");
+#else
+        const QString candidateSocket =
+            tempDir + QLatin1Char('/') + identifier + QLatin1Char('-') + appSuffix + QStringLiteral(".socket");
+#endif
+        if (appSuffix.size() > 64 || candidateSocket.toUtf8().size() >= MaxUnixSocketPathBytes) {
+            const auto digest =
+                QCryptographicHash::hash(desktopName.toUtf8(), QCryptographicHash::Sha256).toHex().left(16);
+            appSuffix = QStringLiteral("id-") + QString::fromLatin1(digest);
+        }
         identifier += QChar('-') + appSuffix;
     }
 #ifdef QT_DEBUG
@@ -87,7 +102,7 @@ Application::Application(int& argc, char** argv)
 
     // According to documentation we should use RuntimeLocation on *nixes, but even Qt doesn't respect
     // this and creates sockets in TempLocation, so let's be consistent.
-    m_lockFile = new QLockFile(QStandardPaths::writableLocation(QStandardPaths::TempLocation) + "/" + lockName);
+    m_lockFile = new QLockFile(tempDir + "/" + lockName);
     m_lockFile->setStaleLockTime(0);
     m_lockFile->tryLock();
 
@@ -98,7 +113,12 @@ Application::Application(int& argc, char** argv)
     switch (m_lockFile->error()) {
     case QLockFile::NoError:
         // No existing lock was found, start listener
-        m_lockServer.listen(m_socketName);
+        if (!m_lockServer.listen(m_socketName)) {
+            qWarning() << QObject::tr("Failed to start single-instance IPC socket (%1): %2")
+                              .arg(m_socketName, m_lockServer.errorString())
+                              .toUtf8()
+                              .constData();
+        }
         break;
     case QLockFile::LockFailedError: {
         if (config()->get(Config::SingleInstance).toBool()) {
@@ -124,7 +144,12 @@ Application::Application(int& argc, char** argv)
                 m_lockFile->removeStaleLockFile();
                 m_lockFile->tryLock();
                 // start the listen server
-                m_lockServer.listen(m_socketName);
+                if (!m_lockServer.listen(m_socketName)) {
+                    qWarning() << QObject::tr("Failed to start single-instance IPC socket (%1): %2")
+                                      .arg(m_socketName, m_lockServer.errorString())
+                                      .toUtf8()
+                                      .constData();
+                }
             }
         }
         break;

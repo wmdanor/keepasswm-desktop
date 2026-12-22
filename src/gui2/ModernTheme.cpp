@@ -21,6 +21,7 @@
 #include <QIcon>
 #include <QPainter>
 #include <QPixmap>
+#include <QTextDocument>
 
 #include <algorithm>
 #include <cmath>
@@ -53,6 +54,11 @@ namespace
 
 namespace ModernTheme
 {
+    QString plainToolTip(const QString& text)
+    {
+        return Qt::mightBeRichText(text) ? Qt::convertFromPlainText(text, Qt::WhiteSpaceNormal) : text;
+    }
+
     ModernColors colors(const QPalette& palette)
     {
         ModernColors c;

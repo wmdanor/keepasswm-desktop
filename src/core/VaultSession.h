@@ -627,6 +627,13 @@ public:
 
     static PasswordStrength evaluatePassword(const QString& password);
     static QVector<PasswordHealthResult> evaluatePasswordBatch(QVector<PasswordHealthTask> tasks);
+    // Securely zero a secret buffer before releasing it. Shared (copy-on-write) buffers are only released, never
+    // detached-and-zeroed, because their storage is still owned by another live value (e.g. the Entry itself).
+    static void scrubSecret(QString& value);
+    static void scrubSecret(QByteArray& value);
+    // HMAC-SHA256 of a password keyed with a random per-unlock secret. Used for the strength cache and reuse
+    // detection so digests cannot be correlated across sessions or brute-forced offline without the session key.
+    QByteArray sessionPasswordDigest(const QString& password) const;
     static PasswordOptions defaultPasswordOptions();
     static QString generatePassword(const PasswordOptions& options, QString* error = nullptr);
     static bool isPassphraseAvailable();
@@ -650,9 +657,11 @@ private:
     void connectDatabaseSnapshotSignals();
     PasswordStrength
     cachedStrengthForEntry(const Entry& entry, bool computeIfMissing = true, bool* cacheHit = nullptr) const;
+    void resetPasswordDigestState();
 
     QSharedPointer<Database> m_database;
     mutable QHash<QUuid, QPair<QByteArray, PasswordStrength>> m_strengthCache;
+    QByteArray m_digestKey;
     mutable QSharedPointer<const VaultSnapshot> m_snapshotCache;
     QVector<QMetaObject::Connection> m_dbSnapshotConns;
     bool m_busy = false;

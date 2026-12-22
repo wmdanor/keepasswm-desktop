@@ -56,6 +56,9 @@ public:
     static void clearRecentState();
     static qint64 recentStateTtlMs();
 
+public slots:
+    void abortOnLock();
+
 protected:
     bool eventFilter(QObject* obj, QEvent* event) override;
     void changeEvent(QEvent* event) override;

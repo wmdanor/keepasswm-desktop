@@ -67,16 +67,7 @@ namespace
 {
     QString sanitizeAppId(const QString& candidate)
     {
-        const QString trimmed = candidate.trimmed();
-        if (trimmed.isEmpty()) {
-            return QStringLiteral("org.keepassxc.KeePassXC");
-        }
-        for (const QChar ch : trimmed) {
-            if (!ch.isLetterOrNumber() && ch != QLatin1Char('.') && ch != QLatin1Char('_') && ch != QLatin1Char('-')) {
-                return QStringLiteral("org.keepassxc.KeePassXC");
-            }
-        }
-        return trimmed;
+        return GuiFrontendRegistry::sanitizeAppId(candidate);
     }
 
     QString earlyAppId(int argc, char** argv)

@@ -165,7 +165,7 @@ private:
     void chooseDatabase();
     void createNewDatabase();
     void importDatabase();
-    void adoptNewDatabase(const QSharedPointer<Database>& database, bool promptSavePath);
+    Q_INVOKABLE void adoptNewDatabase(const QSharedPointer<Database>& database, bool promptSavePath);
     void recordRecentDatabase(const QString& path);
     void saveLastDatabase();
     void unlock(const QString& password);
@@ -175,6 +175,10 @@ private:
                                bool fromQuickDialog = false);
     void lock();
     void dismissVaultDialogsOnLock();
+    void closeCurrentDatabase();
+    bool closeStaleDatabaseDialogs();
+    bool isSyncBlockingDatabaseChange();
+    void updateClearSearchTimer();
     bool save();
     bool saveAs();
     bool saveBackup();
@@ -362,6 +366,7 @@ private:
     quint64 m_fileHashGeneration = 0;
     bool m_healthScanActive = false;
     QTimer m_searchDebounceTimer;
+    QTimer m_clearSearchTimer;
     QTimer m_entryBatchTimer;
     QTimer m_entriesBusyTimer;
     QList<VaultSession::EntryItem> m_pendingEntryMatches;

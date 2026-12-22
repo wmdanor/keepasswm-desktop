@@ -73,7 +73,8 @@ namespace ClassicBridge
                                     const QSharedPointer<Database>& db,
                                     const QString& profileName,
                                     std::function<bool(QString*)> saveLocalDb,
-                                    std::function<void(const QString&)> onProgress = {});
+                                    std::function<void(const QString&)> onProgress = {},
+                                    std::function<bool()> isSessionValid = {});
     bool mergeDatabaseFromFile(QWidget* parent,
                                const QSharedPointer<Database>& db,
                                const QString& filePath,
