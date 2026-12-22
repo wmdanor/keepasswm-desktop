@@ -84,6 +84,9 @@
 #include "sshagent/OpenSSHKey.h"
 #include "sshagent/OpenSSHKeyGen.h"
 #include "sshagent/SSHAgent.h"
+
+#include <botan/rsa.h>
+#include <botan/system_rng.h>
 #endif
 #include "util/TemporaryFile.h"
 
@@ -359,6 +362,7 @@ private slots:
     void testEditableProtectedPasswordTemplateAndCustomFields();
     void testRemoteProcessPropagatesSshAuthSock();
     void testSshKeyTemplateWorkflow();
+    void testMalformedPemKeysAreRejected();
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
@@ -7391,6 +7395,43 @@ void TestModernGui::testRemoteProcessPropagatesSshAuthSock()
     QCOMPARE(proc.readOutput().trimmed(), expectedSock);
 #else
     QSKIP("SSH Agent socket propagation test requires non-Windows SSHAgent support");
+#endif
+}
+
+void TestModernGui::testMalformedPemKeysAreRejected()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    const auto toPem = [](const QByteArray& der, const QByteArray& type) {
+        return "-----BEGIN " + type + " PRIVATE KEY-----\n" + der.toBase64() + "\n-----END " + type
+               + " PRIVATE KEY-----\n";
+    };
+    const auto accepted = [&toPem](const QByteArray& der, const QByteArray& type) {
+        OpenSSHKey key;
+        return key.parsePKCS1PEM(toPem(der, type));
+    };
+
+    const Botan::RSA_PrivateKey rsa(Botan::system_rng(), 2048);
+    const auto bits = rsa.private_key_bits();
+    const QByteArray der(reinterpret_cast<const char*>(bits.data()), static_cast<int>(bits.size()));
+    QVERIFY(accepted(der, "RSA"));
+
+    // Every truncated copy of a valid key is refused
+    for (int size = 1; size < der.size(); size += 7) {
+        QVERIFY2(!accepted(der.left(size), "RSA"), qPrintable(QString::number(size)));
+    }
+
+    // Integers claiming to be far larger than the data are refused without allocating that much
+    const auto hugeInteger = QByteArray::fromHex("300e02010002847fffffff4142");
+    QVERIFY(!accepted(hugeInteger, "RSA"));
+    QVERIFY(!accepted(hugeInteger, "DSA"));
+
+    // Too few integers, and a negative integer
+    QVERIFY(!accepted(QByteArray::fromHex("3006020100020103"), "RSA"));
+    QVERIFY(!accepted(QByteArray::fromHex("3012020100020103020103020103020103020181"), "DSA"));
+    // The same structure is fine for DSA when all five integers are positive
+    QVERIFY(accepted(QByteArray::fromHex("3012020100020103020103020103020103020103"), "DSA"));
+#else
+    QSKIP("Requires SSH Agent support");
 #endif
 }
 

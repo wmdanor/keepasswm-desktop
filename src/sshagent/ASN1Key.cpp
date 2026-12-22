@@ -20,94 +20,52 @@
 #include "BinaryStream.h"
 #include "OpenSSHKey.h"
 
+#include <botan/ber_dec.h>
+#include <botan/bigint.h>
+
 namespace
 {
-    constexpr quint8 TAG_INT = 0x02;
-    constexpr quint8 TAG_SEQUENCE = 0x30;
-    constexpr quint8 KEY_ZERO = 0x0;
-
-    bool nextTag(BinaryStream& stream, quint8& tag, quint32& len)
+    // Decode SEQUENCE { INTEGER 0, INTEGER... } and return the integers as SSH mpint payloads.
+    // Returns an empty list if the data is truncated, malformed, or does not hold exactly count integers.
+    QList<QByteArray> readIntegers(const QByteArray& ba, int count)
     {
-        stream.read(tag);
-
-        quint8 lenByte;
-        stream.read(lenByte);
-
-        if (lenByte & 0x80) {
-            quint32 bytes = lenByte & ~0x80;
-            if (bytes == 1) {
-                stream.read(lenByte);
-                len = lenByte;
-            } else if (bytes == 2) {
-                quint16 lenShort;
-                stream.read(lenShort);
-                len = lenShort;
-            } else if (bytes == 4) {
-                stream.read(len);
-            } else {
-                return false;
+        try {
+            QList<QByteArray> integers;
+            Botan::BER_Decoder decoder(reinterpret_cast<const uint8_t*>(ba.constData()), ba.size());
+#ifdef WITH_BOTAN3
+            auto sequence = decoder.start_sequence();
+#else
+            auto sequence = decoder.start_cons(Botan::SEQUENCE);
+#endif
+            sequence.decode_and_check<size_t>(0, "Unsupported private key version");
+            for (int i = 0; i < count; ++i) {
+                Botan::BigInt value;
+                sequence.decode(value);
+                if (value.is_negative() || value.is_zero()) {
+                    return {};
+                }
+                // A leading zero byte keeps the value positive when its top bit is set
+                const int padding = value.bits() % 8 == 0 ? 1 : 0;
+                QByteArray integer(static_cast<int>(value.bytes()) + padding, '\0');
+                value.binary_encode(reinterpret_cast<uint8_t*>(integer.data()) + padding, value.bytes());
+                integers.append(integer);
             }
-        } else {
-            len = lenByte;
+            // Data after the sequence is allowed because decrypted keys still carry their cipher padding
+            sequence.verify_end();
+            return integers;
+        } catch (const std::exception&) {
+            return {};
         }
-
-        return true;
-    }
-
-    bool parsePrivateHeader(BinaryStream& stream, quint8 wantedType)
-    {
-        quint8 tag;
-        quint32 len;
-
-        nextTag(stream, tag, len);
-
-        if (tag != TAG_SEQUENCE) {
-            return false;
-        }
-
-        nextTag(stream, tag, len);
-
-        if (tag != TAG_INT || len != 1) {
-            return false;
-        }
-
-        quint8 keyType;
-        stream.read(keyType);
-
-        return (keyType == wantedType);
-    }
-
-    bool readInt(BinaryStream& stream, QByteArray& target)
-    {
-        quint8 tag;
-        quint32 len;
-
-        nextTag(stream, tag, len);
-
-        if (tag != TAG_INT) {
-            return false;
-        }
-
-        target.resize(len);
-        stream.read(target);
-        return true;
     }
 } // namespace
 
 bool ASN1Key::parseDSA(QByteArray& ba, OpenSSHKey& key)
 {
-    BinaryStream stream(&ba);
-
-    if (!parsePrivateHeader(stream, KEY_ZERO)) {
+    const auto integers = readIntegers(ba, 5);
+    if (integers.isEmpty()) {
         return false;
     }
-
-    QByteArray p, q, g, y, x;
-    readInt(stream, p);
-    readInt(stream, q);
-    readInt(stream, g);
-    readInt(stream, y);
-    readInt(stream, x);
+    const auto &p = integers[0], &q = integers[1], &g = integers[2], &y = integers[3], &x = integers[4];
 
     QByteArray publicData;
     BinaryStream publicDataStream(&publicData);
@@ -133,21 +91,13 @@ bool ASN1Key::parseDSA(QByteArray& ba, OpenSSHKey& key)
 
 bool ASN1Key::parseRSA(QByteArray& ba, OpenSSHKey& key)
 {
-    BinaryStream stream(&ba);
-
-    if (!parsePrivateHeader(stream, KEY_ZERO)) {
+    // n, e, d, p, q, d mod (p - 1), d mod (q - 1), q^-1 mod p
+    const auto integers = readIntegers(ba, 8);
+    if (integers.isEmpty()) {
         return false;
     }
-
-    QByteArray n, e, d, p, q, dp, dq, qinv;
-    readInt(stream, n);
-    readInt(stream, e);
-    readInt(stream, d);
-    readInt(stream, p);
-    readInt(stream, q);
-    readInt(stream, dp);
-    readInt(stream, dq);
-    readInt(stream, qinv);
+    const auto &n = integers[0], &e = integers[1], &d = integers[2], &p = integers[3], &q = integers[4],
+               &qinv = integers[7];
 
     // Note: To properly calculate the key fingerprint, e and n are reversed per RFC 4253
     QByteArray publicData;
