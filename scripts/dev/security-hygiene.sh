@@ -111,6 +111,12 @@ for raw_line in diff_text.splitlines():
         if re.search(r"(^|[^\w.])(?:std::|::)?(?:system|popen)\s*\(", added):
             violations.append(f"{current_file}: shell process execution sink added: {added.strip()}")
 
+    if current_file.startswith("src/gui2/Modern") and "Update" in current_file and current_file.endswith((".cpp", ".h")):
+        if not added.lstrip().startswith(("*", "//", "/*")) and re.search(r"http://", added, re.IGNORECASE):
+            violations.append(f"{current_file}: cleartext http:// literal added in updater code: {added.strip()}")
+        if re.search(r"\b(NoLessSafeRedirectPolicy|UserVerifiedRedirectPolicy)\b", added):
+            violations.append(f"{current_file}: unsafe redirect policy added in updater code: {added.strip()}")
+
     if current_file.startswith("src/gui2/") or current_file.startswith("src/core/VaultSession."):
         if re.search(r"\b(qDebug|qInfo|qWarning|qCritical)\b", added) and re.search(
             r"\b(password|masterKey|totpSecret|privateKey)\b", added, re.IGNORECASE
@@ -153,6 +159,11 @@ for path in skills:
 
 print(f"OK [skills]: validated frontmatter in {len(skills)} repo skills.")
 PY
+
+# 3. Verify Ed25519 manifest signer self-test
+if [[ -f "scripts/dev/sign-release-manifest.py" ]]; then
+    python3 scripts/dev/sign-release-manifest.py --self-test || fail "Ed25519 manifest signer self-test failed."
+fi
 
 if [[ "$failures" -ne 0 ]]; then
     exit 1

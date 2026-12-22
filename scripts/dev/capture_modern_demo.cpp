@@ -16,6 +16,8 @@
 #include "gui/remote/RemoteProcess.h"
 #include "gui/remote/RemoteSettings.h"
 #include "gui2/EntryEditorWidget.h"
+#include "gui2/ModernReleaseUpdateHelper.h"
+#include "gui2/ModernUpdateDialog.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
 #include "gui2/QuickUnlockDialog.h"
@@ -23,6 +25,7 @@
 #include "gui2/TemplateEditorDialog.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
+#include <QTabWidget>
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "sshagent/KeeAgentSettings.h"
 #include "sshagent/OpenSSHKey.h"
@@ -449,10 +452,117 @@ namespace
         }
         return {};
     }
+    void captureUpdateShots(ModernWindow& window,
+                            CaptureRecorder& rec,
+                            const QString& stablePng,
+                            const QString& previewsPng,
+                            const QString& bannerPng)
+    {
+#ifdef KPXC_FEATURE_UPDATES
+        ModernReleaseUpdateHelper::ReleaseCatalog catalog;
+        ModernReleaseUpdateHelper::ReleaseInfo stableNew;
+        stableNew.channel = ModernReleaseUpdateHelper::ReleaseChannel::Stable;
+        stableNew.tagName = QStringLiteral("2.8.0-modern-gui.4");
+        stableNew.versionName = QStringLiteral("2.8.0-modern-gui.4");
+        stableNew.buildNumber = 4;
+        stableNew.commitSha = QStringLiteral("1111111222222233333333444444445555555566");
+        stableNew.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T12:00:00Z"), Qt::ISODate).toUTC();
+        stableNew.htmlUrl =
+            QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-modern-gui.4"));
+        stableNew.appImageAsset.name = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage");
+        stableNew.appImageAsset.size = 54 * 1024 * 1024;
+        stableNew.hasSigningAssets = true;
+        stableNew.installState = ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable;
+        stableNew.bodyPlainSummary = QStringLiteral("Adds signed Ed25519 AppImage updates and PR preview installs.");
+
+        ModernReleaseUpdateHelper::ReleaseInfo stableCur = stableNew;
+        stableCur.tagName = QStringLiteral("2.8.0-modern-gui.3");
+        stableCur.versionName = QStringLiteral("2.8.0-modern-gui.3");
+        stableCur.buildNumber = 3;
+        stableCur.commitSha = QStringLiteral("9704bf1");
+        stableCur.installState = ModernReleaseUpdateHelper::ReleaseInstallState::Installed;
+        stableCur.bodyPlainSummary = QStringLiteral("Current installed stable build.");
+
+        ModernReleaseUpdateHelper::ReleaseInfo stableOld = stableNew;
+        stableOld.tagName = QStringLiteral("2.8.0-modern-gui.2");
+        stableOld.versionName = QStringLiteral("2.8.0-modern-gui.2");
+        stableOld.buildNumber = 2;
+        stableOld.commitSha = QStringLiteral("c487072");
+        stableOld.installState = ModernReleaseUpdateHelper::ReleaseInstallState::OlderBuild;
+        stableOld.bodyPlainSummary = QStringLiteral("Previous stable release available for rollback.");
+
+        ModernReleaseUpdateHelper::ReleaseInfo preview;
+        preview.channel = ModernReleaseUpdateHelper::ReleaseChannel::Preview;
+        preview.tagName = QStringLiteral("pr-34");
+        preview.prNumber = 34;
+        preview.prTitle = QStringLiteral("Fix Wayland Auto-Type Shift Latch");
+        preview.versionName = QStringLiteral("2.8.0-modern-gui.0-pr.34.12");
+        preview.buildNumber = 12;
+        preview.commitSha = QStringLiteral("764d22d");
+        preview.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T14:00:00Z"), Qt::ISODate).toUTC();
+        preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/pull/34"));
+        preview.appImageAsset.name = QStringLiteral("KeePassXC-Modern-pr-34-x86_64.AppImage");
+        preview.appImageAsset.size = 55 * 1024 * 1024;
+        preview.hasSigningAssets = true;
+        preview.installState = ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel;
+        preview.bodyPlainSummary = QStringLiteral("Fixes Shift-latching on KDE/KWin Wayland portals.");
+
+        catalog.stableReleases = {stableNew, stableCur, stableOld};
+        catalog.previewReleases = {preview};
+        catalog.latestStable = stableNew;
+        catalog.hasStableUpdate = true;
+
+        ModernReleaseUpdateHelper::CurrentAppIdentity id;
+        id.version = QStringLiteral("2.8.0-modern-gui.3");
+        id.buildNumber = 3;
+        id.channel = QStringLiteral("stable");
+        id.releaseTag = QStringLiteral("2.8.0-modern-gui.3");
+        id.commitSha = QStringLiteral("9704bf1");
+        id.runningFromAppImage = true;
+        id.appImageWritable = true;
+        id.appImagePath = QStringLiteral("/home/user/Applications/KeePassXC-Modern.AppImage");
+        id.pinnedEd25519PubKey = QByteArray(32, '\x42');
+        id.arch = QStringLiteral("x86_64");
+
+        QPointer<ModernUpdateDialog> dlg = new ModernUpdateDialog(&window, false);
+        dlg->setCatalogForTesting(catalog, id);
+        dlg->show();
+        pumpUi(100);
+        rec.snap(dlg.data(), stablePng);
+        if (auto* tabs = dlg->findChild<QTabWidget*>(QStringLiteral("updateChannelTabs"))) {
+            tabs->setCurrentIndex(1);
+            pumpUi(100);
+            rec.snap(dlg.data(), previewsPng);
+        }
+        dlg->close();
+        delete dlg.data();
+        pumpUi(60);
+
+        QMetaObject::invokeMethod(&window,
+                                  "showUpdateBanner",
+                                  Qt::DirectConnection,
+                                  Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
+                                  Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
+                                  Q_ARG(QString, QStringLiteral("Signed stable AppImage update is ready to install.")));
+        pumpUi(100);
+        rec.snap(&window, bannerPng);
+        if (auto* dismissBtn = window.findChild<QPushButton*>(QStringLiteral("updateBannerDismissButton"))) {
+            dismissBtn->click();
+            pumpUi(60);
+        }
+#else
+        Q_UNUSED(window);
+        Q_UNUSED(rec);
+        Q_UNUSED(stablePng);
+        Q_UNUSED(previewsPng);
+        Q_UNUSED(bannerPng);
+#endif
+    }
 } // namespace
 
 int main(int argc, char* argv[])
 {
+    qputenv("KEEPASSXC_DISABLE_AUTO_UPDATE_CHECK", "1");
     Application app(argc, argv);
     app.setApplicationName(QStringLiteral("KeePassXC-DemoCapture"));
     app.setApplicationVersion(KEEPASSXC_VERSION);
@@ -862,6 +972,11 @@ int main(int argc, char* argv[])
                            outDir + QStringLiteral("/modern_20c_ssh_key_card_light.png"),
                            outDir + QStringLiteral("/modern_21_ssh_key_edit_light.png"));
 #endif
+        captureUpdateShots(window,
+                           rec,
+                           outDir + QStringLiteral("/modern_22_updates_stable_light.png"),
+                           outDir + QStringLiteral("/modern_23_updates_previews_light.png"),
+                           outDir + QStringLiteral("/modern_24_update_banner_light.png"));
         if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
             lockBtn->click();
             pumpUi(60);
@@ -1063,6 +1178,11 @@ int main(int argc, char* argv[])
                            outDir + QStringLiteral("/modern_20d_ssh_key_card_dark.png"),
                            outDir + QStringLiteral("/modern_21b_ssh_key_edit_dark.png"));
 #endif
+        captureUpdateShots(window,
+                           rec,
+                           outDir + QStringLiteral("/modern_22b_updates_stable_dark.png"),
+                           outDir + QStringLiteral("/modern_23b_updates_previews_dark.png"),
+                           outDir + QStringLiteral("/modern_24b_update_banner_dark.png"));
 
         if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
             lockBtn->click();

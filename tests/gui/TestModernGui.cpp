@@ -51,12 +51,15 @@
 #include "gui2/CustomFieldsEditor.h"
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/IconPickerDialog.h"
+#include "gui2/ModernReleaseUpdateHelper.h"
 #include "gui2/ModernTheme.h"
+#include "gui2/ModernUpdateDialog.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
 #include "gui2/QuickUnlockDialog.h"
 #include "gui2/RemoteSyncState.h"
 #include "gui2/TemplateEditorDialog.h"
+#include <QTabWidget>
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
 #include "gui/osutils/nixutils/GlobalShortcutsPortal.h"
 #endif
@@ -343,6 +346,7 @@ private slots:
     void testRemoteProcessPropagatesSshAuthSock();
     void testSshKeyTemplateWorkflow();
     void testManagedSshAgentSettingsAndIntegration();
+    void testModernUpdateDialogAndBanner();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -355,6 +359,7 @@ private:
 
 int main(int argc, char* argv[])
 {
+    qputenv("KEEPASSXC_DISABLE_AUTO_UPDATE_CHECK", "1");
     Application app(argc, argv);
     app.setApplicationName(QStringLiteral("KeePassXC"));
     app.setApplicationVersion(KEEPASSXC_VERSION);
@@ -7197,6 +7202,142 @@ void TestModernGui::testManagedSshAgentSettingsAndIntegration()
     QVERIFY(!sshAgent()->isManagedAgentRunning());
 #else
     QSKIP("Managed SSH Agent test requires non-Windows SSHAgent support");
+#endif
+}
+
+void TestModernGui::testModernUpdateDialogAndBanner()
+{
+#ifndef KPXC_FEATURE_UPDATES
+    QSKIP("Update checks are disabled in this build");
+#else
+    auto* action = m_window->findChild<QAction*>(QStringLiteral("actionCheckForUpdates"));
+    QVERIFY(action);
+    QCOMPARE(action->text(), QStringLiteral("Updates & Previews…"));
+    action->trigger();
+
+    QPointer<ModernUpdateDialog> dlg;
+    QTRY_VERIFY((dlg = m_window->findChild<ModernUpdateDialog*>()) != nullptr);
+    QVERIFY(dlg->isVisible());
+
+    ModernReleaseUpdateHelper::ReleaseCatalog catalog;
+    ModernReleaseUpdateHelper::ReleaseInfo stableNew;
+    stableNew.channel = ModernReleaseUpdateHelper::ReleaseChannel::Stable;
+    stableNew.tagName = QStringLiteral("2.8.0-modern-gui.4");
+    stableNew.versionName = QStringLiteral("2.8.0-modern-gui.4");
+    stableNew.buildNumber = 4;
+    stableNew.commitSha = QStringLiteral("1111111222222233333333444444445555555566");
+    stableNew.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T12:00:00Z"), Qt::ISODate).toUTC();
+    stableNew.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-modern-gui.4"));
+    stableNew.appImageAsset.name = QStringLiteral("KeePassXC-Modern-2.8.0-modern-gui.4-x86_64.AppImage");
+    stableNew.appImageAsset.size = 54 * 1024 * 1024;
+    stableNew.hasSigningAssets = true;
+    stableNew.installState = ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable;
+    stableNew.bodyPlainSummary = QStringLiteral("Adds signed Ed25519 AppImage updates and PR previews.");
+
+    ModernReleaseUpdateHelper::ReleaseInfo stableCur = stableNew;
+    stableCur.tagName = QStringLiteral("2.8.0-modern-gui.3");
+    stableCur.versionName = QStringLiteral("2.8.0-modern-gui.3");
+    stableCur.buildNumber = 3;
+    stableCur.installState = ModernReleaseUpdateHelper::ReleaseInstallState::Installed;
+    stableCur.bodyPlainSummary = QStringLiteral("Current installed build.");
+
+    ModernReleaseUpdateHelper::ReleaseInfo stableOld = stableNew;
+    stableOld.tagName = QStringLiteral("2.8.0-modern-gui.2");
+    stableOld.versionName = QStringLiteral("2.8.0-modern-gui.2");
+    stableOld.buildNumber = 2;
+    stableOld.installState = ModernReleaseUpdateHelper::ReleaseInstallState::OlderBuild;
+    stableOld.bodyPlainSummary = QStringLiteral("Previous stable release.");
+
+    ModernReleaseUpdateHelper::ReleaseInfo preview;
+    preview.channel = ModernReleaseUpdateHelper::ReleaseChannel::Preview;
+    preview.tagName = QStringLiteral("pr-34");
+    preview.prNumber = 34;
+    preview.prTitle = QStringLiteral("Fix Wayland Auto-Type Shift Latch");
+    preview.versionName = QStringLiteral("2.8.0-modern-gui.0-pr.34.12");
+    preview.buildNumber = 12;
+    preview.commitSha = QStringLiteral("764d22d");
+    preview.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T14:00:00Z"), Qt::ISODate).toUTC();
+    preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/pull/34"));
+    preview.appImageAsset.name = QStringLiteral("KeePassXC-Modern-pr-34-x86_64.AppImage");
+    preview.appImageAsset.size = 55 * 1024 * 1024;
+    preview.hasSigningAssets = false;
+    preview.installState = ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel;
+    preview.bodyPlainSummary = QStringLiteral("Resolves Shift-latching on KDE/KWin Wayland portals.");
+
+    catalog.stableReleases = {stableNew, stableCur, stableOld};
+    catalog.previewReleases = {preview};
+    catalog.latestStable = stableNew;
+    catalog.hasStableUpdate = true;
+
+    // 1. Unconfigured signing key fails closed (install buttons disabled)
+    ModernReleaseUpdateHelper::CurrentAppIdentity noKeyId;
+    noKeyId.version = QStringLiteral("2.8.0-modern-gui.3");
+    noKeyId.buildNumber = 3;
+    noKeyId.channel = QStringLiteral("stable");
+    noKeyId.commitSha = QStringLiteral("aaaaaaa");
+    noKeyId.runningFromAppImage = true;
+    noKeyId.appImageWritable = true;
+    noKeyId.appImagePath = QStringLiteral("/home/user/Applications/KeePassXC-Modern.AppImage");
+    noKeyId.arch = QStringLiteral("x86_64");
+    dlg->setCatalogForTesting(catalog, noKeyId);
+
+    for (auto* label : dlg->findChildren<QLabel*>()) {
+        QCOMPARE(label->textFormat(), Qt::PlainText);
+    }
+    auto* tabs = dlg->findChild<QTabWidget*>(QStringLiteral("updateChannelTabs"));
+    QVERIFY(tabs);
+    QCOMPARE(tabs->tabText(0), QStringLiteral("Stable"));
+    QCOMPARE(tabs->tabText(1), QStringLiteral("Previews (1)"));
+
+    auto* updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.4"));
+    QVERIFY(updateBtn && !updateBtn->isEnabled());
+
+    // 2. Configured key enables writable AppImage install actions with channel-aware labels
+    auto keyId = noKeyId;
+    keyId.pinnedEd25519PubKey = QByteArray(32, '\x42');
+    dlg->setCatalogForTesting(catalog, keyId);
+    updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.4"));
+    auto* installedBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.3"));
+    auto* rollbackBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-modern-gui.2"));
+    auto* previewBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_pr-34"));
+    QVERIFY(updateBtn && installedBtn && rollbackBtn && previewBtn);
+    QVERIFY(updateBtn->isEnabled());
+    QCOMPARE(updateBtn->text(), QStringLiteral("Install && Restart"));
+    QCOMPARE(installedBtn->text(), QStringLiteral("Reinstall"));
+    QCOMPARE(rollbackBtn->text(), QStringLiteral("Rollback && Restart"));
+    QCOMPARE(previewBtn->text(), QStringLiteral("Switch && Restart"));
+    QVERIFY(!previewBtn->isEnabled());
+
+    // 3. Opt-in auto-check toggle persists
+    auto* autoCheck = dlg->findChild<QCheckBox*>(QStringLiteral("updateAutoCheckBox"));
+    QVERIFY(autoCheck);
+    autoCheck->setChecked(true);
+    QVERIFY(config()->get(Config::GUI_ModernUpdateAutoCheck).toBool());
+    autoCheck->setChecked(false);
+    QVERIFY(!config()->get(Config::GUI_ModernUpdateAutoCheck).toBool());
+
+    dlg->close();
+    QTRY_VERIFY(dlg.isNull());
+
+    // 4. Floating update banner does not shift main stacked widget geometry and Dismiss persists tag
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    const QRect beforeGeom = pages->geometry();
+    QVERIFY(QMetaObject::invokeMethod(m_window.get(),
+                                      "showUpdateBanner",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
+                                      Q_ARG(QString, QStringLiteral("2.8.0-modern-gui.4")),
+                                      Q_ARG(QString, QStringLiteral("Signed stable update available."))));
+    auto* banner = m_window->findChild<QFrame*>(QStringLiteral("updateAvailableBanner"));
+    auto* dismissBtn = m_window->findChild<QPushButton*>(QStringLiteral("updateBannerDismissButton"));
+    QVERIFY(banner && dismissBtn);
+    QTRY_VERIFY(banner->isVisible());
+    QCOMPARE(pages->geometry(), beforeGeom);
+
+    dismissBtn->click();
+    QTRY_VERIFY(!banner->isVisible());
+    QCOMPARE(config()->get(Config::GUI_ModernUpdateDismissedTag).toString(), QStringLiteral("2.8.0-modern-gui.4"));
 #endif
 }
 
