@@ -13,6 +13,7 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 ### Renamed to KeePassWM
 - The app name, app ID (`io.github.wmdanor.KeePassWM`), settings folder (`~/.config/keepasswm`), SSH agent socket (`keepasswm-ssh-agent.sock`), AppImage file name and release tags (`2.8.0-wm.<N>`) are new. Build numbers continue from the last `modern-gui` release.
 - The first start copies the settings from `~/.config/keepassxc-modern`, which stays as it was.
+- **Action needed if you use the built-in SSH agent:** replace `keepassxc-modern-ssh-agent.sock` with `keepasswm-ssh-agent.sock` in `IdentityAgent` in `~/.ssh/config` and in `SSH_AUTH_SOCK` in your shell profile. With the old `IdentityAgent`, SSH and remote database sync over `scp` fail with `Permission denied (publickey)`.
 - KeePassXC Modern AppImages do not offer this release in the in-app updater, because it only accepts files with the old name. Download the first KeePassWM AppImage by hand.
 - Database fields, `keepassxc-cli`, `keepassxc-proxy`, the browser server socket and the names in the source code are unchanged.
 
