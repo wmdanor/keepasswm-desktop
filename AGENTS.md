@@ -33,6 +33,35 @@ origin/develop                # Upstream KeePassXC history (unchanged)
 
 ---
 
+## Use Built-In and Proven Code First
+
+If a problem is already solved by the language's standard library, the platform, or a well-reviewed library already in this repository, **use that. Do not write your own version.** That code has been reviewed and attacked by far more people than ours ever will be. This applies to every change, including tests, scripts, and small helpers, and matters most for anything that touches untrusted input or secrets.
+
+Choose in this order:
+1. The standard library or the platform.
+2. What this repository already links or contains: Qt, Botan, and existing helpers such as `UrlTools` and `Random` (`randomGen()`).
+3. A new dependency, only when 1 and 2 cannot do the job and writing it by hand would be risky. It must be widely used, actively maintained, and license-compatible. Justify it in the PR description. Do not add a dependency for something a few clear lines can do.
+4. Hand-written code, only when none of the above fits. Say why in the PR description and cover edge cases and malformed input with tests.
+
+**Never hand-write these:**
+
+| Need | Use |
+| :--- | :--- |
+| URLs, hosts, query strings | `QUrl`, `QUrlQuery`, and `UrlTools` for domain matching |
+| Encryption, key derivation, signatures, secret comparison | Botan, through the existing code in `src/crypto/` |
+| Random values for secrets, tokens, or nonces | `randomGen()` |
+| Hashes, Base64, hex | `QCryptographicHash`, `QByteArray::fromBase64Encoding()`, `QByteArray::toHex()` |
+| JSON, XML, HTML escaping | `QJsonDocument`, `QXmlStreamReader` / `QXmlStreamWriter`, `QString::toHtmlEscaped()` |
+| Paths, temporary files, atomic saves | `QDir` / `QFileInfo`, `QTemporaryFile`, `QSaveFile` |
+| Dates, versions, command-line arguments | `QDateTime`, `QVersionNumber`, `QCommandLineParser` |
+
+- Do not take structured formats apart with `split`, `indexOf`, `substring`, or a regex when a parser exists. Reject what the parser rejects instead of falling back to string handling.
+- Never build a shell command line from strings. Pass arguments to `QProcess` as a list.
+- When you touch code that breaks this rule, replace the hand-written part if it is in scope. Otherwise mention it in the PR description.
+- When reviewing or auditing, treat a hand-written version of any of the above as a finding.
+
+---
+
 ## Quick Commands
 
 | Task | Command |
@@ -118,6 +147,7 @@ Canonical skill definitions live in [`.agents/skills/`](.agents/skills/) (and ar
 
 ## Definition of Done
 
+- [ ] Nothing hand-written duplicates a built-in or already-used library (see [Use Built-In and Proven Code First](#use-built-in-and-proven-code-first)); any exception or new dependency is justified in the PR description.
 - [ ] Changes are on a PR branch targeting protected `modern-ui` (never direct push).
 - [ ] Code compiles cleanly with `cmake --build build -j"$(nproc)"` with zero new warnings.
 - [ ] `./scripts/dev/format.sh --check --base origin/modern-ui` and `./scripts/dev/security-hygiene.sh --base origin/modern-ui` pass cleanly.
