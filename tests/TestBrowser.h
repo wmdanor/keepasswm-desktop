@@ -59,6 +59,7 @@ private slots:
     void testBrowserHostMessaging();
     void testBrowserHostFragmentedMessaging();
     void testBrowserHostCoalescedMessaging();
+    void testTakeCompleteMessages();
     void testBrowserHostStaleSocketRecoveryAndCleanStop();
 
 private:

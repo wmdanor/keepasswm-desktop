@@ -18,6 +18,7 @@
 #ifndef KEEPASSXC_BROWSERSHARED_H
 #define KEEPASSXC_BROWSERSHARED_H
 
+#include <QByteArrayList>
 #include <QString>
 
 namespace BrowserShared
@@ -38,6 +39,9 @@ namespace BrowserShared
         MAX_SUPPORTED
     };
 
+    // Removes the complete JSON messages from the start of the buffer. The socket is a byte stream, so one read can
+    // hold a part of a message or several messages.
+    QByteArrayList takeCompleteMessages(QByteArray& buffer);
     QString localServerPath();
     QString getUserTemporaryDirectory();
 } // namespace BrowserShared
