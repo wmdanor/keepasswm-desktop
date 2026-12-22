@@ -21,21 +21,68 @@ AUTHORIZED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 REPORT_MARKER_RE = re.compile(r"(?:<!--\s*security-audit-report\s*-->|^\s*##\s*Security Audit\b)", re.IGNORECASE | re.MULTILINE)
 COMMIT_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?\*{0,2}Audited-Commit\*{0,2}\s*:\s*\*{0,2}\s*`?([0-9a-fA-F]{7,40})`?",
+    r"^\s*(?:[-*]\s*)?\*{0,2}Audited-Commit\*{0,2}\s*:\s*\*{0,2}\s*`?([0-9a-fA-F]{12,40})`?\*{0,2}\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 STATUS_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?\*{0,2}Audit-Status\*{0,2}\s*:\s*\*{0,2}\s*`?(PASS|FAIL|BLOCKED)`?",
+    r"^\s*(?:[-*]\s*)?\*{0,2}Audit-Status\*{0,2}\s*:\s*\*{0,2}\s*`?(PASS|FAIL|BLOCKED)`?\*{0,2}\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 
 REQUIRED_SECTION_RES: List[Tuple[str, re.Pattern[str]]] = [
-    ("Scope / Threat Surface", re.compile(r"\b(scope|threat\s+surface|attack\s+surface)\b", re.IGNORECASE)),
-    ("Secrets / Memory / Clipboard", re.compile(r"\b(secret|memory|clipboard|crypto)\b", re.IGNORECASE)),
-    ("Input / Validation / UI Safety", re.compile(r"\b(input|validation|injection|plain\s*text|ui\s+safety)\b", re.IGNORECASE)),
-    ("Regression / Verification", re.compile(r"\b(regression|test|verification)\b", re.IGNORECASE)),
-    ("Findings", re.compile(r"\bfindings\b", re.IGNORECASE)),
+    (
+        "Scope / Threat Surface",
+        re.compile(r"^\s*#{2,4}\s+[^\n]*\b(scope|threat\s+surface|attack\s+surface)\b", re.IGNORECASE | re.MULTILINE),
+    ),
+    (
+        "Secrets / Memory / Clipboard",
+        re.compile(r"^\s*#{2,4}\s+[^\n]*\b(secrets?|memory|clipboard|crypto)\b", re.IGNORECASE | re.MULTILINE),
+    ),
+    (
+        "Input / Validation / UI Safety",
+        re.compile(
+            r"^\s*#{2,4}\s+[^\n]*\b(input|validation|injection|plain\s*text|ui\s+safety)\b",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+    ),
+    (
+        "Regression / Verification",
+        re.compile(r"^\s*#{2,4}\s+[^\n]*\b(regression|tests?|verification)\b", re.IGNORECASE | re.MULTILINE),
+    ),
+    ("Findings", re.compile(r"^\s*#{2,4}\s+[^\n]*\bfindings\b", re.IGNORECASE | re.MULTILINE)),
 ]
+
+FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+FENCE_CLOSE_RE = re.compile(r"^(`{3,}|~{3,})\s*$")
+IGNORED_REVIEW_STATES = {"DISMISSED", "PENDING"}
+
+
+def strip_non_authoritative_markdown(body: str) -> str:
+    """Strip fenced code blocks (``` / ~~~) and Markdown blockquotes (>) before evaluation."""
+    cleaned_lines: List[str] = []
+    fence_char: Optional[str] = None
+    fence_len = 0
+
+    for raw_line in body.splitlines():
+        stripped = raw_line.lstrip()
+        if fence_char is None:
+            if stripped.startswith(">"):
+                continue
+            open_match = FENCE_OPEN_RE.match(stripped)
+            if open_match:
+                token = open_match.group(1)
+                fence_char = token[0]
+                fence_len = len(token)
+                continue
+            cleaned_lines.append(raw_line)
+        else:
+            close_match = FENCE_CLOSE_RE.match(stripped)
+            if close_match and close_match.group(1)[0] == fence_char and len(close_match.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
+            continue
+
+    return "\n".join(cleaned_lines)
 
 
 def evaluate_audit_entries(head_sha: str, entries: List[Dict[str, Any]]) -> Tuple[bool, str, Optional[str]]:
@@ -51,18 +98,21 @@ def evaluate_audit_entries(head_sha: str, entries: List[Dict[str, Any]]) -> Tupl
 
     ordered = sorted(entries, key=entry_ts, reverse=True)
 
-    authorized_reports: List[Dict[str, Any]] = []
+    authorized_reports: List[Tuple[Dict[str, Any], str, str]] = []
     unauthorized_found = False
 
     for entry in ordered:
-        body = entry.get("body") or ""
-        if not REPORT_MARKER_RE.search(body):
+        review_state = str(entry.get("state") or "").strip().upper()
+        if review_state in IGNORED_REVIEW_STATES:
+            continue
+        sanitized_body = strip_non_authoritative_markdown(entry.get("body") or "")
+        if not REPORT_MARKER_RE.search(sanitized_body):
             continue
         assoc = str(entry.get("author_association") or "NONE").upper()
         if assoc not in AUTHORIZED_ASSOCIATIONS:
             unauthorized_found = True
             continue
-        authorized_reports.append(entry)
+        authorized_reports.append((entry, sanitized_body, review_state))
 
     if not authorized_reports:
         if unauthorized_found:
@@ -70,12 +120,11 @@ def evaluate_audit_entries(head_sha: str, entries: List[Dict[str, Any]]) -> Tupl
         return False, f"Missing transparent Security Audit comment for commit {short_head}.", None
 
     # Inspect newest authorized audit first, checking SHA match
-    latest = authorized_reports[0]
-    latest_body = latest.get("body") or ""
+    latest, latest_body, latest_state = authorized_reports[0]
     latest_url = latest.get("html_url")
     commit_match = COMMIT_LINE_RE.search(latest_body)
     if not commit_match:
-        return False, f"Latest Security Audit is missing 'Audited-Commit: {short_head}'.", latest_url
+        return False, f"Latest Security Audit is missing valid 12-40 hex 'Audited-Commit' for {short_head}.", latest_url
 
     audited_sha = commit_match.group(1).lower()
     if not head_sha.lower().startswith(audited_sha):
@@ -92,6 +141,13 @@ def evaluate_audit_entries(head_sha: str, entries: List[Dict[str, Any]]) -> Tupl
     verdict = status_match.group(1).upper()
     if verdict != "PASS":
         return False, f"Security Audit for {short_head} reported Audit-Status: {verdict}.", latest_url
+
+    if latest_state == "CHANGES_REQUESTED":
+        return (
+            False,
+            f"Security Audit in CHANGES_REQUESTED review cannot grant PASS for {short_head}.",
+            latest_url,
+        )
 
     missing_sections = [name for name, pattern in REQUIRED_SECTION_RES if not pattern.search(latest_body)]
     if missing_sections:
@@ -242,13 +298,14 @@ def run_self_test() -> int:
     )
     assert ok and url == "https://example.invalid/comment/2", (ok, msg, url)
 
-    # 7. Valid PR review body passes even if an earlier FAIL comment exists
+    # 7. Valid APPROVED PR review body passes even if an earlier FAIL comment exists
     ok, msg, url = evaluate_audit_entries(
         head,
         [
             {"body": fail_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
             {
                 "body": valid_body,
+                "state": "APPROVED",
                 "author_association": "OWNER",
                 "submitted_at": "2026-12-09T10:05:00Z",
                 "html_url": "https://example.invalid/review/3",
@@ -267,16 +324,82 @@ def run_self_test() -> int:
     )
     assert not ok and "FAIL" in msg, msg
 
-    # 9. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
+    # 9. DISMISSED and PENDING PR reviews are ignored and never authorize merge (SEC-010)
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {
+                "body": valid_body,
+                "state": "DISMISSED",
+                "author_association": "OWNER",
+                "submitted_at": "2026-12-09T10:10:00Z",
+            },
+            {
+                "body": valid_body,
+                "state": "PENDING",
+                "author_association": "OWNER",
+                "submitted_at": "2026-12-09T10:11:00Z",
+            },
+        ],
+    )
+    assert not ok and "Missing transparent Security Audit" in msg, msg
+
+    # 10. CHANGES_REQUESTED review cannot grant PASS even if template body contains PASS (SEC-010)
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {
+                "body": valid_body,
+                "state": "CHANGES_REQUESTED",
+                "author_association": "OWNER",
+                "submitted_at": "2026-12-09T10:12:00Z",
+            }
+        ],
+    )
+    assert not ok and "CHANGES_REQUESTED" in msg, msg
+
+    # 11. Audit templates inside fenced code blocks (``` / ~~~) or blockquotes (>) are ignored (SEC-010)
+    fenced_body = f"Example template:\n```markdown\n{valid_body}\n```\n"
+    tilde_body = f"Example template:\n~~~\n{valid_body}\n~~~\n"
+    quoted_body = "\n".join(f"> {line}" for line in valid_body.splitlines())
+    for non_auth_body in (fenced_body, tilde_body, quoted_body):
+        ok, msg, _ = evaluate_audit_entries(
+            head,
+            [{"body": non_auth_body, "author_association": "OWNER", "created_at": "2026-12-09T10:15:00Z"}],
+        )
+        assert not ok and "Missing transparent Security Audit" in msg, msg
+
+    # 12. Prose mentioning keywords without Markdown ### headings is rejected (SEC-010)
+    prose_only_body = (
+        "<!-- security-audit-report -->\n"
+        f"- **Audited-Commit:** `{head}`\n"
+        "- **Audit-Status:** `PASS`\n"
+        "We checked scope, secret memory, input validation, regression test, and findings in one sentence.\n"
+    )
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [{"body": prose_only_body, "author_association": "OWNER", "created_at": "2026-12-09T10:16:00Z"}],
+    )
+    assert not ok and "missing required section" in msg, msg
+
+    # 13. Short <12-char commit SHA prefixes are rejected (SEC-010)
+    short_sha_body = valid_body.replace(head[:12], head[:7])
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [{"body": short_sha_body, "author_association": "OWNER", "created_at": "2026-12-09T10:17:00Z"}],
+    )
+    assert not ok and "12-40 hex" in msg, msg
+
+    # 14. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
     assert should_ignore_status_forbidden("pull_request", 403)
 
-    # 10. Never ignore 403 on issue_comment/pull_request_review/unknown event or non-403 HTTP errors
+    # 15. Never ignore 403 on issue_comment/pull_request_review/unknown event or non-403 HTTP errors
     assert not should_ignore_status_forbidden("issue_comment", 403)
     assert not should_ignore_status_forbidden("pull_request_review", 403)
     assert not should_ignore_status_forbidden("pull_request", 500)
     assert not should_ignore_status_forbidden("", 403)
 
-    print("PASS: check-pr-security-audit.py --self-test (10/10 cases).")
+    print("PASS: check-pr-security-audit.py --self-test (15/15 cases).")
     return 0
 
 

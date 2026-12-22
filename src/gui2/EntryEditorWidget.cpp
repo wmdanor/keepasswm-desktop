@@ -146,8 +146,7 @@ namespace
 
     void wipeString(QString& value)
     {
-        value.fill(QChar(0));
-        value.clear();
+        VaultSession::scrubSecret(value);
     }
 
     void wipeSecretMap(QHash<QString, QString>& map)
@@ -1926,7 +1925,7 @@ void EntryEditorWidget::rebuildAttachmentsUi()
 
         connect(removeBtn, &QPushButton::clicked, this, [this, key, isExisting]() {
             if (m_stagedAttachmentsAdd.contains(key)) {
-                m_stagedAttachmentsAdd[key].fill('\0');
+                VaultSession::scrubSecret(m_stagedAttachmentsAdd[key]);
                 m_stagedAttachmentsAdd.remove(key);
             }
             if (isExisting && !m_stagedAttachmentsRemove.contains(key)) {
@@ -2190,7 +2189,7 @@ void EntryEditorWidget::clearSecrets()
     }
 #endif
     for (auto it = m_stagedAttachmentsAdd.begin(); it != m_stagedAttachmentsAdd.end(); ++it) {
-        it.value().fill('\0');
+        VaultSession::scrubSecret(it.value());
     }
     m_stagedAttachmentsAdd.clear();
 }
@@ -2709,7 +2708,7 @@ bool EntryEditorWidget::applyPrivateKeyData(const QByteArray& rawPem, const QStr
     // Remove superseded SSH key attachment cleanly when filename changes.
     if (!prevKeyName.isEmpty() && prevKeyName != keyName) {
         if (m_stagedAttachmentsAdd.contains(prevKeyName)) {
-            m_stagedAttachmentsAdd[prevKeyName].fill('\0');
+            VaultSession::scrubSecret(m_stagedAttachmentsAdd[prevKeyName]);
             m_stagedAttachmentsAdd.remove(prevKeyName);
         }
         for (const auto& att : m_existingAttachments) {
@@ -2811,7 +2810,7 @@ void EntryEditorWidget::generateAndAttachSshKey()
 
     QString err;
     const bool applied = applyPrivateKeyData(pem, QString(), &err);
-    pem.fill('\0');
+    VaultSession::scrubSecret(pem);
     if (!applied) {
         setError(err);
         return;
@@ -2841,7 +2840,7 @@ void EntryEditorWidget::importSshKeyFile()
     QByteArray raw = file.readAll();
     QString err;
     const bool applied = applyPrivateKeyData(raw, QFileInfo(path).fileName(), &err);
-    raw.fill('\0');
+    VaultSession::scrubSecret(raw);
     if (!applied) {
         setError(err);
     }
@@ -2859,7 +2858,7 @@ void EntryEditorWidget::applyPastedSshKey()
     const QString preferredName = m_sshPasteName ? m_sshPasteName->text().trimmed() : QString();
     QString err;
     const bool applied = applyPrivateKeyData(raw, preferredName, &err);
-    raw.fill('\0');
+    VaultSession::scrubSecret(raw);
     if (!applied) {
         setError(err);
         return;
@@ -2874,7 +2873,7 @@ void EntryEditorWidget::clearAttachedSshKey()
     const QString activeAtt = activeSshAttachmentName();
     if (!activeAtt.isEmpty()) {
         if (m_stagedAttachmentsAdd.contains(activeAtt)) {
-            m_stagedAttachmentsAdd[activeAtt].fill('\0');
+            VaultSession::scrubSecret(m_stagedAttachmentsAdd[activeAtt]);
             m_stagedAttachmentsAdd.remove(activeAtt);
         }
         for (const auto& att : m_existingAttachments) {

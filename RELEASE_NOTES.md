@@ -8,6 +8,13 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 
 ---
 
+## Unreleased
+
+### Upstream Sync
+- Synced upstream KeePassXC `develop` `2bc4c18..2413eac` (2 commits, 0 conflicts): browser extension apt install docs (#14107) and policy-managed Auto-Type delay / start delay / retype time, Browser Integration, and SSH Agent enable settings are now locked in Settings (#14288). Modern GUI inherits the enforcement through the Classic settings pages bridged by `ClassicBridge`; a `TestGui` regression test covers the settings round-trip.
+
+---
+
 ## 2.8.0-modern-gui.3 (2026-12-08)
 
 Branch: `feature/alternative-gui` (upstream `develop` base `2bc4c18`, 5 commits since [`2.8.0-modern-gui.2`](#280-modern-gui2-2026-12-08))

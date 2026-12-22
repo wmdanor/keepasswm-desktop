@@ -390,9 +390,19 @@ namespace ClassicBridge
                                     const QSharedPointer<Database>& db,
                                     const QString& profileName,
                                     std::function<bool(QString*)> saveLocalDb,
-                                    std::function<void(const QString&)> onProgress)
+                                    std::function<void(const QString&)> onProgress,
+                                    std::function<bool()> isSessionValid)
     {
         RemoteSyncResult result;
+        // Every stage below can run a nested event loop, during which the vault may lock.
+        const auto sessionEnded = [&result, &isSessionValid] {
+            if (!isSessionValid || isSessionValid()) {
+                return false;
+            }
+            result.canceled = true;
+            result.errorMessage = QObject::tr("The database was locked during Remote Sync.");
+            return true;
+        };
         if (!db) {
             result.errorMessage = QObject::tr("No current database.");
             return result;
@@ -425,6 +435,9 @@ namespace ClassicBridge
             if (onProgress) {
                 onProgress(QObject::tr("Downloading…"));
             }
+            if (sessionEnded()) {
+                return result;
+            }
             const auto dl = remoteHandler.download(params);
             if (!dl.success) {
                 result.errorMessage = dl.errorMessage;
@@ -432,6 +445,9 @@ namespace ClassicBridge
             }
             result.downloaded = true;
             tempFilePath = dl.filePath;
+            if (sessionEnded()) {
+                return result;
+            }
 
             QString openError;
             auto remoteDb = QSharedPointer<Database>::create();
@@ -443,10 +459,16 @@ namespace ClassicBridge
                     return result;
                 }
             }
+            if (sessionEnded()) {
+                return result;
+            }
             remoteDb->markAsTemporaryDatabase();
 
             if (onProgress) {
                 onProgress(QObject::tr("Merging…"));
+            }
+            if (sessionEnded()) {
+                return result;
             }
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
@@ -459,6 +481,9 @@ namespace ClassicBridge
                 QString saveError;
                 if (saveLocalDb && !saveLocalDb(&saveError)) {
                     result.errorMessage = QObject::tr("Error while saving local database: %1").arg(saveError);
+                    return result;
+                }
+                if (sessionEnded()) {
                     return result;
                 }
                 if (!remoteDb->save(Database::Atomic, {}, &saveError)) {
@@ -486,6 +511,9 @@ namespace ClassicBridge
         if (!params->uploadCommand.isEmpty()) {
             if (onProgress) {
                 onProgress(QObject::tr("Uploading…"));
+            }
+            if (sessionEnded()) {
+                return result;
             }
             const auto ul = remoteHandler.upload(uploadPath, params);
             if (!ul.success) {

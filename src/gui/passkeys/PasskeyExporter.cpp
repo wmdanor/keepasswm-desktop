@@ -93,6 +93,8 @@ void PasskeyExporter::exportSelectedEntry(const Entry* entry, const QString& fol
             m_parent, tr("Cannot open file"), tr("Cannot open file \"%1\" for writing.").arg(fullPath));
         return;
     }
+    // The file holds an unencrypted private key, so only the owner may read it
+    passkeyFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 
     QJsonObject passkeyObject;
     passkeyObject["relyingParty"] = entry->attributes()->value(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY);

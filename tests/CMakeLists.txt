@@ -199,6 +199,9 @@ if(KPXC_FEATURE_NETWORK)
 
     add_unit_test(NAME testicondownloader SOURCES TestIconDownloader.cpp 
         LIBS ${TEST_LIBRARIES})
+
+    add_unit_test(NAME testmodernupdater SOURCES TestModernUpdater.cpp
+        LIBS keepassxc_gui_2 testsupport ${TEST_LIBRARIES})
 endif()
 
 if(WITH_GUI_TESTS)

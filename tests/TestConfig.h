@@ -30,6 +30,7 @@ private slots:
     void testURLDoubleClickMigration();
     void testGuiInterfaceConfig();
     void testSshAgentManagedConfig();
+    void testModernUpdateConfig();
 };
 
 #endif // KEEPASSX_TESTCONFIG_H

@@ -45,6 +45,7 @@ class EntryEditorWidget;
 class EntryListDelegate;
 class GuiFrontendHost;
 class InactivityTimer;
+class ModernAppUpdater;
 #ifdef KPXC_FEATURE_SSHAGENT
 class KeeAgentSettings;
 class OpenSSHKey;
@@ -164,7 +165,7 @@ private:
     void chooseDatabase();
     void createNewDatabase();
     void importDatabase();
-    void adoptNewDatabase(const QSharedPointer<Database>& database, bool promptSavePath);
+    Q_INVOKABLE void adoptNewDatabase(const QSharedPointer<Database>& database, bool promptSavePath);
     void recordRecentDatabase(const QString& path);
     void saveLastDatabase();
     void unlock(const QString& password);
@@ -174,6 +175,10 @@ private:
                                bool fromQuickDialog = false);
     void lock();
     void dismissVaultDialogsOnLock();
+    void closeCurrentDatabase();
+    bool closeStaleDatabaseDialogs();
+    bool isSyncBlockingDatabaseChange();
+    void updateClearSearchTimer();
     bool save();
     bool saveAs();
     bool saveBackup();
@@ -206,6 +211,10 @@ private:
     void openAboutDialog();
 #ifdef KPXC_FEATURE_UPDATES
     void checkForUpdates();
+    void maybeRunStartupUpdateCheck();
+    Q_INVOKABLE void showUpdateBanner(const QString& tagName, const QString& versionLabel, const QString& detail);
+    void hideUpdateBanner();
+    void repositionUpdateBanner();
 #endif
     void setAlwaysOnTop(bool alwaysOnTop);
     void setAllowScreenCapture(bool allow);
@@ -357,6 +366,7 @@ private:
     quint64 m_fileHashGeneration = 0;
     bool m_healthScanActive = false;
     QTimer m_searchDebounceTimer;
+    QTimer m_clearSearchTimer;
     QTimer m_entryBatchTimer;
     QTimer m_entriesBusyTimer;
     QList<VaultSession::EntryItem> m_pendingEntryMatches;
@@ -447,6 +457,15 @@ private:
     QPushButton* m_syncBannerRetryButton = nullptr;
     QPushButton* m_syncBannerDetailsButton = nullptr;
     QPushButton* m_syncBannerDismissButton = nullptr;
+#ifdef KPXC_FEATURE_UPDATES
+    QPointer<ModernAppUpdater> m_startupUpdater;
+    QFrame* m_updateBanner = nullptr;
+    QLabel* m_updateBannerTitle = nullptr;
+    QLabel* m_updateBannerDetail = nullptr;
+    QPushButton* m_updateBannerOpenButton = nullptr;
+    QPushButton* m_updateBannerDismissButton = nullptr;
+    QString m_pendingUpdateBannerTag;
+#endif
     QPushButton* m_themeMenuButton = nullptr;
     QMenu* m_themeMenu = nullptr;
     QActionGroup* m_interfaceActions = nullptr;

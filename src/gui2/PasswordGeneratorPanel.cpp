@@ -286,7 +286,7 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
                 this,
                 tr("Overwrite Wordlist?"),
                 tr("Word list \"%1\" already exists as a custom word list.\nDo you want to overwrite it?")
-                    .arg(QFileInfo(filePath).fileName()),
+                    .arg(QFileInfo(filePath).fileName().toHtmlEscaped()),
                 MessageBox::Overwrite | MessageBox::Cancel,
                 MessageBox::Cancel);
             if (ans != MessageBox::Overwrite) {
@@ -308,11 +308,12 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
         }
         const auto name = m_wordListCombo->currentText();
         const auto value = m_wordListCombo->currentData().toString();
-        const auto ans = MessageBox::question(this,
-                                              tr("Confirm Remove Wordlist"),
-                                              tr("Do you really want to remove the custom word list \"%1\"?").arg(name),
-                                              MessageBox::Remove | MessageBox::Cancel,
-                                              MessageBox::Cancel);
+        const auto ans = MessageBox::question(
+            this,
+            tr("Confirm Remove Wordlist"),
+            tr("Do you really want to remove the custom word list \"%1\"?").arg(name.toHtmlEscaped()),
+            MessageBox::Remove | MessageBox::Cancel,
+            MessageBox::Cancel);
         if (ans != MessageBox::Remove) {
             return;
         }

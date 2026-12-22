@@ -66,6 +66,9 @@ public:
     static QString resolveId();
     static bool isOverriddenByEnv();
     static void persistId(const QString& id);
+
+    static QString defaultAppId();
+    static QString sanitizeAppId(const QString& candidate);
 };
 
 class GuiFrontendHost : public QObject

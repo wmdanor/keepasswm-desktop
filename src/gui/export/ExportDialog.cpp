@@ -21,6 +21,8 @@
 #include "gui/FileDialog.h"
 #include "gui/HtmlGuiExporter.h"
 
+#include <QPointer>
+
 ExportDialog::ExportDialog(QSharedPointer<const Database> db, QWidget* parent)
     : QDialog(parent)
     , m_ui(new Ui::ExportDialog())
@@ -66,9 +68,11 @@ void ExportDialog::exportDatabase()
     auto sortBy = m_ui->sortingStrategy->currentData().toInt();
     bool ascendingOrder = sortBy == ExportSortingStrategy::BY_NAME_ASC;
 
+    // The vault can lock while the file chooser is open, which closes and deletes this dialog.
+    const QPointer<ExportDialog> self(this);
     const QString fileName = fileDialog()->getSaveFileName(
         this, tr("Export database to HTML file"), FileDialog::getLastDir("html"), tr("HTML file").append(" (*.html)"));
-    if (fileName.isEmpty()) {
+    if (!self || !isVisible() || fileName.isEmpty()) {
         return;
     }
 
@@ -79,6 +83,7 @@ void ExportDialog::exportDatabase()
             fileName, m_db, sortBy != ExportSortingStrategy::BY_DATABASE_ORDER, ascendingOrder)) {
         emit exportFailed(htmlExporter.errorString());
         reject();
+        return;
     }
 
     accept();

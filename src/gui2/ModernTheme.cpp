@@ -21,6 +21,7 @@
 #include <QIcon>
 #include <QPainter>
 #include <QPixmap>
+#include <QTextDocument>
 
 #include <algorithm>
 #include <cmath>
@@ -53,6 +54,11 @@ namespace
 
 namespace ModernTheme
 {
+    QString plainToolTip(const QString& text)
+    {
+        return Qt::mightBeRichText(text) ? Qt::convertFromPlainText(text, Qt::WhiteSpaceNormal) : text;
+    }
+
     ModernColors colors(const QPalette& palette)
     {
         ModernColors c;
@@ -1282,8 +1288,146 @@ namespace ModernTheme
                      c.infoText.name(),
                      c.cardBg.name());
 
+        const QString updateCss = QStringLiteral(R"(
+            QFrame#updateIdentityCard, QFrame#updateProgressCard, QFrame#updateReleaseCard {
+                background: %1;
+                border: 1px solid %2;
+                border-radius: 10px;
+            }
+            QLabel#updateIdentityVersionLabel, QLabel#updateReleaseTitle {
+                color: %3;
+                font-size: 10pt;
+                font-weight: 700;
+            }
+            QLabel#updateIdentityKeyLabel[keyState="ok"] {
+                color: %4;
+                font-size: 8.5pt;
+            }
+            QLabel#updateIdentityKeyLabel[keyState="missing"] {
+                color: %8;
+                font-size: 8.5pt;
+                font-weight: 600;
+            }
+            QLabel#updateStatusLabel[statusKind="error"] {
+                color: %9;
+                font-weight: 600;
+            }
+            QProgressBar#updateProgressBar {
+                background: %10;
+                border: none;
+                border-radius: 3px;
+            }
+            QProgressBar#updateProgressBar::chunk {
+                background: %6;
+                border-radius: 3px;
+            }
+            QTabWidget#updateChannelTabs::pane {
+                background: %11;
+                border: 1px solid %2;
+                border-radius: 8px;
+                top: -1px;
+                padding: 4px;
+            }
+            QTabWidget#updateChannelTabs QTabBar::tab {
+                background: %5;
+                color: %4;
+                border: 1px solid %2;
+                border-bottom: none;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                padding: 6px 14px;
+                margin-right: 4px;
+                font-weight: 500;
+            }
+            QTabWidget#updateChannelTabs QTabBar::tab:selected {
+                background: %1;
+                color: %3;
+                font-weight: 600;
+            }
+            QTabWidget#updateChannelTabs QTabBar::tab:hover:!selected {
+                background: %12;
+            }
+            QScrollArea#updateStableScroll, QScrollArea#updatePreviewScroll,
+            QWidget#updateStableContent, QWidget#updatePreviewContent {
+                background: transparent;
+                border: none;
+            }
+            QLabel#updateReleaseBadge {
+                background: %5;
+                color: %4;
+                border: 1px solid %2;
+                border-radius: 6px;
+                padding: 1px 7px;
+                font-size: 8pt;
+                font-weight: 600;
+            }
+            QLabel#updateReleaseBadge[badgeKind="latest"],
+            QLabel#updateReleaseBadge[badgeKind="update"] {
+                background: %13;
+                color: %17;
+                border: 1px solid %17;
+            }
+            QLabel#updateReleaseBadge[badgeKind="installed"] {
+                background: %14;
+                color: %7;
+                border: 1px solid %7;
+            }
+            QLabel#updateReleaseBadge[badgeKind="rollback"],
+            QLabel#updateReleaseBadge[badgeKind="preview"],
+            QLabel#updateReleaseBadge[badgeKind="warning"] {
+                background: %15;
+                color: %8;
+                border: 1px solid %8;
+            }
+            QFrame#updateAvailableBanner {
+                background: %16;
+                border: 1px solid %6;
+                border-radius: 10px;
+                padding: 0px;
+            }
+            QLabel#updateBannerTitle {
+                color: %17;
+                font-weight: 700;
+                font-size: 9pt;
+            }
+            QLabel#updateBannerDetail {
+                color: %3;
+                font-size: 8.5pt;
+            }
+            QFrame#updateAvailableBanner QPushButton {
+                background: %1;
+                color: %3;
+                border: 1px solid %2;
+                border-radius: 5px;
+                padding: 3px 10px;
+                font-size: 8.5pt;
+                font-weight: 600;
+            }
+            QFrame#updateAvailableBanner QPushButton:hover {
+                background: %12;
+                border: 1px solid %6;
+            }
+        )")
+                                      .arg(c.cardBg.name(),
+                                           c.cardBorder.name(),
+                                           c.primaryText.name(),
+                                           c.labelText.name(),
+                                           c.pillBg.name(),
+                                           c.accent.name(),
+                                           c.strengthGood.name(),
+                                           c.strengthWeak.name(),
+                                           c.dangerText.name(),
+                                           c.divider.name(),
+                                           c.paneBg.name(),
+                                           c.hoverBg.name(),
+                                           rgbaCss(c.accent, c.dark ? 0.22 : 0.12),
+                                           rgbaCss(c.strengthGood, c.dark ? 0.20 : 0.12),
+                                           rgbaCss(c.strengthWeak, c.dark ? 0.20 : 0.12),
+                                           blend(c.accent, c.cardBg, c.dark ? 0.20 : 0.10).name(),
+                                           (c.dark ? c.strengthExcellent : c.accent.darker(115)).name());
+
         return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss + syncCss
-               + templateCss;
+               + templateCss + updateCss;
     }
 } // namespace ModernTheme
 

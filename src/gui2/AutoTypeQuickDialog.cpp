@@ -25,6 +25,7 @@
 #include "core/EntrySearcher.h"
 #include "core/Group.h"
 #include "gui/Clipboard.h"
+#include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 
 #include <QAbstractItemView>
@@ -41,6 +42,8 @@
 #include <QScreen>
 #include <QSet>
 #include <QShortcut>
+#include <QSignalBlocker>
+#include <QTextDocument>
 #include <QUuid>
 #include <QVBoxLayout>
 
@@ -128,10 +131,12 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
 
     auto* titleLabel = new QLabel(tr("Quick Auto-Type"), card);
     titleLabel->setObjectName(QStringLiteral("sectionTitle"));
+    titleLabel->setTextFormat(Qt::PlainText);
     headerRow->addWidget(titleLabel);
 
     m_contextLabel = new QLabel(card);
     m_contextLabel->setObjectName(QStringLiteral("autoTypeWindowContextLabel"));
+    m_contextLabel->setTextFormat(Qt::PlainText);
     m_contextLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_contextLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     headerRow->addWidget(m_contextLabel, 1);
@@ -173,6 +178,7 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
 
     m_emptyLabel = new QLabel(tr("No matching Auto-Type entries."), card);
     m_emptyLabel->setObjectName(QStringLiteral("emptyHint"));
+    m_emptyLabel->setTextFormat(Qt::PlainText);
     m_emptyLabel->setAlignment(Qt::AlignCenter);
     m_emptyLabel->hide();
     cardLayout->addWidget(m_emptyLabel);
@@ -233,6 +239,7 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
 
     auto* copyCaption = new QLabel(tr("Copy:"), actionBar);
     copyCaption->setObjectName(QStringLiteral("autoTypeHintLabel"));
+    copyCaption->setTextFormat(Qt::PlainText);
     copyRow->addWidget(copyCaption);
 
     m_copyUserButton = new QPushButton(icons()->icon(QStringLiteral("username-copy")), tr("User"), actionBar);
@@ -271,6 +278,7 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
     auto* shortcutHint =
         new QLabel(tr("↑/↓ select  ·  ↵ Auto-Type  ·  Ctrl+1..4 Type field  ·  Ctrl+Shift+1..4 Copy field"), actionBar);
     shortcutHint->setObjectName(QStringLiteral("autoTypeHintLabel"));
+    shortcutHint->setTextFormat(Qt::PlainText);
     shortcutHint->setWordWrap(true);
     actionLayout->addWidget(shortcutHint);
 
@@ -279,6 +287,10 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
 
     m_searchTimer.setSingleShot(true);
     m_searchTimer.setInterval(60);
+
+    if (auto* host = GuiFrontendHost::activeHost()) {
+        connect(host, &GuiFrontendHost::databaseLocked, this, &AutoTypeQuickDialog::abortOnLock);
+    }
 
     connect(m_searchInput, &QLineEdit::textEdited, this, [this] { m_searchAutoSelected = false; });
     connect(m_searchInput, &QLineEdit::selectionChanged, this, [this] {
@@ -369,6 +381,27 @@ qint64 AutoTypeQuickDialog::recentStateTtlMs()
     return std::max<qint64>(60, configuredSec) * 1000;
 }
 
+void AutoTypeQuickDialog::abortOnLock()
+{
+    m_stateSaved = true;
+    clearRecentState();
+    m_searchTimer.stop();
+    if (m_searchInput) {
+        const QSignalBlocker blocker(m_searchInput);
+        m_searchInput->clear();
+    }
+    if (m_entryList) {
+        m_entryList->clear();
+    }
+    m_directMatches.clear();
+    m_displayed.clear();
+    m_lastMatch = {};
+    m_dbs.clear();
+    m_onMatchActivated = {};
+    reject();
+    close();
+}
+
 void AutoTypeQuickDialog::saveRecentState(const Entry* explicitEntry, const QString& explicitSequence)
 {
     m_stateSaved = true;
@@ -414,10 +447,13 @@ void AutoTypeQuickDialog::setMatches(const QList<QPair<Entry*, QString>>& matche
 
     if (m_windowTitle.isEmpty()) {
         m_contextLabel->setText(tr("All unlocked entries"));
+        m_contextLabel->setToolTip(QString());
     } else {
         m_contextLabel->setText(
             m_contextLabel->fontMetrics().elidedText(tr("Target window: %1").arg(m_windowTitle), Qt::ElideRight, 340));
-        m_contextLabel->setToolTip(m_windowTitle);
+        m_contextLabel->setToolTip(Qt::mightBeRichText(m_windowTitle)
+                                       ? QStringLiteral("<span>%1</span>").arg(m_windowTitle.toHtmlEscaped())
+                                       : m_windowTitle);
     }
 
     QString effectiveSearch = search;

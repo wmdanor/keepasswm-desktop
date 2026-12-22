@@ -126,3 +126,31 @@ void TestConfig::testSshAgentManagedConfig()
 
     tempFile.remove();
 }
+
+void TestConfig::testModernUpdateConfig()
+{
+    TemporaryFile tempFile;
+    tempFile.open();
+    tempFile.close();
+
+    Config::createConfigFromFile(tempFile.fileName());
+    QCOMPARE(config()->getDefault(Config::GUI_ModernUpdateAutoCheck).toBool(), false);
+    QCOMPARE(config()->get(Config::GUI_ModernUpdateAutoCheck).toBool(), false);
+    QCOMPARE(config()->getDefault(Config::GUI_ModernUpdateLastCheckUtc).toLongLong(), 0LL);
+    QCOMPARE(config()->getDefault(Config::GUI_ModernUpdateDismissedTag).toString(), QString());
+    QCOMPARE(config()->getDefault(Config::GUI_ModernUpdateDownloadDir).toString(), QString());
+
+    config()->set(Config::GUI_ModernUpdateAutoCheck, true);
+    config()->set(Config::GUI_ModernUpdateLastCheckUtc, 1735000000000LL);
+    config()->set(Config::GUI_ModernUpdateDismissedTag, QStringLiteral("2.8.0-modern-gui.4"));
+    config()->set(Config::GUI_ModernUpdateDownloadDir, QStringLiteral("/home/user/Applications"));
+    config()->sync();
+
+    Config::createConfigFromFile(tempFile.fileName());
+    QCOMPARE(config()->get(Config::GUI_ModernUpdateAutoCheck).toBool(), true);
+    QCOMPARE(config()->get(Config::GUI_ModernUpdateLastCheckUtc).toLongLong(), 1735000000000LL);
+    QCOMPARE(config()->get(Config::GUI_ModernUpdateDismissedTag).toString(), QStringLiteral("2.8.0-modern-gui.4"));
+    QCOMPARE(config()->get(Config::GUI_ModernUpdateDownloadDir).toString(), QStringLiteral("/home/user/Applications"));
+
+    tempFile.remove();
+}
