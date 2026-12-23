@@ -13,7 +13,8 @@ import sys
 import tempfile
 
 MANIFEST_SCHEMA = "keepassxc-modern-release-v1"
-REPO_SLUG = "wmdanor/keepassxc"
+# The repository's name after and before its rename; the app accepts both
+REPO_SLUGS = ("wmdanor/keepasswm-desktop", "wmdanor/keepassxc")
 PKCS8_ED25519_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 SPKI_ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
@@ -88,6 +89,9 @@ def _sign_and_verify(
         raise ValueError(f"Refusing to sign channel: {channel}")
     if not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit_sha):
         raise ValueError(f"Invalid commit SHA: {commit_sha}")
+    repo = os.environ.get("GITHUB_REPOSITORY") or REPO_SLUGS[-1]
+    if repo not in REPO_SLUGS:
+        raise ValueError(f"Refusing to sign for repository: {repo}")
     if build_number < 0:
         raise ValueError("build_number must be non-negative")
 
@@ -104,7 +108,7 @@ def _sign_and_verify(
         "channel": channel,
         "commit_sha": commit_sha.lower(),
         "published_at": published_at,
-        "repo": REPO_SLUG,
+        "repo": repo,
         "schema": MANIFEST_SCHEMA,
         "tag": tag,
         "version": version,

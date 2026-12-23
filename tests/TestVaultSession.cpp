@@ -84,6 +84,7 @@ private slots:
     void testPasswordStrengthCacheAndAsyncSnapshot();
     void testBatchEntryOperations();
     void testEntryAdvancedSettings();
+    void testWebsiteAndAppLinks();
     void testGroupAdvancedOperations();
     void testBackupCloneOrderAndBatchTags();
     void testCreateUpdateMaterializeAndSaveEntryAsTemplate();
@@ -1978,8 +1979,9 @@ void TestVaultSession::testEntryAdvancedSettings()
     edit.browserSkipAutoSubmit = true;
     edit.browserOnlyHttpAuth = false;
     edit.browserNotHttpAuth = true;
-    edit.browserAdditionalUrls =
-        QStringList{QStringLiteral("https://login.example.com"), QStringLiteral("https://sso.example.org")};
+    edit.updateLinks = true;
+    edit.links = {VaultSession::parseLink(QStringLiteral("https://login.example.com")),
+                  VaultSession::parseLink(QStringLiteral("https://sso.example.org"))};
 
     const auto entryId = session.createEntry(rootId, edit, &error);
     QVERIFY2(!entryId.isNull(), qPrintable(error));
@@ -1995,8 +1997,11 @@ void TestVaultSession::testEntryAdvancedSettings()
     QVERIFY(details.browserSkipAutoSubmit);
     QVERIFY(!details.browserOnlyHttpAuth);
     QVERIFY(details.browserNotHttpAuth);
-    QCOMPARE(details.browserAdditionalUrls,
-             (QStringList{QStringLiteral("https://login.example.com"), QStringLiteral("https://sso.example.org")}));
+    QCOMPARE(details.links.size(), 2);
+    QCOMPARE(details.links.at(0).key, QStringLiteral("KP2A_URL_1"));
+    QCOMPARE(details.links.at(0).value, QStringLiteral("https://login.example.com"));
+    QCOMPARE(details.links.at(1).key, QStringLiteral("KP2A_URL_2"));
+    QCOMPARE(details.links.at(1).value, QStringLiteral("https://sso.example.org"));
 
     for (const auto& field : details.fields) {
         QVERIFY2(!field.key.startsWith(QStringLiteral("KP2A_URL")), qPrintable(field.key));
@@ -2010,14 +2015,16 @@ void TestVaultSession::testEntryAdvancedSettings()
     };
     updateEdit.updateBrowserSettings = true;
     updateEdit.browserHideEntry = false;
-    updateEdit.browserAdditionalUrls = QStringList{QStringLiteral("https://only.example.net")};
+    updateEdit.updateLinks = true;
+    updateEdit.links = {VaultSession::parseLink(QStringLiteral("https://only.example.net"))};
     QVERIFY2(session.updateEntry(entryId, updateEdit, &error), qPrintable(error));
 
     const auto updated = session.details(entryId);
     QCOMPARE(updated.autoTypeAssociations.size(), 1);
     QCOMPARE(updated.autoTypeAssociations.at(0).window, QStringLiteral("*Terminal*"));
     QVERIFY(!updated.browserHideEntry);
-    QCOMPARE(updated.browserAdditionalUrls, QStringList{QStringLiteral("https://only.example.net")});
+    QCOMPARE(updated.links.size(), 1);
+    QCOMPARE(updated.links.at(0).value, QStringLiteral("https://only.example.net"));
 
     // Inject passkey attributes and verify removePasskey() removes all KPEX_PASSKEY_* attributes
     auto* rawEntry = session.legacyEntry(entryId);
@@ -2034,6 +2041,90 @@ void TestVaultSession::testEntryAdvancedSettings()
     const auto afterPkRemove = session.details(entryId);
     QVERIFY(!afterPkRemove.passkey.present);
     QVERIFY(afterPkRemove.passkey.relyingParty.isEmpty());
+}
+
+void TestVaultSession::testWebsiteAndAppLinks()
+{
+    const auto path = m_dir.filePath(QStringLiteral("links.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+    VaultSession::EntryEdit create;
+    create.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Links"));
+    const auto id = session.createEntry(session.defaultCreateGroup(), create, &error);
+    QVERIFY2(!id.isNull(), qPrintable(error));
+
+    // Links as they are written by KeePassXC, Keepass2Android and KeePassDX
+    auto* attributes = session.legacyEntry(id)->attributes();
+    attributes->set(QStringLiteral("KP2A_URL"), QStringLiteral("https://bare.example.com"));
+    attributes->set(QStringLiteral("KP2A_URL_2"), QStringLiteral("https://two.example.com"));
+    attributes->set(QStringLiteral("KP2A_URL_10"), QStringLiteral("https://ten.example.com"));
+    attributes->set(QStringLiteral("KP2A_URL_Work"), QStringLiteral("https://work.example.com"));
+    attributes->set(QStringLiteral("AndroidApp"), QStringLiteral("com.example.passkey"));
+    attributes->set(QStringLiteral("AndroidApp Signature"), QStringLiteral("AA:BB"));
+    attributes->set(QStringLiteral("AndroidApp1"), QStringLiteral("androidapp://com.example.app"));
+    attributes->set(QStringLiteral("AndroidApplication"), QStringLiteral("a normal custom field"));
+
+    const auto details = session.details(id);
+    QStringList links;
+    for (const auto& link : details.links) {
+        links << QStringLiteral("%1|%2|%3|%4").arg(link.key, link.value).arg(link.app).arg(link.verified);
+    }
+    QCOMPARE(links,
+             (QStringList{QStringLiteral("KP2A_URL|https://bare.example.com|0|0"),
+                          QStringLiteral("KP2A_URL_2|https://two.example.com|0|0"),
+                          QStringLiteral("KP2A_URL_10|https://ten.example.com|0|0"),
+                          QStringLiteral("KP2A_URL_Work|https://work.example.com|0|0"),
+                          QStringLiteral("AndroidApp|com.example.passkey|1|1"),
+                          QStringLiteral("AndroidApp1|com.example.app|1|0")}));
+
+    // Only the field which is no link is listed as a custom field
+    QStringList customFields;
+    for (const auto& field : details.fields) {
+        if (field.custom) {
+            customFields << field.key;
+        }
+    }
+    QCOMPARE(customFields, QStringList{QStringLiteral("AndroidApplication")});
+
+    // Changing something else leaves the links alone
+    VaultSession::EntryEdit flags;
+    flags.updateBrowserSettings = true;
+    flags.browserHideEntry = true;
+    flags.customFields = {};
+    QVERIFY2(session.updateEntry(id, flags, &error), qPrintable(error));
+    attributes = session.legacyEntry(id)->attributes();
+    QCOMPARE(attributes->value(QStringLiteral("KP2A_URL")), QStringLiteral("https://bare.example.com"));
+    QCOMPARE(attributes->value(QStringLiteral("AndroidApp Signature")), QStringLiteral("AA:BB"));
+
+    // Remove one website and the verified app, add an app: the other names stay, the bare name gets a number
+    VaultSession::EntryEdit edit;
+    edit.updateLinks = true;
+    for (const auto& link : details.links) {
+        if (link.key != QStringLiteral("KP2A_URL_2") && link.key != QStringLiteral("AndroidApp")) {
+            edit.links.append(link);
+        }
+    }
+    edit.links.append(VaultSession::parseLink(QStringLiteral(" AndroidApp://com.example.second/ ")));
+    QVERIFY2(session.updateEntry(id, edit, &error), qPrintable(error));
+
+    attributes = session.legacyEntry(id)->attributes();
+    QVERIFY(!attributes->hasKey(QStringLiteral("KP2A_URL")));
+    QVERIFY(!attributes->hasKey(QStringLiteral("KP2A_URL_2")));
+    QVERIFY(!attributes->hasKey(QStringLiteral("AndroidApp")));
+    QVERIFY(!attributes->hasKey(QStringLiteral("AndroidApp Signature")));
+    QCOMPARE(attributes->value(QStringLiteral("KP2A_URL_1")), QStringLiteral("https://bare.example.com"));
+    QCOMPARE(attributes->value(QStringLiteral("KP2A_URL_10")), QStringLiteral("https://ten.example.com"));
+    QCOMPARE(attributes->value(QStringLiteral("KP2A_URL_Work")), QStringLiteral("https://work.example.com"));
+    QCOMPARE(attributes->value(QStringLiteral("AndroidApp1")), QStringLiteral("androidapp://com.example.app"));
+    QCOMPARE(attributes->value(QStringLiteral("AndroidApp2")), QStringLiteral("androidapp://com.example.second"));
 }
 
 void TestVaultSession::testGroupAdvancedOperations()

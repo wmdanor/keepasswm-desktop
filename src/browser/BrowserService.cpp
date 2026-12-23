@@ -309,6 +309,23 @@ QJsonObject BrowserService::getDatabaseGroups()
     return result;
 }
 
+// The URL shown for an entry in the browser extension. Entries created on Android can have their website only as an
+// additional URL, or an app link as their main URL.
+QString BrowserService::listedUrl(const Entry* entry) const
+{
+    const auto url = entry->resolveMultiplePlaceholders(entry->url());
+    if (!url.isEmpty() && !url.startsWith(QStringLiteral("androidapp://"))) {
+        return url;
+    }
+    for (const auto& additionalUrl : entry->getAdditionalUrls()) {
+        if (!additionalUrl.startsWith(QStringLiteral("androidapp://")) && !additionalUrl.contains(QLatin1Char('*'))
+            && !additionalUrl.startsWith(QLatin1Char('"'))) {
+            return additionalUrl;
+        }
+    }
+    return url;
+}
+
 QJsonArray BrowserService::getDatabaseEntries()
 {
     auto db = getDatabase();
@@ -331,7 +348,7 @@ QJsonArray BrowserService::getDatabaseEntries()
             QJsonObject jentry;
             jentry["title"] = entry->resolveMultiplePlaceholders(entry->title());
             jentry["uuid"] = entry->resolveMultiplePlaceholders(entry->uuidToHex());
-            jentry["url"] = entry->resolveMultiplePlaceholders(entry->url());
+            jentry["url"] = listedUrl(entry);
             entries.push_back(jentry);
         }
     }

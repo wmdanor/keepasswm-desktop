@@ -164,13 +164,15 @@ private:
                 bool browserSkipAutoSubmit,
                 bool browserOnlyHttpAuth,
                 bool browserNotHttpAuth,
-                const QStringList& browserAdditionalUrls,
+                const QList<VaultSession::LinkItem>& links,
                 bool autoSave);
     void addStandardRow(QFormLayout* form, const VaultSession::Field& field);
     void rebuildTemplateFields();
     void rebuildAttachmentsUi();
     void rebuildAutoTypeAssociationsUi();
-    void rebuildBrowserUrlsUi();
+    QWidget* createLinksCard(QWidget* parent);
+    void addLinkFromInput();
+    void rebuildLinksUi();
     void syncSshControls();
     void syncSshAttachmentChoices();
     bool isSshKeyTemplateActive() const;
@@ -201,6 +203,7 @@ private:
     bool m_autoTypeChanged = false;
     bool m_autoTypeAssocsChanged = false;
     bool m_browserChanged = false;
+    bool m_linksChanged = false;
     bool m_hasLoginValues = false;
     bool m_initialTotpConfigured = false;
     int m_iconNumber = 0;
@@ -221,7 +224,7 @@ private:
     VaultSession::PasswordStrength m_initialStrength;
     QStringList m_initialTags;
     QList<VaultSession::AutoTypeAssociationItem> m_autoTypeAssociations;
-    QStringList m_browserAdditionalUrls;
+    QList<VaultSession::LinkItem> m_links;
 #ifdef KPXC_FEATURE_SSHAGENT
     SshAgentDraft m_sshDraft;
 #endif
@@ -278,6 +281,10 @@ private:
     QPushButton* m_autoTypeAddAssoc = nullptr;
     QPushButton* m_autoTypeRemoveAssoc = nullptr;
 
+    QWidget* m_linksHost = nullptr;
+    QVBoxLayout* m_linksLayout = nullptr;
+    QLineEdit* m_linkInput = nullptr;
+
 #ifdef KPXC_FEATURE_BROWSER
     QPushButton* m_browserToggle = nullptr;
     QWidget* m_browserContainer = nullptr;
@@ -285,10 +292,6 @@ private:
     QCheckBox* m_browserSkipAutoSubmitCheck = nullptr;
     QCheckBox* m_browserOnlyHttpAuthCheck = nullptr;
     QCheckBox* m_browserNotHttpAuthCheck = nullptr;
-    QListWidget* m_browserUrlsList = nullptr;
-    QLineEdit* m_browserUrlInput = nullptr;
-    QPushButton* m_browserAddUrl = nullptr;
-    QPushButton* m_browserRemoveUrl = nullptr;
 #endif
 
 #ifdef KPXC_FEATURE_SSHAGENT

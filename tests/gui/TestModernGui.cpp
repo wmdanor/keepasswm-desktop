@@ -3116,20 +3116,38 @@ void TestModernGui::testEntryAdvancedEditorsAndPasskeyActions()
     auto* browserHide = editor->findChild<QCheckBox*>(QStringLiteral("editorBrowserHideCheck"));
     auto* browserSkip = editor->findChild<QCheckBox*>(QStringLiteral("editorBrowserSkipAutoSubmitCheck"));
     auto* browserNotHttp = editor->findChild<QCheckBox*>(QStringLiteral("editorBrowserNotHttpAuthCheck"));
-    auto* browserUrlInput = editor->findChild<QLineEdit*>(QStringLiteral("editorBrowserUrlInput"));
-    auto* browserAddUrl = editor->findChild<QPushButton*>(QStringLiteral("editorBrowserAddUrl"));
-    auto* browserUrlsList = editor->findChild<QListWidget*>(QStringLiteral("editorBrowserUrlsList"));
-    QVERIFY(browserToggle && browserContainer && browserHide && browserSkip && browserNotHttp && browserUrlInput
-            && browserAddUrl && browserUrlsList);
+    QVERIFY(browserToggle && browserContainer && browserHide && browserSkip && browserNotHttp);
     browserToggle->click();
     QTRY_VERIFY(browserContainer->isVisible());
     browserHide->setChecked(true);
     browserSkip->setChecked(true);
     browserNotHttp->setChecked(true);
-    browserUrlInput->setText(QStringLiteral("https://sso.example.org"));
-    browserAddUrl->click();
-    QCOMPARE(browserUrlsList->count(), 1);
 #endif
+
+    // Websites & apps are visible without expanding anything
+    const auto visibleLinks = [](QWidget* parent, const QString& name) {
+        QStringList values;
+        for (auto* value : parent->findChildren<QWidget*>(name)) {
+            if (value->isVisible()) {
+                values << value->property("text").toString();
+            }
+        }
+        return values;
+    };
+    auto* linkInput = editor->findChild<QLineEdit*>(QStringLiteral("editorLinkInput"));
+    auto* linkAdd = editor->findChild<QPushButton*>(QStringLiteral("editorLinkAdd"));
+    QVERIFY(linkInput && linkAdd);
+    QVERIFY(linkInput->isVisible());
+    linkInput->setText(QStringLiteral("https://removed.example.org"));
+    linkAdd->click();
+    linkInput->setText(QStringLiteral("https://sso.example.org"));
+    linkAdd->click();
+    QTRY_COMPARE(visibleLinks(editor, QStringLiteral("editorLinkValue")).size(), 2);
+    editor->findChild<QPushButton*>(QStringLiteral("editorLinkRemove"))->click();
+    QTRY_COMPARE(visibleLinks(editor, QStringLiteral("editorLinkValue")),
+                 QStringList{QStringLiteral("https://sso.example.org")});
+    // Typed but not added: must be saved as well
+    linkInput->setText(QStringLiteral("androidapp://com.example.app"));
 
 #ifdef KPXC_FEATURE_SSHAGENT
     // SSH Agent card
@@ -3155,11 +3173,8 @@ void TestModernGui::testEntryAdvancedEditorsAndPasskeyActions()
     saveBtn->click();
     QTRY_VERIFY(editor.isNull());
 
-#ifdef KPXC_FEATURE_BROWSER
-    auto* additionalUrlsCard = m_window->findChild<QFrame*>(QStringLiteral("detailAdditionalUrlsCard"));
-    QVERIFY(additionalUrlsCard != nullptr);
-    QVERIFY(additionalUrlsCard->findChild<QLabel*>() != nullptr);
-#endif
+    const QStringList expectedLinks{QStringLiteral("https://sso.example.org"), QStringLiteral("com.example.app")};
+    QTRY_COMPARE(visibleLinks(m_window.get(), QStringLiteral("viewLinkValue")), expectedLinks);
 #ifdef KPXC_FEATURE_SSHAGENT
     QTRY_VERIFY(m_window->findChild<QFrame*>(QStringLiteral("detailSshKeyCard")) != nullptr);
 #endif
@@ -3177,11 +3192,9 @@ void TestModernGui::testEntryAdvancedEditorsAndPasskeyActions()
 
 #ifdef KPXC_FEATURE_BROWSER
     auto* browserHide2 = editor2->findChild<QCheckBox*>(QStringLiteral("editorBrowserHideCheck"));
-    auto* browserUrls2 = editor2->findChild<QListWidget*>(QStringLiteral("editorBrowserUrlsList"));
     QVERIFY(browserHide2 && browserHide2->isChecked());
-    QVERIFY(browserUrls2 && browserUrls2->count() == 1);
-    QCOMPARE(browserUrls2->item(0)->text(), QStringLiteral("https://sso.example.org"));
 #endif
+    QTRY_COMPARE(visibleLinks(editor2, QStringLiteral("editorLinkValue")), expectedLinks);
 
 #ifdef KPXC_FEATURE_SSHAGENT
     auto* sshEnable2 = editor2->findChild<QCheckBox*>(QStringLiteral("editorSshEnableCheck"));
