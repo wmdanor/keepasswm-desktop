@@ -33,8 +33,7 @@ public:
     // The repository's name after and before its rename, in the order they are tried. Keep both: signed manifests of
     // releases from before the rename carry the old name.
     static constexpr const char* RepositoryNames[] = {"keepasswm-desktop", "keepassxc"};
-    // GitHub redirects the old name in web links
-    static constexpr const char* ReleasesWebUrl = "https://github.com/wmdanor/keepassxc/releases";
+    static constexpr const char* ReleasesWebUrl = "https://github.com/wmdanor/keepasswm-desktop/releases";
     static constexpr const char* ManifestSchema = "keepassxc-modern-release-v1";
 
     static constexpr qint64 AutoCheckIntervalMs = 12LL * 60LL * 60LL * 1000LL;

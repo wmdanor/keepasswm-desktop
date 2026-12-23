@@ -26,7 +26,7 @@ Understand *why* a clean `git merge` is NOT sufficient on this fork:
 ## Non-Negotiable Fork Guardrails
 
 Never break these invariants during conflict resolution or integration:
-1. **Single-branch & upstream hygiene:** Never edit upstream `CHANGELOG.md` (record fork notes in `RELEASE_NOTES.md` only). Never rewrite shared upstream history on `develop`.
+1. **Single-branch & upstream hygiene:** Never edit upstream `CHANGELOG.md` (record fork notes in `RELEASE_NOTES.md` only). `README.md` describes KeePassWM, so keep the fork's version when upstream changes it. Never rewrite shared upstream history on `develop`.
 2. **Runtime theme-switch crash fix:** Keep `BaseStyle::applicationStyleSheet()` clearing/application **outside** `QApplication::setStyle()` (never call `app->setStyleSheet(...)` inside `QStyle::polish(QApplication*)`, which causes `ImportWizard`/`QGroupBox` crashes on `applyFontSize()`).
 3. **Null-`MainWindow` safety:** When running the Modern frontend, Classic `MainWindow` does not exist (`getMainWindow()` returns `nullptr`). Preserve all existing null-`MainWindow` guards AND audit all new upstream code for unguarded `MainWindow` dereferences.
 4. **Restart flags & single-instance lock:** Preserve `--config`, `--localconfig`, and `--allow-screencapture` across `RESTART_EXITCODE` in `src/main.cpp`, and keep single-instance `--lock` routed through `Application::lockRequested`.

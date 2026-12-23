@@ -471,7 +471,8 @@ namespace
         stableNew.buildNumber = 4;
         stableNew.commitSha = QStringLiteral("1111111222222233333333444444445555555566");
         stableNew.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T12:00:00Z"), Qt::ISODate).toUTC();
-        stableNew.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-wm.4"));
+        stableNew.htmlUrl =
+            QUrl(QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/releases/tag/2.8.0-wm.4"));
         stableNew.appImageAsset.name = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage");
         stableNew.appImageAsset.size = 54 * 1024 * 1024;
         stableNew.hasSigningAssets = true;
@@ -503,7 +504,7 @@ namespace
         preview.buildNumber = 12;
         preview.commitSha = QStringLiteral("764d22d");
         preview.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T14:00:00Z"), Qt::ISODate).toUTC();
-        preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/pull/34"));
+        preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/pull/34"));
         preview.appImageAsset.name = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
         preview.appImageAsset.size = 55 * 1024 * 1024;
         preview.hasSigningAssets = true;

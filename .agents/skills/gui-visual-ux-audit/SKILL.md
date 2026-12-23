@@ -5,7 +5,7 @@ description: Visually and programmatically audit the KeePassWM GUI (src/gui2/) a
 
 # Modern GUI Visual & UX Quality Audit (`src/gui2/`)
 
-Verify visual polish, theme parity, layout resilience, and keyboard ergonomics across KeePassXC's Modern Qt Widgets frontend (`src/gui2/`) using headless Xvfb screenshot captures and targeted widget/QSS checks.
+Verify visual polish, theme parity, layout resilience, and keyboard ergonomics across KeePassWM's Modern Qt Widgets frontend (`src/gui2/`) using headless Xvfb screenshot captures and targeted widget/QSS checks.
 
 ---
 

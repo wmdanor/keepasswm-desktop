@@ -338,8 +338,8 @@ AboutDialog::AboutDialog(QWidget* parent)
                               "It is not made or endorsed by the KeePassXC team."));
     m_ui->label_2->setWordWrap(true);
     // The fork's bugs are not for the upstream issue tracker. Keep the translated text and change only the link.
-    m_ui->label_5->setText(
-        m_ui->label_5->text().replace(QLatin1String("keepassxreboot/keepassxc"), QLatin1String("wmdanor/keepassxc")));
+    m_ui->label_5->setText(m_ui->label_5->text().replace(QLatin1String("keepassxreboot/keepassxc"),
+                                                         QLatin1String("wmdanor/keepasswm-desktop")));
 
     m_ui->iconLabel->setPixmap(icons()->applicationIcon().pixmap(48));
 
