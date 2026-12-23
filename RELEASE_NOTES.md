@@ -21,6 +21,13 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 - The repository is now `wmdanor/keepasswm-desktop`, before `wmdanor/keepassxc`. The in-app updater works with both names. Versions that know only the old name find no updates and need a download by hand.
 - Pull request previews can be installed from **Updates & Previews**. They are signed with their own key, which cannot sign a stable release, and the app asks for confirmation every time because the code is unreviewed. In a preview, the **Stable** tab offers the way back.
 
+### Remote sync
+- Syncing no longer overwrites a change that another device uploads at the same time. KeePassWM checks the file on the server again right before it replaces it, and merges again if it changed.
+- An interrupted upload leaves the old file on the server intact. The new one is uploaded next to it and then replaces it in one step, with the same permissions.
+- Nothing is uploaded when the server already has everything.
+- A sync with plain `scp` or `sftp` commands uses one connection, so an SSH key that needs approval asks once instead of twice. Such commands now always run through `sftp` with the same options. Other commands run as before, with one more download before the upload.
+- This applies to the Modern interface. The Classic interface syncs like KeePassXC.
+
 ### Modern interface
 - A new entry shows its details right after saving. Before, they could stay empty until another entry was selected, because the list was still loading when the automatic save started. Sorting, searching or selecting an entry during a save now also shows the right result.
 - An added or edited entry no longer goes missing from the list. A list update that finished during a save was lost, so the list stayed out of date. An edited entry that no longer matches the search or filter now stays in the list until you change the search or filter.

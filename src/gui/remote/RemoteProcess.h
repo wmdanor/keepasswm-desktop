@@ -38,6 +38,9 @@ public:
     virtual int exitCode() const;
     void kill() const;
 
+    // The environment for remote commands, including the SSH agent chosen in the settings
+    static QProcessEnvironment processEnvironment();
+
 protected:
     QString m_tempFileLocation;
 

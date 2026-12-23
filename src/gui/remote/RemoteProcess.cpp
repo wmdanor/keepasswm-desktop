@@ -20,8 +20,8 @@
 #include "config-keepassx.h"
 #if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
 #include "sshagent/SSHAgent.h"
-#include <QProcessEnvironment>
 #endif
+#include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QUuid>
 
@@ -39,6 +39,20 @@ void RemoteProcess::setTempFileLocation(const QString& tempFile)
     m_tempFileLocation = tempFile;
 }
 
+QProcessEnvironment RemoteProcess::processEnvironment()
+{
+    auto env = QProcessEnvironment::systemEnvironment();
+#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
+    if (sshAgent() && sshAgent()->isEnabled()) {
+        const QString sock = sshAgent()->socketPath(true);
+        if (!sock.isEmpty()) {
+            env.insert(QStringLiteral("SSH_AUTH_SOCK"), sock);
+        }
+    }
+#endif
+    return env;
+}
+
 void RemoteProcess::start(const QString& command)
 {
     // Split first, so that spaces or quotes in the temporary path cannot change the arguments
@@ -48,16 +62,7 @@ void RemoteProcess::start(const QString& command)
     }
     if (!cmdList.isEmpty()) {
         const QString program = cmdList.takeFirst();
-#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
-        if (sshAgent() && sshAgent()->isEnabled()) {
-            const QString sock = sshAgent()->socketPath(true);
-            if (!sock.isEmpty()) {
-                auto env = QProcessEnvironment::systemEnvironment();
-                env.insert(QStringLiteral("SSH_AUTH_SOCK"), sock);
-                m_process->setProcessEnvironment(env);
-            }
-        }
-#endif
+        m_process->setProcessEnvironment(processEnvironment());
         m_process->start(program, cmdList);
     }
 

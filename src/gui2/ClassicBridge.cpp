@@ -17,6 +17,9 @@
 
 #include "ClassicBridge.h"
 
+#include "RemoteSyncState.h"
+#include "SftpSyncSession.h"
+
 #include "config-keepassx.h"
 #ifdef KPXC_FEATURE_BROWSER
 #include "gui/passkeys/PasskeyImporter.h"
@@ -63,10 +66,12 @@
 #include <QPointer>
 #include <QSaveFile>
 #include <QScopeGuard>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <memory>
 
 namespace
 {
@@ -421,79 +426,14 @@ namespace ClassicBridge
             return result;
         }
 
-        QString tempFilePath;
-        const auto tempCleanup = qScopeGuard([&tempFilePath] {
-            if (!tempFilePath.isEmpty()) {
-                QFile::remove(tempFilePath);
+        const auto progress = [&onProgress](const QString& stage) {
+            if (onProgress) {
+                onProgress(stage);
             }
-        });
-
+        };
         RemoteHandler remoteHandler(parent);
-        QString uploadPath;
 
-        if (!params->downloadCommand.isEmpty()) {
-            if (onProgress) {
-                onProgress(QObject::tr("Downloading…"));
-            }
-            if (sessionEnded()) {
-                return result;
-            }
-            const auto dl = remoteHandler.download(params);
-            if (!dl.success) {
-                result.errorMessage = dl.errorMessage;
-                return result;
-            }
-            result.downloaded = true;
-            tempFilePath = dl.filePath;
-            if (sessionEnded()) {
-                return result;
-            }
-
-            QString openError;
-            auto remoteDb = QSharedPointer<Database>::create();
-            if (!remoteDb->open(dl.filePath, db->key(), &openError)) {
-                remoteDb = promptUnlockDatabase(parent, dl.filePath, QObject::tr("Unlock remote database"));
-                if (!remoteDb) {
-                    result.canceled = true;
-                    result.errorMessage = QObject::tr("Remote database unlock canceled.");
-                    return result;
-                }
-            }
-            if (sessionEnded()) {
-                return result;
-            }
-            remoteDb->markAsTemporaryDatabase();
-
-            if (onProgress) {
-                onProgress(QObject::tr("Merging…"));
-            }
-            if (sessionEnded()) {
-                return result;
-            }
-            Merger localToRemote(db.data(), remoteDb.data());
-            Merger remoteToLocal(remoteDb.data(), db.data());
-            const auto remoteChanges = localToRemote.merge();
-            const auto localChanges = remoteToLocal.merge();
-            result.localChanged = !localChanges.isEmpty();
-            result.remoteChanged = !remoteChanges.isEmpty();
-
-            if (!localChanges.isEmpty() || !remoteChanges.isEmpty() || db->isModified()) {
-                QString saveError;
-                if (saveLocalDb && !saveLocalDb(&saveError)) {
-                    result.errorMessage = QObject::tr("Error while saving local database: %1").arg(saveError);
-                    return result;
-                }
-                if (sessionEnded()) {
-                    return result;
-                }
-                if (!remoteDb->save(Database::Atomic, {}, &saveError)) {
-                    result.errorMessage =
-                        QObject::tr("Error while saving remote database %1: %2").arg(dl.filePath, saveError);
-                    return result;
-                }
-            }
-            uploadPath = dl.filePath;
-        } else {
+        if (params->downloadCommand.isEmpty()) {
             if (db->filePath().isEmpty() || db->isModified()) {
                 QString saveError;
                 if (saveLocalDb && !saveLocalDb(&saveError)) {
@@ -505,28 +445,166 @@ namespace ClassicBridge
                 result.errorMessage = QObject::tr("Save the database to a file before uploading.");
                 return result;
             }
-            uploadPath = db->filePath();
-        }
-
-        if (!params->uploadCommand.isEmpty()) {
-            if (onProgress) {
-                onProgress(QObject::tr("Uploading…"));
-            }
+            progress(QObject::tr("Uploading…"));
             if (sessionEnded()) {
                 return result;
             }
-            const auto ul = remoteHandler.upload(uploadPath, params);
+            const auto ul = remoteHandler.upload(db->filePath(), params);
             if (!ul.success) {
                 result.errorMessage = ul.errorMessage;
                 return result;
             }
             result.uploaded = true;
-            if (!result.downloaded) {
-                result.remoteChanged = true;
-            }
+            result.remoteChanged = true;
+            result.success = true;
+            return result;
         }
 
-        result.success = true;
+        // Plain scp and sftp commands share one connection, which can replace the server file safely.
+        // Other commands run as they are.
+        QTemporaryDir sftpDir;
+        int sftpFileCount = 0;
+        const auto nextSftpFile = [&] {
+            return sftpDir.filePath(QStringLiteral("RemoteDatabase-%1.kdbx").arg(++sftpFileCount));
+        };
+        std::unique_ptr<SftpSyncSession> sftp;
+        if (const auto target = SftpSyncSession::targetFor(*params); target && sftpDir.isValid()) {
+            sftp = std::make_unique<SftpSyncSession>(*target);
+        }
+
+        QStringList tempFiles;
+        const auto tempCleanup = qScopeGuard([&tempFiles] {
+            for (const auto& file : asConst(tempFiles)) {
+                QFile::remove(file);
+            }
+        });
+
+        progress(QObject::tr("Downloading…"));
+        if (sessionEnded()) {
+            return result;
+        }
+        QString remotePath;
+        if (sftp) {
+            remotePath = nextSftpFile();
+            if (!sftp->download(remotePath, params->downloadTimeoutMsec, &result.errorMessage)) {
+                return result;
+            }
+        } else {
+            const auto dl = remoteHandler.download(params);
+            if (!dl.success) {
+                result.errorMessage = dl.errorMessage;
+                return result;
+            }
+            remotePath = dl.filePath;
+            tempFiles << remotePath;
+        }
+        result.downloaded = true;
+
+        // Another device can change the server copy at any time. Then merge again with the newer copy.
+        constexpr int MaxAttempts = 5;
+        auto remoteKey = db->key();
+        for (int attempt = 0; attempt < MaxAttempts; ++attempt) {
+            if (sessionEnded()) {
+                return result;
+            }
+            const auto downloadedSha256 = RemoteSyncState::computeFileSha256(remotePath);
+
+            QString openError;
+            auto remoteDb = QSharedPointer<Database>::create();
+            if (!remoteDb->open(remotePath, remoteKey, &openError)) {
+                remoteDb = promptUnlockDatabase(parent, remotePath, QObject::tr("Unlock remote database"));
+                if (!remoteDb) {
+                    result.canceled = true;
+                    result.errorMessage = QObject::tr("Remote database unlock canceled.");
+                    return result;
+                }
+                remoteKey = remoteDb->key();
+            }
+            if (sessionEnded()) {
+                return result;
+            }
+            remoteDb->markAsTemporaryDatabase();
+
+            progress(QObject::tr("Merging…"));
+            if (sessionEnded()) {
+                return result;
+            }
+            Merger localToRemote(db.data(), remoteDb.data());
+            Merger remoteToLocal(remoteDb.data(), db.data());
+            const bool remoteChanged = !localToRemote.merge().isEmpty();
+            const bool localChanged = !remoteToLocal.merge().isEmpty();
+            result.localChanged |= localChanged;
+
+            QString saveError;
+            if (localChanged || remoteChanged || db->isModified()) {
+                if (saveLocalDb && !saveLocalDb(&saveError)) {
+                    result.errorMessage = QObject::tr("Error while saving local database: %1").arg(saveError);
+                    return result;
+                }
+                if (sessionEnded()) {
+                    return result;
+                }
+            }
+            if (!remoteChanged || params->uploadCommand.isEmpty()) {
+                // The server already has everything, or this target only downloads
+                result.remoteChanged = remoteChanged;
+                result.success = true;
+                return result;
+            }
+            if (!remoteDb->save(Database::Atomic, {}, &saveError)) {
+                result.errorMessage =
+                    QObject::tr("Error while saving remote database %1: %2").arg(remotePath, saveError);
+                return result;
+            }
+
+            progress(QObject::tr("Uploading…"));
+            if (sessionEnded()) {
+                return result;
+            }
+            if (sftp && sftp->isSymbolicLink(params->uploadTimeoutMsec)) {
+                sftp.reset();
+            }
+
+            QString currentPath;
+            if (sftp) {
+                currentPath = nextSftpFile();
+                const auto replaced = sftp->replace(
+                    remotePath, downloadedSha256, currentPath, params->uploadTimeoutMsec, &result.errorMessage);
+                if (replaced == SftpSyncSession::ReplaceResult::Failed) {
+                    return result;
+                }
+                result.uploaded = replaced == SftpSyncSession::ReplaceResult::Replaced;
+            } else {
+                // These commands cannot check and replace in one step, so check right before the upload
+                const auto current = remoteHandler.download(params);
+                if (!current.success) {
+                    result.errorMessage = current.errorMessage;
+                    return result;
+                }
+                currentPath = current.filePath;
+                tempFiles << currentPath;
+                if (sessionEnded()) {
+                    return result;
+                }
+                if (RemoteSyncState::computeFileSha256(currentPath) == downloadedSha256) {
+                    const auto ul = remoteHandler.upload(remotePath, params);
+                    if (!ul.success) {
+                        result.errorMessage = ul.errorMessage;
+                        return result;
+                    }
+                    result.uploaded = true;
+                }
+            }
+            if (result.uploaded) {
+                result.remoteChanged = true;
+                result.success = true;
+                return result;
+            }
+            remotePath = currentPath;
+        }
+
+        result.errorMessage = QObject::tr("The database on the server kept changing during the sync. "
+                                          "Your changes are saved on this computer. Sync again to upload them.");
         return result;
     }
 

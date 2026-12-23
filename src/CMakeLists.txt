@@ -420,6 +420,7 @@ add_library(keepassxc_gui_2 STATIC
         gui2/PasswordGeneratorPanel.cpp
         gui2/QuickUnlockDialog.cpp
         gui2/RemoteSyncState.cpp
+        gui2/SftpSyncSession.cpp
         gui2/TemplateEditorDialog.cpp
         gui2/modern.qrc)
 target_link_libraries(keepassxc_gui_2 PRIVATE keepassxc_gui)
