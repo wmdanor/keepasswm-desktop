@@ -144,6 +144,7 @@ static const QHash<Config::ConfigKey, ConfigDirective> configStrings = {
     {Config::GUI_SearchViewState, {QS("GUI/SearchViewState"), Local, {}}},
     {Config::GUI_SplitterState, {QS("GUI/SplitterState"), Local, {}}},
     {Config::GUI_ModernSplitterState, {QS("GUI/ModernSplitterState"), Local, {}}},
+    {Config::GUI_ModernEntrySortOrder, {QS("GUI/ModernEntrySortOrder"), Roaming, QS("TitleAsc")}},
     {Config::GUI_RemoteSyncState, {QS("GUI/RemoteSyncState"), Local, {}}},
     {Config::GUI_GroupSplitterState, {QS("GUI/GroupSplitterState"), Local, {}}},
     {Config::GUI_PreviewSplitterState, {QS("GUI/PreviewSplitterState"), Local, {}}},

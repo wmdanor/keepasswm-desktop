@@ -18,6 +18,7 @@
 #ifndef KEEPASSXC_MODERNWINDOW_H
 #define KEEPASSXC_MODERNWINDOW_H
 
+#include <QDeadlineTimer>
 #include <QHash>
 #include <QMainWindow>
 #include <QPixmap>
@@ -183,6 +184,7 @@ private:
     bool saveAs();
     bool saveBackup();
     void scheduleAutoSave();
+    void runAutoSave();
     bool confirmChanges();
     bool confirmDiscardDraft();
     void syncWithRemote(const QString& profileName);
@@ -256,6 +258,7 @@ private:
     void rebuildQuickFilterChips();
     void setQuickFilter(QuickFilterKind kind, const QString& templateId = {});
     void updateNewEntryButtonContext();
+    void restoreSortOrder();
     void updateEntries(const QUuid& selectEntryId = {}, bool forceDetailRefresh = true, bool preferAsync = false);
     QPixmap resolveEntryListIcon(int iconNumber, const QUuid& iconUuid, bool expired);
     void cancelPendingEntryUpdates();
@@ -369,6 +372,7 @@ private:
     QTimer m_clearSearchTimer;
     QTimer m_entryBatchTimer;
     QTimer m_entriesBusyTimer;
+    QTimer m_detailRetryTimer;
     QList<VaultSession::EntryItem> m_pendingEntryMatches;
     int m_pendingEntryNextIndex = 0;
     QUuid m_pendingEntryTargetId;
@@ -377,7 +381,9 @@ private:
     bool m_pendingEntryTargetExists = false;
     bool m_pendingEntrySelectedFound = false;
     int m_pendingEntryMatchCount = 0;
+    bool m_entriesUpdating = false;
     bool m_autoSavePending = false;
+    QDeadlineTimer m_autoSaveListDeadline;
     bool m_detailShowingMulti = false;
     GuiFrontendHost* m_frontendHost = nullptr;
     QPointer<Database> m_connectedDatabase;

@@ -106,6 +106,7 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMetaEnum>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
@@ -151,6 +152,9 @@
 namespace
 {
     const auto MaskedPlaceholder = QStringLiteral("••••");
+    constexpr int SessionBusyRetryMs = 50;
+    constexpr int AutoSaveListPollMs = 10;
+    constexpr int AutoSaveListWaitMs = 500;
     constexpr const char* EntryUuidMimeType = "application/x-keepassxc-entry-uuid";
 
     void repolishWidget(QWidget* widget)
@@ -1139,6 +1143,10 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_entryBatchTimer.setInterval(0);
     connect(&m_entryBatchTimer, &QTimer::timeout, this, &ModernWindow::populateNextEntryBatch);
 
+    m_detailRetryTimer.setSingleShot(true);
+    m_detailRetryTimer.setInterval(SessionBusyRetryMs);
+    connect(&m_detailRetryTimer, &QTimer::timeout, this, &ModernWindow::updateDetail);
+
     m_entriesBusyTimer.setSingleShot(true);
     m_entriesBusyTimer.setInterval(120);
     connect(&m_entriesBusyTimer, &QTimer::timeout, this, [this] {
@@ -1376,7 +1384,7 @@ void ModernWindow::buildVaultMenu()
 
     m_vaultMenu->addSeparator();
 #ifdef KPXC_FEATURE_UPDATES
-    m_checkUpdatesAction = m_vaultMenu->addAction(tr("Updates & Previews…"), this, &ModernWindow::checkForUpdates);
+    m_checkUpdatesAction = m_vaultMenu->addAction(tr("Updates && Previews…"), this, &ModernWindow::checkForUpdates);
     m_checkUpdatesAction->setObjectName(QStringLiteral("actionCheckForUpdates"));
 #endif
     m_aboutAction = m_vaultMenu->addAction(tr("About KeePassWM…"), this, &ModernWindow::openAboutDialog);
@@ -1554,7 +1562,8 @@ void ModernWindow::rebuildSyncMenu()
                 actionText = pending ? tr("%1  ·  Local pending (%2)").arg(profile, rel)
                                      : tr("%1  ·  Synced %2").arg(profile, rel);
             }
-            auto* action = m_syncMenu->addAction(icons()->icon(QStringLiteral("remote-sync")), actionText);
+            auto* action = m_syncMenu->addAction(icons()->icon(QStringLiteral("remote-sync")),
+                                                 ModernTheme::plainActionText(actionText));
             action->setObjectName(QStringLiteral("actionRemoteSync_%1").arg(profile));
             connect(action, &QAction::triggered, this, [this, profile] { syncWithRemote(profile); });
         }
@@ -1611,7 +1620,7 @@ void ModernWindow::rebuildNewTemplateMenu()
         header->setEnabled(false);
         for (const auto& tmpl : customTemplates) {
             const auto icon = resolveIcon(tmpl.iconNumber, tmpl.iconUuid, false, IconSize::Default);
-            auto* action = m_newTemplateMenu->addAction(QIcon(icon), tmpl.name);
+            auto* action = m_newTemplateMenu->addAction(QIcon(icon), ModernTheme::plainActionText(tmpl.name));
             action->setObjectName(QStringLiteral("actionNewTemplate_%1").arg(tmpl.name));
             connect(action, &QAction::triggered, this, [this, id = tmpl.id] { startNewEntryWithTemplate(id); });
         }
@@ -1623,7 +1632,7 @@ void ModernWindow::rebuildNewTemplateMenu()
         header->setEnabled(false);
         for (const auto& tmpl : builtIn) {
             const auto icon = resolveIcon(tmpl.iconNumber, tmpl.iconUuid, false, IconSize::Default);
-            auto* action = m_newTemplateMenu->addAction(QIcon(icon), tmpl.name);
+            auto* action = m_newTemplateMenu->addAction(QIcon(icon), ModernTheme::plainActionText(tmpl.name));
             action->setObjectName(QStringLiteral("actionNewTemplate_%1").arg(tmpl.name));
             connect(action, &QAction::triggered, this, [this, id = tmpl.id] { startNewEntryWithTemplate(id); });
         }
@@ -1953,7 +1962,7 @@ void ModernWindow::populateAutoTypeMenu(QMenu* menu, const QUuid& id, const Vaul
     const auto seqText = details.effectiveAutoTypeSequence.isEmpty()
                              ? tr("Default sequence")
                              : tr("Default (%1)").arg(details.effectiveAutoTypeSequence);
-    auto* defaultAction = menu->addAction(autoTypeIcon, seqText);
+    auto* defaultAction = menu->addAction(autoTypeIcon, ModernTheme::plainActionText(seqText));
     defaultAction->setObjectName(QStringLiteral("actionAutoTypeDefault"));
     defaultAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_V));
     defaultAction->setShortcutContext(Qt::WidgetShortcut);
@@ -3007,6 +3016,8 @@ QWidget* ModernWindow::createVaultPage()
     m_sortCombo->addItem(tr("Created"), static_cast<int>(VaultSession::SortOrder::CreatedDesc));
     m_sortCombo->addItem(tr("Group order"), static_cast<int>(VaultSession::SortOrder::GroupOrder));
 
+    restoreSortOrder();
+
     sortRow->addWidget(m_clearFiltersButton);
     sortRow->addStretch();
     sortRow->addWidget(m_sortCombo);
@@ -3071,8 +3082,12 @@ QWidget* ModernWindow::createVaultPage()
         m_search->clear();
         setQuickFilter(QuickFilterKind::All);
     });
-    connect(
-        m_sortCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { updateEntries({}, false, true); });
+    connect(m_sortCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        const auto* name =
+            QMetaEnum::fromType<VaultSession::SortOrder>().valueToKey(m_sortCombo->currentData().toInt());
+        config()->set(Config::GUI_ModernEntrySortOrder, QString::fromLatin1(name));
+        updateEntries({}, false, true);
+    });
     connect(m_searchHelpButton, &QToolButton::clicked, this, &ModernWindow::toggleSearchHelp);
     connect(m_entries, &QListWidget::currentItemChanged, this, &ModernWindow::onEntryChanged);
     connect(m_entries, &QListWidget::itemSelectionChanged, this, &ModernWindow::onEntrySelectionChanged);
@@ -3350,7 +3365,8 @@ void ModernWindow::rebuildRecentDatabasesMenu()
     for (int i = 0; i < existing.size(); ++i) {
         const auto& dbPath = existing.at(i);
         const QFileInfo fi(dbPath);
-        auto* action = m_recentMenu->addAction(QStringLiteral("%1 — %2").arg(fi.fileName(), dbPath));
+        auto* action =
+            m_recentMenu->addAction(ModernTheme::plainActionText(QStringLiteral("%1 — %2").arg(fi.fileName(), dbPath)));
         action->setObjectName(QStringLiteral("actionRecentDatabase_%1").arg(i));
         action->setToolTip(ModernTheme::plainToolTip(dbPath));
         connect(action, &QAction::triggered, this, [this, dbPath] { openDatabase(dbPath); });
@@ -4043,17 +4059,26 @@ void ModernWindow::scheduleAutoSave()
         return;
     }
     m_autoSavePending = true;
-    QTimer::singleShot(0, this, [this] {
-        m_autoSavePending = false;
-        if (!m_session.isUnlocked() || m_session.isBusy() || m_confirming || !m_session.hasChanges()
-            || m_session.filePath().isEmpty()) {
-            return;
-        }
-        if (!config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
-            return;
-        }
-        save();
-    });
+    m_autoSaveListDeadline.setRemainingTime(AutoSaveListWaitMs);
+    QTimer::singleShot(0, this, &ModernWindow::runAutoSave);
+}
+
+void ModernWindow::runAutoSave()
+{
+    // Entries cannot be read during a save. Let the list show the change first, but never hold the save back for long.
+    if (m_entriesUpdating && !m_autoSaveListDeadline.hasExpired()) {
+        QTimer::singleShot(AutoSaveListPollMs, this, &ModernWindow::runAutoSave);
+        return;
+    }
+    m_autoSavePending = false;
+    if (!m_session.isUnlocked() || m_session.isBusy() || m_confirming || !m_session.hasChanges()
+        || m_session.filePath().isEmpty()) {
+        return;
+    }
+    if (!config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        return;
+    }
+    save();
 }
 
 bool ModernWindow::confirmChanges()
@@ -5582,7 +5607,7 @@ void ModernWindow::updateSession(bool unlocked)
         m_groups->clear();
         m_searchDebounceTimer.stop();
         m_search->clear();
-        m_sortCombo->setCurrentIndex(0);
+        restoreSortOrder();
         m_entries->clear();
     }
     m_rootPopCandidate = nullptr;
@@ -5674,7 +5699,7 @@ void ModernWindow::rebuildQuickFilterChips()
 
     const auto addChip =
         [this](const QString& text, const QString& objectName, QuickFilterKind kind, const QString& templateId = {}) {
-            auto* chip = new QPushButton(text, m_quickFilterContainer);
+            auto* chip = new QPushButton(ModernTheme::plainActionText(text), m_quickFilterContainer);
             chip->setObjectName(objectName);
             chip->setCheckable(true);
             chip->setProperty("role", QStringLiteral("filterChip"));
@@ -5780,6 +5805,7 @@ void ModernWindow::updateNewEntryButtonContext()
 void ModernWindow::cancelPendingEntryUpdates()
 {
     ++m_entriesQueryGeneration;
+    m_entriesUpdating = false;
     m_entryBatchTimer.stop();
     m_entriesBusyTimer.stop();
     m_pendingEntryMatches.clear();
@@ -5792,6 +5818,16 @@ void ModernWindow::cancelPendingEntryUpdates()
     m_pendingEntryMatchCount = 0;
 }
 
+void ModernWindow::restoreSortOrder()
+{
+    // Stored by name, so that changing the list later does not change the meaning of saved values
+    const auto name = config()->get(Config::GUI_ModernEntrySortOrder).toString().toLatin1();
+    bool known = false;
+    const int order = QMetaEnum::fromType<VaultSession::SortOrder>().keyToValue(name.constData(), &known);
+    const int index = known ? m_sortCombo->findData(order) : -1;
+    m_sortCombo->setCurrentIndex(std::max(0, index));
+}
+
 void ModernWindow::updateEntries(const QUuid& selectEntryId, bool forceDetailRefresh, bool preferAsync)
 {
     const bool hasQuickFilter =
@@ -5800,6 +5836,7 @@ void ModernWindow::updateEntries(const QUuid& selectEntryId, bool forceDetailRef
     m_clearFiltersButton->setVisible(hasActiveFilters);
 
     cancelPendingEntryUpdates();
+    m_entriesUpdating = m_session.isUnlocked();
     const quint64 generation = m_entriesQueryGeneration;
     const auto prevEntryId = m_currentEntryId;
     const auto targetId = !selectEntryId.isNull() ? selectEntryId : m_currentEntryId;
@@ -5867,10 +5904,6 @@ void ModernWindow::updateEntries(const QUuid& selectEntryId, bool forceDetailRef
             },
             this,
             [this, generation, targetId, prevEntryId, forceDetailRefresh](QList<VaultSession::EntryItem> matches) {
-                if (generation != m_entriesQueryGeneration || !m_session.isUnlocked() || m_session.isBusy()) {
-                    return;
-                }
-                m_entriesBusyTimer.stop();
                 beginPopulateEntries(generation, std::move(matches), targetId, prevEntryId, forceDetailRefresh);
             });
     } else {
@@ -5885,9 +5918,18 @@ void ModernWindow::beginPopulateEntries(quint64 generation,
                                         const QUuid& prevEntryId,
                                         bool forceDetailRefresh)
 {
-    if (generation != m_entriesQueryGeneration) {
+    if (generation != m_entriesQueryGeneration || !m_session.isUnlocked()) {
         return;
     }
+    if (m_session.isBusy()) {
+        // Icons and details cannot be read during a save, which runs a nested event loop
+        QTimer::singleShot(
+            SessionBusyRetryMs, this, [this, generation, matches, targetId, prevEntryId, forceDetailRefresh] {
+                beginPopulateEntries(generation, matches, targetId, prevEntryId, forceDetailRefresh);
+            });
+        return;
+    }
+    m_entriesBusyTimer.stop();
 
     m_pendingEntryMatches = std::move(matches);
     m_pendingEntryNextIndex = 0;
@@ -5917,6 +5959,7 @@ void ModernWindow::beginPopulateEntries(quint64 generation,
     m_entriesCountLabel->setText(m_session.isUnlocked() ? tr("%n item(s)", "", m_pendingEntryMatchCount) : QString());
 
     if (m_pendingEntryMatches.isEmpty()) {
+        m_entriesUpdating = false;
         m_currentEntryId = QUuid();
         if (forceDetailRefresh || !prevEntryId.isNull() || m_detailShowingMulti) {
             updateDetail();
@@ -5930,6 +5973,10 @@ void ModernWindow::beginPopulateEntries(quint64 generation,
 void ModernWindow::populateNextEntryBatch()
 {
     if (!m_session.isUnlocked() || m_pendingEntryNextIndex >= m_pendingEntryMatches.size()) {
+        return;
+    }
+    if (m_session.isBusy()) {
+        m_entryBatchTimer.start(SessionBusyRetryMs);
         return;
     }
 
@@ -5979,7 +6026,7 @@ void ModernWindow::populateNextEntryBatch()
             m_pendingEntryPrevId = m_currentEntryId;
             m_pendingEntryForceDetail = false;
         }
-        m_entryBatchTimer.start();
+        m_entryBatchTimer.start(0);
     } else {
         if (!m_pendingEntrySelectedFound && m_entries->count() > 0) {
             QSignalBlocker blocker(m_entries);
@@ -5991,6 +6038,7 @@ void ModernWindow::populateNextEntryBatch()
             m_pendingEntryForceDetail || m_currentEntryId != m_pendingEntryPrevId || m_detailShowingMulti;
         m_pendingEntryMatches.clear();
         m_pendingEntryNextIndex = 0;
+        m_entriesUpdating = false;
         if (needDetail) {
             updateDetail();
         }
@@ -5999,12 +6047,19 @@ void ModernWindow::populateNextEntryBatch()
 
 void ModernWindow::updateDetail()
 {
+    m_detailRetryTimer.stop();
     m_totpTimer.stop();
     m_totpEntryId = QUuid();
     m_totpCodeLabel = nullptr;
     m_totpTimerLabel = nullptr;
     m_totpProgress = nullptr;
     delete m_detail->takeWidget();
+
+    if (m_session.isUnlocked() && m_session.isBusy()) {
+        // Entries cannot be read during a save, which runs a nested event loop. Fill the pane when it is done.
+        m_detailRetryTimer.start();
+        return;
+    }
 
     auto* panel = new QWidget();
     panel->setObjectName(QStringLiteral("entryDetails"));
@@ -8243,7 +8298,7 @@ void ModernWindow::deleteOrRecycleEntry(const QUuid& id)
                 QMessageBox::Cancel,
                 this);
             box.setTextFormat(Qt::PlainText);
-            auto* overwriteButton = box.addButton(tr("Overwrite references & delete"), QMessageBox::AcceptRole);
+            auto* overwriteButton = box.addButton(tr("Overwrite references && delete"), QMessageBox::AcceptRole);
             auto* keepButton = box.addButton(tr("Delete anyway"), QMessageBox::DestructiveRole);
             box.setDefaultButton(QMessageBox::Cancel);
             box.exec();
@@ -8345,7 +8400,7 @@ void ModernWindow::deleteOrRecycleSelectedEntries()
                                    selectedIds.size()),
                                 QMessageBox::Cancel,
                                 this);
-                auto* overwriteButton = box.addButton(tr("Overwrite references & delete"), QMessageBox::AcceptRole);
+                auto* overwriteButton = box.addButton(tr("Overwrite references && delete"), QMessageBox::AcceptRole);
                 auto* keepButton = box.addButton(tr("Delete anyway"), QMessageBox::DestructiveRole);
                 box.setDefaultButton(QMessageBox::Cancel);
                 box.exec();
@@ -8478,7 +8533,7 @@ void ModernWindow::populateMoveEntriesMenu(QMenu* menu, const QList<QUuid>& entr
         pathById.insert(group.id, fullPath);
 
         const auto icon = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
-        auto* action = menu->addAction(QIcon(icon), fullPath);
+        auto* action = menu->addAction(QIcon(icon), ModernTheme::plainActionText(fullPath));
         action->setEnabled(group.id != commonGroupId);
         connect(action, &QAction::triggered, this, [this, entryIds, groupId = group.id] {
             if (entryIds.size() == 1) {
@@ -11044,6 +11099,7 @@ void ModernWindow::moveEntryOrder(const QUuid& id, bool moveUp)
     if (m_sortCombo) {
         const int idx = m_sortCombo->findData(static_cast<int>(VaultSession::SortOrder::GroupOrder));
         if (idx >= 0) {
+            // Not picked by the user, so it is not saved as the preferred order
             const QSignalBlocker blocker(m_sortCombo);
             m_sortCombo->setCurrentIndex(idx);
         }
@@ -11083,7 +11139,7 @@ void ModernWindow::populateTagsMenu(QMenu* menu, const QList<QUuid>& entryIds)
                 break;
             }
         }
-        auto* tagAction = menu->addAction(tag);
+        auto* tagAction = menu->addAction(ModernTheme::plainActionText(tag));
         tagAction->setObjectName(QStringLiteral("actionTag_%1").arg(tag));
         tagAction->setCheckable(true);
         tagAction->setChecked(anyEligible && allHave);

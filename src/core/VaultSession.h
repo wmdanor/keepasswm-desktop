@@ -396,6 +396,7 @@ public:
         ModifiedDesc,
         CreatedDesc
     };
+    Q_ENUM(SortOrder)
 
     struct CloneOptions
     {
