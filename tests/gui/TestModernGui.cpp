@@ -104,6 +104,7 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QImage>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -370,6 +371,7 @@ private slots:
     void testBrowserPromptsShowNamesLiterally();
     void testProxyForwardsNonAsciiText();
     void testProxyExitsWhenAppCloses();
+    void testFirefoxHostFilesFollowTheApp();
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
@@ -7607,6 +7609,52 @@ void TestModernGui::testProxyExitsWhenAppCloses()
     socket->disconnectFromServer();
     QVERIFY(proxy.waitForFinished(5000));
     QCOMPARE(proxy.exitStatus(), QProcess::NormalExit);
+#else
+    QSKIP("Requires browser support on Linux");
+#endif
+}
+
+void TestModernGui::testFirefoxHostFilesFollowTheApp()
+{
+#if defined(KPXC_FEATURE_BROWSER) && defined(Q_OS_LINUX)
+    QTemporaryDir home;
+    QVERIFY(home.isValid());
+    const auto oldHome = qgetenv("HOME");
+    const auto restoreHome = qScopeGuard([&oldHome] { qputenv("HOME", oldHome); });
+    qputenv("HOME", home.path().toLocal8Bit());
+
+    const QDir hosts(home.filePath(QStringLiteral(".mozilla/native-messaging-hosts")));
+    QVERIFY(QDir().mkpath(hosts.path()));
+    const auto extensionHost = hosts.filePath(QStringLiteral("io.github.wmdanor.keepasswm.json"));
+    const auto upstreamHost = hosts.filePath(QStringLiteral("org.keepassxc.keepassxc_browser.json"));
+    const auto readHost = [](const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+    };
+
+    // Nothing is written for a browser that was never set up
+    NativeMessageInstaller installer;
+    installer.updateBinaryPaths();
+    QVERIFY(hosts.isEmpty());
+
+    // The extension's install script wrote a path to an AppImage that has since been replaced
+    QFile file(extensionHost);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(R"({"name":"io.github.wmdanor.keepasswm","path":"/removed/KeePassWM.AppImage","type":"stdio"})");
+    file.close();
+    QVERIFY(installer.isBrowserEnabled(BrowserShared::SupportedBrowsers::FIREFOX));
+
+    installer.updateBinaryPaths();
+    auto host = readHost(extensionHost);
+    QCOMPARE(host["path"].toString(), installer.getProxyPath());
+    QCOMPARE(host["name"].toString(), QStringLiteral("io.github.wmdanor.keepasswm"));
+    QCOMPARE(host["allowed_extensions"].toArray(), QJsonArray{QStringLiteral("keepasswm@wmdanor.dev")});
+    host = readHost(upstreamHost);
+    QCOMPARE(host["path"].toString(), installer.getProxyPath());
+    QCOMPARE(host["allowed_extensions"].toArray(), QJsonArray{QStringLiteral("keepassxc-browser@keepassxc.org")});
+
+    installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::FIREFOX, false);
+    QVERIFY(hosts.isEmpty());
 #else
     QSKIP("Requires browser support on Linux");
 #endif
