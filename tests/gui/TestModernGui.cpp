@@ -7725,6 +7725,23 @@ void TestModernGui::testChromiumHostFilesFollowTheApp()
 
     installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::CHROMIUM, false);
     QVERIFY(hosts.isEmpty());
+
+    // Brave Origin has its own profile folder, which is only used if that edition is installed
+    const auto brave = BrowserShared::SupportedBrowsers::BRAVE;
+    const QString originProfile = config.filePath(QStringLiteral("BraveSoftware/Brave-Origin"));
+    installer.setBrowserEnabled(brave, true);
+    QVERIFY(!QFileInfo::exists(originProfile));
+    QVERIFY(QDir().mkpath(originProfile));
+    installer.updateBinaryPaths();
+    const QDir braveHosts(config.filePath(QStringLiteral("BraveSoftware/Brave-Browser/NativeMessagingHosts")));
+    const QDir originHosts(originProfile + QStringLiteral("/NativeMessagingHosts"));
+    QCOMPARE(originHosts.entryList(QDir::Files).size(), 2);
+    for (const auto& name : originHosts.entryList(QDir::Files)) {
+        QCOMPARE(readHost(originHosts.filePath(name)), readHost(braveHosts.filePath(name)));
+    }
+    installer.setBrowserEnabled(brave, false);
+    QVERIFY(braveHosts.isEmpty());
+    QVERIFY(originHosts.isEmpty());
 #else
     QSKIP("Requires browser support on Linux");
 #endif

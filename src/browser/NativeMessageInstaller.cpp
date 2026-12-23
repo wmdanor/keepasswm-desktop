@@ -32,6 +32,8 @@
 #include <QSettings>
 #include <QStandardPaths>
 
+#include <algorithm>
+
 using namespace BrowserShared;
 
 namespace
@@ -77,6 +79,9 @@ namespace
         "/torbrowser/tbb/x86_64/tor-browser/Browser/TorBrowser/Data/Browser/.mozilla/native-messaging-hosts");
     const QString TARGET_DIR_BRAVE = QStringLiteral("/BraveSoftware/Brave-Browser/NativeMessagingHosts");
     const QString TARGET_DIR_EDGE = QStringLiteral("/microsoft-edge/NativeMessagingHosts");
+    // Brave Origin is a separate edition of Brave with its own profile folder
+    const QString PROFILE_DIR_BRAVE = QStringLiteral("/BraveSoftware/Brave-Browser/");
+    const QString PROFILE_DIR_BRAVE_ORIGIN = QStringLiteral("/BraveSoftware/Brave-Origin/");
 #endif
 } // namespace
 
@@ -92,8 +97,11 @@ bool NativeMessageInstaller::isBrowserEnabled(SupportedBrowsers browser)
     QSettings settings(getTargetPath(browser), QSettings::NativeFormat);
     return !settings.value("Default").isNull();
 #else
-    return QFile::exists(getNativeMessagePath(browser))
-           || (browser != SupportedBrowsers::TOR_BROWSER && QFile::exists(getKeePassWMMessagePath(browser)));
+    const auto paths = getNativeMessagePaths(browser);
+    return std::any_of(paths.cbegin(), paths.cend(), [&](const QString& path) {
+        return QFile::exists(path)
+               || (browser != SupportedBrowsers::TOR_BROWSER && QFile::exists(getKeePassWMMessagePath(path)));
+    });
 #endif
 }
 
@@ -112,20 +120,28 @@ void NativeMessageInstaller::setBrowserEnabled(SupportedBrowsers browser, bool e
         settings.setValue("Default", getNativeMessagePath(browser));
 #endif
         // Always create the script file
-        bool saved = createNativeMessageFile(getNativeMessagePath(browser), constructFile(browser));
-#ifndef Q_OS_WIN
-        if (browser != SupportedBrowsers::TOR_BROWSER) {
-            auto script = constructFile(browser);
-            script["name"] = KEEPASSWM_HOST_NAME;
-            script["description"] = QStringLiteral("KeePassWM integration with native messaging support");
-            if (script.contains("allowed_extensions")) {
-                script["allowed_extensions"] = QJsonArray{KEEPASSWM_EXTENSION};
-            } else {
-                script["allowed_origins"] = QJsonArray{KEEPASSWM_ORIGIN};
+        const auto script = constructFile(browser);
+        bool saved = true;
+        for (const auto& path : getNativeMessagePaths(browser)) {
+            // Do not create a profile folder for an edition of the browser that is not installed
+            if (path != getNativeMessagePath(browser) && !QFileInfo::exists(QFileInfo(QFileInfo(path).path()).path())) {
+                continue;
             }
-            saved = createNativeMessageFile(getKeePassWMMessagePath(browser), script) && saved;
-        }
+            saved = createNativeMessageFile(path, script) && saved;
+#ifndef Q_OS_WIN
+            if (browser != SupportedBrowsers::TOR_BROWSER) {
+                auto keepasswmScript = script;
+                keepasswmScript["name"] = KEEPASSWM_HOST_NAME;
+                keepasswmScript["description"] = QStringLiteral("KeePassWM integration with native messaging support");
+                if (keepasswmScript.contains("allowed_extensions")) {
+                    keepasswmScript["allowed_extensions"] = QJsonArray{KEEPASSWM_EXTENSION};
+                } else {
+                    keepasswmScript["allowed_origins"] = QJsonArray{KEEPASSWM_ORIGIN};
+                }
+                saved = createNativeMessageFile(getKeePassWMMessagePath(path), keepasswmScript) && saved;
+            }
 #endif
+        }
         if (!saved) {
             QMessageBox::critical(
                 nullptr,
@@ -135,13 +151,14 @@ void NativeMessageInstaller::setBrowserEnabled(SupportedBrowsers browser, bool e
         }
     } else {
         // Remove the script file
-        const QString fileName = getNativeMessagePath(browser);
-        QFile::remove(fileName);
+        for (const auto& path : getNativeMessagePaths(browser)) {
+            QFile::remove(path);
 #ifndef Q_OS_WIN
-        if (browser != SupportedBrowsers::TOR_BROWSER) {
-            QFile::remove(getKeePassWMMessagePath(browser));
-        }
+            if (browser != SupportedBrowsers::TOR_BROWSER) {
+                QFile::remove(getKeePassWMMessagePath(path));
+            }
 #endif
+        }
 #ifdef Q_OS_WIN
         // Remove the registry entry
         QSettings settings(getTargetPath(browser), QSettings::NativeFormat);
@@ -279,15 +296,33 @@ QString NativeMessageInstaller::getNativeMessagePath(SupportedBrowsers browser) 
 }
 
 /**
+ * Returns the paths of all native messaging JSON scripts for the selected browser. The first one is
+ * getNativeMessagePath(), the others are for editions of the same browser with their own profile folder
+ *
+ * @param browser Selected browser
+ * @return QStringList JSON script paths for the selected browser
+ */
+QStringList NativeMessageInstaller::getNativeMessagePaths(SupportedBrowsers browser) const
+{
+    QStringList paths{getNativeMessagePath(browser)};
+#if defined(Q_OS_LINUX) || (defined(Q_OS_UNIX) && !defined(Q_OS_MACOS))
+    if (browser == SupportedBrowsers::BRAVE) {
+        paths << QString(paths.first()).replace(PROFILE_DIR_BRAVE, PROFILE_DIR_BRAVE_ORIGIN);
+    }
+#endif
+    return paths;
+}
+
+/**
  * Returns the path of the native messaging JSON script for the KeePassWM extension, next to the one for
  * KeePassXC-Browser
  *
- * @param browser Selected browser
- * @return QString JSON script path for the selected browser
+ * @param nativeMessagePath JSON script path for KeePassXC-Browser
+ * @return QString JSON script path for the KeePassWM extension
  */
-QString NativeMessageInstaller::getKeePassWMMessagePath(SupportedBrowsers browser) const
+QString NativeMessageInstaller::getKeePassWMMessagePath(const QString& nativeMessagePath) const
 {
-    return QFileInfo(getNativeMessagePath(browser)).dir().filePath(KEEPASSWM_HOST_NAME + QStringLiteral(".json"));
+    return QFileInfo(nativeMessagePath).dir().filePath(KEEPASSWM_HOST_NAME + QStringLiteral(".json"));
 }
 
 #ifdef KEEPASSXC_DIST_FLATPAK
