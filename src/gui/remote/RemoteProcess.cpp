@@ -41,8 +41,11 @@ void RemoteProcess::setTempFileLocation(const QString& tempFile)
 
 void RemoteProcess::start(const QString& command)
 {
-    const QString commandResolved = resolveTemplateVariables(command);
-    QStringList cmdList = QProcess::splitCommand(commandResolved);
+    // Split first, so that spaces or quotes in the temporary path cannot change the arguments
+    QStringList cmdList = QProcess::splitCommand(command);
+    for (auto& arg : cmdList) {
+        arg = resolveTemplateVariables(arg);
+    }
     if (!cmdList.isEmpty()) {
         const QString program = cmdList.takeFirst();
 #if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)

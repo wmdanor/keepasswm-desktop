@@ -23,13 +23,29 @@
 #include "core/AsyncTask.h"
 #include "core/Database.h"
 
+#include <QMutex>
+#include <QTemporaryDir>
+
+#include <memory>
+#include <vector>
+
 namespace
 {
+    // Each download gets its own folder that only the current user can open, whatever permissions the
+    // download command gives the file. The folders are kept until exit because the file is used after this returns.
     QString getTempFileLocation()
     {
-        QString uuid = QUuid::createUuid().toString().remove(0, 1);
-        uuid.chop(1);
-        return QDir::toNativeSeparators(QDir::temp().absoluteFilePath("RemoteDatabase-" + uuid + ".kdbx"));
+        static QMutex mutex;
+        static std::vector<std::unique_ptr<QTemporaryDir>> tempDirs;
+
+        auto tempDir = std::make_unique<QTemporaryDir>();
+        if (!tempDir->isValid()) {
+            return {};
+        }
+        const auto filePath = QDir::toNativeSeparators(tempDir->filePath("RemoteDatabase.kdbx"));
+        QMutexLocker locker(&mutex);
+        tempDirs.push_back(std::move(tempDir));
+        return filePath;
     }
 
     QString processDetail(const RemoteHandler::RemoteResult& result)
@@ -71,6 +87,11 @@ RemoteHandler::RemoteResult RemoteHandler::download(const RemoteParams* params)
         }
 
         auto filePath = getTempFileLocation();
+        if (filePath.isEmpty()) {
+            result.success = false;
+            result.errorMessage = tr("Unable to create a temporary folder for the download.");
+            return result;
+        }
         auto remoteProcess = m_createRemoteProcess(nullptr); // use nullptr parent, otherwise there is a warning
         remoteProcess->setTempFileLocation(filePath);
         remoteProcess->start(params->downloadCommand);
