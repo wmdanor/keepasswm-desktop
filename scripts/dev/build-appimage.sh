@@ -423,7 +423,11 @@ if [[ "$SKIP_GUI_SMOKE" -eq 0 ]] && command -v xvfb-run >/dev/null 2>&1; then
         rm -rf "$SMOKE_DIR"
         exit 1
     fi
-    rm -rf "$SMOKE_DIR"
+    # timeout only waits for xvfb-run. The app can still be saving its settings, which makes rm fail.
+    for _ in {1..10}; do
+        rm -rf "$SMOKE_DIR" 2>/dev/null && break
+        sleep 1
+    done
     echo "OK [gui smoke]: AppImage launched cleanly under Xvfb."
 fi
 
