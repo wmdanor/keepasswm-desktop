@@ -7,11 +7,16 @@ BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build}"
 
 OUT_DIR=""
 VIDEO=0
+CHECK_LAYOUT=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
     --video)
         VIDEO=1
+        shift
+        ;;
+    --check-layout)
+        CHECK_LAYOUT=1
         shift
         ;;
     --build-dir)
@@ -20,12 +25,14 @@ while [[ $# -gt 0 ]]; do
         ;;
     -h | --help)
         cat <<'EOF'
-Usage: ./scripts/dev/capture-modern.sh <output-dir> [--video] [--build-dir <dir>]
+Usage: ./scripts/dev/capture-modern.sh <output-dir> [--video] [--check-layout] [--build-dir <dir>]
 
 Compiles and runs scripts/dev/capture_modern_demo.cpp against the existing
 Modern GUI build, writing modern_01_unlock.png .. modern_10_theme_menu_dark.png
-under <output-dir>. Pass --video to also encode modern_walkthrough.{mp4,gif}
-when ffmpeg is installed.
+under <output-dir>. Pass --check-layout to fail on horizontal overflow,
+crushed splitter panes, or clipped controls across Light/Dark standard & compact
+viewports. Pass --video to also encode modern_walkthrough.{mp4,gif} when ffmpeg
+is installed.
 EOF
         exit 0
         ;;
@@ -164,11 +171,17 @@ run_demo() {
 }
 
 light_args=(--theme light --out "$OUT_DIR")
+dark_args=(--theme dark --out "$OUT_DIR")
 if [[ "$VIDEO" -eq 1 ]]; then
     light_args+=(--frames "$WORK_DIR/frames")
 fi
-run_demo "${light_args[@]}"
-run_demo --theme dark --out "$OUT_DIR"
+if [[ "$CHECK_LAYOUT" -eq 1 ]]; then
+    light_args+=(--check-layout)
+    dark_args+=(--check-layout)
+fi
+status=0
+run_demo "${light_args[@]}" || status=1
+run_demo "${dark_args[@]}" || status=1
 
 if [[ "$VIDEO" -eq 1 ]]; then
     if command -v ffmpeg >/dev/null 2>&1; then
@@ -185,3 +198,4 @@ fi
 
 echo "Captured Modern GUI screenshots in $OUT_DIR:"
 ls -1 "$OUT_DIR"/modern_*.png
+exit "$status"
