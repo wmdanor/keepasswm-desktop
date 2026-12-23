@@ -369,6 +369,7 @@ private slots:
     void testRemoteDownloadUsesPrivateFolder();
     void testBrowserPromptsShowNamesLiterally();
     void testProxyForwardsNonAsciiText();
+    void testProxyExitsWhenAppCloses();
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
@@ -7564,6 +7565,48 @@ void TestModernGui::testProxyForwardsNonAsciiText()
     proxy.write(message);
     QTRY_COMPARE(socket->bytesAvailable(), message.size());
     QCOMPARE(socket->readAll(), message);
+#else
+    QSKIP("Requires browser support on Linux");
+#endif
+}
+
+void TestModernGui::testProxyExitsWhenAppCloses()
+{
+#if defined(KPXC_FEATURE_BROWSER) && defined(Q_OS_LINUX)
+    const auto proxyPath = QDir(QCoreApplication::applicationDirPath())
+                               .absoluteFilePath(QStringLiteral("../../src/proxy/keepassxc-proxy"));
+    if (!QFile::exists(proxyPath)) {
+        QSKIP("The proxy has not been built");
+    }
+
+    // The proxy finds the app's socket through XDG_RUNTIME_DIR
+    QTemporaryDir runtimeDir;
+    QVERIFY(runtimeDir.isValid());
+    const auto socketFolder = runtimeDir.filePath(QStringLiteral("app/org.keepassxc.KeePassXC"));
+    QVERIFY(QDir().mkpath(socketFolder));
+    QLocalServer server;
+    QVERIFY(server.listen(socketFolder + QStringLiteral("/org.keepassxc.KeePassXC.BrowserServer")));
+
+    QProcess proxy;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("XDG_RUNTIME_DIR"), runtimeDir.path());
+    proxy.setProcessEnvironment(environment);
+    proxy.start(proxyPath, {});
+    QVERIFY(proxy.waitForStarted(5000));
+    const auto stopProxy = qScopeGuard([&proxy] {
+        proxy.closeWriteChannel();
+        if (!proxy.waitForFinished(5000)) {
+            proxy.kill();
+            proxy.waitForFinished(5000);
+        }
+    });
+    QTRY_VERIFY(server.hasPendingConnections());
+    auto* socket = server.nextPendingConnection();
+
+    // The browser reconnects only when the proxy exits, even though its input is still open
+    socket->disconnectFromServer();
+    QVERIFY(proxy.waitForFinished(5000));
+    QCOMPARE(proxy.exitStatus(), QProcess::NormalExit);
 #else
     QSKIP("Requires browser support on Linux");
 #endif
