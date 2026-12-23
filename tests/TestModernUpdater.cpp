@@ -26,6 +26,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
@@ -72,11 +75,12 @@ namespace
                                 const QString& arch = QStringLiteral("x86_64"),
                                 const QString& assetName = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage"),
                                 qint64 assetSize = 12345678,
-                                const QString& assetSha256 = QString(64, QLatin1Char('a')))
+                                const QString& assetSha256 = QString(64, QLatin1Char('a')),
+                                const QString& repo = QStringLiteral("wmdanor/keepassxc"))
     {
         QJsonObject obj;
         obj.insert(QStringLiteral("schema"), QString::fromLatin1(ModernReleaseUpdateHelper::ManifestSchema));
-        obj.insert(QStringLiteral("repo"), QStringLiteral("wmdanor/keepassxc"));
+        obj.insert(QStringLiteral("repo"), repo);
         obj.insert(QStringLiteral("channel"), channel);
         obj.insert(QStringLiteral("tag"), tag);
         obj.insert(QStringLiteral("version"), version);
@@ -127,6 +131,74 @@ namespace
         rel.hasSigningAssets = true;
         return rel;
     }
+
+#ifdef KPXC_FEATURE_UPDATES
+    class FakeReply : public QNetworkReply
+    {
+    public:
+        FakeReply(const QNetworkRequest& request, int status, QByteArray body, QObject* parent)
+            : QNetworkReply(parent)
+            , m_body(std::move(body))
+        {
+            setRequest(request);
+            setUrl(request.url());
+            setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+            if (status == 404) {
+                setError(ContentNotFoundError, QStringLiteral("Not found"));
+            }
+            open(ReadOnly);
+            QTimer::singleShot(0, this, [this] {
+                emit readyRead();
+                setFinished(true);
+                emit finished();
+            });
+        }
+
+        void abort() override
+        {
+        }
+
+        qint64 bytesAvailable() const override
+        {
+            return m_body.size() + QNetworkReply::bytesAvailable();
+        }
+
+    protected:
+        qint64 readData(char* data, qint64 maxSize) override
+        {
+            const auto size = std::min<qint64>(maxSize, m_body.size());
+            std::copy_n(m_body.constData(), size, data);
+            m_body.remove(0, size);
+            return size;
+        }
+
+    private:
+        QByteArray m_body;
+    };
+
+    // Answers for a repository that has the given name, and with 404 for every other address
+    class FakeGitHub : public QNetworkAccessManager
+    {
+    public:
+        explicit FakeGitHub(const QString& repo)
+            : m_path(QStringLiteral("/repos/%1/releases").arg(repo))
+        {
+        }
+
+        QStringList requestedPaths;
+
+    protected:
+        QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
+        {
+            const auto path = request.url().path();
+            requestedPaths << path;
+            return path == m_path ? new FakeReply(request, 200, "[]", this) : new FakeReply(request, 404, "{}", this);
+        }
+
+    private:
+        QString m_path;
+    };
+#endif
 } // namespace
 
 class TestModernUpdater : public QObject
@@ -135,6 +207,8 @@ class TestModernUpdater : public QObject
 
 private slots:
     void testUrlAndActorAllowlists();
+    void testRepositoryRename_data();
+    void testRepositoryRename();
     void testEd25519ManifestVerificationAndBindings();
     void testReleasesJsonParsingAndState();
     void testAutoCheckThrottleAndBannerLogic();
@@ -214,6 +288,63 @@ void TestModernUpdater::testUrlAndActorAllowlists()
         QUrl(QStringLiteral("https://github.com/other/repo/releases"))));
     QVERIFY(!ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(
         QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases?foo=bar"))));
+}
+
+void TestModernUpdater::testRepositoryRename_data()
+{
+    QTest::addColumn<QString>("repo");
+    QTest::addColumn<bool>("trusted");
+
+    QTest::newRow("before the rename") << QStringLiteral("wmdanor/keepassxc") << true;
+    QTest::newRow("after the rename") << QStringLiteral("wmdanor/keepasswm-desktop") << true;
+    QTest::newRow("another repository") << QStringLiteral("wmdanor/keepasswm-android") << false;
+    QTest::newRow("another owner") << QStringLiteral("other/keepasswm-desktop") << false;
+}
+
+void TestModernUpdater::testRepositoryRename()
+{
+    QFETCH(QString, repo);
+    QFETCH(bool, trusted);
+
+    const auto release = makeStableRelease();
+    const auto& asset = release.appImageAsset;
+    const auto webUrl = QStringLiteral("https://github.com/") + repo;
+    QCOMPARE(ModernReleaseUpdateHelper::isTrustedReleaseAssetUrl(
+                 QUrl(QStringLiteral("%1/releases/download/%2/%3").arg(webUrl, release.tagName, asset.name)),
+                 release.tagName,
+                 asset.name),
+             trusted);
+    QCOMPARE(ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(QUrl(webUrl + QStringLiteral("/releases"))), trusted);
+    QCOMPARE(ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(QUrl(webUrl + QStringLiteral("/pull/34"))), trusted);
+
+    const auto kp = generateTestKeyPair();
+    const auto manifest = makeManifestJson(QStringLiteral("stable"),
+                                           release.tagName,
+                                           release.versionName,
+                                           release.buildNumber,
+                                           release.commitSha,
+                                           QStringLiteral("x86_64"),
+                                           asset.name,
+                                           asset.size,
+                                           asset.sha256Digest,
+                                           repo);
+    QString error;
+    QCOMPARE(ModernReleaseUpdateHelper::parseAndVerifySignedManifest(
+                 manifest, signBase64(kp, manifest), release, makeTestIdentity(kp.pubBytes), nullptr, &error),
+             trusted);
+
+#ifdef KPXC_FEATURE_UPDATES
+    // The API is asked under each known name, so a rename needs no new app version
+    FakeGitHub github(repo);
+    ModernAppUpdater updater(nullptr, &github);
+    QSignalSpy fetched(&updater, &ModernAppUpdater::releasesFetched);
+    QSignalSpy failed(&updater, &ModernAppUpdater::fetchFailed);
+    updater.fetchReleases();
+    QTRY_COMPARE(fetched.count() + failed.count(), 1);
+    QCOMPARE(fetched.count(), trusted ? 1 : 0);
+    QVERIFY(!updater.isBusy());
+    QVERIFY(github.requestedPaths.size() <= 2);
+#endif
 }
 
 void TestModernUpdater::testEd25519ManifestVerificationAndBindings()

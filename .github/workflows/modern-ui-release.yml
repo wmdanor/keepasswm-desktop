@@ -23,7 +23,7 @@ jobs:
   build:
     name: Build AppImage
     if: >-
-      github.repository == 'wmdanor/keepassxc' &&
+      (github.repository == 'wmdanor/keepasswm-desktop' || github.repository == 'wmdanor/keepassxc') &&
       github.repository_owner == 'wmdanor' &&
       github.actor == 'wmdanor' &&
       (github.event_name == 'pull_request' &&
