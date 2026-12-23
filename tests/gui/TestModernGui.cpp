@@ -372,6 +372,7 @@ private slots:
     void testProxyForwardsNonAsciiText();
     void testProxyExitsWhenAppCloses();
     void testFirefoxHostFilesFollowTheApp();
+    void testChromiumHostFilesFollowTheApp();
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
@@ -7667,6 +7668,62 @@ void TestModernGui::testFirefoxHostFilesFollowTheApp()
     QCOMPARE(host["allowed_extensions"].toArray(), QJsonArray{QStringLiteral("keepassxc-browser@keepassxc.org")});
 
     installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::FIREFOX, false);
+    QVERIFY(hosts.isEmpty());
+#else
+    QSKIP("Requires browser support on Linux");
+#endif
+}
+
+void TestModernGui::testChromiumHostFilesFollowTheApp()
+{
+#if defined(KPXC_FEATURE_BROWSER) && defined(Q_OS_LINUX)
+    QTemporaryDir config;
+    QVERIFY(config.isValid());
+    const bool hadConfigHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    const auto oldConfigHome = qgetenv("XDG_CONFIG_HOME");
+    const auto restoreConfigHome = qScopeGuard([&] {
+        if (hadConfigHome) {
+            qputenv("XDG_CONFIG_HOME", oldConfigHome);
+        } else {
+            qunsetenv("XDG_CONFIG_HOME");
+        }
+    });
+    qputenv("XDG_CONFIG_HOME", config.path().toLocal8Bit());
+
+    const QDir hosts(config.filePath(QStringLiteral("chromium/NativeMessagingHosts")));
+    QVERIFY(QDir().mkpath(hosts.path()));
+    const auto extensionHost = hosts.filePath(QStringLiteral("io.github.wmdanor.keepasswm.json"));
+    const auto upstreamHost = hosts.filePath(QStringLiteral("org.keepassxc.keepassxc_browser.json"));
+    const auto readHost = [](const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+    };
+
+    // The extension's install script wrote a path to an AppImage that has since been replaced
+    QFile file(extensionHost);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(R"({"name":"io.github.wmdanor.keepasswm","path":"/removed/KeePassWM.AppImage","type":"stdio"})");
+    file.close();
+
+    NativeMessageInstaller installer;
+    QVERIFY(installer.isBrowserEnabled(BrowserShared::SupportedBrowsers::CHROMIUM));
+    QVERIFY(!installer.isBrowserEnabled(BrowserShared::SupportedBrowsers::BRAVE));
+    installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::CHROMIUM, true);
+
+    auto host = readHost(extensionHost);
+    QCOMPARE(host["path"].toString(), installer.getProxyPath());
+    QCOMPARE(host["name"].toString(), QStringLiteral("io.github.wmdanor.keepasswm"));
+    QCOMPARE(host["allowed_origins"].toArray(),
+             QJsonArray{QStringLiteral("chrome-extension://hnjdooioijgedjkmnchfknggmmdnlpki/")});
+    QVERIFY(!host.contains("allowed_extensions"));
+
+    // The KeePassWM extension gets no access through the host of KeePassXC-Browser, and the other way round
+    host = readHost(upstreamHost);
+    QCOMPARE(host["path"].toString(), installer.getProxyPath());
+    QVERIFY(!host["allowed_origins"].toArray().contains(
+        QStringLiteral("chrome-extension://hnjdooioijgedjkmnchfknggmmdnlpki/")));
+
+    installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::CHROMIUM, false);
     QVERIFY(hosts.isEmpty());
 #else
     QSKIP("Requires browser support on Linux");

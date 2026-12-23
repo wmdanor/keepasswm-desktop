@@ -40,7 +40,7 @@ private:
     QString getTargetPath(BrowserShared::SupportedBrowsers browser) const;
     QString getBrowserName(BrowserShared::SupportedBrowsers browser) const;
     QString getNativeMessagePath(BrowserShared::SupportedBrowsers browser) const;
-    QString getKeePassWMMessagePath() const;
+    QString getKeePassWMMessagePath(BrowserShared::SupportedBrowsers browser) const;
     QJsonObject constructFile(BrowserShared::SupportedBrowsers browser);
     bool createNativeMessageFile(const QString& path, const QJsonObject& script);
 

@@ -37,9 +37,11 @@ using namespace BrowserShared;
 namespace
 {
     const QString HOST_NAME = QStringLiteral("org.keepassxc.keepassxc_browser");
-    // The KeePassWM extension for Firefox looks for its own host name
+    // The KeePassWM extension looks for its own host name
     const QString KEEPASSWM_HOST_NAME = QStringLiteral("io.github.wmdanor.keepasswm");
     const QString KEEPASSWM_EXTENSION = QStringLiteral("keepasswm@wmdanor.dev");
+    // Follows from the key in the manifest of the extension for Chromium-based browsers
+    const QString KEEPASSWM_ORIGIN = QStringLiteral("chrome-extension://hnjdooioijgedjkmnchfknggmmdnlpki/");
     const QStringList ALLOWED_EXTENSIONS = QStringList() << QStringLiteral("keepassxc-browser@keepassxc.org");
     const QStringList ALLOWED_ORIGINS = QStringList()
                                         << QStringLiteral("chrome-extension://pdffhmdngciaglkoonimfcmckehcpafo/")
@@ -91,7 +93,7 @@ bool NativeMessageInstaller::isBrowserEnabled(SupportedBrowsers browser)
     return !settings.value("Default").isNull();
 #else
     return QFile::exists(getNativeMessagePath(browser))
-           || (browser == SupportedBrowsers::FIREFOX && QFile::exists(getKeePassWMMessagePath()));
+           || (browser != SupportedBrowsers::TOR_BROWSER && QFile::exists(getKeePassWMMessagePath(browser)));
 #endif
 }
 
@@ -112,12 +114,16 @@ void NativeMessageInstaller::setBrowserEnabled(SupportedBrowsers browser, bool e
         // Always create the script file
         bool saved = createNativeMessageFile(getNativeMessagePath(browser), constructFile(browser));
 #ifndef Q_OS_WIN
-        if (browser == SupportedBrowsers::FIREFOX) {
+        if (browser != SupportedBrowsers::TOR_BROWSER) {
             auto script = constructFile(browser);
             script["name"] = KEEPASSWM_HOST_NAME;
             script["description"] = QStringLiteral("KeePassWM integration with native messaging support");
-            script["allowed_extensions"] = QJsonArray{KEEPASSWM_EXTENSION};
-            saved = createNativeMessageFile(getKeePassWMMessagePath(), script) && saved;
+            if (script.contains("allowed_extensions")) {
+                script["allowed_extensions"] = QJsonArray{KEEPASSWM_EXTENSION};
+            } else {
+                script["allowed_origins"] = QJsonArray{KEEPASSWM_ORIGIN};
+            }
+            saved = createNativeMessageFile(getKeePassWMMessagePath(browser), script) && saved;
         }
 #endif
         if (!saved) {
@@ -132,8 +138,8 @@ void NativeMessageInstaller::setBrowserEnabled(SupportedBrowsers browser, bool e
         const QString fileName = getNativeMessagePath(browser);
         QFile::remove(fileName);
 #ifndef Q_OS_WIN
-        if (browser == SupportedBrowsers::FIREFOX) {
-            QFile::remove(getKeePassWMMessagePath());
+        if (browser != SupportedBrowsers::TOR_BROWSER) {
+            QFile::remove(getKeePassWMMessagePath(browser));
         }
 #endif
 #ifdef Q_OS_WIN
@@ -273,13 +279,15 @@ QString NativeMessageInstaller::getNativeMessagePath(SupportedBrowsers browser) 
 }
 
 /**
- * Returns the path of the native messaging JSON script for the KeePassWM extension, next to the one for Firefox
+ * Returns the path of the native messaging JSON script for the KeePassWM extension, next to the one for
+ * KeePassXC-Browser
+ *
+ * @param browser Selected browser
+ * @return QString JSON script path for the selected browser
  */
-QString NativeMessageInstaller::getKeePassWMMessagePath() const
+QString NativeMessageInstaller::getKeePassWMMessagePath(SupportedBrowsers browser) const
 {
-    return QFileInfo(getNativeMessagePath(SupportedBrowsers::FIREFOX))
-        .dir()
-        .filePath(KEEPASSWM_HOST_NAME + QStringLiteral(".json"));
+    return QFileInfo(getNativeMessagePath(browser)).dir().filePath(KEEPASSWM_HOST_NAME + QStringLiteral(".json"));
 }
 
 #ifdef KEEPASSXC_DIST_FLATPAK

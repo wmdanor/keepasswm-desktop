@@ -24,6 +24,7 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 - When the desktop portal refuses the global Auto-Type shortcut, the message now shows its reason and the menu entry file it needs (`io.github.wmdanor.KeePassWM.desktop`), instead of saying that there is no portal. A tool that adds AppImages to the menu must keep that file name.
 
 ### Browser Integration
+- The KeePassWM extension can now connect from Chrome, Chromium, Brave, Edge, Vivaldi and a custom browser. Turn the browser on in **Settings → Browser Integration**.
 - Large vault lists no longer cut the browser's connection. `keepassxc-proxy` now passes on whole messages, however the data arrives from the app.
 
 ### Upstream Sync
