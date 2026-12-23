@@ -75,6 +75,9 @@ jobs:
             echo "version=$TAG" >> "$GITHUB_OUTPUT"
             echo "build_number=$NEXT_N" >> "$GITHUB_OUTPUT"
             echo "asset_name=KeePassWM-${TAG}-x86_64.AppImage" >> "$GITHUB_OUTPUT"
+            # Tells AppImage managers where to find updates. "latest" never selects a prerelease, so not a preview either.
+            # Previews get no update information, because these tools would install unreviewed code without asking.
+            echo "update_info=gh-releases-zsync|wmdanor|keepassxc|latest|KeePassWM-*-x86_64.AppImage.zsync" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Ubuntu 24.04 build & AppImage packaging dependencies
@@ -145,18 +148,22 @@ jobs:
         id: package
         env:
           ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
+          UPDATE_INFO: ${{ steps.meta.outputs.update_info }}
         run: |
           mkdir -p dist
           ./scripts/dev/build-appimage.sh \
             --build-dir build-appimage \
-            --output "dist/${ASSET_NAME}"
+            --output "dist/${ASSET_NAME}" \
+            --update-info "$UPDATE_INFO"
           echo "sha256=$(sha256sum "dist/${ASSET_NAME}" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
       - name: Upload AppImage
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: appimage
-          path: dist/${{ steps.meta.outputs.asset_name }}
+          path: |
+            dist/${{ steps.meta.outputs.asset_name }}
+            dist/${{ steps.meta.outputs.asset_name }}.zsync
           if-no-files-found: error
           retention-days: 7
 
@@ -277,5 +284,5 @@ jobs:
             "$RELEASE_VERSION" "$BUILD_NUM" "$COMMIT_SHA" "$APP_SHA" >"$NOTES_FILE"
           APP_PATH="dist/${ASSET_NAME}"
           # Fails if the release exists, so a published stable build is never replaced.
-          gh release create "$RELEASE_TAG" "$APP_PATH" "$APP_PATH.manifest.json" "$APP_PATH.manifest.json.sig" \
+          gh release create "$RELEASE_TAG" "$APP_PATH" "$APP_PATH.zsync" "$APP_PATH.manifest.json" "$APP_PATH.manifest.json.sig" \
             --title "KeePassWM ${RELEASE_TAG}" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA"

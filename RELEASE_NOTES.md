@@ -20,6 +20,12 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 ### Auto-Type
 - When the desktop portal refuses the global Auto-Type shortcut, the message now shows its reason and the menu entry file it needs (`io.github.wmdanor.KeePassWM.desktop`), instead of saying that there is no portal. A tool that adds AppImages to the menu must keep that file name.
 
+### AppImage Updates
+- Stable AppImages now carry the standard AppImage update information, and each stable release includes a `.zsync` file. AppImageUpdate, Gear Lever, AppImageLauncher and other tools that read it can find and install new versions. Tools that use zsync download only the changed parts.
+- These tools do not check the Ed25519 release signature. The built-in updater still does, and is unchanged.
+- Pull request previews carry no update information, and the information in a stable AppImage never points to a preview.
+- An AppImage from before this change has no update information. Update it once with the built-in updater or by hand.
+
 ### Browser Integration
 - Large vault lists no longer cut the browser's connection. `keepassxc-proxy` now passes on whole messages, however the data arrives from the app.
 

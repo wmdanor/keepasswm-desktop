@@ -4,6 +4,12 @@ KeePassWM is an independent fork of [KeePassXC](https://keepassxc.org), built fr
 
 Until version `2.8.0-modern-gui.<N>` it was called KeePassXC Modern. The first start of KeePassWM copies the settings from `~/.config/keepassxc-modern` to `~/.config/keepasswm`. The source code, `keepassxc-cli` and `keepassxc-proxy` keep their original names.
 
+## Updates
+
+The app updates itself from **Check for Updates…**. It installs a release only if its Ed25519 signature matches the key built into the app.
+
+Stable AppImages also carry the standard [AppImage update information](https://docs.appimage.org/packaging-guide/optional/updates.html), so tools such as AppImageUpdate, Gear Lever and AppImageLauncher can update them. These tools do **not** check that signature. They trust whatever is published on the GitHub releases page, so use the built-in updater if you want the signature check. Pull request previews carry no update information.
+
 The original KeePassXC README follows.
 
 ---
