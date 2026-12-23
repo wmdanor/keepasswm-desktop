@@ -1,6 +1,6 @@
 # Agent Development Guide
 
-This is the desktop app of **KeePassWM** ([`wmdanor/keepasswm-desktop`](https://github.com/wmdanor/keepasswm-desktop)), an unofficial fork of KeePassXC. It was called KeePassXC Modern, in the repository `wmdanor/keepassxc`. Its companions are [`wmdanor/keepasswm-android`](https://github.com/wmdanor/keepasswm-android) and [`wmdanor/keepasswm-firefox`](https://github.com/wmdanor/keepasswm-firefox).
+This is the desktop app of **KeePassWM** ([`wmdanor/keepasswm-desktop`](https://github.com/wmdanor/keepasswm-desktop)), an unofficial fork of KeePassXC. It was called KeePassXC Modern, in the repository `wmdanor/keepassxc`. Its companions are [`wmdanor/keepasswm-android`](https://github.com/wmdanor/keepasswm-android) and [`wmdanor/keepasswm-extension`](https://github.com/wmdanor/keepasswm-extension).
 
 - Use **KeePassWM** in text the user sees, and for the app ID (`io.github.wmdanor.KeePassWM`), the settings folder (`~/.config/keepasswm`), AppImages and release tags.
 - Keep the original names in the source code, `keepassxc`, `keepassxc-cli`, `keepassxc-proxy`, `KEEPASSXC_*` variables, `KeePassXC.*` database fields and the browser protocol. Changing them breaks compatibility and makes upstream merges harder.
