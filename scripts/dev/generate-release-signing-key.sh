@@ -5,9 +5,21 @@ umask 077
 SET_SECRET=0
 OUT_KEY_FILE=""
 REPO="wmdanor/keepasswm-desktop"
+BRANCH="modern-ui"
+ENVIRONMENT="release"
+SECRET="MODERN_RELEASE_ED25519_PRIVATE_KEY_B64"
+PIN="KEEPASSXC_MODERN_UPDATE_PUBKEY"
+PREVIEW_ARG=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+    --preview)
+        ENVIRONMENT="preview"
+        SECRET="MODERN_PREVIEW_ED25519_PRIVATE_KEY_B64"
+        PIN="KEEPASSXC_MODERN_PREVIEW_PUBKEY"
+        PREVIEW_ARG="--preview "
+        shift
+        ;;
     --set-secret)
         SET_SECRET=1
         shift
@@ -22,20 +34,27 @@ while [[ $# -gt 0 ]]; do
         ;;
     -h | --help)
         cat <<'EOF'
-Usage: ./scripts/dev/generate-release-signing-key.sh [--set-secret] [--out-key <path>] [--repo owner/name]
+Usage: ./scripts/dev/generate-release-signing-key.sh [--preview] [--set-secret] [--out-key <path>] [--repo owner/name]
 
 Generates a new Ed25519 release-signing keypair using OpenSSL and prints the
 64-char hex public key + SHA-256 fingerprint to pin in CMakeLists.txt
-(KEEPASSXC_MODERN_UPDATE_PUBKEY).
+(KEEPASSXC_MODERN_UPDATE_PUBKEY, or KEEPASSXC_MODERN_PREVIEW_PUBKEY with
+--preview).
 
 Options:
-  --set-secret      Upload the base64 raw 32-byte Ed25519 seed directly to the
-                    secret MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 of the GitHub
-                    environment "release" without printing the private key.
-                    Create that environment first and limit it to the modern-ui
-                    branch. A repository secret would be readable by every branch.
+  --preview         Make the key that signs pull request previews instead of the
+                    release key. The two must be different keys.
+  --set-secret      Upload the base64 raw 32-byte Ed25519 seed directly to
+                    GitHub without printing the private key: to the secret
+                    MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 of the environment
+                    "release", or with --preview to the secret
+                    MODERN_PREVIEW_ED25519_PRIVATE_KEY_B64 of "preview".
+                    Creates the environment if it does not exist, and refuses
+                    to upload unless only the modern-ui branch can use it. A
+                    repository secret would be readable by every branch.
   --out-key <path>  Save the base64 raw 32-byte seed to a chmod 0600 file
-                    outside this repository for offline backup.
+                    outside this repository for offline backup. Never replaces
+                    an existing file.
   --repo <o/r>      Target GitHub repository (default: wmdanor/keepasswm-desktop).
 EOF
         exit 0
@@ -46,6 +65,42 @@ EOF
         ;;
     esac
 done
+
+# Check everything that can fail before making a key, so that no key is lost or half set up.
+ABS_OUT=""
+if [[ -n "$OUT_KEY_FILE" ]]; then
+    ABS_OUT="$(realpath -m "$OUT_KEY_FILE")"
+    # The script may also run on its own, outside a clone.
+    REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -n "$REPO_ROOT" && "$ABS_OUT" == "$REPO_ROOT"/* ]]; then
+        echo "ERROR: refusing to write private signing key inside repository ($ABS_OUT)." >&2
+        exit 1
+    fi
+    if [[ -e "$ABS_OUT" ]]; then
+        echo "ERROR: $ABS_OUT already exists and may be the only copy of a key. Move it away first." >&2
+        exit 1
+    fi
+fi
+
+if [[ "$SET_SECRET" -eq 1 ]]; then
+    ENV_API="repos/$REPO/environments/$ENVIRONMENT"
+    # A repeated run must not change the settings of an environment that exists.
+    if ! gh api "$ENV_API" >/dev/null 2>&1; then
+        echo "Creating the GitHub environment $ENVIRONMENT, limited to the branch $BRANCH."
+        gh api -X PUT "$ENV_API" --input - >/dev/null \
+            <<<'{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+        gh api -X POST "$ENV_API/deployment-branch-policies" -f name="$BRANCH" -f type=branch >/dev/null
+    fi
+    ALLOWED=""
+    if [[ "$(gh api "$ENV_API" --jq '.deployment_branch_policy.custom_branch_policies')" == "true" ]]; then
+        ALLOWED="$(gh api "$ENV_API/deployment-branch-policies" --jq '[.branch_policies[] | "\(.type) \(.name)"] | join(", ")')"
+    fi
+    if [[ "$ALLOWED" != "branch $BRANCH" ]]; then
+        echo "ERROR: the GitHub environment $ENVIRONMENT must allow only the branch $BRANCH, but allows: ${ALLOWED:-everything}." >&2
+        echo "Change it at https://github.com/$REPO/settings/environments and run this again. No key was made." >&2
+        exit 1
+    fi
+fi
 
 TMPDIR_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
@@ -86,29 +141,25 @@ print(f"Short Fingerprint (SHA-256): {fp_short}")
 print(f"Full Fingerprint  (SHA-256): {fp_hex}")
 PY
 
-if [[ -n "$OUT_KEY_FILE" ]]; then
-    REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-    ABS_OUT="$(realpath -m "$OUT_KEY_FILE")"
-    if [[ "$ABS_OUT" == "$REPO_ROOT"* ]]; then
-        echo "ERROR: refusing to write private signing key inside repository ($ABS_OUT)." >&2
-        exit 1
-    fi
+if [[ -n "$ABS_OUT" ]]; then
     mkdir -p "$(dirname "$ABS_OUT")"
     install -m 600 "$TMPDIR_WORK/seed.b64" "$ABS_OUT"
     echo "Saved private Ed25519 seed (mode 0600) to: $ABS_OUT"
 fi
 
 if [[ "$SET_SECRET" -eq 1 ]]; then
-    gh secret set MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 --env release --repo "$REPO" <"$TMPDIR_WORK/seed.b64"
-    echo "Uploaded secret MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 to the release environment of $REPO."
+    gh secret set "$SECRET" --env "$ENVIRONMENT" --repo "$REPO" <"$TMPDIR_WORK/seed.b64"
+    echo "Uploaded secret $SECRET to the $ENVIRONMENT environment of $REPO."
+elif [[ -n "$ABS_OUT" ]]; then
+    echo ""
+    echo "To upload this key to GitHub Actions, limit the environment $ENVIRONMENT to the branch $BRANCH, then run:"
+    echo "  gh secret set $SECRET --env $ENVIRONMENT --repo $REPO < \"$ABS_OUT\""
 else
     echo ""
-    echo "To upload the private key to GitHub Actions WITHOUT printing it, re-run:"
-    echo "  ./scripts/dev/generate-release-signing-key.sh --set-secret --out-key \"\$HOME/.config/keepassxc-modern-signing/release-ed25519.seed.b64\""
-    echo "Or upload an existing saved seed file:"
-    echo "  gh secret set MODERN_RELEASE_ED25519_PRIVATE_KEY_B64 --env release --repo $REPO < \"\$HOME/.config/keepassxc-modern-signing/release-ed25519.seed.b64\""
+    echo "This key was not saved anywhere. To make one, save it and upload it to GitHub Actions, run:"
+    echo "  ./scripts/dev/generate-release-signing-key.sh ${PREVIEW_ARG}--set-secret --out-key \"\$HOME/.config/keepasswm-signing/$ENVIRONMENT-ed25519.seed.b64\""
 fi
 
 echo ""
-echo "Pin the 64-hex public key above in CMakeLists.txt (KEEPASSXC_MODERN_UPDATE_PUBKEY)"
-echo "so every release build verifies signatures against your pinned key."
+echo "Pin the 64-hex public key above in CMakeLists.txt ($PIN)"
+echo "so every build verifies signatures against your pinned key."

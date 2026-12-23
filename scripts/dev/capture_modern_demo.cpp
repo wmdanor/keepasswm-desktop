@@ -526,6 +526,7 @@ namespace
         id.appImageWritable = true;
         id.appImagePath = QStringLiteral("/home/user/Applications/KeePassWM.AppImage");
         id.pinnedEd25519PubKey = QByteArray(32, '\x42');
+        id.pinnedPreviewEd25519PubKey = QByteArray(32, '\x43');
         id.arch = QStringLiteral("x86_64");
 
         QPointer<ModernUpdateDialog> dlg = new ModernUpdateDialog(&window, false);

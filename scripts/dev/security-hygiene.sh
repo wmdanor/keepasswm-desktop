@@ -239,6 +239,7 @@ import sys
 FORK_WORKFLOWS = (
     ".github/workflows/modern-ui-ci.yml",
     ".github/workflows/modern-ui-release.yml",
+    ".github/workflows/modern-ui-preview.yml",
     ".github/workflows/security-audit-gate.yml",
 )
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
