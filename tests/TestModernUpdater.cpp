@@ -186,12 +186,16 @@ namespace
         }
 
         QStringList requestedPaths;
+        QHash<QString, QByteArray> files;
 
     protected:
         QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
         {
             const auto path = request.url().path();
             requestedPaths << path;
+            if (files.contains(path)) {
+                return new FakeReply(request, 200, files.value(path), this);
+            }
             return path == m_path ? new FakeReply(request, 200, "[]", this) : new FakeReply(request, 404, "{}", this);
         }
 
@@ -211,7 +215,7 @@ private slots:
     void testRepositoryRename();
     void testEd25519ManifestVerificationAndBindings();
     void testPreviewKeyIsSeparate();
-    void testStartInstallNeedsKeyOfChannel();
+    void testInstallRefusesPreviewOfUnknownKey();
     void testReleasesJsonParsingAndState();
     void testAutoCheckThrottleAndBannerLogic();
     void testAppImageHeaderValidation();
@@ -499,26 +503,44 @@ void TestModernUpdater::testPreviewKeyIsSeparate()
     QVERIFY(verify(stableManifest, releaseKp, stable, id));
 }
 
-void TestModernUpdater::testStartInstallNeedsKeyOfChannel()
+void TestModernUpdater::testInstallRefusesPreviewOfUnknownKey()
 {
 #ifndef KPXC_FEATURE_UPDATES
     QSKIP("Update checks are disabled in this build");
 #else
-    if (ModernReleaseUpdateHelper::CurrentAppIdentity::current().canVerify(
-            ModernReleaseUpdateHelper::ReleaseChannel::Preview)) {
-        QSKIP("This build pins a preview key");
-    }
-    FakeGitHub github(QStringLiteral("wmdanor/keepasswm-desktop"));
-    ModernAppUpdater updater(nullptr, &github);
-    QSignalSpy failed(&updater, &ModernAppUpdater::installFailed);
+    const auto unknownKp = generateTestKeyPair();
     auto preview = makeStableRelease();
     preview.channel = ModernReleaseUpdateHelper::ReleaseChannel::Preview;
-    preview.manifestAsset = preview.appImageAsset;
-    preview.signatureAsset = preview.appImageAsset;
+    preview.tagName = QStringLiteral("pr-34");
+    preview.appImageAsset.name = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
+    const auto setAsset = [&preview](ModernReleaseUpdateHelper::ReleaseAsset& asset, const QString& suffix) {
+        asset.name = preview.appImageAsset.name + suffix;
+        asset.size = 100;
+        asset.downloadUrl = QUrl(
+            QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/releases/download/pr-34/%1").arg(asset.name));
+    };
+    setAsset(preview.manifestAsset, QStringLiteral(".manifest.json"));
+    setAsset(preview.signatureAsset, QStringLiteral(".manifest.json.sig"));
+    setAsset(preview.appImageAsset, {});
+
+    FakeGitHub github(QStringLiteral("wmdanor/keepasswm-desktop"));
+    const QByteArray manifest = makeManifestJson(QStringLiteral("preview"), preview.tagName);
+    github.files.insert(preview.manifestAsset.downloadUrl.path(), manifest);
+    github.files.insert(preview.signatureAsset.downloadUrl.path(), signBase64(unknownKp, manifest));
+
+    ModernAppUpdater updater(nullptr, &github);
+    QSignalSpy failed(&updater, &ModernAppUpdater::installFailed);
     updater.startInstall(preview, QStringLiteral("/nonexistent/KeePassWM.AppImage"));
-    QCOMPARE(failed.count(), 1);
-    QVERIFY(failed.first().first().toString().contains(QStringLiteral("preview signing key")));
-    QVERIFY(github.requestedPaths.isEmpty());
+    QTRY_COMPARE(failed.count(), 1);
+    const QString error = failed.first().first().toString();
+    if (ModernReleaseUpdateHelper::CurrentAppIdentity::current().canVerify(preview.channel)) {
+        QVERIFY2(error.contains(QStringLiteral("signature verification failed")), qPrintable(error));
+    } else {
+        QVERIFY2(error.contains(QStringLiteral("preview signing key")), qPrintable(error));
+        QVERIFY(github.requestedPaths.isEmpty());
+    }
+    // The AppImage itself is never downloaded
+    QVERIFY(!github.requestedPaths.contains(preview.appImageAsset.downloadUrl.path()));
 #endif
 }
 

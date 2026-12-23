@@ -196,7 +196,7 @@ endif()
 set(KEEPASSXC_MODERN_UPDATE_PUBKEY "6d51b6094eacf41dff39dfa990f361811457a5189d009ba5679f921c4d766477" CACHE STRING "Pinned 32-byte Ed25519 release signing public key (64 hex chars)")
 # Previews are unreviewed pull request code, so they have their own key and never share the release key.
 # Empty means that this build cannot install previews.
-set(KEEPASSXC_MODERN_PREVIEW_PUBKEY "" CACHE STRING "Pinned 32-byte Ed25519 preview signing public key (64 hex chars)")
+set(KEEPASSXC_MODERN_PREVIEW_PUBKEY "fda8c7fc662e3f60d0376113b7102299787735ba20a75847f41cab7fda396d17" CACHE STRING "Pinned 32-byte Ed25519 preview signing public key (64 hex chars)")
 foreach(_modern_key_var KEEPASSXC_MODERN_UPDATE_PUBKEY KEEPASSXC_MODERN_PREVIEW_PUBKEY)
     string(STRIP "${${_modern_key_var}}" ${_modern_key_var})
     if(NOT ${_modern_key_var} STREQUAL "")
