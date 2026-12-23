@@ -37,7 +37,7 @@ class ModernAppUpdater : public QObject
     Q_OBJECT
 
 public:
-    explicit ModernAppUpdater(QObject* parent = nullptr);
+    explicit ModernAppUpdater(QObject* parent = nullptr, QNetworkAccessManager* nam = nullptr);
     ~ModernAppUpdater() override;
 
     bool isBusy() const;
@@ -61,6 +61,9 @@ signals:
 private:
 #ifdef KPXC_FEATURE_UPDATES
     using BufferCallback = std::function<void(const QByteArray& data, int httpStatus, const QString& error)>;
+
+    // Tries each address in turn until one is not 404
+    void fetchReleasesFrom(QList<QUrl> apiUrls, bool isAutoCheck, quint64 opId);
 
     void startValidatedBufferGet(const QUrl& url,
                                  bool isApiJson,
