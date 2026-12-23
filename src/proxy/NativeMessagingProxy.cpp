@@ -60,18 +60,14 @@ void NativeMessagingProxy::setupStandardInput()
     auto res = QtConcurrent::run([this] {
         while (std::cin.good()) {
             if (std::cin.peek() != EOF) {
-                uint length = 0;
-                for (uint i = 0; i < sizeof(uint); ++i) {
-                    length |= getchar() << (i * 8);
-                }
+                quint32 length = 0;
+                std::cin.read(reinterpret_cast<char*>(&length), sizeof(length));
 
-                QString msg;
-                msg.reserve(length);
-                for (uint i = 0; i < length; ++i) {
-                    msg.append(QChar(getchar()));
-                }
+                QByteArray msg(length, '\0');
+                std::cin.read(msg.data(), msg.size());
 
-                if (msg.length() > 0) {
+                // Drop a message that was cut off because the browser closed the connection
+                if (std::cin.good() && !msg.isEmpty()) {
                     emit stdinMessage(msg);
                 }
             }
@@ -81,10 +77,10 @@ void NativeMessagingProxy::setupStandardInput()
     });
 }
 
-void NativeMessagingProxy::transferStdinMessage(const QString& msg)
+void NativeMessagingProxy::transferStdinMessage(const QByteArray& msg)
 {
     if (m_localSocket && m_localSocket->state() == QLocalSocket::ConnectedState) {
-        m_localSocket->write(msg.toUtf8(), msg.length());
+        m_localSocket->write(msg);
         m_localSocket->flush();
     }
 }
