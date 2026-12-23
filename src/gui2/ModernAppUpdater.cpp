@@ -213,10 +213,12 @@ void ModernAppUpdater::startInstall(const ModernReleaseUpdateHelper::ReleaseInfo
     if (m_busy) {
         return;
     }
-    // Fail closed unless the build pins an Ed25519 key and the release carries signed metadata.
+    // Fail closed unless the build pins an Ed25519 key for this channel and the release carries signed metadata.
     const auto identity = ModernReleaseUpdateHelper::CurrentAppIdentity::current();
-    if (!identity.hasPinnedKey()) {
-        emit installFailed(tr("Release signing key is not configured in this build. Installation is disabled."));
+    if (!identity.canVerify(release.channel)) {
+        emit installFailed(release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Preview
+                               ? tr("This build has no preview signing key, so it cannot install previews.")
+                               : tr("Release signing key is not configured in this build. Installation is disabled."));
         return;
     }
     if (!release.hasSigningAssets || !release.appImageAsset.isValid() || !release.manifestAsset.isValid()

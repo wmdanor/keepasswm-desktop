@@ -19,6 +19,7 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 
 ### Updates
 - The repository is now `wmdanor/keepasswm-desktop`, before `wmdanor/keepassxc`. The in-app updater works with both names. Versions that know only the old name find no updates and need a download by hand.
+- Pull request previews can be installed from **Updates & Previews**. They are signed with their own key, which cannot sign a stable release, and the app asks for confirmation every time because the code is unreviewed. In a preview, the **Stable** tab offers the way back.
 
 ### Modern interface
 - A new entry shows its details right after saving. Before, they could stay empty until another entry was selected, because the list was still loading when the automatic save started. Sorting, searching or selecting an entry during a save now also shows the right result.

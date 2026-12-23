@@ -31,7 +31,7 @@ The command-line tools are inside the AppImage: add `cli` to run `keepassxc-cli`
 
 ### Update
 
-Open the database menu → **Updates & Previews…** and install the newest stable version. You can also let KeePassWM check on every start. Previews are unsigned test builds of open pull requests, so try them only with a copy of your database.
+Open the database menu → **Updates & Previews…** and install the newest stable version. You can also let KeePassWM check on every start. The **Previews** tab has test builds of open pull requests. They are unreviewed code, so KeePassWM asks before it installs one. Try them only with a copy of your database. To go back, install the latest version from the **Stable** tab.
 
 ### Moving from KeePassXC Modern
 

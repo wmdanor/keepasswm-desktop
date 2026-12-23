@@ -38,6 +38,7 @@
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MergeDialog.h"
+#include "gui/MessageBox.h"
 #include "gui/SquareSvgWidget.h"
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
 #include "gui/osutils/OSUtils.h"
@@ -8365,8 +8366,48 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     QCOMPARE(updateBtn->text(), QStringLiteral("Install && Restart"));
     QCOMPARE(installedBtn->text(), QStringLiteral("Reinstall"));
     QCOMPARE(rollbackBtn->text(), QStringLiteral("Rollback && Restart"));
-    QCOMPARE(previewBtn->text(), QStringLiteral("Switch && Restart"));
+    QCOMPARE(previewBtn->text(), QStringLiteral("Install Preview && Restart"));
     QVERIFY(!previewBtn->isEnabled());
+
+    // A signed preview needs the preview key. The release key alone does not enable it.
+    catalog.previewReleases[0].hasSigningAssets = true;
+    dlg->setCatalogForTesting(catalog, keyId);
+    previewBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_pr-34"));
+    QVERIFY(previewBtn && !previewBtn->isEnabled());
+
+    keyId.pinnedPreviewEd25519PubKey = QByteArray(32, '\x43');
+    dlg->setCatalogForTesting(catalog, keyId);
+    previewBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_pr-34"));
+    QVERIFY(previewBtn && previewBtn->isEnabled());
+    QStringList badges;
+    for (auto* badge : previewBtn->parentWidget()->findChildren<QLabel*>(QStringLiteral("updateReleaseBadge"))) {
+        badges << badge->text();
+    }
+    QCOMPARE(badges, QStringList({QStringLiteral("Preview"), QStringLiteral("Unreviewed")}));
+
+    // Declining the warning starts nothing. Accepting it starts the install, which this local build then refuses.
+    auto* status = dlg->findChild<QLabel*>(QStringLiteral("updateStatusLabel"));
+    QVERIFY(status);
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+    previewBtn->click();
+    QVERIFY(status->text().isEmpty());
+    MessageBox::setNextAnswer(MessageBox::Continue);
+    previewBtn->click();
+    QVERIFY(!status->text().isEmpty());
+
+    // In a preview, the latest stable release is the highlighted way back
+    auto previewId = keyId;
+    previewId.channel = QStringLiteral("preview");
+    previewId.releaseTag = QStringLiteral("pr-34");
+    auto backCatalog = catalog;
+    backCatalog.stableReleases[0].installState = ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel;
+    backCatalog.latestStable = backCatalog.stableReleases[0];
+    backCatalog.hasStableUpdate = false;
+    dlg->setCatalogForTesting(backCatalog, previewId);
+    updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-wm.4"));
+    QVERIFY(updateBtn && updateBtn->isEnabled());
+    QCOMPARE(updateBtn->text(), QStringLiteral("Return to Stable && Restart"));
+    QCOMPARE(updateBtn->property("role").toString(), QStringLiteral("primaryAction"));
 
     // 3. Opt-in auto-check toggle persists
     auto* autoCheck = dlg->findChild<QCheckBox*>(QStringLiteral("updateAutoCheckBox"));

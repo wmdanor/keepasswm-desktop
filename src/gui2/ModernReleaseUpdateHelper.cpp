@@ -252,6 +252,7 @@ ModernReleaseUpdateHelper::CurrentAppIdentity ModernReleaseUpdateHelper::Current
     }
     id.releaseTag = QStringLiteral(KEEPASSXC_MODERN_RELEASE_TAG).trimmed();
     id.pinnedEd25519PubKey = parseEd25519PublicKeyHex(QStringLiteral(KEEPASSXC_MODERN_UPDATE_PUBKEY));
+    id.pinnedPreviewEd25519PubKey = parseEd25519PublicKeyHex(QStringLiteral(KEEPASSXC_MODERN_PREVIEW_PUBKEY));
     id.arch = currentArch();
 
     const QString envAppImage = qEnvironmentVariable("APPIMAGE").trimmed();
@@ -461,7 +462,8 @@ bool ModernReleaseUpdateHelper::parseAndVerifySignedManifest(const QByteArray& m
     }
 
     // Verify signature strictly BEFORE trusting any field inside the JSON manifest.
-    if (!verifyEd25519Signature(manifestBytes, signatureBytes, identity.pinnedEd25519PubKey, errorOut)) {
+    if (!verifyEd25519Signature(
+            manifestBytes, signatureBytes, identity.pinnedKeyFor(expectedRelease.channel), errorOut)) {
         return false;
     }
 
@@ -893,9 +895,7 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
         info.appImageAsset = validAssetsByName.value(chosenAppImageName);
         const QString manifestName = chosenAppImageName + QStringLiteral(".manifest.json");
         const QString sigName = manifestName + QStringLiteral(".sig");
-        // Previews contain unreviewed code and are never signed, so the app must not install one.
-        if (info.channel == ReleaseChannel::Stable && validAssetsByName.contains(manifestName)
-            && validAssetsByName.contains(sigName)) {
+        if (validAssetsByName.contains(manifestName) && validAssetsByName.contains(sigName)) {
             info.manifestAsset = validAssetsByName.value(manifestName);
             info.signatureAsset = validAssetsByName.value(sigName);
             info.hasSigningAssets =
