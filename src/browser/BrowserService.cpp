@@ -373,7 +373,7 @@ QJsonObject BrowserService::createNewGroup(const QString& groupName,
                                            tr("KeePassXC - Create a new group"),
                                            tr("A request for creating a new group \"%1\" has been received.\n"
                                               "Do you want to create this group?\n")
-                                               .arg(groupName),
+                                               .arg(groupName.toHtmlEscaped()),
                                            MessageBox::Yes | MessageBox::No);
     }
     if (dialogResult != MessageBox::Yes) {
@@ -732,7 +732,7 @@ QString BrowserService::storeKey(const QString& key)
                                                tr("KeePassXC - Overwrite existing key?"),
                                                tr("A shared encryption key with the name \"%1\" "
                                                   "already exists.\nDo you want to overwrite it?")
-                                                   .arg(id),
+                                                   .arg(id.toHtmlEscaped()),
                                                MessageBox::Overwrite | MessageBox::Cancel,
                                                MessageBox::Cancel);
         }
@@ -999,12 +999,14 @@ void BrowserService::addPasskeyToEntry(Entry* entry,
     // Ask confirmation if entry already contains a Passkey
     if (entry->hasPasskey()) {
         const QScopedValueRollback<bool> dialogGuard(m_dialogActive, true);
-        if (MessageBox::question(dialogParentWidget(),
-                                 tr("KeePassXC - Update passkey"),
-                                 tr("Entry already has a passkey.\nDo you want to overwrite the passkey in %1 - %2?")
-                                     .arg(entry->title(), passkeyUtils()->getUsernameFromEntry(entry)),
-                                 MessageBox::Overwrite | MessageBox::Cancel,
-                                 MessageBox::Cancel)
+        const auto title = entry->title().toHtmlEscaped();
+        const auto user = passkeyUtils()->getUsernameFromEntry(entry).toHtmlEscaped();
+        if (MessageBox::question(
+                dialogParentWidget(),
+                tr("KeePassXC - Update passkey"),
+                tr("Entry already has a passkey.\nDo you want to overwrite the passkey in %1 - %2?").arg(title, user),
+                MessageBox::Overwrite | MessageBox::Cancel,
+                MessageBox::Cancel)
             != MessageBox::Overwrite) {
             return;
         }
@@ -1117,12 +1119,13 @@ bool BrowserService::updateEntry(const EntryParameters& entryParameters, const Q
         MessageBox::Button dialogResult = MessageBox::No;
         if (!browserSettings()->alwaysAllowUpdate()) {
             raiseWindow();
-            dialogResult = MessageBox::question(dialogParentWidget(),
-                                                tr("KeePassXC - Update Entry"),
-                                                tr("Do you want to update the information in %1 - %2?")
-                                                    .arg(QUrl(entryParameters.siteUrl).host(), username),
-                                                MessageBox::Save | MessageBox::Cancel,
-                                                MessageBox::Cancel);
+            const auto user = username.toHtmlEscaped();
+            dialogResult = MessageBox::question(
+                dialogParentWidget(),
+                tr("KeePassXC - Update Entry"),
+                tr("Do you want to update the information in %1 - %2?").arg(QUrl(entryParameters.siteUrl).host(), user),
+                MessageBox::Save | MessageBox::Cancel,
+                MessageBox::Cancel);
         }
 
         if (browserSettings()->alwaysAllowUpdate() || dialogResult == MessageBox::Save) {
@@ -1167,7 +1170,7 @@ bool BrowserService::deleteEntry(const QString& uuid)
                                            tr("KeePassXC - Delete entry"),
                                            tr("A request for deleting entry \"%1\" has been received.\n"
                                               "Do you want to delete the entry?\n")
-                                               .arg(entry->title()),
+                                               .arg(entry->title().toHtmlEscaped()),
                                            MessageBox::Yes | MessageBox::No);
     }
     if (dialogResult != MessageBox::Yes) {

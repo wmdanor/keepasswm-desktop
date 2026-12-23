@@ -79,7 +79,7 @@ void PasskeyExporter::exportSelectedEntry(const Entry* entry, const QString& fol
                                                 tr("Overwrite Existing File?"),
                                                 tr("File \"%1.passkey\" already exists.\n"
                                                    "Do you want to overwrite it?\n")
-                                                    .arg(entry->title()),
+                                                    .arg(entry->title().toHtmlEscaped()),
                                                 MessageBox::Yes | MessageBox::No);
 
         if (dialogResult != MessageBox::Yes) {
