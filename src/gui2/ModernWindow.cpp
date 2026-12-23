@@ -5852,6 +5852,17 @@ void ModernWindow::updateEntries(const QUuid& selectEntryId, bool forceDetailRef
         return;
     }
 
+    if (m_session.isBusy()) {
+        // The session returns no entries during a save, which runs a nested event loop. Keep the list until it is done.
+        QTimer::singleShot(
+            SessionBusyRetryMs, this, [this, generation, selectEntryId, forceDetailRefresh, preferAsync] {
+                if (generation == m_entriesQueryGeneration) {
+                    updateEntries(selectEntryId, forceDetailRefresh, preferAsync);
+                }
+            });
+        return;
+    }
+
     VaultSession::EntryFilter filter;
     filter.smart = m_activeSmartFilter;
     filter.groupId = m_currentGroupId;
@@ -5922,7 +5933,7 @@ void ModernWindow::beginPopulateEntries(quint64 generation,
         return;
     }
     if (m_session.isBusy()) {
-        // Icons and details cannot be read during a save, which runs a nested event loop
+        // A save started while the query was running
         QTimer::singleShot(
             SessionBusyRetryMs, this, [this, generation, matches, targetId, prevEntryId, forceDetailRefresh] {
                 beginPopulateEntries(generation, matches, targetId, prevEntryId, forceDetailRefresh);

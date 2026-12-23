@@ -8468,7 +8468,8 @@ void TestModernGui::testSelectingEntryWhileSavingShowsDetails()
     bool selectedDuringSave = false;
     QTimer::singleShot(50, this, [&] {
         selectedDuringSave = !saveDbButton->isEnabled();
-        entries->setCurrentRow(2);
+        QTest::mouseClick(
+            entries->viewport(), Qt::LeftButton, Qt::NoModifier, entries->visualItemRect(entries->item(2)).center());
     });
     saveDbButton->click();
     QVERIFY(selectedDuringSave);
@@ -8500,7 +8501,7 @@ void TestModernGui::testListRefreshDuringSaveIsNotLost()
     saveDbButton->click();
     QVERIFY(sortedDuringSave);
     QTRY_COMPARE(entries->count(), 150);
-    QTRY_COMPARE(entries->item(0)->text(), QStringLiteral("Entry 149"));
+    QTRY_VERIFY(entries->item(0) && entries->item(0)->text() == QStringLiteral("Entry 149"));
     QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle")));
     QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Entry 000"));
 }
