@@ -6462,7 +6462,8 @@ void ModernWindow::updateDetail()
                             });
                 }
 
-                if (field.key == EntryAttributes::URLKey && field.hasValue && !field.protectedValue) {
+                if (field.key == EntryAttributes::URLKey && field.hasValue && !field.protectedValue
+                    && !VaultSession::parseLink(field.value).app) {
                     auto* openUrl = new QPushButton(tr("Open"), card);
                     openUrl->setObjectName(QStringLiteral("viewOpenUrlButton"));
                     openUrl->setProperty("role", QStringLiteral("subtleAction"));
@@ -6863,43 +6864,49 @@ void ModernWindow::updateDetail()
             layout->addWidget(customCard);
         }
 
-#ifdef KPXC_FEATURE_BROWSER
-        if (!details.browserAdditionalUrls.isEmpty()) {
-            auto* additionalUrlsCard = new QFrame(panel);
-            additionalUrlsCard->setObjectName(QStringLiteral("detailAdditionalUrlsCard"));
-            additionalUrlsCard->setProperty("class", QStringLiteral("fieldCard"));
-            auto* auLayout = new QVBoxLayout(additionalUrlsCard);
-            auLayout->setContentsMargins(0, 0, 0, 0);
-            auLayout->setSpacing(0);
+        if (!details.links.isEmpty()) {
+            auto* linksCard = new QFrame(panel);
+            linksCard->setObjectName(QStringLiteral("fieldCard"));
+            auto* linksLayout = new QVBoxLayout(linksCard);
+            linksLayout->setContentsMargins(0, 0, 0, 0);
+            linksLayout->setSpacing(0);
 
-            auto* auHeader = new QHBoxLayout;
-            auHeader->setContentsMargins(14, 10, 14, 10);
-            auHeader->addWidget(label(tr("ADDITIONAL URLS"), additionalUrlsCard, QStringLiteral("sectionHeader")), 1);
-            auLayout->addLayout(auHeader);
+            auto* linksHeader = new QHBoxLayout;
+            linksHeader->setContentsMargins(14, 10, 14, 10);
+            linksHeader->addWidget(label(tr("WEBSITES & APPS"), linksCard, QStringLiteral("sectionHeader")), 1);
+            linksLayout->addLayout(linksHeader);
 
-            for (const auto& extraUrl : details.browserAdditionalUrls) {
-                auLayout->addWidget(makeDivider(additionalUrlsCard));
+            for (const auto& link : details.links) {
+                linksLayout->addWidget(makeDivider(linksCard));
+                auto* rowBox = new QVBoxLayout;
+                rowBox->setContentsMargins(14, 10, 14, 10);
+                rowBox->setSpacing(4);
+                const auto kind = !link.app       ? tr("Website")
+                                  : link.verified ? tr("Android app · verified for passkeys")
+                                                  : tr("Android app");
+                rowBox->addWidget(label(kind, linksCard, QStringLiteral("fieldLabel")));
+
                 auto* row = new QHBoxLayout;
-                row->setContentsMargins(14, 10, 14, 10);
                 row->setSpacing(6);
+                auto* value = wrapLabel(link.value, linksCard, QStringLiteral("fieldValue"));
+                value->setObjectName(QStringLiteral("viewLinkValue"));
+                value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                row->addWidget(value, 1);
 
-                auto* urlLabel = wrapLabel(extraUrl, additionalUrlsCard, QStringLiteral("fieldValue"));
-                urlLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                row->addWidget(urlLabel, 1);
-
-                auto* copyBtn = new QPushButton(tr("Copy"), additionalUrlsCard);
+                auto* copyBtn = new QPushButton(tr("Copy"), linksCard);
                 copyBtn->setProperty("role", QStringLiteral("subtleAction"));
                 copyBtn->setIcon(icons()->icon(QStringLiteral("clipboard-text")));
-                row->addWidget(copyBtn, 0, Qt::AlignVCenter);
-                connect(copyBtn, &QPushButton::clicked, this, [this, extraUrl] {
-                    copySecretToClipboard(extraUrl, tr("Copied URL."));
+                copyBtn->setAccessibleName(tr("Copy %1").arg(link.value));
+                row->addWidget(copyBtn, 0, Qt::AlignTop);
+                connect(copyBtn, &QPushButton::clicked, this, [this, text = link.value] {
+                    copySecretToClipboard(text, tr("Copied to clipboard."));
                 });
 
-                auLayout->addLayout(row);
+                rowBox->addLayout(row);
+                linksLayout->addLayout(rowBox);
             }
-            layout->addWidget(additionalUrlsCard);
+            layout->addWidget(linksCard);
         }
-#endif
 
         // Passkey card (read-only metadata; never displays private key material)
         if (details.passkey.present) {
