@@ -1,6 +1,6 @@
 ---
 name: keepassxc-fork-release
-description: Verify, document, and tag a release milestone on the KeePassXC modern-ui fork (2.8.0-wm.<N>). Enforces full build, line-scoped clang-format, static security hygiene, unit/Xvfb GUI/smoke test suite, headless Light/Dark screenshot inspection, PR-merged RELEASE_NOTES.md update with transparent Security Audit, and annotated SemVer 2.0 prerelease tagging without touching upstream CHANGELOG.md.
+description: Verify, document, and tag a release milestone of KeePassWM on the modern-ui branch (2.8.0-wm.<N>). Enforces full build, line-scoped clang-format, static security hygiene, unit/Xvfb GUI/smoke test suite, headless Light/Dark screenshot inspection, PR-merged RELEASE_NOTES.md update with transparent Security Audit, and annotated SemVer 2.0 prerelease tagging without touching upstream CHANGELOG.md.
 ---
 
 # KeePassWM Fork Release Workflow

@@ -18,7 +18,7 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 - Database fields, `keepassxc-cli`, `keepassxc-proxy`, the browser server socket and the names in the source code are unchanged.
 
 ### Updates
-- The in-app updater accepts both `wmdanor/keepassxc` and the planned new repository name `wmdanor/keepasswm-desktop`. **Install this release before the repository is renamed.** Older versions stop finding updates after the rename and need a download by hand.
+- The repository is now `wmdanor/keepasswm-desktop`, before `wmdanor/keepassxc`. The in-app updater works with both names. Versions that know only the old name find no updates and need a download by hand.
 
 ### Auto-Type
 - When the desktop portal refuses the global Auto-Type shortcut, the message now shows its reason and the menu entry file it needs (`io.github.wmdanor.KeePassWM.desktop`), instead of saying that there is no portal. A tool that adds AppImages to the menu must keep that file name.

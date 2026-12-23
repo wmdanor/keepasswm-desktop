@@ -1,9 +1,9 @@
 ---
 name: keepassxc-local-build-install
-description: Inspect the current KeePassXC alternative-gui fork state and CMakeLists.txt, then print up-to-date, copy-pasteable commands to build the latest version locally and install it side-by-side with standard KeePassXC (including a searchable desktop launcher entry and quick update/uninstall commands).
+description: Inspect the current KeePassWM modern-ui state and CMakeLists.txt, then print up-to-date, copy-pasteable commands to build the latest version locally and install it side-by-side with standard KeePassXC (including a searchable desktop launcher entry and quick update/uninstall commands).
 ---
 
-# KeePassWM GUI — Local Build & Side-by-Side Install Command Printer
+# KeePassWM — Local Build & Side-by-Side Install Command Printer
 
 Generate fresh, verified, copy-pasteable local build, side-by-side install, update, and uninstall commands grounded in the current repository state.
 
@@ -31,7 +31,7 @@ Run a single quick read-only shell/file verification before printing commands:
    git tag -l '*-wm.*' --sort=-v:refname | head -n 1
    git remote get-url origin
    ```
-   *(If `origin` is SSH/authenticated or unreachable locally, normalize public HTTPS URL `https://github.com/wmdanor/keepassxc.git`.)*
+   *(If `origin` is SSH/authenticated or unreachable locally, normalize public HTTPS URL `https://github.com/wmdanor/keepasswm-desktop.git`.)*
 
 2. **Verify current build/feature flags & CLI options in source:**
    - Confirm active `KEEPASSXC_VERSION_*`, `KPXC_FEATURE_*` (`KPXC_FEATURE_BROWSER`, `KPXC_FEATURE_SSHAGENT`, `KPXC_FEATURE_FDOSECRETS`, `KPXC_FEATURE_DOCS`, `KPXC_FEATURE_UPDATES`), `WITH_TESTS`, and `WITH_GUI_TESTS` in `CMakeLists.txt`.
@@ -45,7 +45,7 @@ Run a single quick read-only shell/file verification before printing commands:
 Present the following sections cleanly in your response:
 
 ### Target Build Banner
-- **Repository & Branch:** `https://github.com/wmdanor/keepassxc.git` (`modern-ui`)
+- **Repository & Branch:** `https://github.com/wmdanor/keepasswm-desktop.git` (`modern-ui`)
 - **Latest Verified Commit:** `<short-sha> — <commit-subject>`
 - **Latest Tag (if any):** `<latest-tag>` *(note if `HEAD` includes newer commits past that tag)*
 
@@ -54,9 +54,11 @@ Present the following sections cleanly in your response:
 Print this complete, self-contained bash block (using current verified flags and branch):
 
 ````bash
-REPO_URL="https://github.com/wmdanor/keepassxc.git"
+REPO_URL="https://github.com/wmdanor/keepasswm-desktop.git"
 BRANCH="modern-ui"
-SRC_DIR="${SRC_DIR:-$HOME/src/keepassxc-modern}"
+SRC_DIR="${SRC_DIR:-$HOME/src/keepasswm-desktop}"
+# Keep using a clone from before the rename
+[ -d "$SRC_DIR/.git" ] || [ ! -d "$HOME/src/keepassxc-modern/.git" ] || SRC_DIR="$HOME/src/keepassxc-modern"
 BUILD_DIR="$SRC_DIR/build-install"
 PREFIX="$HOME/.local/opt/keepasswm"
 CFG_DIR="$HOME/.config/keepasswm"
@@ -159,12 +161,13 @@ echo "Installed KeePassWM ($(git -C "$SRC_DIR" rev-parse --short HEAD)) -> $HOME
 
 ### 2. Fast Subsequent Update One-Liner
 
-When `$HOME/src/keepassxc-modern/build-install` is already configured and your wrapper/`.desktop` files are up to date (re-run steps 5–6 above too whenever wrapper or `.desktop` setup changes):
+When `$SRC_DIR/build-install` is already configured and your wrapper/`.desktop` files are up to date (re-run steps 5–6 above too whenever wrapper or `.desktop` setup changes):
 
 ````bash
-git -C "$HOME/src/keepassxc-modern" pull --ff-only origin modern-ui \
-  && cmake --build "$HOME/src/keepassxc-modern/build-install" -j"$(nproc)" \
-  && cmake --install "$HOME/src/keepassxc-modern/build-install"
+SRC_DIR="$HOME/src/keepasswm-desktop"  # or $HOME/src/keepassxc-modern for a clone from before the rename
+git -C "$SRC_DIR" pull --ff-only origin modern-ui \
+  && cmake --build "$SRC_DIR/build-install" -j"$(nproc)" \
+  && cmake --install "$SRC_DIR/build-install"
 ````
 
 ### 3. One-Time Build Dependencies (if CMake fails on missing packages)
