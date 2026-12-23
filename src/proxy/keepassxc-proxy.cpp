@@ -19,6 +19,7 @@
 #include "NativeMessagingProxy.h"
 #include <QCoreApplication>
 
+#include <cstdlib>
 #include <iostream>
 
 #ifndef Q_OS_WIN
@@ -79,5 +80,8 @@ int main(int argc, char* argv[])
     SetConsoleCtrlHandler(static_cast<PHANDLER_ROUTINE>(ConsoleHandler), TRUE);
 #endif
     NativeMessagingProxy proxy;
-    return a.exec();
+    const int result = a.exec();
+    // The thread reading from the browser may still be waiting for input. A normal return waits for it, which would
+    // leave the browser connected to a proxy that has lost the application.
+    std::_Exit(result);
 }
