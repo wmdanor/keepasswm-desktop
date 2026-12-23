@@ -20,6 +20,8 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 ### Updates
 - The repository is now `wmdanor/keepasswm-desktop`, before `wmdanor/keepassxc`. The in-app updater works with both names. Versions that know only the old name find no updates and need a download by hand.
 
+- Pull request previews can be installed from **Updates & Previews**. They are signed with their own key, which cannot sign a stable release, and the app asks for confirmation every time because the code is unreviewed. In a preview, the **Stable** tab offers the way back.
+
 ### Auto-Type
 - When the desktop portal refuses the global Auto-Type shortcut, the message now shows its reason and the menu entry file it needs (`io.github.wmdanor.KeePassWM.desktop`), instead of saying that there is no portal. A tool that adds AppImages to the menu must keep that file name.
 

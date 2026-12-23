@@ -68,12 +68,24 @@ public:
         QString appImagePath;
         bool runningFromAppImage = false;
         bool appImageWritable = false;
-        QByteArray pinnedEd25519PubKey; // 32 bytes when valid
+        QByteArray pinnedEd25519PubKey; // Release key, 32 bytes when valid
+        QByteArray pinnedPreviewEd25519PubKey; // Preview key, 32 bytes when valid
         QString arch;
 
         bool hasPinnedKey() const
         {
             return pinnedEd25519PubKey.size() == 32;
+        }
+
+        // Each channel trusts only its own key, so the key that signs unreviewed previews cannot sign a stable release.
+        const QByteArray& pinnedKeyFor(ReleaseChannel channel) const
+        {
+            return channel == ReleaseChannel::Stable ? pinnedEd25519PubKey : pinnedPreviewEd25519PubKey;
+        }
+
+        bool canVerify(ReleaseChannel channel) const
+        {
+            return pinnedKeyFor(channel).size() == 32;
         }
 
         static CurrentAppIdentity current();

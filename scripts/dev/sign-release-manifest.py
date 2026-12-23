@@ -15,11 +15,21 @@ import tempfile
 MANIFEST_SCHEMA = "keepassxc-modern-release-v1"
 # The repository's name after and before its rename; the app accepts both
 REPO_SLUGS = ("wmdanor/keepasswm-desktop", "wmdanor/keepassxc")
+# Each channel has its own key and tag format. Previews contain unreviewed code, so the release key must never sign one,
+# and the preview key must never sign anything that looks like a stable release.
+KEY_ENV_VARS = {
+    "stable": "MODERN_RELEASE_ED25519_PRIVATE_KEY_B64",
+    "preview": "MODERN_PREVIEW_ED25519_PRIVATE_KEY_B64",
+}
+TAG_PATTERNS = {
+    "stable": r"[0-9]+\.[0-9]+\.[0-9]+-wm\.[0-9]+",
+    "preview": r"pr-[1-9][0-9]*",
+}
 PKCS8_ED25519_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 SPKI_ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
 
-def _load_priv_der_from_env(env_var: str = "MODERN_RELEASE_ED25519_PRIVATE_KEY_B64") -> bytes:
+def _load_priv_der_from_env(env_var: str) -> bytes:
     raw_env = os.environ.get(env_var, "").strip()
     if not raw_env:
         raise ValueError(f"Environment variable {env_var} is empty or unset.")
@@ -84,9 +94,10 @@ def _sign_and_verify(
     arch: str,
     expected_pubkey: str = "",
 ) -> tuple[str, str, str]:
-    # Previews contain unreviewed code, so the release key must never sign one
-    if channel != "stable":
+    if channel not in TAG_PATTERNS:
         raise ValueError(f"Refusing to sign channel: {channel}")
+    if not re.fullmatch(TAG_PATTERNS[channel], tag):
+        raise ValueError(f"Refusing to sign tag {tag} for channel {channel}")
     if not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit_sha):
         raise ValueError(f"Invalid commit SHA: {commit_sha}")
     repo = os.environ.get("GITHUB_REPOSITORY") or REPO_SLUGS[-1]
@@ -273,6 +284,38 @@ def _run_self_test() -> int:
             failed_mismatch = True
         assert failed_mismatch, "Mismatched expected_pubkey did not fail closed!"
 
+        # A preview is signed under its own tag format, and neither channel accepts the other's tags
+        _sign_and_verify(
+            priv_der=priv_der,
+            appimage_path=app_path,
+            channel="preview",
+            tag="pr-12",
+            version="2.8.0-wm.0-pr.12.34",
+            build_number=34,
+            commit_sha="0123456789abcdef0123456789abcdef01234567",
+            arch="x86_64",
+            expected_pubkey=pub_hex,
+        )
+        with open(app_path + ".manifest.json", encoding="utf-8") as fh:
+            assert json.load(fh)["channel"] == "preview"
+        for channel, tag in (("preview", "2.8.0-wm.4"), ("stable", "pr-12"), ("local", "pr-12")):
+            refused = False
+            try:
+                _sign_and_verify(
+                    priv_der=priv_der,
+                    appimage_path=app_path,
+                    channel=channel,
+                    tag=tag,
+                    version=tag,
+                    build_number=4,
+                    commit_sha="0123456789abcdef0123456789abcdef01234567",
+                    arch="x86_64",
+                    expected_pubkey=pub_hex,
+                )
+            except ValueError:
+                refused = True
+            assert refused, f"Signed tag {tag} for channel {channel}!"
+
         # Raw 32-byte seed env loader check
         os.environ["_KPXC_TEST_SEED_B64"] = base64.b64encode(priv_der[16:]).decode("ascii")
         try:
@@ -290,7 +333,7 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true", help="Run offline Ed25519 sign/verify self-test.")
     parser.add_argument("--print-pubkey-only", action="store_true", help="Print derived 64-hex public key and exit.")
     parser.add_argument("--appimage", help="Path to AppImage file.")
-    parser.add_argument("--channel", choices=("stable",))
+    parser.add_argument("--channel", choices=tuple(KEY_ENV_VARS), help="Selects the signing key.")
     parser.add_argument("--tag")
     parser.add_argument("--version")
     parser.add_argument("--build-number", type=int)
@@ -302,7 +345,9 @@ def main() -> int:
     if args.self_test:
         return _run_self_test()
 
-    priv_der = _load_priv_der_from_env()
+    if args.channel is None:
+        parser.error("Missing required argument: --channel")
+    priv_der = _load_priv_der_from_env(KEY_ENV_VARS[args.channel])
     if args.print_pubkey_only:
         with tempfile.TemporaryDirectory(prefix="kpxc_pub_") as tmpdir:
             os.chmod(tmpdir, 0o700)
