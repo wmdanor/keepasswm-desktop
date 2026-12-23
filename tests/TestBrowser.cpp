@@ -20,6 +20,7 @@
 #include "browser/BrowserHost.h"
 #include "browser/BrowserMessageBuilder.h"
 #include "browser/BrowserSettings.h"
+#include "browser/BrowserShared.h"
 #include "core/Group.h"
 #include "core/Tools.h"
 #include "crypto/Crypto.h"
@@ -1401,6 +1402,35 @@ void TestBrowser::testBrowserHostCoalescedMessaging()
     result = browserHost.parseSocketData(fragmented7, 0);
     QVERIFY(result.length() == 1);
     QCOMPARE(result.first(), secondOriginalMessage);
+}
+
+void TestBrowser::testTakeCompleteMessages()
+{
+    const QByteArray first = R"({"action":"get-logins","error":"a } and a { and a \" quote","nested":{"list":[{}]}})";
+    const QByteArray second = QStringLiteral(R"({"action":"database-locked","name":"Schlüssel 🔑"})").toUtf8();
+    const QByteArray stream = first + second;
+
+    // Several messages in one read
+    QByteArray buffer = stream;
+    QCOMPARE(BrowserShared::takeCompleteMessages(buffer), QByteArrayList({first, second}));
+    QVERIFY(buffer.isEmpty());
+
+    // One message in two reads, cut at every position, including inside a character
+    for (qsizetype cut = 1; cut < stream.size(); ++cut) {
+        buffer = stream.first(cut);
+        auto messages = BrowserShared::takeCompleteMessages(buffer);
+        QCOMPARE(messages.size(), cut < first.size() ? 0 : 1);
+        buffer.append(stream.sliced(cut));
+        messages << BrowserShared::takeCompleteMessages(buffer);
+        QCOMPARE(messages, QByteArrayList({first, second}));
+        QVERIFY(buffer.isEmpty());
+    }
+
+    // Data that is not JSON is never passed on
+    buffer = "GARBAGE";
+    QVERIFY(BrowserShared::takeCompleteMessages(buffer).isEmpty());
+    buffer.clear();
+    QVERIFY(BrowserShared::takeCompleteMessages(buffer).isEmpty());
 }
 
 void TestBrowser::testBrowserHostStaleSocketRecoveryAndCleanStop()
