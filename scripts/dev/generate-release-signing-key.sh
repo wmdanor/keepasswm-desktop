@@ -4,7 +4,7 @@ umask 077
 
 SET_SECRET=0
 OUT_KEY_FILE=""
-REPO="wmdanor/keepassxc"
+REPO="wmdanor/keepasswm-desktop"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -36,7 +36,7 @@ Options:
                     branch. A repository secret would be readable by every branch.
   --out-key <path>  Save the base64 raw 32-byte seed to a chmod 0600 file
                     outside this repository for offline backup.
-  --repo <o/r>      Target GitHub repository (default: wmdanor/keepassxc).
+  --repo <o/r>      Target GitHub repository (default: wmdanor/keepasswm-desktop).
 EOF
         exit 0
         ;;

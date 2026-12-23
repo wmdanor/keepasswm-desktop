@@ -1,79 +1,73 @@
 # KeePassWM
 
-KeePassWM is an independent fork of [KeePassXC](https://keepassxc.org), built from the `modern-ui` branch and released as an [AppImage for Linux](https://github.com/wmdanor/keepassxc/releases). It is not made or endorsed by the KeePassXC team. Report problems with it in [this repository](https://github.com/wmdanor/keepassxc/issues), not to KeePassXC.
+KeePassWM is a password manager for Linux. It keeps your logins, one-time codes, passkeys and SSH keys in an encrypted [KeePass](https://keepass.info) database file (`.kdbx`) that you store where you want.
 
-Until version `2.8.0-modern-gui.<N>` it was called KeePassXC Modern. The first start of KeePassWM copies the settings from `~/.config/keepassxc-modern` to `~/.config/keepasswm`. The source code, `keepassxc-cli` and `keepassxc-proxy` keep their original names.
+It is an **unofficial fork of [KeePassXC](https://keepassxc.org)**, not made or endorsed by the KeePassXC team. Encryption, the database format, Auto-Type and most other parts come from KeePassXC. KeePassWM adds its own main window, inspired by 1Password, and links to its own Android app and Firefox extension.
 
-The original KeePassXC README follows.
+## How it differs from KeePassXC
 
----
+- **Three-pane window.** Navigation, the entry list and the entry sit side by side, and you edit entries in place. It comes in a light and a dark theme.
+- **Quicker ways to find things.** Filters for logins, one-time codes, passkeys and favorites, and lists of weak, reused and expired passwords.
+- **Item templates.** Credit card, bank account, secure note, Wi-Fi network, identity and SSH key are built in. You can add your own, and custom fields keep the order you give them.
+- **Auto-Type picker.** Search for an entry and choose what to type. If the database is locked, a small window asks you to unlock it first.
+- **Sync status.** The window shows whether your changes have reached the remote copy, if you use KeePassXC's remote sync.
+- **In-app updates.** KeePassWM installs new versions of the AppImage itself, after checking their signature.
+- **The classic window is still there.** The theme menu switches between the Modern and the Classic (KeePassXC) interface. Settings, reports and imports use KeePassXC's own dialogs in both.
 
-# <img src="https://keepassxc.org/assets/img/keepassxc.svg" width="40" height="40"/> KeePassXC
+One window shows one database at a time, without KeePassXC's database tabs. Only Linux builds are published.
 
-[![OpenSSF Best Practices](https://bestpractices.coreinfrastructure.org/projects/6326/badge)](https://bestpractices.coreinfrastructure.org/projects/6326)
-[![TeamCity Build Status](https://ci.keepassxc.org/app/rest/builds/buildType:\(project:KeepassXC\)/statusIcon)](https://ci.keepassxc.org/?guest=1)
-[![codecov](https://codecov.io/gh/keepassxreboot/keepassxc/branch/develop/graph/badge.svg)](https://codecov.io/gh/keepassxreboot/keepassxc)
-[![GitHub release](https://img.shields.io/github/release/keepassxreboot/keepassxc)](https://github.com/keepassxreboot/keepassxc/releases/)
+## Install
 
-[![Matrix community channel](https://img.shields.io/matrix/keepassxc:matrix.org?label=Community%20channel)](https://app.element.io/#/room/#keepassxc:mozilla.org)
-[![Matrix development channel](https://img.shields.io/matrix/keepassxc-dev:matrix.org?label=Development%20channel)](https://app.element.io/#/room/#keepassxc-dev:mozilla.org)
+1. Download `KeePassWM-*-x86_64.AppImage` from the [latest release](https://github.com/wmdanor/keepasswm-desktop/releases/latest). It needs a 64-bit Intel or AMD computer.
+2. Make it executable and start it:
+   ```bash
+   chmod +x KeePassWM-*-x86_64.AppImage
+   ./KeePassWM-*-x86_64.AppImage
+   ```
 
-[KeePassXC](https://keepassxc.org) is a modern, secure, and open-source password manager that stores and manages your most sensitive information. You can run KeePassXC on Windows, macOS, and Linux systems. KeePassXC is for people with extremely high demands of secure personal data management. It saves many different types of information, such as usernames, passwords, URLs, attachments, and notes in an offline, encrypted file that can be stored in any location, including private and public cloud solutions. For easy identification and management, user-defined titles and icons can be specified for entries. In addition, entries are sorted into customizable groups. An integrated search function allows you to use advanced patterns to easily find any entry in your database. A customizable, fast, and easy-to-use password generator utility allows you to create passwords with any combination of characters or easy to remember passphrases.
+KeePassWM can be installed next to KeePassXC. It has its own settings in `~/.config/keepasswm` and opens the same database files.
 
-## Quick Start
+The command-line tools are inside the AppImage: add `cli` to run `keepassxc-cli`, or `proxy` to run `keepassxc-proxy`.
 
-The [QuickStart Guide](https://keepassxc.org/docs/KeePassXC_GettingStarted.html) gets you started using KeePassXC on your Windows, macOS, or Linux computer using pre-compiled binaries from the [downloads page](https://keepassxc.org/download). Additionally, individual Linux distributions may ship their own versions, so please check your distribution's package list to see if KeePassXC is available. Detailed documentation is available in the [User Guide](https://keepassxc.org/docs/KeePassXC_UserGuide.html).
+### Update
 
-## Features List
+Open the database menu → **Updates & Previews…** and install the newest stable version. You can also let KeePassWM check on every start. Previews are unsigned test builds of open pull requests, so try them only with a copy of your database.
 
-KeePassXC has numerous features for novice and power users alike. Our goal is to create an application that can be used by anyone while still offering advanced features to those that need them.
+### Moving from KeePassXC Modern
 
-### Core Features
+KeePassWM was called KeePassXC Modern until version `2.8.0-modern-gui.<N>`. Its first start copies your settings from `~/.config/keepassxc-modern`. If you use the built-in SSH agent, also change the socket name as described in the [release notes](RELEASE_NOTES.md#renamed-to-keepasswm).
 
-* Create, open, and save databases in the KDBX format (KeePass-compatible with KDBX4 and KDBX3)
-* All information is encrypted at rest and never exposed outside the program
-* Store sensitive information in entries that are organized by groups
-* Password generator
-* Search for entries
-* TOTP storage and generation
-* YubiKey/OnlyKey challenge-response support
-* Auto-Type passwords into applications
-* Browser integration with Google Chrome, Mozilla Firefox, Microsoft Edge, Chromium, Vivaldi, Brave, and Tor-Browser
-* Support for passkeys using the browser integration
-* Entry icon download
-* Import databases from CSV, 1Password, Bitwarden, Proton Pass, and KeePass1 formats
+## The KeePassWM apps
 
-### Advanced
-* Database reports (password health, HIBP, and statistics)
-* Database export to CSV, XML, and HTML formats
-* TOTP storage and generation
-* Field references between entries
-* File attachments and custom attributes
-* Entry history and data restoration
-* Command line interface (keepassxc-cli)
-* SSH Agent integration
-* FreeDesktop.org Secret Service (replace Gnome keyring, etc.)
-* Additional encryption choices: Twofish and ChaCha20
+| App | What it does |
+| :--- | :--- |
+| **KeePassWM for Linux** (this repository) | Manages your database on the computer. |
+| [KeePassWM for Android](https://github.com/wmdanor/keepasswm-android) | Opens the same database on your phone, with autofill. A fork of Keepass2Android. |
+| [KeePassWM for Firefox](https://github.com/wmdanor/keepasswm-extension) | Fills logins, one-time codes and passkeys in Firefox. It gets them from the desktop app, which must be running. |
 
-For a full list of changes, read the [CHANGELOG](CHANGELOG.md) document. \
-For a full list of keyboard shortcuts, see [KeyboardShortcuts.adoc](./docs/topics/KeyboardShortcuts.adoc)
+The computer and the phone share the database file, not an account. Put the file somewhere both can reach, such as your own server or a synced folder. Templates, favorites, custom field order, one-time codes and passkeys work in both apps.
 
-## Building KeePassXC
+For the Firefox extension, turn on **Enable browser integration** in the settings and follow [its instructions](https://github.com/wmdanor/keepasswm-extension#installation).
 
-Detailed instructions are available in the [Build and Install](./INSTALL.md) page and in the [Wiki](https://github.com/keepassxreboot/keepassxc/wiki/Building-KeePassXC).
+## Build from source
 
-## Contributing
+[INSTALL.md](INSTALL.md) lists the build requirements, which are the same as for KeePassXC. Then run:
 
-We are always looking for suggestions on how to improve KeePassXC. If you find any bugs or have an idea for a new feature, please let us know by opening a report in the [issue tracker](https://github.com/keepassxreboot/keepassxc/issues) on GitHub, or join us on [Matrix community channel](https://matrix.to/#/!zUxwGnFkUyycpxeHeM:matrix.org?via=matrix.org) or [Matrix development channel](https://matrix.to/#/!RhJPJPGwQIFVQeXqZa:matrix.org?via=matrix.org), or on IRC in [Libera.Chat](https://web.libera.chat/) channels #keepassxc and #keepassxc-dev.
+```bash
+git clone https://github.com/wmdanor/keepasswm-desktop.git
+cd keepasswm-desktop
+./scripts/dev/configure.sh
+cmake --build build -j"$(nproc)"
+```
 
-You may directly contribute your own code by submitting a pull request. Please read the [CONTRIBUTING](.github/CONTRIBUTING.md) document for further information.
+[AGENTS.md](AGENTS.md) describes the code, the tests and the rules for changes. The source code and the programs `keepassxc`, `keepassxc-cli` and `keepassxc-proxy` keep their original names, so that changes from KeePassXC are easy to merge.
 
-Contributors are required to adhere to the project's [Code of Conduct](CODE-OF-CONDUCT.md).
+## Problems and security reports
 
-## Generative AI
+Report problems with KeePassWM in [this repository](https://github.com/wmdanor/keepasswm-desktop/issues), not to the KeePassXC team. Report a vulnerability privately to the maintainer of this repository. [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](.github/CONTRIBUTING.md) come from KeePassXC and apply to that project.
 
-Generative AI is fast becoming a first-party feature in most development environments, including GitHub itself. If the majority of a code submission is made using Generative AI (e.g., agent-based or vibe coding) then **we will document that in the pull request.** All code submissions go through a rigorous review process regardless of the development workflow or submitter.
+## Credits and license
 
-## License
+KeePassWM is built on the work of the [KeePassXC team](https://github.com/keepassxreboot/keepassxc) and, before it, KeePassX. If you find it useful, consider [supporting KeePassXC](https://keepassxc.org/donate/).
 
-KeePassXC code is licensed under GPL-2 or GPL-3. Additional licensing for third-party files is detailed in [COPYING](./COPYING).
+The code is licensed under GPL-2 or GPL-3. [COPYING](COPYING) lists the licenses of third-party files.

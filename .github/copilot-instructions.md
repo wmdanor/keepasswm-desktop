@@ -1,4 +1,7 @@
-This repository is a C++ (C++20) Qt-based password manager. The important domain concepts are
+This repository is KeePassWM, an unofficial fork of KeePassXC. Read [`AGENTS.md`](../AGENTS.md) first: its rules win
+where the two differ.
+
+It is a C++ (C++20) Qt-based password manager. The important domain concepts are
 Database, Group, and Entry (KDBX format). Key areas to know before making changes are below.
 
 Quick reference (common commands)

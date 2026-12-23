@@ -117,7 +117,7 @@ ModernUpdateDialog::ModernUpdateDialog(QWidget* parent, bool autoFetch)
     titleCol->setSpacing(2);
     auto* titleLabel = makePlainLabel(tr("Updates & Previews"), this, QStringLiteral("paneTitle"));
     auto* subtitleLabel =
-        makePlainLabel(tr("Verified GitHub Releases from wmdanor/keepassxc"), this, QStringLiteral("infoText"));
+        makePlainLabel(tr("Verified GitHub Releases from wmdanor/keepasswm-desktop"), this, QStringLiteral("infoText"));
     subtitleLabel->setWordWrap(true);
     titleCol->addWidget(titleLabel);
     titleCol->addWidget(subtitleLabel);

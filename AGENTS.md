@@ -1,6 +1,12 @@
 # Agent Development Guide
 
-This repository maintains all fork additions on **`modern-ui`**, branched off upstream KeePassXC `develop` (`2bc4c18`). Stability and security are the top priority: `modern-ui` is protected so every new change lands via Pull Request with passing automated regression CI and a transparent GitHub Security Audit.
+This is the desktop app of **KeePassWM** ([`wmdanor/keepasswm-desktop`](https://github.com/wmdanor/keepasswm-desktop)), an unofficial fork of KeePassXC. It was called KeePassXC Modern, in the repository `wmdanor/keepassxc`. Its companions are [`wmdanor/keepasswm-android`](https://github.com/wmdanor/keepasswm-android) and [`wmdanor/keepasswm-extension`](https://github.com/wmdanor/keepasswm-extension).
+
+- Use **KeePassWM** in text the user sees, and for the app ID (`io.github.wmdanor.KeePassWM`), the settings folder (`~/.config/keepasswm`), AppImages and release tags.
+- Keep the original names in the source code, `keepassxc`, `keepassxc-cli`, `keepassxc-proxy`, `KEEPASSXC_*` variables, `KeePassXC.*` database fields and the browser protocol. Changing them breaks compatibility and makes upstream merges harder.
+- Write **KeePassXC** only for the original project.
+
+All fork additions live on **`modern-ui`**, branched off upstream KeePassXC `develop` (`2bc4c18`). Stability and security are the top priority: `modern-ui` is protected so every new change lands via Pull Request with passing automated regression CI and a transparent GitHub Security Audit.
 
 ## Branch Topology & Governance
 
