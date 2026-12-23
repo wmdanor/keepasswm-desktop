@@ -286,7 +286,9 @@ ModernUpdateDialog::ModernUpdateDialog(QWidget* parent, bool autoFetch)
                     MessageBox::information(
                         this,
                         tr("Verified AppImage Saved"),
-                        tr("Verified %1 AppImage was saved to:\n%2").arg(release.versionName, installedPath));
+                        // MessageBox shows rich text
+                        tr("Verified %1 AppImage was saved to:\n%2")
+                            .arg(release.versionName.toHtmlEscaped(), installedPath.toHtmlEscaped()));
                 }
             });
     connect(m_updater, &ModernAppUpdater::installFailed, this, [this](const QString& errorMessage) {
@@ -355,8 +357,11 @@ void ModernUpdateDialog::updateIdentityCard()
     repolish(m_identityChannelPill);
 
     if (m_identity.runningFromAppImage && m_identity.appImageWritable) {
-        m_identityModeLabel->setText(
-            tr("Runtime: AppImage in-place updates enabled (%1)").arg(QFileInfo(m_identity.appImagePath).fileName()));
+        m_identityModeLabel->setText(m_identity.channel == QLatin1String("preview")
+                                         ? tr("You are using a preview with unreviewed code. To go back, install the "
+                                              "latest version under Stable.")
+                                         : tr("Runtime: AppImage in-place updates enabled (%1)")
+                                               .arg(QFileInfo(m_identity.appImagePath).fileName()));
     } else if (m_identity.runningFromAppImage) {
         m_identityModeLabel->setText(
             tr("Runtime: Read-only AppImage location (downloads verified AppImage to a chosen folder)"));
@@ -370,7 +375,14 @@ void ModernUpdateDialog::updateIdentityCard()
         const QString fullFp =
             ModernReleaseUpdateHelper::formatPublicKeyFullFingerprint(m_identity.pinnedEd25519PubKey);
         m_identityKeyLabel->setText(tr("Signing Key (Ed25519): %1").arg(fp));
-        m_identityKeyLabel->setToolTip(tr("SHA-256 fingerprint: %1").arg(fullFp));
+        QString keyToolTip = tr("SHA-256 fingerprint: %1").arg(fullFp);
+        if (m_identity.canVerify(ModernReleaseUpdateHelper::ReleaseChannel::Preview)) {
+            keyToolTip += QLatin1Char('\n')
+                          + tr("Preview key SHA-256 fingerprint: %1")
+                                .arg(ModernReleaseUpdateHelper::formatPublicKeyFullFingerprint(
+                                    m_identity.pinnedPreviewEd25519PubKey));
+        }
+        m_identityKeyLabel->setToolTip(keyToolTip);
         m_identityKeyLabel->setProperty("keyState", QStringLiteral("ok"));
     } else {
         m_identityKeyLabel->setText(tr("Signing Key: Not configured (install disabled — fail closed)"));
@@ -495,7 +507,10 @@ QWidget* ModernUpdateDialog::createReleaseCard(const ModernReleaseUpdateHelper::
         }
         break;
     }
-    if (release.hasSigningAssets) {
+    if (release.hasSigningAssets && release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Preview) {
+        // The signature shows where a preview came from, not that someone checked it, so do not call it "Signed".
+        addBadge(badgesRow, tr("Unreviewed"), QStringLiteral("warning"));
+    } else if (release.hasSigningAssets) {
         addBadge(badgesRow, tr("Signed"), QStringLiteral("signed"));
     } else {
         addBadge(badgesRow, tr("Unsigned"), QStringLiteral("warning"));
@@ -545,18 +560,24 @@ QWidget* ModernUpdateDialog::createReleaseCard(const ModernReleaseUpdateHelper::
     auto* actionBtn = new QPushButton(actionButtonLabel(release), card);
     actionBtn->setObjectName(QStringLiteral("updateReleaseActionButton_%1").arg(release.tagName));
     const bool isPrimary =
-        release.installState == ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable && isLatestStable;
+        isLatestStable
+        && (release.installState == ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable
+            || release.installState == ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel);
     actionBtn->setProperty("role", isPrimary ? QStringLiteral("primaryAction") : QStringLiteral("subtleAction"));
 
-    // Fail closed unless both a pinned Ed25519 key and signed manifest assets are present.
-    const bool canInstall = m_identity.hasPinnedKey() && release.hasSigningAssets;
+    // Fail closed unless both a pinned Ed25519 key for the channel and signed manifest assets are present.
+    const bool canInstall = m_identity.canVerify(release.channel) && release.hasSigningAssets;
     actionBtn->setProperty("canInstall", canInstall);
     actionBtn->setEnabled(canInstall && !m_isBusy);
-    if (!m_identity.hasPinnedKey()) {
-        actionBtn->setToolTip(tr("Disabled: no pinned Ed25519 release signing key in this build."));
+    if (canInstall) {
+        // Nothing to explain
     } else if (release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Preview) {
-        actionBtn->setToolTip(tr("PR previews are unsigned. Download them from GitHub instead."));
-    } else if (!release.hasSigningAssets) {
+        actionBtn->setToolTip(m_identity.canVerify(release.channel)
+                                  ? tr("This preview is unsigned. Download it from GitHub instead.")
+                                  : tr("This build cannot verify previews. Download it from GitHub instead."));
+    } else if (!m_identity.hasPinnedKey()) {
+        actionBtn->setToolTip(tr("Disabled: no pinned Ed25519 release signing key in this build."));
+    } else {
         actionBtn->setToolTip(tr("Disabled: release is missing signed manifest or signature assets."));
     }
     connect(actionBtn, &QPushButton::clicked, this, [this, release] { onReleaseActionClicked(release); });
@@ -578,7 +599,8 @@ QString ModernUpdateDialog::actionButtonLabel(const ModernReleaseUpdateHelper::R
     case ModernReleaseUpdateHelper::ReleaseInstallState::OlderBuild:
         return tr("Rollback && Restart");
     case ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel:
-        return tr("Switch && Restart");
+        return release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Stable ? tr("Return to Stable && Restart")
+                                                                                    : tr("Install Preview && Restart");
     case ModernReleaseUpdateHelper::ReleaseInstallState::UpdateAvailable:
     case ModernReleaseUpdateHelper::ReleaseInstallState::SameBuildDifferentCommit:
         return tr("Install && Restart");
@@ -588,8 +610,25 @@ QString ModernUpdateDialog::actionButtonLabel(const ModernReleaseUpdateHelper::R
 
 void ModernUpdateDialog::onReleaseActionClicked(const ModernReleaseUpdateHelper::ReleaseInfo& release)
 {
-    if (m_isBusy || !m_identity.hasPinnedKey() || !release.hasSigningAssets) {
+    if (m_isBusy || !m_identity.canVerify(release.channel) || !release.hasSigningAssets) {
         return;
+    }
+
+    // Ask every time, also for a newer commit of the installed preview, because each one is new unreviewed code.
+    if (release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Preview) {
+        const auto ans = MessageBox::warning(
+            this,
+            tr("Install Unreviewed Preview?"),
+            tr("The preview of PR #%1 is code that nobody has reviewed yet. It can read every password in a database "
+               "that you open with it. Its signature only shows that it was built in the KeePassWM repository.\n\n"
+               "Use it with a copy of your database. To go back, install the latest version under Stable in this "
+               "window. If the preview does not start, download the stable version from GitHub.")
+                .arg(release.prNumber),
+            MessageBox::Continue | MessageBox::Cancel,
+            MessageBox::Cancel);
+        if (ans != MessageBox::Continue) {
+            return;
+        }
     }
 
     QString savePath;

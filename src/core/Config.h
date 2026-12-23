@@ -120,6 +120,7 @@ public:
         GUI_PreviewSplitterState,
         GUI_SplitterState,
         GUI_ModernSplitterState,
+        GUI_ModernEntrySortOrder,
         GUI_RemoteSyncState,
         GUI_GroupSplitterState,
         GUI_AutoTypeSelectDialogSize,

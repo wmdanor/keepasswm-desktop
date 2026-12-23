@@ -325,7 +325,7 @@ private:
 #endif
 
     QLineEdit* m_tagsEdit = nullptr;
-    QList<QPushButton*> m_tagButtons;
+    QHash<QString, QPushButton*> m_tagButtons;
     CustomFieldsEditor* m_customFields = nullptr;
     QWidget* m_attachmentsListHost = nullptr;
     QVBoxLayout* m_attachmentsListLayout = nullptr;

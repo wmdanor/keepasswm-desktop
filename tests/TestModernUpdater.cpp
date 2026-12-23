@@ -186,12 +186,16 @@ namespace
         }
 
         QStringList requestedPaths;
+        QHash<QString, QByteArray> files;
 
     protected:
         QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
         {
             const auto path = request.url().path();
             requestedPaths << path;
+            if (files.contains(path)) {
+                return new FakeReply(request, 200, files.value(path), this);
+            }
             return path == m_path ? new FakeReply(request, 200, "[]", this) : new FakeReply(request, 404, "{}", this);
         }
 
@@ -210,6 +214,8 @@ private slots:
     void testRepositoryRename_data();
     void testRepositoryRename();
     void testEd25519ManifestVerificationAndBindings();
+    void testPreviewKeyIsSeparate();
+    void testInstallRefusesPreviewOfUnknownKey();
     void testReleasesJsonParsingAndState();
     void testAutoCheckThrottleAndBannerLogic();
     void testAppImageHeaderValidation();
@@ -440,6 +446,104 @@ void TestModernUpdater::testEd25519ManifestVerificationAndBindings()
     QVERIFY(!ModernReleaseUpdateHelper::sha256HexEquals(QStringLiteral("abcd"), QStringLiteral("abcd")));
 }
 
+void TestModernUpdater::testPreviewKeyIsSeparate()
+{
+    const auto releaseKp = generateTestKeyPair();
+    const auto previewKp = generateTestKeyPair();
+    auto id = makeTestIdentity(releaseKp.pubBytes);
+    id.pinnedPreviewEd25519PubKey = previewKp.pubBytes;
+
+    const auto stable = makeStableRelease();
+    auto preview = stable;
+    preview.channel = ModernReleaseUpdateHelper::ReleaseChannel::Preview;
+    preview.tagName = QStringLiteral("pr-34");
+    preview.prNumber = 34;
+    preview.versionName = QStringLiteral("2.8.0-wm.0-pr.34.12");
+    preview.buildNumber = 12;
+    preview.appImageAsset.name = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
+
+    const QByteArray stableManifest = makeManifestJson();
+    const QByteArray previewManifest = makeManifestJson(QStringLiteral("preview"),
+                                                        preview.tagName,
+                                                        preview.versionName,
+                                                        preview.buildNumber,
+                                                        preview.commitSha,
+                                                        QStringLiteral("x86_64"),
+                                                        preview.appImageAsset.name);
+    const auto verify = [](const QByteArray& manifest,
+                           const TestKeyPair& signer,
+                           const ModernReleaseUpdateHelper::ReleaseInfo& release,
+                           const ModernReleaseUpdateHelper::CurrentAppIdentity& identity) {
+        return ModernReleaseUpdateHelper::parseAndVerifySignedManifest(
+            manifest, signBase64(signer, manifest), release, identity, nullptr);
+    };
+
+    // Each key works for its own channel
+    QVERIFY(verify(stableManifest, releaseKp, stable, id));
+    QVERIFY(verify(previewManifest, previewKp, preview, id));
+
+    // The preview key must never sign a stable release, and the release key never signs a preview
+    QVERIFY(!verify(stableManifest, previewKp, stable, id));
+    QVERIFY(!verify(previewManifest, releaseKp, preview, id));
+
+    // A correctly signed preview is not accepted in place of a stable release
+    QVERIFY(!verify(previewManifest, previewKp, stable, id));
+
+    // A build without a preview key installs no previews, but still verifies stable releases
+    id.pinnedPreviewEd25519PubKey.clear();
+    QVERIFY(!id.canVerify(ModernReleaseUpdateHelper::ReleaseChannel::Preview));
+    QVERIFY(!verify(previewManifest, previewKp, preview, id));
+    QVERIFY(verify(stableManifest, releaseKp, stable, id));
+
+    // A preview that is installed finds the way back to stable
+    id.channel = QStringLiteral("preview");
+    id.releaseTag = preview.tagName;
+    QCOMPARE(ModernReleaseUpdateHelper::evaluateInstallState(stable, id),
+             ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel);
+    QVERIFY(verify(stableManifest, releaseKp, stable, id));
+}
+
+void TestModernUpdater::testInstallRefusesPreviewOfUnknownKey()
+{
+#ifndef KPXC_FEATURE_UPDATES
+    QSKIP("Update checks are disabled in this build");
+#else
+    const auto unknownKp = generateTestKeyPair();
+    auto preview = makeStableRelease();
+    preview.channel = ModernReleaseUpdateHelper::ReleaseChannel::Preview;
+    preview.tagName = QStringLiteral("pr-34");
+    preview.appImageAsset.name = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
+    const auto setAsset = [&preview](ModernReleaseUpdateHelper::ReleaseAsset& asset, const QString& suffix) {
+        asset.name = preview.appImageAsset.name + suffix;
+        asset.size = 100;
+        asset.downloadUrl = QUrl(
+            QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/releases/download/pr-34/%1").arg(asset.name));
+    };
+    setAsset(preview.manifestAsset, QStringLiteral(".manifest.json"));
+    setAsset(preview.signatureAsset, QStringLiteral(".manifest.json.sig"));
+    setAsset(preview.appImageAsset, {});
+
+    FakeGitHub github(QStringLiteral("wmdanor/keepasswm-desktop"));
+    const QByteArray manifest = makeManifestJson(QStringLiteral("preview"), preview.tagName);
+    github.files.insert(preview.manifestAsset.downloadUrl.path(), manifest);
+    github.files.insert(preview.signatureAsset.downloadUrl.path(), signBase64(unknownKp, manifest));
+
+    ModernAppUpdater updater(nullptr, &github);
+    QSignalSpy failed(&updater, &ModernAppUpdater::installFailed);
+    updater.startInstall(preview, QStringLiteral("/nonexistent/KeePassWM.AppImage"));
+    QTRY_COMPARE(failed.count(), 1);
+    const QString error = failed.first().first().toString();
+    if (ModernReleaseUpdateHelper::CurrentAppIdentity::current().canVerify(preview.channel)) {
+        QVERIFY2(error.contains(QStringLiteral("signature verification failed")), qPrintable(error));
+    } else {
+        QVERIFY2(error.contains(QStringLiteral("preview signing key")), qPrintable(error));
+        QVERIFY(github.requestedPaths.isEmpty());
+    }
+    // The AppImage itself is never downloaded
+    QVERIFY(!github.requestedPaths.contains(preview.appImageAsset.downloadUrl.path()));
+#endif
+}
+
 void TestModernUpdater::testReleasesJsonParsingAndState()
 {
     const auto makeAsset =
@@ -587,8 +691,7 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
     QCOMPARE(catalog->previewReleases.at(0).prNumber, 34);
     QCOMPARE(catalog->previewReleases.at(0).prTitle, QStringLiteral("Fix Wayland Auto-Type Shift Latch"));
     QCOMPARE(catalog->previewReleases.at(0).buildNumber, 42);
-    // A preview stays uninstallable even when it carries manifest and signature files
-    QVERIFY(!catalog->previewReleases.at(0).hasSigningAssets);
+    QVERIFY(catalog->previewReleases.at(0).hasSigningAssets);
     QVERIFY(catalog->stableReleases.at(0).hasSigningAssets);
     QCOMPARE(catalog->previewReleases.at(0).installState,
              ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel);
@@ -706,6 +809,11 @@ void TestModernUpdater::testPinnedReleaseSigningKey()
     QVERIFY(identity.hasPinnedKey());
     QCOMPARE(identity.pinnedEd25519PubKey, parsed);
     QVERIFY(!ModernReleaseUpdateHelper::formatPublicKeyFingerprint(parsed).isEmpty());
+
+    // The preview key may be unset, but must never be the release key
+    QCOMPARE(identity.pinnedPreviewEd25519PubKey,
+             ModernReleaseUpdateHelper::parseEd25519PublicKeyHex(QStringLiteral(KEEPASSXC_MODERN_PREVIEW_PUBKEY)));
+    QVERIFY(identity.pinnedPreviewEd25519PubKey != identity.pinnedEd25519PubKey);
 }
 
 QTEST_GUILESS_MAIN(TestModernUpdater)

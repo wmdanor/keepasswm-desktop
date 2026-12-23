@@ -38,6 +38,7 @@
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MergeDialog.h"
+#include "gui/MessageBox.h"
 #include "gui/SquareSvgWidget.h"
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
 #include "gui/osutils/OSUtils.h"
@@ -376,8 +377,19 @@ private slots:
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
+    void testNewEntryDetailsShownWhileAutoSaving_data();
+    void testNewEntryDetailsShownWhileAutoSaving();
+    void testSelectingEntryWhileSavingShowsDetails();
+    void testListRefreshDuringSaveIsNotLost();
+    void testEditedEntryStaysInFilteredList();
+    void testSortOrderIsRemembered_data();
+    void testSortOrderIsRemembered();
+    void testUnknownSortOrderFallsBackToTitle();
+    void testAutoTypeQuickDialogKeepsLayoutWithoutMatches();
+    void testAmpersandsInMenusAndButtons();
 
 private:
+    QString createSlowSavingVault(const QString& filename, int entryCount);
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
     void lockWindow();
 
@@ -464,6 +476,33 @@ QString TestModernGui::createDisposableVault(const QString& filename, QUuid* ent
     QString error;
     if (!db.saveAs(path, Database::Atomic, {}, &error)) {
         qWarning("Failed to save disposable vault: %s", qPrintable(error));
+        return {};
+    }
+    return path;
+}
+
+// A slow key derivation keeps the session busy long enough for list updates to run during a save.
+QString TestModernGui::createSlowSavingVault(const QString& filename, int entryCount)
+{
+    const auto path = m_dir.filePath(filename);
+    Database db;
+    if (!db.setKey(m_key)) {
+        return {};
+    }
+    const auto kdf = db.kdf()->clone();
+    if (!kdf->setRounds(kdf->benchmark(400)) || !db.changeKdf(kdf)) {
+        return {};
+    }
+    for (int i = 0; i < entryCount; ++i) {
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Entry %1").arg(i, 3, 10, QLatin1Char('0')));
+        entry->setUsername(QStringLiteral("user_%1").arg(i));
+        entry->setGroup(db.rootGroup());
+    }
+    QString error;
+    if (!db.saveAs(path, Database::Atomic, {}, &error)) {
+        qWarning("Failed to save slow vault: %s", qPrintable(error));
         return {};
     }
     return path;
@@ -8234,7 +8273,7 @@ void TestModernGui::testModernUpdateDialogAndBanner()
 #else
     auto* action = m_window->findChild<QAction*>(QStringLiteral("actionCheckForUpdates"));
     QVERIFY(action);
-    QCOMPARE(action->text(), QStringLiteral("Updates & Previews…"));
+    QCOMPARE(action->text(), QStringLiteral("Updates && Previews…"));
     action->trigger();
 
     QPointer<ModernUpdateDialog> dlg;
@@ -8327,8 +8366,48 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     QCOMPARE(updateBtn->text(), QStringLiteral("Install && Restart"));
     QCOMPARE(installedBtn->text(), QStringLiteral("Reinstall"));
     QCOMPARE(rollbackBtn->text(), QStringLiteral("Rollback && Restart"));
-    QCOMPARE(previewBtn->text(), QStringLiteral("Switch && Restart"));
+    QCOMPARE(previewBtn->text(), QStringLiteral("Install Preview && Restart"));
     QVERIFY(!previewBtn->isEnabled());
+
+    // A signed preview needs the preview key. The release key alone does not enable it.
+    catalog.previewReleases[0].hasSigningAssets = true;
+    dlg->setCatalogForTesting(catalog, keyId);
+    previewBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_pr-34"));
+    QVERIFY(previewBtn && !previewBtn->isEnabled());
+
+    keyId.pinnedPreviewEd25519PubKey = QByteArray(32, '\x43');
+    dlg->setCatalogForTesting(catalog, keyId);
+    previewBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_pr-34"));
+    QVERIFY(previewBtn && previewBtn->isEnabled());
+    QStringList badges;
+    for (auto* badge : previewBtn->parentWidget()->findChildren<QLabel*>(QStringLiteral("updateReleaseBadge"))) {
+        badges << badge->text();
+    }
+    QCOMPARE(badges, QStringList({QStringLiteral("Preview"), QStringLiteral("Unreviewed")}));
+
+    // Declining the warning starts nothing. Accepting it starts the install, which this local build then refuses.
+    auto* status = dlg->findChild<QLabel*>(QStringLiteral("updateStatusLabel"));
+    QVERIFY(status);
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+    previewBtn->click();
+    QVERIFY(status->text().isEmpty());
+    MessageBox::setNextAnswer(MessageBox::Continue);
+    previewBtn->click();
+    QVERIFY(!status->text().isEmpty());
+
+    // In a preview, the latest stable release is the highlighted way back
+    auto previewId = keyId;
+    previewId.channel = QStringLiteral("preview");
+    previewId.releaseTag = QStringLiteral("pr-34");
+    auto backCatalog = catalog;
+    backCatalog.stableReleases[0].installState = ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel;
+    backCatalog.latestStable = backCatalog.stableReleases[0];
+    backCatalog.hasStableUpdate = false;
+    dlg->setCatalogForTesting(backCatalog, previewId);
+    updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-wm.4"));
+    QVERIFY(updateBtn && updateBtn->isEnabled());
+    QCOMPARE(updateBtn->text(), QStringLiteral("Return to Stable && Restart"));
+    QCOMPARE(updateBtn->property("role").toString(), QStringLiteral("primaryAction"));
 
     // 3. Opt-in auto-check toggle persists
     auto* autoCheck = dlg->findChild<QCheckBox*>(QStringLiteral("updateAutoCheckBox"));
@@ -8361,6 +8440,365 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     QTRY_VERIFY(!banner->isVisible());
     QCOMPARE(config()->get(Config::GUI_ModernUpdateDismissedTag).toString(), QStringLiteral("2.8.0-wm.4"));
 #endif
+}
+
+void TestModernGui::testNewEntryDetailsShownWhileAutoSaving_data()
+{
+    QTest::addColumn<int>("entryCount");
+    QTest::newRow("small vault") << 3;
+    QTest::newRow("more than one list batch") << 90;
+    QTest::newRow("asynchronous query") << 150;
+    QTest::newRow("many list batches") << 1000;
+}
+
+void TestModernGui::testNewEntryDetailsShownWhileAutoSaving()
+{
+    QFETCH(int, entryCount);
+    const auto path = createSlowSavingVault(QStringLiteral("new-entry-%1.kdbx").arg(entryCount), entryCount);
+    QVERIFY(!path.isEmpty());
+    config()->set(Config::AutoSaveAfterEveryChange, true);
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* newButton = m_window->findChild<QPushButton*>(QStringLiteral("newEntryButton"));
+    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(entries && newButton && saveDbButton);
+    QTRY_COMPARE(entries->count(), entryCount);
+
+    newButton->click();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"))->setText(QStringLiteral("Zz Created"));
+    auto* userEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUsername"));
+    userEdit->setFocus();
+    QTest::keyClicks(userEdit, QStringLiteral("created@example.com"));
+    editor->findChild<QPushButton*>(QStringLiteral("editorSave"))->click();
+    QVERIFY(saveDbButton->isEnabled());
+
+    // The automatic save starts from the event loop and the list is filled while it runs
+    QTRY_VERIFY(!saveDbButton->isEnabled());
+    QTRY_COMPARE(entries->count(), entryCount + 1);
+    QTRY_VERIFY(entries->currentItem() && entries->currentItem()->text() == QStringLiteral("Zz Created"));
+    const auto detailTexts = [this] {
+        QStringList texts;
+        if (const auto* details = m_window->findChild<QWidget*>(QStringLiteral("entryDetails"))) {
+            for (const auto* text : details->findChildren<QLabel*>()) {
+                texts.append(text->text());
+            }
+        }
+        return texts;
+    };
+    QTRY_VERIFY(detailTexts().contains(QStringLiteral("Zz Created")));
+    QVERIFY(detailTexts().contains(QStringLiteral("created@example.com")));
+}
+
+void TestModernGui::testSelectingEntryWhileSavingShowsDetails()
+{
+    const auto path = createSlowSavingVault(QStringLiteral("select-while-saving.kdbx"), 3);
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(entries && saveDbButton);
+    QTRY_COMPARE(entries->count(), 3);
+
+    auto* favorite = m_window->findChild<QPushButton*>(QStringLiteral("viewFavoriteButton"));
+    QVERIFY(favorite);
+    favorite->click();
+    QVERIFY(saveDbButton->isEnabled());
+
+    bool selectedDuringSave = false;
+    QTimer::singleShot(50, this, [&] {
+        selectedDuringSave = !saveDbButton->isEnabled();
+        QTest::mouseClick(
+            entries->viewport(), Qt::LeftButton, Qt::NoModifier, entries->visualItemRect(entries->item(2)).center());
+    });
+    saveDbButton->click();
+    QVERIFY(selectedDuringSave);
+    QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle")));
+    QTRY_COMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Entry 002"));
+}
+
+void TestModernGui::testListRefreshDuringSaveIsNotLost()
+{
+    const auto path = createSlowSavingVault(QStringLiteral("refresh-while-saving.kdbx"), 150);
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
+    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(entries && sortCombo && saveDbButton);
+    QTRY_COMPARE(entries->count(), 150);
+
+    auto* favorite = m_window->findChild<QPushButton*>(QStringLiteral("viewFavoriteButton"));
+    QVERIFY(favorite);
+    favorite->click();
+    QTRY_COMPARE(entries->count(), 150);
+
+    bool sortedDuringSave = false;
+    QTimer::singleShot(50, this, [&] {
+        sortedDuringSave = !saveDbButton->isEnabled();
+        sortCombo->setCurrentIndex(sortCombo->findData(static_cast<int>(VaultSession::SortOrder::TitleDesc)));
+    });
+    saveDbButton->click();
+    QVERIFY(sortedDuringSave);
+    QTRY_COMPARE(entries->count(), 150);
+    QTRY_VERIFY(entries->item(0) && entries->item(0)->text() == QStringLiteral("Entry 149"));
+    QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle")));
+    QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Entry 000"));
+}
+
+void TestModernGui::testEditedEntryStaysInFilteredList()
+{
+    const auto path = m_dir.filePath(QStringLiteral("edited-filtered.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        for (const auto* title : {"Mail one", "Mail two", "Bank"}) {
+            auto* entry = new Entry;
+            entry->setUuid(QUuid::createUuid());
+            entry->setTitle(QString::fromLatin1(title));
+            entry->setTags(QStringLiteral("dev"));
+            entry->setGroup(db.rootGroup());
+        }
+        QString error;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+    }
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* search = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    QVERIFY(entries && search && groups);
+    QTRY_COMPARE(entries->count(), 3);
+    const auto titles = [entries] {
+        QStringList result;
+        for (int i = 0; i < entries->count(); ++i) {
+            result.append(entries->item(i)->text());
+        }
+        return result;
+    };
+    const auto editCurrent = [this](const QString& field, const QString& value) {
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        auto* edit = editor->findChild<QLineEdit*>(field);
+        edit->setFocus();
+        edit->selectAll();
+        QTest::keyClick(edit, Qt::Key_Delete);
+        QTest::keyClicks(edit, value);
+        editor->findChild<QPushButton*>(QStringLiteral("editorSave"))->click();
+    };
+
+    // The new title does not match the search
+    search->setText(QStringLiteral("mail"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Mail one"), QStringLiteral("Mail two")}));
+    editCurrent(QStringLiteral("editorTitle"), QStringLiteral("Renamed"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Mail two"), QStringLiteral("Renamed")}));
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Renamed"));
+    QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Renamed"));
+
+    // Another search applies normally, also when returning to the first one
+    search->setText(QStringLiteral("bank"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Bank")}));
+    search->setText(QStringLiteral("mail"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Mail two")}));
+    search->clear();
+    QTRY_COMPARE(entries->count(), 3);
+
+    // The entry loses the tag that the sidebar filters by
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("dev")));
+    QTRY_COMPARE(entries->count(), 3);
+    entries->setCurrentRow(2, QItemSelectionModel::ClearAndSelect);
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Renamed"));
+    editCurrent(QStringLiteral("editorTags"), QString());
+    QTRY_COMPARE(entries->count(), 3);
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Renamed"));
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("All Items")));
+    QTRY_COMPARE(entries->count(), 3);
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("dev")));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Bank"), QStringLiteral("Mail two")}));
+
+    // A deleted entry is not kept
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("All Items")));
+    QTRY_COMPARE(entries->count(), 3);
+    search->setText(QStringLiteral("bank"));
+    QTRY_COMPARE(entries->count(), 1);
+    editCurrent(QStringLiteral("editorTitle"), QStringLiteral("Shop"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Shop")}));
+    entries->setFocus();
+    QTest::keyClick(entries, Qt::Key_Delete);
+    QTRY_COMPARE(entries->count(), 0);
+}
+
+void TestModernGui::testSortOrderIsRemembered_data()
+{
+    QTest::addColumn<int>("order");
+    QTest::addColumn<QString>("stored");
+    QTest::newRow("title ascending") << int(VaultSession::SortOrder::TitleAsc) << QStringLiteral("TitleAsc");
+    QTest::newRow("title descending") << int(VaultSession::SortOrder::TitleDesc) << QStringLiteral("TitleDesc");
+    QTest::newRow("modified") << int(VaultSession::SortOrder::ModifiedDesc) << QStringLiteral("ModifiedDesc");
+    QTest::newRow("created") << int(VaultSession::SortOrder::CreatedDesc) << QStringLiteral("CreatedDesc");
+    QTest::newRow("group order") << int(VaultSession::SortOrder::GroupOrder) << QStringLiteral("GroupOrder");
+}
+
+void TestModernGui::testSortOrderIsRemembered()
+{
+    QFETCH(int, order);
+    QFETCH(QString, stored);
+    const auto path = createDisposableVault(QStringLiteral("sort-%1.kdbx").arg(stored));
+    QVERIFY(!path.isEmpty());
+    const auto currentOrder = [this] {
+        return m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"))->currentData().toInt();
+    };
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
+    QVERIFY(sortCombo);
+    // Start from another order, so that choosing the default one is a change too
+    sortCombo->setCurrentIndex((sortCombo->findData(order) + 1) % sortCombo->count());
+    sortCombo->setCurrentIndex(sortCombo->findData(order));
+    QCOMPARE(config()->get(Config::GUI_ModernEntrySortOrder).toString(), stored);
+
+    lockWindow();
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QCOMPARE(currentOrder(), order);
+
+    lockWindow();
+    m_window.reset();
+    m_window = std::make_unique<ModernWindow>(true);
+    m_window->show();
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QCOMPARE(currentOrder(), order);
+}
+
+void TestModernGui::testUnknownSortOrderFallsBackToTitle()
+{
+    for (const auto& stored : {QString(), QStringLiteral("Nonsense"), QStringLiteral("Default"), QStringLiteral("3")}) {
+        config()->set(Config::GUI_ModernEntrySortOrder, stored);
+        m_window = std::make_unique<ModernWindow>(true);
+        const auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
+        QVERIFY(sortCombo);
+        QCOMPARE(sortCombo->currentData().toInt(), static_cast<int>(VaultSession::SortOrder::TitleAsc));
+    }
+}
+
+void TestModernGui::testAutoTypeQuickDialogKeepsLayoutWithoutMatches()
+{
+    AutoTypeQuickDialog::clearRecentState();
+    auto db = QSharedPointer<Database>::create();
+    QVERIFY(db->setKey(m_key));
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle(QStringLiteral("GitHub Demo"));
+    entry->setUsername(QStringLiteral("octocat"));
+    entry->setGroup(db->rootGroup());
+
+    QPointer<AutoTypeQuickDialog> dlg = new AutoTypeQuickDialog();
+    dlg->setMatches({}, {db}, {}, {}, {}, [](const QPair<Entry*, QString>&, bool) {});
+    dlg->show();
+    QVERIFY(QTest::qWaitForWindowExposed(dlg));
+
+    auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+    auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+    auto* empty = dlg->findChild<QLabel*>(QStringLiteral("emptyHint"));
+    auto* actions = dlg->findChild<QFrame*>(QStringLiteral("autoTypeActionBar"));
+    QVERIFY(search && list && empty && actions);
+
+    search->setText(QStringLiteral("GitHub"));
+    QTRY_COMPARE(list->count(), 1);
+    QTRY_VERIFY(list->isVisible() && !empty->isVisible());
+    const auto area = [&](const QWidget* widget) { return QRect(widget->mapTo(dlg, QPoint()), widget->size()); };
+    const auto searchArea = area(search);
+    const auto listArea = area(list);
+    const auto actionsArea = area(actions);
+
+    search->setText(QStringLiteral("no such entry"));
+    QTRY_VERIFY(!list->isVisible() && empty->isVisible());
+    QApplication::processEvents();
+    QCOMPARE(area(search), searchArea);
+    QCOMPARE(area(actions), actionsArea);
+    QCOMPARE(area(empty), listArea);
+
+    search->setText(QStringLiteral("GitHub"));
+    QTRY_VERIFY(list->isVisible() && !empty->isVisible());
+    QCOMPARE(area(list), listArea);
+    dlg->close();
+}
+
+void TestModernGui::testAmpersandsInMenusAndButtons()
+{
+    const auto path = m_dir.filePath(QStringLiteral("salt & pepper.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* group = new Group;
+        group->setUuid(QUuid::createUuid());
+        group->setName(QStringLiteral("Home & Garden"));
+        group->setParent(db.rootGroup());
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Tagged"));
+        entry->setTags(QStringLiteral("R&D"));
+        entry->setGroup(db.rootGroup());
+        QString error;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+    }
+    config()->set(Config::RememberLastDatabases, true);
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(entries);
+    QTRY_COMPARE(entries->count(), 1);
+
+#ifdef KPXC_FEATURE_UPDATES
+    auto* updates = m_window->findChild<QAction*>(QStringLiteral("actionCheckForUpdates"));
+    QVERIFY(updates);
+    QCOMPARE(updates->text(), QStringLiteral("Updates && Previews…"));
+#endif
+
+    auto* recentMenu = m_window->findChild<QMenu*>(QStringLiteral("recentDatabasesMenu"));
+    QVERIFY(recentMenu);
+    emit recentMenu->aboutToShow();
+    auto* recent = recentMenu->findChild<QAction*>(QStringLiteral("actionRecentDatabase_0"));
+    QVERIFY(recent);
+    QVERIFY(recent->text().startsWith(QStringLiteral("salt && pepper.kdbx")));
+
+    const auto actionWithText = [this](const QString& text) -> QAction* {
+        for (auto* menu : m_window->findChildren<QMenu*>()) {
+            emit menu->aboutToShow();
+            for (auto* action : menu->actions()) {
+                if (action->text() == text) {
+                    return action;
+                }
+            }
+        }
+        return nullptr;
+    };
+    QVERIFY(actionWithText(QStringLiteral("R&&D")));
+    QVERIFY(actionWithText(QStringLiteral("Root / Home && Garden"))
+            || actionWithText(QStringLiteral("Passwords / Home && Garden")));
+
+    // The tag button in the editor shows the tag and still switches the right one
+    auto* editButton = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editButton);
+    editButton->click();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* tagsEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTags"));
+    QPushButton* tagButton = nullptr;
+    for (auto* button : editor->findChildren<QPushButton*>()) {
+        if (button->text() == QStringLiteral("R&&D")) {
+            tagButton = button;
+        }
+    }
+    QVERIFY(tagsEdit && tagButton);
+    QVERIFY(tagButton->isChecked());
+    tagButton->click();
+    QCOMPARE(tagsEdit->text(), QString());
+    QVERIFY(!tagButton->isChecked());
+    tagButton->click();
+    QCOMPARE(tagsEdit->text(), QStringLiteral("R&D"));
+    QVERIFY(tagButton->isChecked());
+    editor->findChild<QPushButton*>(QStringLiteral("editorSave"))->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
 }
 
 #include "TestModernGui.moc"
