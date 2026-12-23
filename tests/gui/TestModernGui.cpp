@@ -7714,14 +7714,14 @@ void TestModernGui::testChromiumHostFilesFollowTheApp()
     QCOMPARE(host["path"].toString(), installer.getProxyPath());
     QCOMPARE(host["name"].toString(), QStringLiteral("io.github.wmdanor.keepasswm"));
     QCOMPARE(host["allowed_origins"].toArray(),
-             QJsonArray{QStringLiteral("chrome-extension://hnjdooioijgedjkmnchfknggmmdnlpki/")});
+             QJsonArray{QStringLiteral("chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/")});
     QVERIFY(!host.contains("allowed_extensions"));
 
     // The KeePassWM extension gets no access through the host of KeePassXC-Browser, and the other way round
     host = readHost(upstreamHost);
     QCOMPARE(host["path"].toString(), installer.getProxyPath());
     QVERIFY(!host["allowed_origins"].toArray().contains(
-        QStringLiteral("chrome-extension://hnjdooioijgedjkmnchfknggmmdnlpki/")));
+        QStringLiteral("chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/")));
 
     installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::CHROMIUM, false);
     QVERIFY(hosts.isEmpty());

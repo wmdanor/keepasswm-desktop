@@ -351,7 +351,7 @@ for browser_args in \
     "/path/to/native-host.json keepassxc-browser@keepassxc.org" \
     "/path/to/native-host.json keepasswm@wmdanor.dev" \
     "/path/to/native-host.json keepassxc-modern@wmdanor.dev" \
-    "chrome-extension://hnjdooioijgedjkmnchfknggmmdnlpki/"; do
+    "chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/"; do
     read -ra launch_args <<<"$browser_args"
     target="$(env -u CHROME_WRAPPER -u MOZ_LAUNCHED_CHILD -u ARGV0 -u XDG_RUNTIME_DIR \
         HOME="$STUB_DIR" XDG_CONFIG_HOME="$STUB_DIR" APPDIR="$STUB_DIR" \

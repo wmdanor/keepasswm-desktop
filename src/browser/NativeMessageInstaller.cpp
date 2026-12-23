@@ -41,7 +41,7 @@ namespace
     const QString KEEPASSWM_HOST_NAME = QStringLiteral("io.github.wmdanor.keepasswm");
     const QString KEEPASSWM_EXTENSION = QStringLiteral("keepasswm@wmdanor.dev");
     // Follows from the key in the manifest of the extension for Chromium-based browsers
-    const QString KEEPASSWM_ORIGIN = QStringLiteral("chrome-extension://hnjdooioijgedjkmnchfknggmmdnlpki/");
+    const QString KEEPASSWM_ORIGIN = QStringLiteral("chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/");
     const QStringList ALLOWED_EXTENSIONS = QStringList() << QStringLiteral("keepassxc-browser@keepassxc.org");
     const QStringList ALLOWED_ORIGINS = QStringList()
                                         << QStringLiteral("chrome-extension://pdffhmdngciaglkoonimfcmckehcpafo/")
