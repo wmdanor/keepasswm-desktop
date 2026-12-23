@@ -110,10 +110,13 @@
 #include <QLayout>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
@@ -363,6 +366,9 @@ private slots:
     void testRemoteProcessPropagatesSshAuthSock();
     void testSshKeyTemplateWorkflow();
     void testMalformedPemKeysAreRejected();
+    void testRemoteDownloadUsesPrivateFolder();
+    void testBrowserPromptsShowNamesLiterally();
+    void testProxyForwardsNonAsciiText();
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
@@ -7444,6 +7450,122 @@ void TestModernGui::testMalformedPemKeysAreRejected()
     QVERIFY(accepted(QByteArray::fromHex("3012020100020103020103020103020103020103"), "DSA"));
 #else
     QSKIP("Requires SSH Agent support");
+#endif
+}
+
+void TestModernGui::testRemoteDownloadUsesPrivateFolder()
+{
+#ifdef Q_OS_UNIX
+    const auto oldTmpDir = qgetenv("TMPDIR");
+    const auto restoreTmpDir = qScopeGuard([&oldTmpDir] {
+        if (oldTmpDir.isNull()) {
+            qunsetenv("TMPDIR");
+        } else {
+            qputenv("TMPDIR", oldTmpDir);
+        }
+    });
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto tmpPath = dir.filePath(QStringLiteral("with a space"));
+    QVERIFY(QDir().mkpath(tmpPath));
+    qputenv("TMPDIR", QFile::encodeName(tmpPath));
+
+    const auto sourcePath = dir.filePath(QStringLiteral("source.kdbx"));
+    QFile source(sourcePath);
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    QCOMPARE(source.write("vault"), 5);
+    source.close();
+    QVERIFY(source.setPermissions(QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+
+    RemoteParams params;
+    params.downloadCommand = QStringLiteral("cp \"%1\" {TEMP_DATABASE}").arg(sourcePath);
+    params.downloadTimeoutMsec = 5000;
+    RemoteHandler handler;
+    const auto first = handler.download(&params);
+    QVERIFY2(first.success, qPrintable(first.errorMessage));
+    const auto second = handler.download(&params);
+    QVERIFY2(second.success, qPrintable(second.errorMessage));
+    QVERIFY(first.filePath != second.filePath);
+
+    for (const auto& path : {first.filePath, second.filePath}) {
+        QVERIFY(path.startsWith(tmpPath));
+        const auto folder = QFileInfo(path).absolutePath();
+        QVERIFY(folder != tmpPath);
+        struct stat info = {};
+        QCOMPARE(::stat(QFile::encodeName(folder).constData(), &info), 0);
+        QCOMPARE(info.st_mode & 0777, 0700u);
+    }
+
+    // The same path reaches the upload command as one argument
+    const auto uploadedPath = dir.filePath(QStringLiteral("uploaded.kdbx"));
+    params.uploadCommand = QStringLiteral("cp {TEMP_DATABASE} \"%1\"").arg(uploadedPath);
+    params.uploadTimeoutMsec = 5000;
+    const auto uploaded = handler.upload(first.filePath, &params);
+    QVERIFY2(uploaded.success, qPrintable(uploaded.errorMessage));
+    QVERIFY(QFile::exists(uploadedPath));
+#else
+    QSKIP("Requires Unix file permissions");
+#endif
+}
+
+void TestModernGui::testBrowserPromptsShowNamesLiterally()
+{
+#ifdef KPXC_FEATURE_BROWSER
+    auto db = QSharedPointer<Database>::create();
+    QString promptText;
+    handleNextMessageBox([&promptText](QMessageBox* box) {
+        promptText = box->text();
+        box->reject();
+    });
+    const auto result = browserService()->createNewGroup(QStringLiteral("<b>Markup</b>"), db);
+    QVERIFY(result.isEmpty());
+    QVERIFY2(promptText.contains(QStringLiteral("&lt;b&gt;Markup&lt;/b&gt;")), qPrintable(promptText));
+#else
+    QSKIP("Requires browser support");
+#endif
+}
+
+void TestModernGui::testProxyForwardsNonAsciiText()
+{
+#if defined(KPXC_FEATURE_BROWSER) && defined(Q_OS_LINUX)
+    const auto proxyPath = QDir(QCoreApplication::applicationDirPath())
+                               .absoluteFilePath(QStringLiteral("../../src/proxy/keepassxc-proxy"));
+    if (!QFile::exists(proxyPath)) {
+        QSKIP("The proxy has not been built");
+    }
+
+    // The proxy finds the app's socket through XDG_RUNTIME_DIR
+    QTemporaryDir runtimeDir;
+    QVERIFY(runtimeDir.isValid());
+    const auto socketFolder = runtimeDir.filePath(QStringLiteral("app/org.keepassxc.KeePassXC"));
+    QVERIFY(QDir().mkpath(socketFolder));
+    QLocalServer server;
+    QVERIFY(server.listen(socketFolder + QStringLiteral("/org.keepassxc.KeePassXC.BrowserServer")));
+
+    QProcess proxy;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("XDG_RUNTIME_DIR"), runtimeDir.path());
+    proxy.setProcessEnvironment(environment);
+    proxy.start(proxyPath, {});
+    QVERIFY(proxy.waitForStarted(5000));
+    const auto stopProxy = qScopeGuard([&proxy] {
+        proxy.closeWriteChannel();
+        if (!proxy.waitForFinished(5000)) {
+            proxy.kill();
+            proxy.waitForFinished(5000);
+        }
+    });
+    QTRY_VERIFY(server.hasPendingConnections());
+    auto* socket = server.nextPendingConnection();
+
+    const auto message = QStringLiteral("{\"name\":\"Zoë, Ігор, 日本\"}").toUtf8();
+    const auto length = static_cast<quint32>(message.size());
+    proxy.write(reinterpret_cast<const char*>(&length), sizeof(length));
+    proxy.write(message);
+    QTRY_COMPARE(socket->bytesAvailable(), message.size());
+    QCOMPARE(socket->readAll(), message);
+#else
+    QSKIP("Requires browser support on Linux");
 #endif
 }
 
