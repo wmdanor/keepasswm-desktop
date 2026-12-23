@@ -382,6 +382,9 @@ private:
     bool m_pendingEntrySelectedFound = false;
     int m_pendingEntryMatchCount = 0;
     bool m_entriesUpdating = false;
+    // The last edited entry stays listed until the search or filter it was edited in (m_keptEntryView) changes
+    QUuid m_keptEntryId;
+    std::optional<VaultSession::EntryFilter> m_keptEntryView;
     bool m_autoSavePending = false;
     QDeadlineTimer m_autoSaveListDeadline;
     bool m_detailShowingMulti = false;

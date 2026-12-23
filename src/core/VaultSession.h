@@ -415,6 +415,8 @@ public:
         bool onlyWithUrl = false;
         SortOrder sort = SortOrder::Default;
         QString templateId = {};
+        // A regular entry that is listed even if it does not match, such as one that was just edited
+        QUuid alwaysIncludeId = {};
     };
 
     struct EntryIndexRecord

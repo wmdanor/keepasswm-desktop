@@ -380,6 +380,7 @@ private slots:
     void testNewEntryDetailsShownWhileAutoSaving();
     void testSelectingEntryWhileSavingShowsDetails();
     void testListRefreshDuringSaveIsNotLost();
+    void testEditedEntryStaysInFilteredList();
     void testSortOrderIsRemembered_data();
     void testSortOrderIsRemembered();
     void testUnknownSortOrderFallsBackToTitle();
@@ -8504,6 +8505,87 @@ void TestModernGui::testListRefreshDuringSaveIsNotLost()
     QTRY_VERIFY(entries->item(0) && entries->item(0)->text() == QStringLiteral("Entry 149"));
     QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle")));
     QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Entry 000"));
+}
+
+void TestModernGui::testEditedEntryStaysInFilteredList()
+{
+    const auto path = m_dir.filePath(QStringLiteral("edited-filtered.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        for (const auto* title : {"Mail one", "Mail two", "Bank"}) {
+            auto* entry = new Entry;
+            entry->setUuid(QUuid::createUuid());
+            entry->setTitle(QString::fromLatin1(title));
+            entry->setTags(QStringLiteral("dev"));
+            entry->setGroup(db.rootGroup());
+        }
+        QString error;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+    }
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* search = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    QVERIFY(entries && search && groups);
+    QTRY_COMPARE(entries->count(), 3);
+    const auto titles = [entries] {
+        QStringList result;
+        for (int i = 0; i < entries->count(); ++i) {
+            result.append(entries->item(i)->text());
+        }
+        return result;
+    };
+    const auto editCurrent = [this](const QString& field, const QString& value) {
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        auto* edit = editor->findChild<QLineEdit*>(field);
+        edit->setFocus();
+        edit->selectAll();
+        QTest::keyClick(edit, Qt::Key_Delete);
+        QTest::keyClicks(edit, value);
+        editor->findChild<QPushButton*>(QStringLiteral("editorSave"))->click();
+    };
+
+    // The new title does not match the search
+    search->setText(QStringLiteral("mail"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Mail one"), QStringLiteral("Mail two")}));
+    editCurrent(QStringLiteral("editorTitle"), QStringLiteral("Renamed"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Mail two"), QStringLiteral("Renamed")}));
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Renamed"));
+    QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Renamed"));
+
+    // Another search applies normally, also when returning to the first one
+    search->setText(QStringLiteral("bank"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Bank")}));
+    search->setText(QStringLiteral("mail"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Mail two")}));
+    search->clear();
+    QTRY_COMPARE(entries->count(), 3);
+
+    // The entry loses the tag that the sidebar filters by
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("dev")));
+    QTRY_COMPARE(entries->count(), 3);
+    entries->setCurrentRow(2, QItemSelectionModel::ClearAndSelect);
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Renamed"));
+    editCurrent(QStringLiteral("editorTags"), QString());
+    QTRY_COMPARE(entries->count(), 3);
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Renamed"));
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("All Items")));
+    QTRY_COMPARE(entries->count(), 3);
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("dev")));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Bank"), QStringLiteral("Mail two")}));
+
+    // A deleted entry is not kept
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("All Items")));
+    QTRY_COMPARE(entries->count(), 3);
+    search->setText(QStringLiteral("bank"));
+    QTRY_COMPARE(entries->count(), 1);
+    editCurrent(QStringLiteral("editorTitle"), QStringLiteral("Shop"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Shop")}));
+    entries->setFocus();
+    QTest::keyClick(entries, Qt::Key_Delete);
+    QTRY_COMPARE(entries->count(), 0);
 }
 
 void TestModernGui::testSortOrderIsRemembered_data()

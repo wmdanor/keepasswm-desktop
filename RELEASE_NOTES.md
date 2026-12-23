@@ -22,6 +22,7 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 
 ### Modern interface
 - A new entry shows its details right after saving. Before, they could stay empty until another entry was selected, because the list was still loading when the automatic save started. Sorting, searching or selecting an entry during a save now also shows the right result.
+- An added or edited entry no longer goes missing from the list. A list update that finished during a save was lost, so the list stayed out of date. An edited entry that no longer matches the search or filter now stays in the list until you change the search or filter.
 - The sort order of the entry list is remembered after a restart and after locking. Moving an entry up or down still switches the list to **Group order**, but does not change the remembered order.
 - Menus and buttons show `&`, for example in **Updates & Previews…** and in the names of tags, groups, templates and database files.
 

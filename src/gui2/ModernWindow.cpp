@@ -5891,6 +5891,18 @@ void ModernWindow::updateEntries(const QUuid& selectEntryId, bool forceDetailRef
         }
     }
     filter.query = m_search->text();
+    if (!m_keptEntryId.isNull()) {
+        if (!m_keptEntryView) {
+            m_keptEntryView = filter;
+        }
+        const auto& view = *m_keptEntryView;
+        if (view.smart == filter.smart && view.groupId == filter.groupId && view.tag == filter.tag
+            && view.templateId == filter.templateId && view.query == filter.query) {
+            filter.alwaysIncludeId = m_keptEntryId;
+        } else {
+            m_keptEntryId = QUuid();
+        }
+    }
     filter.sort = static_cast<VaultSession::SortOrder>(m_sortCombo->currentData().toInt());
 
     const auto snap = m_session.snapshot();
@@ -7988,6 +8000,8 @@ bool ModernWindow::commitEdit()
     applySshDraftAndSyncAgent(editedId, sshContentChanged, oldSsh, oldSshKey, hadOldSshKey, oldSshLoaded);
 #endif
     cancelEdit(true);
+    m_keptEntryId = editedId;
+    m_keptEntryView.reset();
     refreshGroups();
     updateEntries(editedId);
     updateSaveAction();
