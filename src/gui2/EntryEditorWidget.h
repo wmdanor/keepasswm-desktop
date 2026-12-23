@@ -281,6 +281,10 @@ private:
     QPushButton* m_autoTypeAddAssoc = nullptr;
     QPushButton* m_autoTypeRemoveAssoc = nullptr;
 
+    QWidget* m_linksHost = nullptr;
+    QVBoxLayout* m_linksLayout = nullptr;
+    QLineEdit* m_linkInput = nullptr;
+
 #ifdef KPXC_FEATURE_BROWSER
     QPushButton* m_browserToggle = nullptr;
     QWidget* m_browserContainer = nullptr;
@@ -288,9 +292,6 @@ private:
     QCheckBox* m_browserSkipAutoSubmitCheck = nullptr;
     QCheckBox* m_browserOnlyHttpAuthCheck = nullptr;
     QCheckBox* m_browserNotHttpAuthCheck = nullptr;
-    QWidget* m_linksHost = nullptr;
-    QVBoxLayout* m_linksLayout = nullptr;
-    QLineEdit* m_linkInput = nullptr;
 #endif
 
 #ifdef KPXC_FEATURE_SSHAGENT
