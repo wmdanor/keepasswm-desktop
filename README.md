@@ -2,7 +2,7 @@
 
 KeePassWM is a password manager for Linux. It keeps your logins, one-time codes, passkeys and SSH keys in an encrypted [KeePass](https://keepass.info) database file (`.kdbx`) that you store where you want.
 
-It is an **unofficial fork of [KeePassXC](https://keepassxc.org)**, not made or endorsed by the KeePassXC team. Encryption, the database format, Auto-Type and most other parts come from KeePassXC. KeePassWM adds its own main window, inspired by 1Password, and links to its own Android app and Firefox extension.
+It is an **unofficial fork of [KeePassXC](https://keepassxc.org)**, not made or endorsed by the KeePassXC team. Encryption, the database format, Auto-Type and most other parts come from KeePassXC. KeePassWM adds its own main window, inspired by 1Password, and links to its own Android app and browser extension.
 
 ## How it differs from KeePassXC
 
@@ -43,11 +43,11 @@ KeePassWM was called KeePassXC Modern until version `2.8.0-modern-gui.<N>`. Its 
 | :--- | :--- |
 | **KeePassWM for Linux** (this repository) | Manages your database on the computer. |
 | [KeePassWM for Android](https://github.com/wmdanor/keepasswm-android) | Opens the same database on your phone, with autofill. A fork of Keepass2Android. |
-| [KeePassWM for Firefox](https://github.com/wmdanor/keepasswm-extension) | Fills logins, one-time codes and passkeys in Firefox. It gets them from the desktop app, which must be running. |
+| [KeePassWM browser extension](https://github.com/wmdanor/keepasswm-extension) | Fills logins, one-time codes and passkeys in Firefox and Chromium-based browsers. It gets them from the desktop app, which must be running. |
 
 The computer and the phone share the database file, not an account. Put the file somewhere both can reach, such as your own server or a synced folder. Templates, favorites, custom field order, one-time codes and passkeys work in both apps.
 
-For the Firefox extension, turn on **Enable browser integration** in the settings and follow [its instructions](https://github.com/wmdanor/keepasswm-extension#installation).
+For the browser extension, turn on **Enable browser integration** in the settings and follow [its instructions](https://github.com/wmdanor/keepasswm-extension#installation).
 
 ## Build from source
 
