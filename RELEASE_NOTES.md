@@ -19,10 +19,16 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 
 ### Updates
 - The repository is now `wmdanor/keepasswm-desktop`, before `wmdanor/keepassxc`. The in-app updater works with both names. Versions that know only the old name find no updates and need a download by hand.
-
 - Pull request previews can be installed from **Updates & Previews**. They are signed with their own key, which cannot sign a stable release, and the app asks for confirmation every time because the code is unreviewed. In a preview, the **Stable** tab offers the way back.
 
+### Modern interface
+- A new entry shows its details right after saving. Before, they could stay empty until another entry was selected, because the list was still loading when the automatic save started. Sorting, searching or selecting an entry during a save now also shows the right result.
+- An added or edited entry no longer goes missing from the list. A list update that finished during a save was lost, so the list stayed out of date. An edited entry that no longer matches the search or filter now stays in the list until you change the search or filter.
+- The sort order of the entry list is remembered after a restart and after locking. Moving an entry up or down still switches the list to **Group order**, but does not change the remembered order.
+- Menus and buttons show `&`, for example in **Updates & Previews…** and in the names of tags, groups, templates and database files.
+
 ### Auto-Type
+- The search box and buttons of the Quick Auto-Type window stay in place when nothing matches.
 - When the desktop portal refuses the global Auto-Type shortcut, the message now shows its reason and the menu entry file it needs (`io.github.wmdanor.KeePassWM.desktop`), instead of saying that there is no portal. A tool that adds AppImages to the menu must keep that file name.
 
 ### Browser Integration

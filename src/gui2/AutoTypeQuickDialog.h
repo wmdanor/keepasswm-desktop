@@ -35,6 +35,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPushButton;
+class QStackedWidget;
 
 class AutoTypeQuickDialog final : public QDialog
 {
@@ -110,6 +111,7 @@ private:
     QPushButton* m_allEntriesButton = nullptr;
     QListWidget* m_entryList = nullptr;
     QLabel* m_emptyLabel = nullptr;
+    QStackedWidget* m_resultsStack = nullptr;
 
     QPushButton* m_primaryAutoTypeButton = nullptr;
     QPushButton* m_typeUserButton = nullptr;

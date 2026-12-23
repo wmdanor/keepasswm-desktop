@@ -59,6 +59,11 @@ namespace ModernTheme
         return Qt::mightBeRichText(text) ? Qt::convertFromPlainText(text, Qt::WhiteSpaceNormal) : text;
     }
 
+    QString plainActionText(QString text)
+    {
+        return text.replace(QLatin1Char('&'), QLatin1String("&&"));
+    }
+
     ModernColors colors(const QPalette& palette)
     {
         ModernColors c;

@@ -3278,6 +3278,16 @@ QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<
     // Stage 1: Linear filter pass collecting matching record indices and dynamic expiry states.
     for (int i = 0; i < snapshot->records.size(); ++i) {
         const auto& rec = snapshot->records.at(i);
+        const bool expired = rec.hasExpiry && rec.expiryTimeUtc < effectiveNow;
+        const bool expiringSoon = !rec.isRecycled && !expired && rec.hasExpiry && rec.expiryTimeUtc > effectiveNow
+                                  && rec.expiryTimeUtc <= soonLimit;
+
+        if (rec.isRegular && !filter.alwaysIncludeId.isNull() && rec.item.id == filter.alwaysIncludeId) {
+            matchedExpired[i] = expired;
+            matchedExpiringSoon[i] = expiringSoon;
+            matchedIndices.append(i);
+            continue;
+        }
         if (requireRegular && !rec.isRegular) {
             continue;
         }
@@ -3296,10 +3306,6 @@ QList<VaultSession::EntryItem> VaultSession::querySnapshot(const QSharedPointer<
         } else if (textSearchMatches.has_value() && !textSearchMatches->contains(rec.item.id)) {
             continue;
         }
-
-        const bool expired = rec.hasExpiry && rec.expiryTimeUtc < effectiveNow;
-        const bool expiringSoon = !rec.isRecycled && !expired && rec.hasExpiry && rec.expiryTimeUtc > effectiveNow
-                                  && rec.expiryTimeUtc <= soonLimit;
 
         // Enforce active sidebar/quick SmartFilter category constraints.
         switch (filter.smart) {

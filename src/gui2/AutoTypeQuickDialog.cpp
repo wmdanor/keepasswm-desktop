@@ -43,6 +43,7 @@
 #include <QSet>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QStackedWidget>
 #include <QTextDocument>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -164,8 +165,11 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
 
     cardLayout->addLayout(searchRow);
 
+    // The list and the "no matches" message share one place, so the rest of the window does not move
+    m_resultsStack = new QStackedWidget(card);
+
     // Match list using shared Modern EntryListDelegate
-    m_entryList = new QListWidget(card);
+    m_entryList = new QListWidget(m_resultsStack);
     m_entryList->setObjectName(QStringLiteral("autoTypeEntryList"));
     m_entryList->setSelectionMode(QAbstractItemView::SingleSelection);
     m_entryList->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -174,14 +178,14 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
     m_entryList->setContextMenuPolicy(Qt::CustomContextMenu);
     m_entryList->setItemDelegate(new EntryListDelegate(m_entryList));
     m_entryList->installEventFilter(this);
-    cardLayout->addWidget(m_entryList, 1);
+    m_resultsStack->addWidget(m_entryList);
 
-    m_emptyLabel = new QLabel(tr("No matching Auto-Type entries."), card);
+    m_emptyLabel = new QLabel(tr("No matching Auto-Type entries."), m_resultsStack);
     m_emptyLabel->setObjectName(QStringLiteral("emptyHint"));
     m_emptyLabel->setTextFormat(Qt::PlainText);
     m_emptyLabel->setAlignment(Qt::AlignCenter);
-    m_emptyLabel->hide();
-    cardLayout->addWidget(m_emptyLabel);
+    m_resultsStack->addWidget(m_emptyLabel);
+    cardLayout->addWidget(m_resultsStack, 1);
 
     // Footer action bar: Auto-Type primary row + Copy secondary row
     auto* actionBar = new QFrame(card);
@@ -619,8 +623,7 @@ void AutoTypeQuickDialog::rebuildList()
     }
 
     const bool empty = (m_entryList->count() == 0);
-    m_entryList->setVisible(!empty);
-    m_emptyLabel->setVisible(empty);
+    m_resultsStack->setCurrentWidget(empty ? static_cast<QWidget*>(m_emptyLabel) : m_entryList);
 
     if (!empty) {
         const int selectedRow = exactRow >= 0 ? exactRow : (uuidRow >= 0 ? uuidRow : 0);

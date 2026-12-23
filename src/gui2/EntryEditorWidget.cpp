@@ -625,12 +625,12 @@ void EntryEditorWidget::initUi(const QString& heading,
         const auto limit = std::min<int>(vaultTags.size(), 12);
         for (int i = 0; i < limit; ++i) {
             const auto& tag = vaultTags.at(i);
-            auto* button = new QPushButton(tag, tagsWrap);
+            auto* button = new QPushButton(ModernTheme::plainActionText(tag), tagsWrap);
             button->setCheckable(true);
             button->setChecked(entryTags.contains(tag));
             button->setProperty("role", QStringLiteral("filterChip"));
             tagSuggestions->addWidget(button);
-            m_tagButtons.append(button);
+            m_tagButtons.insert(tag, button);
             connect(button, &QPushButton::clicked, this, [this, tag](bool checked) {
                 auto current = parseTagsText(m_tagsEdit->text());
                 if (checked) {
@@ -2212,9 +2212,9 @@ void EntryEditorWidget::updateTotpState()
 void EntryEditorWidget::syncTagButtons()
 {
     const auto current = parseTagsText(m_tagsEdit->text());
-    for (auto* button : m_tagButtons) {
-        const QSignalBlocker block(button);
-        button->setChecked(current.contains(button->text()));
+    for (auto it = m_tagButtons.cbegin(); it != m_tagButtons.cend(); ++it) {
+        const QSignalBlocker block(it.value());
+        it.value()->setChecked(current.contains(it.key()));
     }
 }
 
@@ -2571,7 +2571,7 @@ QWidget* EntryEditorWidget::buildSshKeyPanel(QWidget* parent)
 
     auto* genActions = new QHBoxLayout;
     genActions->setSpacing(6);
-    auto* genConfirm = new QPushButton(tr("Generate & Attach"), m_sshGenDrawer);
+    auto* genConfirm = new QPushButton(tr("Generate && Attach"), m_sshGenDrawer);
     genConfirm->setObjectName(QStringLiteral("editorSshGenConfirmButton"));
     genConfirm->setProperty("role", QStringLiteral("primaryAction"));
     auto* genCancel = new QPushButton(tr("Cancel"), m_sshGenDrawer);
