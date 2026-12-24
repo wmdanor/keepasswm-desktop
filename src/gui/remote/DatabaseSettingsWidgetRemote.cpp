@@ -237,7 +237,12 @@ QListWidgetItem* DatabaseSettingsWidgetRemote::findItemByName(const QString& nam
 
 void DatabaseSettingsWidgetRemote::removeCurrentSettings()
 {
-    m_remoteSettings->removeRemoteParams(m_ui->nameLineEdit->text());
+    // The name field can hold the name of another target, also of one that is not listed
+    const auto* selected = m_ui->settingsListWidget->currentItem();
+    if (!selected) {
+        return;
+    }
+    m_remoteSettings->removeRemoteParams(selected->text());
     updateSettingsList();
     if (m_ui->settingsListWidget->count() > 0) {
         m_ui->settingsListWidget->setCurrentRow(0);
@@ -301,19 +306,24 @@ void DatabaseSettingsWidgetRemote::clearFields()
 
 void DatabaseSettingsWidgetRemote::testDownload()
 {
-    auto* params = new RemoteParams();
+    QScopedPointer<RemoteParams> params(new RemoteParams());
     params->name = m_ui->nameLineEdit->text();
     params->downloadCommand = m_ui->downloadCommand->text();
     params->downloadInput = m_ui->inputForDownload->toPlainText();
     params->downloadTimeoutMsec = m_ui->downloadTimeoutSec->value() * 1000;
 
-    QScopedPointer<RemoteHandler> remoteHandler(new RemoteHandler(this));
     if (params->downloadCommand.isEmpty()) {
         m_ui->messageWidget->showMessage(tr("Download command cannot be empty."), MessageWidget::Warning);
         return;
     }
 
-    RemoteHandler::RemoteResult result = remoteHandler->download(params);
+    QPointer<DatabaseSettingsWidgetRemote> self(this);
+    RemoteHandler remoteHandler;
+    RemoteHandler::RemoteResult result = remoteHandler.download(params.data());
+    // The database may have been locked in the meantime, which closes this window
+    if (!self) {
+        return;
+    }
     if (!result.success) {
         m_ui->messageWidget->showMessage(plainText(tr("Download failed with error: %1").arg(result.errorMessage)),
                                          MessageWidget::Error);

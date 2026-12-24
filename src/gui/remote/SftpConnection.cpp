@@ -33,6 +33,7 @@
 #include <QTimer>
 #include <QUuid>
 
+#include <botan/mem_ops.h>
 #include <libssh/libssh.h>
 #include <libssh/sftp.h>
 
@@ -51,6 +52,9 @@ namespace
     // How long the server may stay silent
     constexpr int TimeoutSeconds = 15;
     constexpr int BufferSize = 128 * 1024;
+    // Far more than any real database or folder needs, so that a server cannot send data without an end
+    constexpr quint64 MaxDatabaseSize = 1024 * 1024 * 1024;
+    constexpr int MaxFolderEntries = 100000;
 
     template <typename T, void (*Free)(T*)> struct Deleter
     {
@@ -151,6 +155,9 @@ QString SftpConnection::missingSetting(const RemoteParams& params)
     if (params.sftpHost.isEmpty()) {
         return tr("Enter the server.");
     }
+    if (params.sftpPort < 1 || params.sftpPort > 65535) {
+        return tr("Enter a port between 1 and 65535.");
+    }
     if (params.sftpUser.isEmpty()) {
         return tr("Enter the user name.");
     }
@@ -213,7 +220,10 @@ bool SftpConnection::run(const std::function<bool(QString*)>& task, QString* err
     return success;
 }
 
-bool SftpConnection::open(QWidget* parent, const QSharedPointer<Database>& db, QString* error)
+bool SftpConnection::open(QWidget* parent,
+                          const QSharedPointer<Database>& db,
+                          QString* error,
+                          const std::function<bool()>& isSessionValid)
 {
     // The user can close the window that asked for the connection, or a lock closes it. The question below belongs to
     // the main window, because a window that is deleted would take an open question with it.
@@ -222,6 +232,13 @@ bool SftpConnection::open(QWidget* parent, const QSharedPointer<Database>& db, Q
     while (mainWindow && mainWindow->parentWidget()) {
         mainWindow = mainWindow->parentWidget();
     }
+    const auto canceled = [&] {
+        if ((!parent || asking) && (!isSessionValid || isSessionValid())) {
+            return false;
+        }
+        *error = tr("The connection was canceled.");
+        return true;
+    };
 
     // Take the key first. The database could be locked while the connection starts.
     KeyPtr key;
@@ -239,9 +256,11 @@ bool SftpConnection::open(QWidget* parent, const QSharedPointer<Database>& db, Q
             return false;
         }
         ssh_key rawKey = nullptr;
-        auto keyData = entryKey.privateKey().toLatin1();
+        auto keyText = entryKey.privateKey();
+        auto keyData = keyText.toLatin1();
+        Botan::secure_scrub_memory(keyText.data(), static_cast<size_t>(keyText.size()) * sizeof(QChar));
         const auto imported = ssh_pki_import_privkey_base64(keyData.constData(), nullptr, nullptr, nullptr, &rawKey);
-        keyData.fill('\0');
+        Botan::secure_scrub_memory(keyData.data(), static_cast<size_t>(keyData.size()));
         if (imported != SSH_OK) {
             *error = tr("The type of the SSH key of \"%1\" is not supported.").arg(entry->title());
             return false;
@@ -261,14 +280,14 @@ bool SftpConnection::open(QWidget* parent, const QSharedPointer<Database>& db, Q
     // Only the settings of the sync target count, not ~/.ssh/config
     const bool processConfig = false;
     ssh_options_set(d->session, SSH_OPTIONS_PROCESS_CONFIG, &processConfig);
-    ssh_options_set(d->session, SSH_OPTIONS_PORT, &port);
     ssh_options_set(d->session, SSH_OPTIONS_TIMEOUT, &timeout);
     if (!s_knownHostsFile.isEmpty()) {
         ssh_options_set(d->session, SSH_OPTIONS_KNOWNHOSTS, QFile::encodeName(s_knownHostsFile).constData());
     }
-    if (ssh_options_set(d->session, SSH_OPTIONS_HOST, host.constData()) != SSH_OK
+    if (ssh_options_set(d->session, SSH_OPTIONS_PORT, &port) != SSH_OK
+        || ssh_options_set(d->session, SSH_OPTIONS_HOST, host.constData()) != SSH_OK
         || ssh_options_set(d->session, SSH_OPTIONS_USER, d->user.constData()) != SSH_OK) {
-        *error = tr("The server or user name is not valid.");
+        *error = tr("The server, port or user name is not valid.");
         return false;
     }
 
@@ -311,8 +330,7 @@ bool SftpConnection::open(QWidget* parent, const QSharedPointer<Database>& db, Q
         return false;
     }
     if (knownHost != SSH_KNOWN_HOSTS_OK) {
-        if (parent && !asking) {
-            *error = tr("The connection was canceled.");
+        if (canceled()) {
             return false;
         }
         const auto answer =
@@ -324,6 +342,10 @@ bool SftpConnection::open(QWidget* parent, const QSharedPointer<Database>& db, Q
                                      .arg(d->host.toHtmlEscaped(), fingerprint),
                                  MessageBox::Yes | MessageBox::Cancel,
                                  MessageBox::Cancel);
+        // The vault can lock while the question is open
+        if (canceled()) {
+            return false;
+        }
         if (answer != MessageBox::Yes) {
             *error = tr("The server %1 is not trusted, so nothing was synced.").arg(d->host);
             return false;
@@ -333,6 +355,9 @@ bool SftpConnection::open(QWidget* parent, const QSharedPointer<Database>& db, Q
                          .arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
             return false;
         }
+    }
+    if (canceled()) {
+        return false;
     }
 
     return run(
@@ -386,7 +411,7 @@ QString SftpConnection::sftpError(const QString& action) const
         reason = tr("The user \"%1\" has no permission.").arg(QString::fromUtf8(d->user));
         break;
     case SSH_FX_FAILURE:
-        reason = tr("The server refused it. Its disk may be full.");
+        reason = tr("The server refused it. Its disk may be full, or it cannot replace a file in one step.");
         break;
     default:
         reason = QString::fromUtf8(ssh_get_error(d->session));
@@ -402,6 +427,12 @@ bool SftpConnection::fetch(const QString& localPath, QString* error)
         *error = sftpError(action);
         return false;
     }
+    const auto tooLarge = tr("The database on %1 is larger than 1 GiB.").arg(d->host);
+    const AttributesPtr attributes(sftp_fstat(remoteFile.get()));
+    if (attributes && (attributes->flags & SSH_FILEXFER_ATTR_SIZE) && attributes->size > MaxDatabaseSize) {
+        *error = tooLarge;
+        return false;
+    }
     QFile localFile(localPath);
     if (!localFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         *error = QStringLiteral("%1 %2").arg(action, localFile.errorString());
@@ -413,6 +444,11 @@ bool SftpConnection::fetch(const QString& localPath, QString* error)
         ++d->progress;
         if (localFile.write(buffer.constData(), size) != size) {
             *error = QStringLiteral("%1 %2").arg(action, localFile.errorString());
+            return false;
+        }
+        // The size above is only what the server says
+        if (static_cast<quint64>(localFile.pos()) > MaxDatabaseSize) {
+            *error = tooLarge;
             return false;
         }
     }
@@ -502,7 +538,11 @@ void SftpConnection::removeOldUploads(const QByteArray& uploadPath)
         return;
     }
     QList<QByteArray> oldUploads;
-    while (const auto file = AttributesPtr(sftp_readdir(d->sftp, dir.get()))) {
+    for (int count = 0; count < MaxFolderEntries; ++count) {
+        const AttributesPtr file(sftp_readdir(d->sftp, dir.get()));
+        if (!file) {
+            break;
+        }
         ++d->progress;
         if (file->type == SSH_FILEXFER_TYPE_REGULAR && isUploadName(file->name, databaseName)
             && (file->flags & SSH_FILEXFER_ATTR_ACMODTIME) && file->mtime < upload->mtime

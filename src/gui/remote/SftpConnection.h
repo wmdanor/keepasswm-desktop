@@ -31,7 +31,8 @@ struct RemoteParams;
 
 /**
  * A direct connection to an SFTP server for one sync run. It replaces the database on the server without
- * ever leaving an incomplete file there, and only if nobody else changed it since the download.
+ * ever leaving an incomplete file there. It checks right before that nobody else changed the file since the
+ * download, but SFTP cannot check and replace in one step.
  *
  * Every call waits in a nested event loop, so the window stays responsive.
  */
@@ -58,7 +59,11 @@ public:
 
     /// Signs in with the key of the selected entry. Asks the user if this computer does not know the server yet,
     /// and fails if the server has another identity than before. `parent` may be deleted in the meantime.
-    bool open(QWidget* parent, const QSharedPointer<Database>& db, QString* error);
+    /// Stops before the question and before the key is used if `isSessionValid` returns false.
+    bool open(QWidget* parent,
+              const QSharedPointer<Database>& db,
+              QString* error,
+              const std::function<bool()>& isSessionValid = {});
 
     bool download(const QString& localPath, QString* error);
 

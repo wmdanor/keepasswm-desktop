@@ -51,10 +51,12 @@ The computer and the phone share the database file, not an account. Put the file
 
 - The user on the server only needs SFTP, no shell, and has to be able to create, rename and delete files in the folder of the database.
 - If the server locks the user into a folder (`ChrootDirectory` in OpenSSH), write the path as seen from inside it. Put the database in a subfolder that belongs to the user, because OpenSSH requires that the locked folder itself does not.
+- After an upload, the file belongs to this user and their group. Keep that in mind if other accounts on the server read it.
+- `@revoked` lines in `known_hosts` are not checked. For a server that is not known yet, compare the fingerprint before you confirm it.
 
 **Custom commands** are still there for everything else and run exactly as you wrote them. KeePassWM checks for changes right before the upload, but an interrupted upload can leave an incomplete file on the server.
 
-Keep older versions of the database on the server, for example with file system snapshots or a regular backup. Syncing merges changes from both sides, so it also copies a wrong edit or deletion. KeePassWM doesn't set this up for you.
+Keep older versions of the database on the server, for example with file system snapshots or a regular backup. Syncing merges changes from both sides, so it also copies a wrong edit or a move to the recycle bin. KeePassWM doesn't set this up for you.
 
 For the browser extension, turn on **Enable browser integration** in the settings and follow [its instructions](https://github.com/wmdanor/keepasswm-extension#installation).
 

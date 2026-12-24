@@ -405,6 +405,10 @@ private slots:
     void testSyncFollowsSymbolicLinkOnServer();
     void testSyncChecksServerIdentity();
     void testSyncExplainsSetupProblems();
+    void testLockStopsSignIn_data();
+    void testLockStopsSignIn();
+    void testClosingSettingsDuringDownloadTest();
+    void testSyncStopsWhenDownloadIsUnreadable();
     void testSyncTargetSettings();
     void testSyncTargetNamesStayUnique();
     void testClosingSettingsDuringConnectionTest_data();
@@ -9296,6 +9300,28 @@ void TestModernGui::testSyncExplainsSetupProblems()
     error = syncError();
     QVERIFY2(error.contains(QStringLiteral("did not accept the SSH key")), qPrintable(error));
 
+    // Only the size counts here, the file takes no space
+    QFile huge(serverPath);
+    QVERIFY(huge.open(QIODevice::WriteOnly) && huge.resize(Q_INT64_C(1024) * 1024 * 1024 + 1));
+    huge.close();
+    entry->attachments()->set(QStringLiteral("id_ed25519"), m_sshKey.privateKey().toUtf8());
+    error = syncError();
+    QVERIFY(huge.remove());
+    QVERIFY2(error.contains(QStringLiteral("larger than")), qPrintable(error));
+
+    // The settings page cannot save such a port, but the database can come from somewhere else
+    const auto sftpSettings = db->metadata()->customData()->value(CustomData::SftpSyncSettings);
+    const auto port = QStringLiteral("\"port\":%1");
+    for (const int wrongPort : {-1, 0, 65536 + m_sshPort}) {
+        auto changed = sftpSettings;
+        changed.replace(port.arg(m_sshPort), port.arg(wrongPort));
+        QVERIFY(changed != sftpSettings);
+        db->metadata()->customData()->set(CustomData::SftpSyncSettings, changed);
+        error = syncError();
+        QVERIFY2(error.contains(QStringLiteral("port between")), qPrintable(error));
+    }
+    db->metadata()->customData()->set(CustomData::SftpSyncSettings, sftpSettings);
+
     delete entry;
     error = syncError();
     QVERIFY2(error.contains(QStringLiteral("was not found")), qPrintable(error));
@@ -9305,6 +9331,90 @@ void TestModernGui::testSyncExplainsSetupProblems()
     error = syncError();
     QVERIFY2(error.contains(QStringLiteral("Could not connect")), qPrintable(error));
 #endif
+}
+
+void TestModernGui::testLockStopsSignIn_data()
+{
+    QTest::addColumn<bool>("whileAsking");
+    QTest::newRow("while connecting") << false;
+    QTest::newRow("during the question") << true;
+}
+
+void TestModernGui::testLockStopsSignIn()
+{
+    QFETCH(bool, whileAsking);
+    START_SSH_SERVER();
+    if (whileAsking) {
+        MessageBox::setNextAnswer(MessageBox::NoButton); // Show the real question
+    }
+    const auto resetAnswer = qScopeGuard([] { MessageBox::setNextAnswer(MessageBox::NoButton); });
+
+    const auto path = m_dir.filePath(QStringLiteral("locked-sync.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, path, true);
+
+    bool locked = false;
+    QTimer timer;
+    connect(&timer, &QTimer::timeout, this, [&] {
+        auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (whileAsking && !question) {
+            return;
+        }
+        timer.stop();
+        locked = true;
+        if (question) {
+            for (auto* button : question->buttons()) {
+                if (question->buttonRole(button) != QMessageBox::RejectRole) {
+                    button->click();
+                    return;
+                }
+            }
+        }
+    });
+    timer.start(0);
+    const auto result = ClassicBridge::syncWithRemote(
+        m_window.get(), db, QStringLiteral("Server"), [](QString*) { return true; }, {}, [&] { return !locked; });
+
+    QVERIFY(locked);
+    QVERIFY(!result.success);
+    QVERIFY(!result.downloaded);
+    QVERIFY2(result.canceled, qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("known-hosts"))));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("sftp-log")))); // The key was not used
+}
+
+void TestModernGui::testClosingSettingsDuringDownloadTest()
+{
+    auto db = createSyncDatabase(m_dir.filePath(QStringLiteral("closed-download.kdbx")), QStringLiteral("On desktop"));
+    QVERIFY(db);
+    QPointer<QDialog> dialog(ClassicBridge::createDatabaseSettingsDialog(m_window.get(), db, 2, 0, {}));
+    auto* page = dialog->findChild<DatabaseSettingsWidgetRemote*>();
+    QVERIFY(page);
+    page->findChild<QLineEdit*>(QStringLiteral("downloadCommand"))->setText(QStringLiteral("sleep 1"));
+    QTimer::singleShot(0, this, [&] { delete dialog; });
+    page->findChild<QPushButton*>(QStringLiteral("testDownloadCommandButton"))->click();
+    QVERIFY(!dialog);
+}
+
+void TestModernGui::testSyncStopsWhenDownloadIsUnreadable()
+{
+    auto db = createSyncDatabase(m_dir.filePath(QStringLiteral("unreadable-local.kdbx")), QStringLiteral("On desktop"));
+    QVERIFY(db);
+    const auto uploaded = m_dir.filePath(QStringLiteral("unreadable-server.kdbx"));
+    addSyncTarget(db, uploaded, false);
+    // A folder cannot be read as a file, not even by root
+    auto settings = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    const auto download = QStringLiteral("cp \\\"%1\\\" {TEMP_DATABASE}").arg(uploaded);
+    QVERIFY(settings.contains(download));
+    settings.replace(download, QStringLiteral("mkdir {TEMP_DATABASE}"));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, settings);
+
+    const auto result =
+        ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [](QString*) { return true; });
+    QVERIFY(!result.success);
+    QVERIFY2(result.errorMessage.contains(QStringLiteral("Could not read")), qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(uploaded));
 }
 
 void TestModernGui::testSyncTargetSettings()
@@ -9421,6 +9531,19 @@ void TestModernGui::testSyncTargetNamesStayUnique()
     QCOMPARE(targets->count(), 1);
     QCOMPARE(page.findChild<QWidget*>(QStringLiteral("messageWidget"))->property("text").toString(),
              QStringLiteral("Another sync target already has this name."));
+
+    // Removing means the selected target, not the one whose name was typed in
+    page.findChild<QPushButton*>(QStringLiteral("removeSettingsButton"))->click();
+    QCOMPARE(targets->count(), 0);
+    QVERIFY(page.saveSettings());
+    {
+        RemoteSettings settings(db);
+        QVERIFY(settings.getRemoteParams(QStringLiteral("Direct")));
+        qDeleteAll(settings.getAllRemoteParams());
+    }
+    add(QStringLiteral("Commands"), false);
+    page.loadSettings(db);
+    QCOMPARE(targets->count(), 1);
 
     // The selected target can still be changed
     name->setText(QStringLiteral("Commands"));

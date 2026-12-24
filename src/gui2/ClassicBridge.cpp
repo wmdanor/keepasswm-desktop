@@ -493,8 +493,13 @@ namespace ClassicBridge
                 result.errorMessage = QObject::tr("Unable to create a temporary folder for the download.");
                 return result;
             }
+            result.errorMessage = SftpConnection::missingSetting(*params);
+            if (!result.errorMessage.isEmpty()) {
+                return result;
+            }
             sftp = std::make_unique<SftpConnection>(*params);
-            if (!sftp->open(parent, db, &result.errorMessage) || sessionEnded()) {
+            const bool opened = sftp->open(parent, db, &result.errorMessage, isSessionValid);
+            if (sessionEnded() || !opened) {
                 return result;
             }
             remotePath = nextSftpFile();
@@ -522,6 +527,11 @@ namespace ClassicBridge
                 return result;
             }
             const auto downloadedSha256 = RemoteSyncState::computeFileSha256(remotePath);
+            if (downloadedSha256.isEmpty()) {
+                // Without it, a change on the server would go unnoticed
+                result.errorMessage = QObject::tr("Could not read the downloaded database %1.").arg(remotePath);
+                return result;
+            }
 
             QString openError;
             auto remoteDb = QSharedPointer<Database>::create();
