@@ -370,12 +370,14 @@ def _is_paragraph_interrupting_block(line: str) -> bool:
     return False
 
 
-def _index_paragraph_tick_runs(lines: List[str], start_idx: int) -> Dict[int, int]:
+def _index_paragraph_tick_runs(lines: List[str], start_idx: int) -> Tuple[Dict[int, int], int]:
     """Scan once forward through the current paragraph and map each backtick run length to its last line index."""
     last_line_for_len: Dict[int, int] = {}
+    end_idx = len(lines)
     for idx in range(start_idx, len(lines)):
         line = lines[idx]
         if idx > start_idx and _is_paragraph_interrupting_block(line):
+            end_idx = idx
             break
         n = len(line)
         pos = 0
@@ -388,7 +390,7 @@ def _index_paragraph_tick_runs(lines: List[str], start_idx: int) -> Dict[int, in
                 end += 1
             last_line_for_len[end - tick] = idx
             pos = end
-    return last_line_for_len
+    return last_line_for_len, end_idx
 
 
 def _scan_markdown_lines(
@@ -413,6 +415,7 @@ def _scan_markdown_lines(
     html_buf: List[str] = []
     code_span_ticks = 0
     para_last_tick_line: Optional[Dict[int, int]] = None
+    para_end_idx = -1
 
     capturing_sealed = False
     inner_fence_char: Optional[str] = None
@@ -458,6 +461,7 @@ def _scan_markdown_lines(
             if _is_paragraph_interrupting_block(raw_line):
                 code_span_ticks = 0
                 para_last_tick_line = None
+                para_end_idx = -1
             if raw_line.startswith("\t") or raw_line.startswith("    "):
                 continue
             if raw_line.lstrip(" ").startswith(">"):
@@ -492,7 +496,6 @@ def _scan_markdown_lines(
                     in_html_comment = False
                     keep_html_comment = False
                     html_buf = []
-                    para_last_tick_line = None
                     pos = end_idx + 3
             elif code_span_ticks > 0:
                 close_end = _find_exact_tick_run(raw_line, pos, code_span_ticks)
@@ -516,8 +519,8 @@ def _scan_markdown_lines(
                         out_parts.append(raw_line[pos:code_end])
                         pos = code_end
                         continue
-                    if para_last_tick_line is None:
-                        para_last_tick_line = _index_paragraph_tick_runs(lines, line_idx)
+                    if para_last_tick_line is None or line_idx >= para_end_idx:
+                        para_last_tick_line, para_end_idx = _index_paragraph_tick_runs(lines, line_idx)
                     if para_last_tick_line.get(tick_len, -1) > line_idx:
                         code_span_ticks = tick_len
                         out_parts.append(raw_line[pos:])
@@ -907,7 +910,7 @@ def validate_single_report(
                 return f"Author audit commitment was posted after peer audit for {short_head}."
             if author_created_dt <= earliest_peer_dt or author_created_dt <= latest_peer_dt:
                 return f"Author audit was revealed before peer audit posted for {short_head}."
-            if latest_peer_updated_dt > author_created_dt:
+            if latest_peer_updated_dt >= author_created_dt:
                 return f"Peer audit was edited after author reveal for {short_head}."
 
         nonce_matches = _unique_normalized_matches(NONCE_LINE_RE, sanitized_body)
@@ -1999,6 +2002,7 @@ def run_self_test() -> int:
         "Audited-Commit:" + (" " * 20000) + "x\n"
     )
     backtick_payload = "\n".join(f"{'`' * ((i % 20) + 1)} line {i}" for i in range(2000))
+    comment_tick_payload = "x <!--\n--> `\n" * 2000
     section_redos_peer = {
         **peer_entry,
         "body": peer_body.replace("### Findings", "### " + (" " * 20000) + "x"),
@@ -2012,6 +2016,7 @@ def run_self_test() -> int:
             reveal_entry,
             {"body": redos_payload, "author_association": "NONE", "created_at": "2026-12-09T10:15:00Z"},
             {"body": backtick_payload, "author_association": "NONE", "created_at": "2026-12-09T10:16:00Z"},
+            {"body": comment_tick_payload, "author_association": "NONE", "created_at": "2026-12-09T10:17:00Z"},
         ],
     )
     elapsed_with_auth = time.monotonic() - t0
@@ -2022,7 +2027,8 @@ def run_self_test() -> int:
         head,
         [
             {"body": redos_payload, "author_association": "NONE", "created_at": "2026-12-09T10:15:00Z"},
-            {"body": backtick_payload, "author_association": "OWNER", "created_at": "2026-12-09T10:16:00Z"},
+            {"body": comment_tick_payload, "author_association": "NONE", "created_at": "2026-12-09T10:16:00Z"},
+            {"body": backtick_payload, "author_association": "OWNER", "created_at": "2026-12-09T10:17:00Z"},
             section_redos_peer,
         ],
     )
