@@ -65,7 +65,7 @@ CMake configuration failed. Common missing dependencies:
     libkeyutils-dev libssl-dev libargon2-dev xvfb
   Fedora:        sudo dnf install gcc-c++ cmake ninja-build ccache \
     botan2-devel qt6-qtbase-devel qt6-qtsvg-devel minizip-ng-compat-devel \
-    qrencode-devel libXi-devel libXtst-devel pcsc-lite-devel libusb1-devel \
+    qrencode-devel libXi-devel libXtst-devel pcsc-lite-devel libusb1-devel openssl-devel \
     keyutils-libs-devel libargon2-devel xorg-x11-server-Xvfb
 EOF
     exit 1
