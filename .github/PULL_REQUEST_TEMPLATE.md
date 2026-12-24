@@ -17,13 +17,15 @@
 
 ---
 
-## Transparent Security Audit Template (Required PR Comment)
-> Merging into `modern-ui` requires posting a public audit comment (or PR review) covering the PR's **current** `HEAD` commit SHA so `security-audit/transparent-review` turns green. New commits require re-auditing.
+## Transparent Security Audit Template (Required PR Comments)
+> Merging into `modern-ui` requires passing `security-audit/transparent-review` on the PR's **current** `HEAD` commit SHA: **full-risk PRs** require independent `PASS` audits from **two distinct providers** (`Audit-Role: peer` posted blind first, then `Audit-Role: author` revealed from its pre-committed sealed audit); **docs- or test-only PRs** (excluding workflow/agent governance and test build/config files) qualify for **`light` mode** (one independent non-author `Audit-Role: peer` `PASS` paired with an authorized `author:` handoff). See [`docs/CROSS_AGENT_WORKFLOW.md`](../docs/CROSS_AGENT_WORKFLOW.md). New commits require re-auditing. Final preview testing and merge are always done by the human maintainer (`action-required:human`).
 
 ```markdown
 <!-- security-audit-report -->
 ## Security Audit
-- **Audited-Commit:** `<FULL_OR_SHORT_HEAD_SHA>`
+- **Audited-Commit:** `<40-char-head-sha>`
+- **Audited-By:** `<antigravity|claude|codex|human>`
+- **Audit-Role:** `<peer|author>`
 - **Audit-Status:** `PASS`
 
 ### Scope & Threat Surface

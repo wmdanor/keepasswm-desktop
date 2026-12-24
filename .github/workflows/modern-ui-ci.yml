@@ -79,6 +79,7 @@ jobs:
             libpcsclite-dev \
             libusb-1.0-0-dev \
             libkeyutils-dev \
+            libssl-dev \
             libreadline-dev \
             qt6-base-dev \
             qt6-base-dev-tools \
@@ -88,7 +89,9 @@ jobs:
             xvfb \
             xauth \
             xclip \
-            dbus-x11
+            xdotool \
+            dbus-x11 \
+            openssh-server
 
       - name: Restore ccache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -104,5 +107,23 @@ jobs:
       - name: Build all targets (zero warnings)
         run: cmake --build build -j"$(nproc)"
 
-      - name: Run full test suite (unit + Xvfb GUI + smoke)
-        run: ./scripts/dev/test.sh all
+      - name: Run unit, GUI, and smoke test suites
+        run: |
+          ./scripts/dev/test.sh unit
+          ./scripts/dev/test.sh gui
+          ./scripts/dev/test.sh smoke
+
+      - name: Run real-app black-box E2E tests (Xvfb)
+        run: ./scripts/dev/test.sh e2e
+
+      - name: Run visual/layout regression audit & capture screenshots
+        run: ./scripts/dev/capture-modern.sh --check-layout "$RUNNER_TEMP/modern-screenshots"
+
+      - name: Upload Modern GUI screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: modern-gui-screenshots
+          path: ${{ runner.temp }}/modern-screenshots/*.png
+          retention-days: 14
+          if-no-files-found: ignore

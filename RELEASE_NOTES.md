@@ -17,16 +17,35 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 - KeePassXC Modern AppImages do not offer this release in the in-app updater, because it only accepts files with the old name. Download the first KeePassWM AppImage by hand.
 - Database fields, `keepassxc-cli`, `keepassxc-proxy`, the browser server socket and the names in the source code are unchanged.
 
+### Updates
+- The repository is now `wmdanor/keepasswm-desktop`, before `wmdanor/keepassxc`. The in-app updater works with both names. Versions that know only the old name find no updates and need a download by hand.
+- Pull request previews can be installed from **Updates & Previews**. They are signed with their own key, which cannot sign a stable release, and the app asks for confirmation every time because the code is unreviewed. In a preview, the **Stable** tab offers the way back.
+- Stable AppImages now carry the standard AppImage update information (`wmdanor/keepasswm-desktop`), and each stable release includes a `.zsync` file. AppImageUpdate, Gear Lever, AppImageLauncher and other tools that read it can find and install new versions; tools that use zsync download only the changed parts. These tools do not check the Ed25519 release signature (the built-in updater still does). Pull request previews carry no update information, and the information in a stable AppImage never points to a preview. An AppImage from before this change has no update information and needs one update via the built-in updater or by hand.
+
+### Remote sync
+- **New: direct SFTP connection.** Enter the server, user, path and an entry with an SSH key in **Database Settings > Remote Sync**. KeePassWM then connects by itself. The key is only used inside the app, so sync never asks for approval, and other programs still have to. The server is confirmed once on each computer, and sync stops if its identity changes. Existing targets keep running as custom commands. To switch, change **Connection** to **SFTP server**.
+- **New: sync with one click.** The Sync button now syncs with your main target right away. The arrow next to it opens the status, the other targets and the setup. The only target is the main one by itself. If you have several, choose it in **Database Settings > Remote Sync**.
+- **New: automatic sync.** Turn on **Sync automatically on this computer** for the main target, and KeePassWM syncs after unlocking, after saving, when the network comes back and every five minutes. It is off until you turn it on, separately on each computer. It never asks anything, waits while you edit, and pauses if the target changes until you check it.
+- An unreachable server is shown as **Server not reachable** instead of a failed sync, and automatic sync tries again soon.
+- A sync over SFTP stops when the database locks, and after ten minutes in one step, so a very slow server cannot hold it forever.
+- Syncing no longer overwrites a change that another device uploads at the same time. KeePassWM checks the file on the server again right before it replaces it, and merges again if it changed.
+- With a direct connection, an interrupted upload leaves the old file on the server intact. The new one is uploaded next to it and then replaces it in one step, with the same permissions.
+- Nothing is uploaded when the server already has everything.
+- Custom commands run exactly as before, with one more download before the upload.
+- This applies to the Modern interface. The Classic interface syncs like KeePassXC and only offers custom commands.
+
+### Modern interface
+- A new entry shows its details right after saving. Before, they could stay empty until another entry was selected, because the list was still loading when the automatic save started. Sorting, searching or selecting an entry during a save now also shows the right result.
+- An added or edited entry no longer goes missing from the list. A list update that finished during a save was lost, so the list stayed out of date. An edited entry that no longer matches the search or filter now stays in the list until you change the search or filter.
+- The sort order of the entry list is remembered after a restart and after locking. Moving an entry up or down still switches the list to **Group order**, but does not change the remembered order.
+- Menus and buttons show `&`, for example in **Updates & Previews…** and in the names of tags, groups, templates and database files.
+
 ### Auto-Type
+- The search box and buttons of the Quick Auto-Type window stay in place when nothing matches.
 - When the desktop portal refuses the global Auto-Type shortcut, the message now shows its reason and the menu entry file it needs (`io.github.wmdanor.KeePassWM.desktop`), instead of saying that there is no portal. A tool that adds AppImages to the menu must keep that file name.
 
-### AppImage Updates
-- Stable AppImages now carry the standard AppImage update information, and each stable release includes a `.zsync` file. AppImageUpdate, Gear Lever, AppImageLauncher and other tools that read it can find and install new versions. Tools that use zsync download only the changed parts.
-- These tools do not check the Ed25519 release signature. The built-in updater still does, and is unchanged.
-- Pull request previews carry no update information, and the information in a stable AppImage never points to a preview.
-- An AppImage from before this change has no update information. Update it once with the built-in updater or by hand.
-
 ### Browser Integration
+- The KeePassWM extension can now connect from Chrome, Chromium, Brave (including Brave Origin), Edge, Vivaldi and a custom browser. Turn the browser on in **Settings → Browser Integration**.
 - Large vault lists no longer cut the browser's connection. `keepassxc-proxy` now passes on whole messages, however the data arrives from the app.
 
 ### Upstream Sync

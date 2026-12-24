@@ -26,6 +26,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
@@ -72,11 +75,12 @@ namespace
                                 const QString& arch = QStringLiteral("x86_64"),
                                 const QString& assetName = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage"),
                                 qint64 assetSize = 12345678,
-                                const QString& assetSha256 = QString(64, QLatin1Char('a')))
+                                const QString& assetSha256 = QString(64, QLatin1Char('a')),
+                                const QString& repo = QStringLiteral("wmdanor/keepassxc"))
     {
         QJsonObject obj;
         obj.insert(QStringLiteral("schema"), QString::fromLatin1(ModernReleaseUpdateHelper::ManifestSchema));
-        obj.insert(QStringLiteral("repo"), QStringLiteral("wmdanor/keepassxc"));
+        obj.insert(QStringLiteral("repo"), repo);
         obj.insert(QStringLiteral("channel"), channel);
         obj.insert(QStringLiteral("tag"), tag);
         obj.insert(QStringLiteral("version"), version);
@@ -127,6 +131,78 @@ namespace
         rel.hasSigningAssets = true;
         return rel;
     }
+
+#ifdef KPXC_FEATURE_UPDATES
+    class FakeReply : public QNetworkReply
+    {
+    public:
+        FakeReply(const QNetworkRequest& request, int status, QByteArray body, QObject* parent)
+            : QNetworkReply(parent)
+            , m_body(std::move(body))
+        {
+            setRequest(request);
+            setUrl(request.url());
+            setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+            if (status == 404) {
+                setError(ContentNotFoundError, QStringLiteral("Not found"));
+            }
+            open(ReadOnly);
+            QTimer::singleShot(0, this, [this] {
+                emit readyRead();
+                setFinished(true);
+                emit finished();
+            });
+        }
+
+        void abort() override
+        {
+        }
+
+        qint64 bytesAvailable() const override
+        {
+            return m_body.size() + QNetworkReply::bytesAvailable();
+        }
+
+    protected:
+        qint64 readData(char* data, qint64 maxSize) override
+        {
+            const auto size = std::min<qint64>(maxSize, m_body.size());
+            std::copy_n(m_body.constData(), size, data);
+            m_body.remove(0, size);
+            return size;
+        }
+
+    private:
+        QByteArray m_body;
+    };
+
+    // Answers for a repository that has the given name, and with 404 for every other address
+    class FakeGitHub : public QNetworkAccessManager
+    {
+    public:
+        explicit FakeGitHub(const QString& repo)
+            : m_path(QStringLiteral("/repos/%1/releases").arg(repo))
+        {
+        }
+
+        QStringList requestedPaths;
+        QHash<QString, QByteArray> files;
+
+    protected:
+        QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
+        {
+            const auto path = request.url().path();
+            requestedPaths << path;
+            if (files.contains(path)) {
+                return new FakeReply(request, 200, files.value(path), this);
+            }
+            return path == m_path ? new FakeReply(request, 200, "[]", this) : new FakeReply(request, 404, "{}", this);
+        }
+
+    private:
+        QString m_path;
+    };
+#endif
 } // namespace
 
 class TestModernUpdater : public QObject
@@ -135,7 +211,11 @@ class TestModernUpdater : public QObject
 
 private slots:
     void testUrlAndActorAllowlists();
+    void testRepositoryRename_data();
+    void testRepositoryRename();
     void testEd25519ManifestVerificationAndBindings();
+    void testPreviewKeyIsSeparate();
+    void testInstallRefusesPreviewOfUnknownKey();
     void testReleasesJsonParsingAndState();
     void testAutoCheckThrottleAndBannerLogic();
     void testAppImageHeaderValidation();
@@ -214,6 +294,63 @@ void TestModernUpdater::testUrlAndActorAllowlists()
         QUrl(QStringLiteral("https://github.com/other/repo/releases"))));
     QVERIFY(!ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(
         QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases?foo=bar"))));
+}
+
+void TestModernUpdater::testRepositoryRename_data()
+{
+    QTest::addColumn<QString>("repo");
+    QTest::addColumn<bool>("trusted");
+
+    QTest::newRow("before the rename") << QStringLiteral("wmdanor/keepassxc") << true;
+    QTest::newRow("after the rename") << QStringLiteral("wmdanor/keepasswm-desktop") << true;
+    QTest::newRow("another repository") << QStringLiteral("wmdanor/keepasswm-android") << false;
+    QTest::newRow("another owner") << QStringLiteral("other/keepasswm-desktop") << false;
+}
+
+void TestModernUpdater::testRepositoryRename()
+{
+    QFETCH(QString, repo);
+    QFETCH(bool, trusted);
+
+    const auto release = makeStableRelease();
+    const auto& asset = release.appImageAsset;
+    const auto webUrl = QStringLiteral("https://github.com/") + repo;
+    QCOMPARE(ModernReleaseUpdateHelper::isTrustedReleaseAssetUrl(
+                 QUrl(QStringLiteral("%1/releases/download/%2/%3").arg(webUrl, release.tagName, asset.name)),
+                 release.tagName,
+                 asset.name),
+             trusted);
+    QCOMPARE(ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(QUrl(webUrl + QStringLiteral("/releases"))), trusted);
+    QCOMPARE(ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(QUrl(webUrl + QStringLiteral("/pull/34"))), trusted);
+
+    const auto kp = generateTestKeyPair();
+    const auto manifest = makeManifestJson(QStringLiteral("stable"),
+                                           release.tagName,
+                                           release.versionName,
+                                           release.buildNumber,
+                                           release.commitSha,
+                                           QStringLiteral("x86_64"),
+                                           asset.name,
+                                           asset.size,
+                                           asset.sha256Digest,
+                                           repo);
+    QString error;
+    QCOMPARE(ModernReleaseUpdateHelper::parseAndVerifySignedManifest(
+                 manifest, signBase64(kp, manifest), release, makeTestIdentity(kp.pubBytes), nullptr, &error),
+             trusted);
+
+#ifdef KPXC_FEATURE_UPDATES
+    // The API is asked under each known name, so a rename needs no new app version
+    FakeGitHub github(repo);
+    ModernAppUpdater updater(nullptr, &github);
+    QSignalSpy fetched(&updater, &ModernAppUpdater::releasesFetched);
+    QSignalSpy failed(&updater, &ModernAppUpdater::fetchFailed);
+    updater.fetchReleases();
+    QTRY_COMPARE(fetched.count() + failed.count(), 1);
+    QCOMPARE(fetched.count(), trusted ? 1 : 0);
+    QVERIFY(!updater.isBusy());
+    QVERIFY(github.requestedPaths.size() <= 2);
+#endif
 }
 
 void TestModernUpdater::testEd25519ManifestVerificationAndBindings()
@@ -307,6 +444,104 @@ void TestModernUpdater::testEd25519ManifestVerificationAndBindings()
                                                        QString(64, QLatin1Char('a'))));
     QVERIFY(!ModernReleaseUpdateHelper::sha256HexEquals(QString(64, QLatin1Char('a')), QString(64, QLatin1Char('b'))));
     QVERIFY(!ModernReleaseUpdateHelper::sha256HexEquals(QStringLiteral("abcd"), QStringLiteral("abcd")));
+}
+
+void TestModernUpdater::testPreviewKeyIsSeparate()
+{
+    const auto releaseKp = generateTestKeyPair();
+    const auto previewKp = generateTestKeyPair();
+    auto id = makeTestIdentity(releaseKp.pubBytes);
+    id.pinnedPreviewEd25519PubKey = previewKp.pubBytes;
+
+    const auto stable = makeStableRelease();
+    auto preview = stable;
+    preview.channel = ModernReleaseUpdateHelper::ReleaseChannel::Preview;
+    preview.tagName = QStringLiteral("pr-34");
+    preview.prNumber = 34;
+    preview.versionName = QStringLiteral("2.8.0-wm.0-pr.34.12");
+    preview.buildNumber = 12;
+    preview.appImageAsset.name = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
+
+    const QByteArray stableManifest = makeManifestJson();
+    const QByteArray previewManifest = makeManifestJson(QStringLiteral("preview"),
+                                                        preview.tagName,
+                                                        preview.versionName,
+                                                        preview.buildNumber,
+                                                        preview.commitSha,
+                                                        QStringLiteral("x86_64"),
+                                                        preview.appImageAsset.name);
+    const auto verify = [](const QByteArray& manifest,
+                           const TestKeyPair& signer,
+                           const ModernReleaseUpdateHelper::ReleaseInfo& release,
+                           const ModernReleaseUpdateHelper::CurrentAppIdentity& identity) {
+        return ModernReleaseUpdateHelper::parseAndVerifySignedManifest(
+            manifest, signBase64(signer, manifest), release, identity, nullptr);
+    };
+
+    // Each key works for its own channel
+    QVERIFY(verify(stableManifest, releaseKp, stable, id));
+    QVERIFY(verify(previewManifest, previewKp, preview, id));
+
+    // The preview key must never sign a stable release, and the release key never signs a preview
+    QVERIFY(!verify(stableManifest, previewKp, stable, id));
+    QVERIFY(!verify(previewManifest, releaseKp, preview, id));
+
+    // A correctly signed preview is not accepted in place of a stable release
+    QVERIFY(!verify(previewManifest, previewKp, stable, id));
+
+    // A build without a preview key installs no previews, but still verifies stable releases
+    id.pinnedPreviewEd25519PubKey.clear();
+    QVERIFY(!id.canVerify(ModernReleaseUpdateHelper::ReleaseChannel::Preview));
+    QVERIFY(!verify(previewManifest, previewKp, preview, id));
+    QVERIFY(verify(stableManifest, releaseKp, stable, id));
+
+    // A preview that is installed finds the way back to stable
+    id.channel = QStringLiteral("preview");
+    id.releaseTag = preview.tagName;
+    QCOMPARE(ModernReleaseUpdateHelper::evaluateInstallState(stable, id),
+             ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel);
+    QVERIFY(verify(stableManifest, releaseKp, stable, id));
+}
+
+void TestModernUpdater::testInstallRefusesPreviewOfUnknownKey()
+{
+#ifndef KPXC_FEATURE_UPDATES
+    QSKIP("Update checks are disabled in this build");
+#else
+    const auto unknownKp = generateTestKeyPair();
+    auto preview = makeStableRelease();
+    preview.channel = ModernReleaseUpdateHelper::ReleaseChannel::Preview;
+    preview.tagName = QStringLiteral("pr-34");
+    preview.appImageAsset.name = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
+    const auto setAsset = [&preview](ModernReleaseUpdateHelper::ReleaseAsset& asset, const QString& suffix) {
+        asset.name = preview.appImageAsset.name + suffix;
+        asset.size = 100;
+        asset.downloadUrl = QUrl(
+            QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/releases/download/pr-34/%1").arg(asset.name));
+    };
+    setAsset(preview.manifestAsset, QStringLiteral(".manifest.json"));
+    setAsset(preview.signatureAsset, QStringLiteral(".manifest.json.sig"));
+    setAsset(preview.appImageAsset, {});
+
+    FakeGitHub github(QStringLiteral("wmdanor/keepasswm-desktop"));
+    const QByteArray manifest = makeManifestJson(QStringLiteral("preview"), preview.tagName);
+    github.files.insert(preview.manifestAsset.downloadUrl.path(), manifest);
+    github.files.insert(preview.signatureAsset.downloadUrl.path(), signBase64(unknownKp, manifest));
+
+    ModernAppUpdater updater(nullptr, &github);
+    QSignalSpy failed(&updater, &ModernAppUpdater::installFailed);
+    updater.startInstall(preview, QStringLiteral("/nonexistent/KeePassWM.AppImage"));
+    QTRY_COMPARE(failed.count(), 1);
+    const QString error = failed.first().first().toString();
+    if (ModernReleaseUpdateHelper::CurrentAppIdentity::current().canVerify(preview.channel)) {
+        QVERIFY2(error.contains(QStringLiteral("signature verification failed")), qPrintable(error));
+    } else {
+        QVERIFY2(error.contains(QStringLiteral("preview signing key")), qPrintable(error));
+        QVERIFY(github.requestedPaths.isEmpty());
+    }
+    // The AppImage itself is never downloaded
+    QVERIFY(!github.requestedPaths.contains(preview.appImageAsset.downloadUrl.path()));
+#endif
 }
 
 void TestModernUpdater::testReleasesJsonParsingAndState()
@@ -457,8 +692,7 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
     QCOMPARE(catalog->previewReleases.at(0).prNumber, 34);
     QCOMPARE(catalog->previewReleases.at(0).prTitle, QStringLiteral("Fix Wayland Auto-Type Shift Latch"));
     QCOMPARE(catalog->previewReleases.at(0).buildNumber, 42);
-    // A preview stays uninstallable even when it carries manifest and signature files
-    QVERIFY(!catalog->previewReleases.at(0).hasSigningAssets);
+    QVERIFY(catalog->previewReleases.at(0).hasSigningAssets);
     QVERIFY(catalog->stableReleases.at(0).hasSigningAssets);
     // The .zsync file is for AppImage managers. The app must still pick the signed AppImage.
     QCOMPARE(catalog->stableReleases.at(0).appImageAsset.name, QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage"));
@@ -578,6 +812,11 @@ void TestModernUpdater::testPinnedReleaseSigningKey()
     QVERIFY(identity.hasPinnedKey());
     QCOMPARE(identity.pinnedEd25519PubKey, parsed);
     QVERIFY(!ModernReleaseUpdateHelper::formatPublicKeyFingerprint(parsed).isEmpty());
+
+    // The preview key may be unset, but must never be the release key
+    QCOMPARE(identity.pinnedPreviewEd25519PubKey,
+             ModernReleaseUpdateHelper::parseEd25519PublicKeyHex(QStringLiteral(KEEPASSXC_MODERN_PREVIEW_PUBKEY)));
+    QVERIFY(identity.pinnedPreviewEd25519PubKey != identity.pinnedEd25519PubKey);
 }
 
 QTEST_GUILESS_MAIN(TestModernUpdater)

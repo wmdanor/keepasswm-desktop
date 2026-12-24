@@ -42,6 +42,8 @@ public:
     };
 
     RemoteResult download(const RemoteParams* params);
+    // Deletes a downloaded file and its folder, which otherwise stay until exit
+    static void removeDownload(const QString& filePath);
     RemoteResult upload(const QString& filePath, const RemoteParams* params);
 
     // Used for testing only

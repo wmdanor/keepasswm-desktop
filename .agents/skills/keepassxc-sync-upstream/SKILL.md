@@ -26,7 +26,7 @@ Understand *why* a clean `git merge` is NOT sufficient on this fork:
 ## Non-Negotiable Fork Guardrails
 
 Never break these invariants during conflict resolution or integration:
-1. **Single-branch & upstream hygiene:** Never edit upstream `CHANGELOG.md` (record fork notes in `RELEASE_NOTES.md` only). Never rewrite shared upstream history on `develop`.
+1. **Single-branch & upstream hygiene:** Never edit upstream `CHANGELOG.md` (record fork notes in `RELEASE_NOTES.md` only). `README.md` describes KeePassWM, so keep the fork's version when upstream changes it. Never rewrite shared upstream history on `develop`.
 2. **Runtime theme-switch crash fix:** Keep `BaseStyle::applicationStyleSheet()` clearing/application **outside** `QApplication::setStyle()` (never call `app->setStyleSheet(...)` inside `QStyle::polish(QApplication*)`, which causes `ImportWizard`/`QGroupBox` crashes on `applyFontSize()`).
 3. **Null-`MainWindow` safety:** When running the Modern frontend, Classic `MainWindow` does not exist (`getMainWindow()` returns `nullptr`). Preserve all existing null-`MainWindow` guards AND audit all new upstream code for unguarded `MainWindow` dereferences.
 4. **Restart flags & single-instance lock:** Preserve `--config`, `--localconfig`, and `--allow-screencapture` across `RESTART_EXITCODE` in `src/main.cpp`, and keep single-instance `--lock` routed through `Application::lockRequested`.
@@ -128,7 +128,7 @@ Run the full repository verification gate (per `AGENTS.md`):
 
 ### Phase 6: Finalize Documentation, PR & Audit Gate
 - Update `RELEASE_NOTES.md` (never `CHANGELOG.md`) with the new upstream base SHA/version and a concise summary of integrated Modern GUI / `VaultSession` updates.
-- Verify `./scripts/dev/security-hygiene.sh --base $PRE_SYNC_HEAD` and `./scripts/dev/test.sh all` pass cleanly, and push your `sync/<target-slug>` branch to open a PR targeting `modern-ui` (post a transparent Security Audit PR review/comment matching the HEAD commit SHA for the `security-audit/transparent-review` gate).
+- Verify `./scripts/dev/security-hygiene.sh --base $PRE_SYNC_HEAD` and `./scripts/dev/test.sh all` pass cleanly, push your `sync/<target-slug>` branch, open a PR targeting `modern-ui`, wait for CI to go green, and complete the full-risk cross-agent workflow in `docs/CROSS_AGENT_WORKFLOW.md` (isolated sub-agent `Audit-Role: author` audit sealed via `--seal`, `<!-- agent-handoff:v1 ... -->` issue comment + `action-required:<peer>` label for blind `Audit-Role: peer` review/audit, post-peer verbatim reveal, and handoff to `action-required:human` for maintainer merge — agents never merge PRs).
 - Verify `git status --short` is clean and summarize:
   - Upstream range synced (`OLD_UPSTREAM_BASE..NEW_UPSTREAM_TARGET`) & rollback SHA (`PRE_SYNC_HEAD`)
   - Conflicts resolved

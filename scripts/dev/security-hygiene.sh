@@ -239,7 +239,9 @@ import sys
 FORK_WORKFLOWS = (
     ".github/workflows/modern-ui-ci.yml",
     ".github/workflows/modern-ui-release.yml",
+    ".github/workflows/modern-ui-preview.yml",
     ".github/workflows/security-audit-gate.yml",
+    ".github/workflows/cross-agent-timeout.yml",
 )
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 errors = []
@@ -272,6 +274,48 @@ PY
 if [[ -f "scripts/dev/sign-release-manifest.py" ]]; then
     python3 scripts/dev/sign-release-manifest.py --self-test || fail "Ed25519 manifest signer self-test failed."
 fi
+
+# 5. Verify AppImage update-information release invariants (stable-only, current repo, matching asset glob)
+python3 - <<'PY' || fail "AppImage update-information invariant check failed."
+import fnmatch
+import re
+import sys
+
+EXPECTED_UPDATE_INFO = "gh-releases-zsync|wmdanor|keepasswm-desktop|latest|KeePassWM-*-x86_64.AppImage.zsync"
+release_wf = ".github/workflows/modern-ui-release.yml"
+preview_wf = ".github/workflows/modern-ui-preview.yml"
+errors = []
+
+with open(release_wf, encoding="utf-8") as fh:
+    release_text = fh.read()
+
+matches = re.findall(r'update_info=([^\s"\']+)', release_text)
+non_empty = [m for m in matches if m]
+if non_empty != [EXPECTED_UPDATE_INFO]:
+    errors.append(
+        f"{release_wf}: expected single non-empty update_info={EXPECTED_UPDATE_INFO!r}, found {non_empty!r}"
+    )
+
+if "gh-releases-zsync|wmdanor|keepassxc|" in release_text:
+    errors.append(f"{release_wf}: stale keepassxc repository name in gh-releases-zsync update_info")
+
+pattern = EXPECTED_UPDATE_INFO.rsplit("|", 1)[-1]
+sample_stable = "KeePassWM-2.8.0-wm.1-x86_64.AppImage.zsync"
+if not fnmatch.fnmatchcase(sample_stable, pattern):
+    errors.append(f"{release_wf}: sample stable asset {sample_stable!r} does not match pattern {pattern!r}")
+
+with open(preview_wf, encoding="utf-8") as fh:
+    preview_text = fh.read()
+for forbidden in ("update_info", "--update-info", "--updateinformation", ".zsync"):
+    if forbidden in preview_text:
+        errors.append(f"{preview_wf}: preview workflow must not reference {forbidden!r}")
+
+if errors:
+    for e in errors:
+        print(f"ERROR: {e}", file=sys.stderr)
+    sys.exit(1)
+print("OK [appimage update-info]: verified stable-only wmdanor/keepasswm-desktop latest update info.")
+PY
 
 if [[ "$failures" -ne 0 ]]; then
     exit 1

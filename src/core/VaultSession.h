@@ -287,6 +287,18 @@ public:
         QString credentialId;
     };
 
+    // A website or Android app an entry belongs to, in addition to its main URL
+    struct LinkItem
+    {
+        // Empty until the link is saved
+        QString key;
+        // The URL, or the package name of an app
+        QString value;
+        bool app = false;
+        // The app was verified for a passkey, so its signing certificate is stored next to it
+        bool verified = false;
+    };
+
     struct AutoTypeAssociationItem
     {
         QString window;
@@ -332,7 +344,7 @@ public:
         bool browserSkipAutoSubmit = false;
         bool browserOnlyHttpAuth = false;
         bool browserNotHttpAuth = false;
-        QStringList browserAdditionalUrls;
+        QList<LinkItem> links;
         bool isFavorite = false;
         bool expiringSoon = false;
     };
@@ -384,6 +396,7 @@ public:
         ModifiedDesc,
         CreatedDesc
     };
+    Q_ENUM(SortOrder)
 
     struct CloneOptions
     {
@@ -402,6 +415,8 @@ public:
         bool onlyWithUrl = false;
         SortOrder sort = SortOrder::Default;
         QString templateId = {};
+        // A regular entry that is listed even if it does not match, such as one that was just edited
+        QUuid alwaysIncludeId = {};
     };
 
     struct EntryIndexRecord
@@ -465,10 +480,14 @@ public:
         bool browserSkipAutoSubmit = false;
         bool browserOnlyHttpAuth = false;
         bool browserNotHttpAuth = false;
-        QStringList browserAdditionalUrls;
+        bool updateLinks = false;
+        QList<LinkItem> links;
         QMap<QString, QByteArray> attachmentsToAdd;
         QStringList attachmentsToRemove;
     };
+
+    // Parses what a user typed: a URL, or "androidapp://" followed by a package name
+    static LinkItem parseLink(const QString& text);
 
     enum class ReferenceHandling
     {

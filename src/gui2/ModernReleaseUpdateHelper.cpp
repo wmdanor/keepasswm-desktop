@@ -227,6 +227,16 @@ QString ModernReleaseUpdateHelper::currentArch()
 #endif
 }
 
+QList<QUrl> ModernReleaseUpdateHelper::releasesApiUrls()
+{
+    QList<QUrl> urls;
+    for (const auto* name : RepositoryNames) {
+        urls.append(QUrl(QStringLiteral("https://api.github.com/repos/%1/%2/releases?per_page=25")
+                             .arg(QLatin1String(RepositoryOwner), QLatin1String(name))));
+    }
+    return urls;
+}
+
 ModernReleaseUpdateHelper::CurrentAppIdentity ModernReleaseUpdateHelper::CurrentAppIdentity::current()
 {
     CurrentAppIdentity id;
@@ -242,6 +252,7 @@ ModernReleaseUpdateHelper::CurrentAppIdentity ModernReleaseUpdateHelper::Current
     }
     id.releaseTag = QStringLiteral(KEEPASSXC_MODERN_RELEASE_TAG).trimmed();
     id.pinnedEd25519PubKey = parseEd25519PublicKeyHex(QStringLiteral(KEEPASSXC_MODERN_UPDATE_PUBKEY));
+    id.pinnedPreviewEd25519PubKey = parseEd25519PublicKeyHex(QStringLiteral(KEEPASSXC_MODERN_PREVIEW_PUBKEY));
     id.arch = currentArch();
 
     const QString envAppImage = qEnvironmentVariable("APPIMAGE").trimmed();
@@ -281,10 +292,12 @@ bool ModernReleaseUpdateHelper::isTrustedReleaseAssetUrl(const QUrl& url,
     if (hasPathTraversalToken(encodedPath, decodedPath)) {
         return false;
     }
-    const QString expectedPath =
-        QStringLiteral("/%1/%2/releases/download/%3/%4")
-            .arg(QLatin1String(RepositoryOwner), QLatin1String(RepositoryName), expectedTag, expectedAssetName);
-    return encodedPath == expectedPath && decodedPath == expectedPath;
+    return std::any_of(std::begin(RepositoryNames), std::end(RepositoryNames), [&](const char* name) {
+        const QString expectedPath =
+            QStringLiteral("/%1/%2/releases/download/%3/%4")
+                .arg(QLatin1String(RepositoryOwner), QLatin1String(name), expectedTag, expectedAssetName);
+        return encodedPath == expectedPath && decodedPath == expectedPath;
+    });
 }
 
 bool ModernReleaseUpdateHelper::isTrustedDownloadRedirectUrl(const QUrl& url,
@@ -319,8 +332,9 @@ bool ModernReleaseUpdateHelper::isTrustedGitHubWebUrl(const QUrl& url)
     if (hasPathTraversalToken(encodedPath, decodedPath) || encodedPath != decodedPath) {
         return false;
     }
-    static const QRegularExpression releasesRe(QStringLiteral("^/wmdanor/keepassxc/releases(/tag/[A-Za-z0-9._-]+)?$"));
-    static const QRegularExpression prRe(QStringLiteral("^/wmdanor/keepassxc/pull/[1-9][0-9]*$"));
+    static const QRegularExpression releasesRe(
+        QStringLiteral("^/wmdanor/(keepasswm-desktop|keepassxc)/releases(/tag/[A-Za-z0-9._-]+)?$"));
+    static const QRegularExpression prRe(QStringLiteral("^/wmdanor/(keepasswm-desktop|keepassxc)/pull/[1-9][0-9]*$"));
     return releasesRe.match(decodedPath).hasMatch() || prRe.match(decodedPath).hasMatch();
 }
 
@@ -448,7 +462,8 @@ bool ModernReleaseUpdateHelper::parseAndVerifySignedManifest(const QByteArray& m
     }
 
     // Verify signature strictly BEFORE trusting any field inside the JSON manifest.
-    if (!verifyEd25519Signature(manifestBytes, signatureBytes, identity.pinnedEd25519PubKey, errorOut)) {
+    if (!verifyEd25519Signature(
+            manifestBytes, signatureBytes, identity.pinnedKeyFor(expectedRelease.channel), errorOut)) {
         return false;
     }
 
@@ -481,17 +496,18 @@ bool ModernReleaseUpdateHelper::parseAndVerifySignedManifest(const QByteArray& m
     m.assetSize = parseStrictPositiveInt64(obj.value(QStringLiteral("asset_size")), &sizeOk);
 
     // Bind manifest schema, repository slug, architecture, channel, and tag to expected release.
-    const QString expectedRepo =
-        QStringLiteral("%1/%2").arg(QLatin1String(RepositoryOwner), QLatin1String(RepositoryName));
+    const bool isOurRepo = std::any_of(std::begin(RepositoryNames), std::end(RepositoryNames), [&m](const char* name) {
+        return m.repo == QStringLiteral("%1/%2").arg(QLatin1String(RepositoryOwner), QLatin1String(name));
+    });
     if (m.schema != QLatin1String(ManifestSchema)) {
         if (errorOut) {
             *errorOut = QStringLiteral("Unsupported release manifest schema.");
         }
         return false;
     }
-    if (m.repo != expectedRepo) {
+    if (!isOurRepo) {
         if (errorOut) {
-            *errorOut = QStringLiteral("Release manifest repository does not match wmdanor/keepassxc.");
+            *errorOut = QStringLiteral("Release manifest belongs to a different repository.");
         }
         return false;
     }
@@ -879,9 +895,7 @@ ModernReleaseUpdateHelper::parseReleasesJson(const QByteArray& jsonBytes,
         info.appImageAsset = validAssetsByName.value(chosenAppImageName);
         const QString manifestName = chosenAppImageName + QStringLiteral(".manifest.json");
         const QString sigName = manifestName + QStringLiteral(".sig");
-        // Previews contain unreviewed code and are never signed, so the app must not install one.
-        if (info.channel == ReleaseChannel::Stable && validAssetsByName.contains(manifestName)
-            && validAssetsByName.contains(sigName)) {
+        if (validAssetsByName.contains(manifestName) && validAssetsByName.contains(sigName)) {
             info.manifestAsset = validAssetsByName.value(manifestName);
             info.signatureAsset = validAssetsByName.value(sigName);
             info.hasSigningAssets =

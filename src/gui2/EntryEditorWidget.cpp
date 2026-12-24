@@ -232,7 +232,7 @@ EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
            details.browserSkipAutoSubmit,
            details.browserOnlyHttpAuth,
            details.browserNotHttpAuth,
-           details.browserAdditionalUrls,
+           details.links,
            autoSave);
 }
 
@@ -319,7 +319,7 @@ void EntryEditorWidget::initUi(const QString& heading,
                                bool browserSkipAutoSubmit,
                                bool browserOnlyHttpAuth,
                                bool browserNotHttpAuth,
-                               const QStringList& browserAdditionalUrls,
+                               const QList<VaultSession::LinkItem>& links,
                                bool autoSave)
 {
     m_iconNumber = initialIconNumber;
@@ -330,7 +330,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_selectedTemplateId = initialTemplateId;
     m_existingAttachments = attachments;
     m_autoTypeAssociations = autoTypeAssociations;
-    m_browserAdditionalUrls = browserAdditionalUrls;
+    m_links = links;
 
     m_strengthTimer.setSingleShot(true);
     m_strengthTimer.setInterval(60);
@@ -625,12 +625,12 @@ void EntryEditorWidget::initUi(const QString& heading,
         const auto limit = std::min<int>(vaultTags.size(), 12);
         for (int i = 0; i < limit; ++i) {
             const auto& tag = vaultTags.at(i);
-            auto* button = new QPushButton(tag, tagsWrap);
+            auto* button = new QPushButton(ModernTheme::plainActionText(tag), tagsWrap);
             button->setCheckable(true);
             button->setChecked(entryTags.contains(tag));
             button->setProperty("role", QStringLiteral("filterChip"));
             tagSuggestions->addWidget(button);
-            m_tagButtons.append(button);
+            m_tagButtons.insert(tag, button);
             connect(button, &QPushButton::clicked, this, [this, tag](bool checked) {
                 auto current = parseTagsText(m_tagsEdit->text());
                 if (checked) {
@@ -718,6 +718,7 @@ void EntryEditorWidget::initUi(const QString& heading,
 
     fieldsCardLayout->addWidget(bottomFormHost);
     body->addWidget(fieldsCard);
+    body->addWidget(createLinksCard(panel));
 
     QList<VaultSession::Field> extraCustomFields;
     for (const auto& field : fields) {
@@ -909,8 +910,8 @@ void EntryEditorWidget::initUi(const QString& heading,
 
 #ifdef KPXC_FEATURE_BROWSER
     {
-        const bool hasBrowserCustom = browserHideEntry || browserSkipAutoSubmit || browserOnlyHttpAuth
-                                      || browserNotHttpAuth || !m_browserAdditionalUrls.isEmpty();
+        const bool hasBrowserCustom =
+            browserHideEntry || browserSkipAutoSubmit || browserOnlyHttpAuth || browserNotHttpAuth;
         auto* browserCard = new QFrame(panel);
         browserCard->setObjectName(QStringLiteral("editorBrowserCard"));
         browserCard->setProperty("card", true);
@@ -959,33 +960,7 @@ void EntryEditorWidget::initUi(const QString& heading,
         m_browserNotHttpAuthCheck->setChecked(browserNotHttpAuth);
         browserLayout->addWidget(m_browserNotHttpAuthCheck);
 
-        browserLayout->addWidget(makeLabel(tr("Additional URLs"), m_browserContainer, QStringLiteral("fieldLabel")));
-        m_browserUrlsList = new QListWidget(m_browserContainer);
-        m_browserUrlsList->setObjectName(QStringLiteral("editorBrowserUrlsList"));
-        m_browserUrlsList->setMaximumHeight(95);
-        browserLayout->addWidget(m_browserUrlsList);
-
-        auto* urlRow = new QHBoxLayout;
-        urlRow->setSpacing(6);
-        m_browserUrlInput = new QLineEdit(m_browserContainer);
-        m_browserUrlInput->setObjectName(QStringLiteral("editorBrowserUrlInput"));
-        m_browserUrlInput->setPlaceholderText(tr("https://login.example.com"));
-        urlRow->addWidget(m_browserUrlInput, 1);
-
-        m_browserAddUrl = new QPushButton(tr("Add"), m_browserContainer);
-        m_browserAddUrl->setObjectName(QStringLiteral("editorBrowserAddUrl"));
-        m_browserAddUrl->setProperty("role", QStringLiteral("subtleAction"));
-        urlRow->addWidget(m_browserAddUrl);
-
-        m_browserRemoveUrl = new QPushButton(tr("Remove"), m_browserContainer);
-        m_browserRemoveUrl->setObjectName(QStringLiteral("editorBrowserRemoveUrl"));
-        m_browserRemoveUrl->setProperty("role", QStringLiteral("subtleAction"));
-        m_browserRemoveUrl->setEnabled(false);
-        urlRow->addWidget(m_browserRemoveUrl);
-        browserLayout->addLayout(urlRow);
-
         cardLayout->addWidget(m_browserContainer);
-        rebuildBrowserUrlsUi();
         body->addWidget(cardFrame);
 
         connect(m_browserToggle, &QPushButton::toggled, this, [this](bool expanded) {
@@ -1013,30 +988,6 @@ void EntryEditorWidget::initUi(const QString& heading,
             }
             m_browserChanged = true;
             markDirty();
-        });
-        connect(m_browserUrlsList, &QListWidget::currentRowChanged, this, [this](int row) {
-            m_browserRemoveUrl->setEnabled(row >= 0);
-        });
-        connect(m_browserAddUrl, &QPushButton::clicked, this, [this] {
-            const auto urlText = m_browserUrlInput->text().trimmed();
-            if (urlText.isEmpty()) {
-                return;
-            }
-            m_browserAdditionalUrls.append(urlText);
-            m_browserUrlInput->clear();
-            m_browserChanged = true;
-            markDirty();
-            rebuildBrowserUrlsUi();
-        });
-        connect(m_browserRemoveUrl, &QPushButton::clicked, this, [this] {
-            const int row = m_browserUrlsList->currentRow();
-            if (row < 0 || row >= m_browserAdditionalUrls.size()) {
-                return;
-            }
-            m_browserAdditionalUrls.removeAt(row);
-            m_browserChanged = true;
-            markDirty();
-            rebuildBrowserUrlsUi();
         });
     }
 #else
@@ -2094,16 +2045,24 @@ VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
             && ((m_browserHideCheck && m_browserHideCheck->isChecked())
                 || (m_browserSkipAutoSubmitCheck && m_browserSkipAutoSubmitCheck->isChecked())
                 || (m_browserOnlyHttpAuthCheck && m_browserOnlyHttpAuthCheck->isChecked())
-                || (m_browserNotHttpAuthCheck && m_browserNotHttpAuthCheck->isChecked())
-                || !m_browserAdditionalUrls.isEmpty()))) {
+                || (m_browserNotHttpAuthCheck && m_browserNotHttpAuthCheck->isChecked())))) {
         edit.updateBrowserSettings = true;
         edit.browserHideEntry = m_browserHideCheck && m_browserHideCheck->isChecked();
         edit.browserSkipAutoSubmit = m_browserSkipAutoSubmitCheck && m_browserSkipAutoSubmitCheck->isChecked();
         edit.browserOnlyHttpAuth = m_browserOnlyHttpAuthCheck && m_browserOnlyHttpAuthCheck->isChecked();
         edit.browserNotHttpAuth = m_browserNotHttpAuthCheck && m_browserNotHttpAuthCheck->isChecked();
-        edit.browserAdditionalUrls = m_browserAdditionalUrls;
     }
 #endif
+    // A link that was typed but not added yet would otherwise be lost on save
+    auto links = m_links;
+    const auto pendingLink = VaultSession::parseLink(m_linkInput->text());
+    if (!pendingLink.value.isEmpty()) {
+        links.append(pendingLink);
+    }
+    if (m_linksChanged || !pendingLink.value.isEmpty()) {
+        edit.updateLinks = true;
+        edit.links = links;
+    }
     edit.attachmentsToAdd = m_stagedAttachmentsAdd;
     edit.attachmentsToRemove = m_stagedAttachmentsRemove;
     edit.rememberCustomFieldOrder = m_customFields->orderChanged();
@@ -2253,9 +2212,9 @@ void EntryEditorWidget::updateTotpState()
 void EntryEditorWidget::syncTagButtons()
 {
     const auto current = parseTagsText(m_tagsEdit->text());
-    for (auto* button : m_tagButtons) {
-        const QSignalBlocker block(button);
-        button->setChecked(current.contains(button->text()));
+    for (auto it = m_tagButtons.cbegin(); it != m_tagButtons.cend(); ++it) {
+        const QSignalBlocker block(it.value());
+        it.value()->setChecked(current.contains(it.key()));
     }
 }
 
@@ -2282,20 +2241,104 @@ void EntryEditorWidget::rebuildAutoTypeAssociationsUi()
     }
 }
 
-void EntryEditorWidget::rebuildBrowserUrlsUi()
+QWidget* EntryEditorWidget::createLinksCard(QWidget* parent)
 {
-#ifdef KPXC_FEATURE_BROWSER
-    if (!m_browserUrlsList) {
+    auto* card = new QFrame(parent);
+    card->setObjectName(QStringLiteral("fieldCard"));
+    auto* cardLayout = new QVBoxLayout(card);
+    cardLayout->setContentsMargins(14, 12, 14, 12);
+    cardLayout->setSpacing(8);
+    cardLayout->addWidget(makeLabel(tr("WEBSITES & APPS"), card, QStringLiteral("sectionHeader")));
+
+    auto* hint = makeLabel(tr("Other websites and Android apps that use this login. Apps are filled on Android only."),
+                           card,
+                           QStringLiteral("infoText"));
+    cardLayout->addWidget(hint);
+
+    m_linksHost = new QWidget(card);
+    m_linksHost->setObjectName(QStringLiteral("editorLinksHost"));
+    m_linksLayout = new QVBoxLayout(m_linksHost);
+    m_linksLayout->setContentsMargins(0, 0, 0, 0);
+    m_linksLayout->setSpacing(6);
+    cardLayout->addWidget(m_linksHost);
+
+    auto* inputRow = new QHBoxLayout;
+    inputRow->setSpacing(6);
+    m_linkInput = new QLineEdit(card);
+    m_linkInput->setObjectName(QStringLiteral("editorLinkInput"));
+    m_linkInput->setPlaceholderText(tr("https://example.com or androidapp://com.example.app"));
+    m_linkInput->setAccessibleName(tr("Website or app to add"));
+    inputRow->addWidget(m_linkInput, 1);
+    auto* add = new QPushButton(tr("Add"), card);
+    add->setObjectName(QStringLiteral("editorLinkAdd"));
+    add->setProperty("role", QStringLiteral("subtleAction"));
+    inputRow->addWidget(add);
+    cardLayout->addLayout(inputRow);
+
+    connect(m_linkInput, &QLineEdit::textEdited, this, [this] { markDirty(); });
+    connect(add, &QPushButton::clicked, this, &EntryEditorWidget::addLinkFromInput);
+    connect(m_linkInput, &QLineEdit::returnPressed, this, &EntryEditorWidget::addLinkFromInput);
+
+    rebuildLinksUi();
+    return card;
+}
+
+void EntryEditorWidget::addLinkFromInput()
+{
+    const auto link = VaultSession::parseLink(m_linkInput->text());
+    if (link.value.isEmpty()) {
         return;
     }
-    m_browserUrlsList->clear();
-    for (const auto& url : m_browserAdditionalUrls) {
-        m_browserUrlsList->addItem(url);
+    m_links.append(link);
+    m_linksChanged = true;
+    m_linkInput->clear();
+    markDirty();
+    rebuildLinksUi();
+}
+
+void EntryEditorWidget::rebuildLinksUi()
+{
+    while (auto* item = m_linksLayout->takeAt(0)) {
+        if (auto* widget = item->widget()) {
+            widget->hide();
+            widget->deleteLater();
+        }
+        delete item;
     }
-    if (m_browserRemoveUrl) {
-        m_browserRemoveUrl->setEnabled(m_browserUrlsList->currentRow() >= 0);
+
+    for (int i = 0; i < m_links.size(); ++i) {
+        const auto& link = m_links.at(i);
+        auto* row = new QWidget(m_linksHost);
+        auto* rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(8);
+
+        auto* kind = makeLabel(link.app ? tr("Android app") : tr("Website"), row, QStringLiteral("fieldLabel"));
+        kind->setFixedWidth(90);
+        rowLayout->addWidget(kind);
+
+        // A read-only input, because a label can't wrap long URLs and would widen the whole editor
+        auto* value = new QLineEdit(link.value, row);
+        value->setObjectName(QStringLiteral("editorLinkValue"));
+        value->setReadOnly(true);
+        value->setCursorPosition(0);
+        value->setAccessibleName(kind->text());
+        rowLayout->addWidget(value, 1);
+
+        auto* remove = new QPushButton(tr("Remove"), row);
+        remove->setObjectName(QStringLiteral("editorLinkRemove"));
+        remove->setProperty("role", QStringLiteral("subtleAction"));
+        remove->setAccessibleName(tr("Remove %1").arg(link.value));
+        rowLayout->addWidget(remove);
+        connect(remove, &QPushButton::clicked, this, [this, i] {
+            m_links.removeAt(i);
+            m_linksChanged = true;
+            markDirty();
+            rebuildLinksUi();
+        });
+        m_linksLayout->addWidget(row);
     }
-#endif
+    m_linksHost->setVisible(!m_links.isEmpty());
 }
 
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -2528,7 +2571,7 @@ QWidget* EntryEditorWidget::buildSshKeyPanel(QWidget* parent)
 
     auto* genActions = new QHBoxLayout;
     genActions->setSpacing(6);
-    auto* genConfirm = new QPushButton(tr("Generate & Attach"), m_sshGenDrawer);
+    auto* genConfirm = new QPushButton(tr("Generate && Attach"), m_sshGenDrawer);
     genConfirm->setObjectName(QStringLiteral("editorSshGenConfirmButton"));
     genConfirm->setProperty("role", QStringLiteral("primaryAction"));
     auto* genCancel = new QPushButton(tr("Cancel"), m_sshGenDrawer);

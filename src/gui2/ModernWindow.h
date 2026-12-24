@@ -18,6 +18,7 @@
 #ifndef KEEPASSXC_MODERNWINDOW_H
 #define KEEPASSXC_MODERNWINDOW_H
 
+#include <QDeadlineTimer>
 #include <QHash>
 #include <QMainWindow>
 #include <QPixmap>
@@ -26,10 +27,11 @@
 #include <QSystemTrayIcon>
 #include <QTimer>
 
-#include "RemoteSyncState.h"
+#include "ClassicBridge.h"
 #include "config-keepassx.h"
 #include "core/VaultSession.h"
 #include "gui/DatabaseIcons.h"
+#include "gui/remote/RemoteSyncState.h"
 #include "keys/drivers/YubiKey.h"
 
 #include <optional>
@@ -183,10 +185,21 @@ private:
     bool saveAs();
     bool saveBackup();
     void scheduleAutoSave();
+    void runAutoSave();
     bool confirmChanges();
     bool confirmDiscardDraft();
     void syncWithRemote(const QString& profileName);
     void triggerQuickSync();
+    void
+    recordSync(const QString& profileName, const ClassicBridge::RemoteSyncResult& result, const QString& fileBefore);
+    void updateSyncButtonsEnabled();
+    void updateSyncTargets();
+    QString displayedSyncTarget() const;
+    QString remoteSyncNote() const;
+    void scheduleAutoSync(int delayMs);
+    void scheduleAutoSyncAfterChange();
+    void runAutoSync();
+    bool isUserOccupied() const;
     void mergeFromDatabase();
     void refreshRemoteSyncContext();
     void refreshCurrentDbFileHash(bool allowAsync = true);
@@ -256,6 +269,7 @@ private:
     void rebuildQuickFilterChips();
     void setQuickFilter(QuickFilterKind kind, const QString& templateId = {});
     void updateNewEntryButtonContext();
+    void restoreSortOrder();
     void updateEntries(const QUuid& selectEntryId = {}, bool forceDetailRefresh = true, bool preferAsync = false);
     QPixmap resolveEntryListIcon(int iconNumber, const QUuid& iconUuid, bool expired);
     void cancelPendingEntryUpdates();
@@ -369,6 +383,7 @@ private:
     QTimer m_clearSearchTimer;
     QTimer m_entryBatchTimer;
     QTimer m_entriesBusyTimer;
+    QTimer m_detailRetryTimer;
     QList<VaultSession::EntryItem> m_pendingEntryMatches;
     int m_pendingEntryNextIndex = 0;
     QUuid m_pendingEntryTargetId;
@@ -377,7 +392,12 @@ private:
     bool m_pendingEntryTargetExists = false;
     bool m_pendingEntrySelectedFound = false;
     int m_pendingEntryMatchCount = 0;
+    bool m_entriesUpdating = false;
+    // The last edited entry stays listed until the search or filter it was edited in (m_keptEntryView) changes
+    QUuid m_keptEntryId;
+    std::optional<VaultSession::EntryFilter> m_keptEntryView;
     bool m_autoSavePending = false;
+    QDeadlineTimer m_autoSaveListDeadline;
     bool m_detailShowingMulti = false;
     GuiFrontendHost* m_frontendHost = nullptr;
     QPointer<Database> m_connectedDatabase;
@@ -436,12 +456,28 @@ private:
     QString m_activeSyncStage;
     QString m_lastSyncError;
     QString m_lastSyncErrorProfile;
+    ClassicBridge::SyncProblem m_lastSyncProblem = ClassicBridge::SyncProblem::None;
+    enum class AutoSync
+    {
+        Off,
+        On,
+        // The target is not the one that was allowed on this computer
+        Paused
+    };
+    AutoSync m_autoSync = AutoSync::Off;
+    bool m_autoSyncing = false;
+    int m_unreachableCount = 0;
+    QString m_mainSyncTarget;
+    // Requested by the user during an automatic sync
+    QString m_queuedSyncProfile;
     QString m_bannerFullError;
     QTimer m_syncAgeTimer;
+    QTimer m_autoSyncTimer;
     QTimer m_syncBannerTimer;
     int m_syncBannerAutoHideMs = 0;
 
     QPushButton* m_syncButton = nullptr;
+    QPushButton* m_syncMenuButton = nullptr;
     QMenu* m_syncMenu = nullptr;
     QFrame* m_syncBanner = nullptr;
 

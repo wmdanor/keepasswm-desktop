@@ -17,13 +17,14 @@ permissions:
   contents: read
 
 # The build job runs pull request code, so it gets no secrets and a read-only token.
+# Previews are signed and published by modern-ui-preview.yml, which a pull request cannot change.
 # Only sign-and-publish-stable can read the signing key, through the `release` environment,
 # which must be limited to the modern-ui branch in the repository settings.
 jobs:
   build:
     name: Build AppImage
     if: >-
-      github.repository == 'wmdanor/keepassxc' &&
+      (github.repository == 'wmdanor/keepasswm-desktop' || github.repository == 'wmdanor/keepassxc') &&
       github.repository_owner == 'wmdanor' &&
       github.actor == 'wmdanor' &&
       (github.event_name == 'pull_request' &&
@@ -39,6 +40,7 @@ jobs:
       asset_name: ${{ steps.meta.outputs.asset_name }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
       sha256: ${{ steps.package.outputs.sha256 }}
+      zsync_sha256: ${{ steps.package.outputs.zsync_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -65,6 +67,7 @@ jobs:
             echo "version=$VERSION" >> "$GITHUB_OUTPUT"
             echo "build_number=$RUN_NUMBER" >> "$GITHUB_OUTPUT"
             echo "asset_name=KeePassWM-${TAG}-x86_64.AppImage" >> "$GITHUB_OUTPUT"
+            echo "update_info=" >> "$GITHUB_OUTPUT"
           else
             # Build numbers continue from the releases made before the app was renamed, so they only go up.
             MAX_N="$(git tag -l '2.8.0-wm.*' '2.8.0-modern-gui.*' | awk -F. '{if ($NF ~ /^[0-9]+$/ && $NF > m) m = $NF} END {print (m > 3 ? m : 3)}')"
@@ -77,7 +80,7 @@ jobs:
             echo "asset_name=KeePassWM-${TAG}-x86_64.AppImage" >> "$GITHUB_OUTPUT"
             # Tells AppImage managers where to find updates. "latest" never selects a prerelease, so not a preview either.
             # Previews get no update information, because these tools would install unreviewed code without asking.
-            echo "update_info=gh-releases-zsync|wmdanor|keepassxc|latest|KeePassWM-*-x86_64.AppImage.zsync" >> "$GITHUB_OUTPUT"
+            echo "update_info=gh-releases-zsync|wmdanor|keepasswm-desktop|latest|KeePassWM-*-x86_64.AppImage.zsync" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Ubuntu 24.04 build & AppImage packaging dependencies
@@ -99,6 +102,7 @@ jobs:
             libpcsclite-dev \
             libusb-1.0-0-dev \
             libkeyutils-dev \
+            libssl-dev \
             libreadline-dev \
             qt6-base-dev \
             qt6-base-dev-tools \
@@ -156,6 +160,9 @@ jobs:
             --output "dist/${ASSET_NAME}" \
             --update-info "$UPDATE_INFO"
           echo "sha256=$(sha256sum "dist/${ASSET_NAME}" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          if [ -f "dist/${ASSET_NAME}.zsync" ]; then
+            echo "zsync_sha256=$(sha256sum "dist/${ASSET_NAME}.zsync" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload AppImage
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -166,53 +173,6 @@ jobs:
             dist/${{ steps.meta.outputs.asset_name }}.zsync
           if-no-files-found: error
           retention-days: 7
-
-  publish-preview:
-    name: Publish Unsigned PR Preview
-    needs: build
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - name: Download AppImage
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: appimage
-          path: dist
-
-      - name: Publish GitHub prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.build.outputs.version }}
-          BUILD_NUM: ${{ needs.build.outputs.build_number }}
-          COMMIT_SHA: ${{ needs.build.outputs.commit_sha }}
-          ASSET_NAME: ${{ needs.build.outputs.asset_name }}
-          APP_SHA: ${{ needs.build.outputs.sha256 }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          set -euo pipefail
-          echo "${APP_SHA}  dist/${ASSET_NAME}" | sha256sum -c -
-          NOTES_FILE="$(mktemp)"
-          printf '**PR Title:** %s\n**PR:** #%s\n**Version:** `%s`\n**Build:** `%s`\n**Commit:** `%s`\n**SHA-256:** `%s`\n\nUnsigned PR preview of unreviewed code. The in-app updater does not install it; download it here and use it with a test database.\n' \
-            "$PR_TITLE" "$PR_NUMBER" "$RELEASE_VERSION" "$BUILD_NUM" "$COMMIT_SHA" "$APP_SHA" >"$NOTES_FILE"
-          TITLE="PR #${PR_NUMBER} Preview — ${PR_TITLE}"
-
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            # Keep only the latest build on a preview release.
-            gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | while IFS= read -r old_name; do
-              gh release delete-asset "$RELEASE_TAG" "$old_name" --yes
-            done
-            gh release upload "$RELEASE_TAG" "dist/${ASSET_NAME}" --clobber
-            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA" --prerelease
-          else
-            gh release create "$RELEASE_TAG" "dist/${ASSET_NAME}" \
-              --title "$TITLE" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA" --prerelease
-          fi
 
   sign-and-publish-stable:
     name: Sign & Publish Stable Release
@@ -244,13 +204,19 @@ jobs:
           BUILD_NUM: ${{ needs.build.outputs.build_number }}
           COMMIT_SHA: ${{ needs.build.outputs.commit_sha }}
           APP_SHA: ${{ needs.build.outputs.sha256 }}
+          ZSYNC_SHA: ${{ needs.build.outputs.zsync_sha256 }}
         run: |
           set -euo pipefail
           if [ -z "$MODERN_RELEASE_ED25519_PRIVATE_KEY_B64" ]; then
             echo "::error::The release environment has no signing key. Run scripts/dev/generate-release-signing-key.sh and pin its public key."
             exit 1
           fi
+          if [ -z "$ZSYNC_SHA" ]; then
+            echo "::error::The build job did not produce a .zsync SHA-256 for this stable release."
+            exit 1
+          fi
           echo "${APP_SHA}  dist/${ASSET_NAME}" | sha256sum -c -
+          echo "${ZSYNC_SHA}  dist/${ASSET_NAME}.zsync" | sha256sum -c -
           # The app only trusts the key pinned in CMakeLists.txt, so signing with any other key must fail.
           PINNED_PUB="$(sed -nE 's/^set\(KEEPASSXC_MODERN_UPDATE_PUBKEY "([0-9a-fA-F]{64})" CACHE.*/\1/p' CMakeLists.txt)"
           if [ -z "$PINNED_PUB" ]; then

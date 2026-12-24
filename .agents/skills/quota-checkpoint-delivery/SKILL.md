@@ -62,7 +62,7 @@ Deliver multi-step features, bugfixes, and refactors in small, self-contained, v
 ### Per-Slice Loop (Repeat for Each Slice)
 1. **Implement** only the changes scoped to this slice.
 2. **Build** affected targets cleanly (zero new warnings).
-3. **Test** using the fastest relevant inner-loop suite (e.g., `./scripts/dev/test.sh quick` in KeePassXC, or targeted unit/GUI tests in other repos).
+3. **Test** using the fastest relevant inner-loop suite (e.g., `./scripts/dev/test.sh quick` in KeePassWM desktop, or targeted unit/GUI tests in other repos).
 4. **Format** only your modified lines (e.g., `./scripts/dev/format.sh` where available).
 5. **Commit** cleanly on the active feature branch with a focused commit message.
 6. **Update `<task-slug>.md`** immediately: mark slice `[x]` with commit SHA + test summary, record any pitfall learned, and set `Next Slice`.

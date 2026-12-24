@@ -101,11 +101,7 @@ namespace
 
     bool isTrustedApiUrl(const QUrl& url)
     {
-        const QUrl expected(QString::fromLatin1(ModernReleaseUpdateHelper::ReleasesApiUrl));
-        return url.isValid() && url.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) == 0
-               && (url.port() == -1 || url.port() == 443) && url.userInfo().isEmpty() && !url.hasFragment()
-               && url.host().compare(expected.host(), Qt::CaseInsensitive) == 0 && url.path() == expected.path()
-               && url.query() == expected.query();
+        return ModernReleaseUpdateHelper::releasesApiUrls().contains(url);
     }
 
     QNetworkRequest buildSafeRequest(const QUrl& url, bool isApiJson, bool sendApiHeaders)
@@ -123,11 +119,13 @@ namespace
 #endif
 } // namespace
 
-ModernAppUpdater::ModernAppUpdater(QObject* parent)
+ModernAppUpdater::ModernAppUpdater(QObject* parent, QNetworkAccessManager* nam)
     : QObject(parent)
 {
-#ifdef KPXC_FEATURE_UPDATES
-    m_nam = new QNetworkAccessManager(this);
+#ifndef KPXC_FEATURE_UPDATES
+    Q_UNUSED(nam);
+#else
+    m_nam = nam ? nam : new QNetworkAccessManager(this);
     m_stallTimer.setSingleShot(true);
     m_stallTimer.setInterval(StreamStallTimeoutMs);
     connect(&m_stallTimer, &QTimer::timeout, this, [this] {
@@ -158,9 +156,14 @@ void ModernAppUpdater::fetchReleases(bool isAutoCheck)
         return;
     }
     m_busy = true;
-    const quint64 opId = ++m_operationId;
-    const QUrl apiUrl(QString::fromLatin1(ModernReleaseUpdateHelper::ReleasesApiUrl));
+    fetchReleasesFrom(ModernReleaseUpdateHelper::releasesApiUrls(), isAutoCheck, ++m_operationId);
+#endif
+}
 
+#ifdef KPXC_FEATURE_UPDATES
+void ModernAppUpdater::fetchReleasesFrom(QList<QUrl> apiUrls, bool isAutoCheck, quint64 opId)
+{
+    const QUrl apiUrl = apiUrls.takeFirst();
     startValidatedBufferGet(
         apiUrl,
         true,
@@ -169,8 +172,12 @@ void ModernAppUpdater::fetchReleases(bool isAutoCheck)
         ModernReleaseUpdateHelper::MaxApiJsonBytes,
         ModernReleaseUpdateHelper::MaxRedirectHops,
         opId,
-        [this, opId, isAutoCheck](const QByteArray& data, int httpStatus, const QString& error) {
+        [this, opId, isAutoCheck, apiUrls](const QByteArray& data, int httpStatus, const QString& error) {
             if (opId != m_operationId) {
+                return;
+            }
+            if (httpStatus == 404 && !apiUrls.isEmpty()) {
+                fetchReleasesFrom(apiUrls, isAutoCheck, opId);
                 return;
             }
             m_busy = false;
@@ -191,8 +198,8 @@ void ModernAppUpdater::fetchReleases(bool isAutoCheck)
             }
             emit releasesFetched(*catalog, isAutoCheck);
         });
-#endif
 }
+#endif
 
 void ModernAppUpdater::startInstall(const ModernReleaseUpdateHelper::ReleaseInfo& release,
                                     const QString& explicitSavePath)
@@ -206,10 +213,12 @@ void ModernAppUpdater::startInstall(const ModernReleaseUpdateHelper::ReleaseInfo
     if (m_busy) {
         return;
     }
-    // Fail closed unless the build pins an Ed25519 key and the release carries signed metadata.
+    // Fail closed unless the build pins an Ed25519 key for this channel and the release carries signed metadata.
     const auto identity = ModernReleaseUpdateHelper::CurrentAppIdentity::current();
-    if (!identity.hasPinnedKey()) {
-        emit installFailed(tr("Release signing key is not configured in this build. Installation is disabled."));
+    if (!identity.canVerify(release.channel)) {
+        emit installFailed(release.channel == ModernReleaseUpdateHelper::ReleaseChannel::Preview
+                               ? tr("This build has no preview signing key, so it cannot install previews.")
+                               : tr("Release signing key is not configured in this build. Installation is disabled."));
         return;
     }
     if (!release.hasSigningAssets || !release.appImageAsset.isValid() || !release.manifestAsset.isValid()

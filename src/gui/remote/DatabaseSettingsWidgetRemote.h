@@ -25,6 +25,7 @@
 
 class Database;
 class RemoteSettings;
+struct RemoteParams;
 
 namespace Ui
 {
@@ -40,6 +41,9 @@ public:
     Q_DISABLE_COPY(DatabaseSettingsWidgetRemote);
     ~DatabaseSettingsWidgetRemote() override;
 
+    void enableSftp();
+    void enableAutoSync();
+
 public slots:
     void initialize() override;
     void uninitialize() override;
@@ -50,15 +54,31 @@ private slots:
     void removeCurrentSettings();
     void editCurrentSettings();
     void testDownload();
+    void testSftp();
+    void updateConnectionType();
+    void updateAutoSyncFields();
 
 private:
     void updateSettingsList();
+    void chooseMainTarget(const QString& name);
     QListWidgetItem* findItemByName(const QString& name);
     void clearFields();
+    void finishSaving(const QString& name);
+    bool useSftp() const;
+    RemoteParams* sftpParams() const;
+    void loadSftpFields(const RemoteParams& params);
 
     QScopedPointer<RemoteSettings> m_remoteSettings;
     const QScopedPointer<Ui::DatabaseSettingsWidgetRemote> m_ui;
     bool m_modified = false;
+    bool m_sftpEnabled = false;
+
+    // Stored on this computer, not in the database
+    bool m_autoSyncEnabled = false;
+    QString m_mainTarget;
+    QString m_autoSyncApproval;
+    // The name field holds the name of a saved target
+    bool m_autoSyncFieldsKnown = false;
 };
 
 #endif // KEEPASSX_DATABASESETTINGSWIDGETREMOTE_H

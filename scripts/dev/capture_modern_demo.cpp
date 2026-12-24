@@ -15,13 +15,13 @@
 #include "gui/remote/RemoteHandler.h"
 #include "gui/remote/RemoteProcess.h"
 #include "gui/remote/RemoteSettings.h"
+#include "gui/remote/RemoteSyncState.h"
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/ModernReleaseUpdateHelper.h"
 #include "gui2/ModernUpdateDialog.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
 #include "gui2/QuickUnlockDialog.h"
-#include "gui2/RemoteSyncState.h"
 #include "gui2/TemplateEditorDialog.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
@@ -32,8 +32,10 @@
 #include "sshagent/OpenSSHKeyGen.h"
 #endif
 
+#include <QAbstractScrollArea>
 #include <QBuffer>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCursor>
@@ -54,10 +56,12 @@
 #include <QRadioButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSplitter>
 #include <QStackedWidget>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeWidget>
 
 #include <optional>
@@ -257,6 +261,10 @@ namespace
         github->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
         github->attributes()->set(QStringLiteral("Recovery PIN"), QStringLiteral("482910"), true);
         github->attributes()->set(QStringLiteral("SSH Key"), QStringLiteral("ed25519-demo"), false);
+        github->attributes()->set(QStringLiteral("KP2A_URL_1"),
+                                  QStringLiteral("https://gist.github.com/login?return_to=https%3A%2F%2Fgist.github.com"
+                                                 "%2Fdemo%2F0123456789abcdef0123456789abcdef"));
+        github->attributes()->set(QStringLiteral("AndroidApp1"), QStringLiteral("androidapp://com.github.android"));
         github->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("github.com"));
         github->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("dev@example.com"));
         github->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("pk_demo_gh_01"), true);
@@ -467,7 +475,8 @@ namespace
         stableNew.buildNumber = 4;
         stableNew.commitSha = QStringLiteral("1111111222222233333333444444445555555566");
         stableNew.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T12:00:00Z"), Qt::ISODate).toUTC();
-        stableNew.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/releases/tag/2.8.0-wm.4"));
+        stableNew.htmlUrl =
+            QUrl(QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/releases/tag/2.8.0-wm.4"));
         stableNew.appImageAsset.name = QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage");
         stableNew.appImageAsset.size = 54 * 1024 * 1024;
         stableNew.hasSigningAssets = true;
@@ -499,7 +508,7 @@ namespace
         preview.buildNumber = 12;
         preview.commitSha = QStringLiteral("764d22d");
         preview.publishedAt = QDateTime::fromString(QStringLiteral("2026-12-20T14:00:00Z"), Qt::ISODate).toUTC();
-        preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepassxc/pull/34"));
+        preview.htmlUrl = QUrl(QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/pull/34"));
         preview.appImageAsset.name = QStringLiteral("KeePassWM-pr-34-x86_64.AppImage");
         preview.appImageAsset.size = 55 * 1024 * 1024;
         preview.hasSigningAssets = true;
@@ -521,6 +530,7 @@ namespace
         id.appImageWritable = true;
         id.appImagePath = QStringLiteral("/home/user/Applications/KeePassWM.AppImage");
         id.pinnedEd25519PubKey = QByteArray(32, '\x42');
+        id.pinnedPreviewEd25519PubKey = QByteArray(32, '\x43');
         id.arch = QStringLiteral("x86_64");
 
         QPointer<ModernUpdateDialog> dlg = new ModernUpdateDialog(&window, false);
@@ -557,6 +567,135 @@ namespace
         Q_UNUSED(bannerPng);
 #endif
     }
+
+    bool isDescendantOfNamed(const QWidget* widget, const QString& ancestorName)
+    {
+        for (const QWidget* p = widget; p; p = p->parentWidget()) {
+            if (p->objectName() == ancestorName) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void auditWidgetLayout(QWidget* root, const QString& sceneName, QStringList& failures, bool expectThreePane = false)
+    {
+        if (!root || !root->isVisible()) {
+            failures.append(QStringLiteral("[%1] Root widget is null or not visible").arg(sceneName));
+            return;
+        }
+        pumpUi(40);
+        const QSize rootSize = root->size();
+        if (rootSize.width() <= 0 || rootSize.height() <= 0) {
+            failures.append(QStringLiteral("[%1] Invalid root size %2x%3")
+                                .arg(sceneName)
+                                .arg(rootSize.width())
+                                .arg(rootSize.height()));
+            return;
+        }
+
+        // 1. Zero unexpected horizontal scrollbars or horizontal content overflow inside scroll areas.
+        for (auto* area : root->findChildren<QAbstractScrollArea*>()) {
+            if (!area->isVisible()) {
+                continue;
+            }
+            const QString areaName = area->objectName().isEmpty() ? QString::fromLatin1(area->metaObject()->className())
+                                                                  : area->objectName();
+            // quickFilterChipScroll intentionally scrolls horizontally when many chips are present.
+            if (areaName == QStringLiteral("quickFilterChipScroll")) {
+                continue;
+            }
+            if (auto* hbar = area->horizontalScrollBar(); hbar && hbar->isVisible()) {
+                failures.append(QStringLiteral("[%1] Unexpected visible horizontal scrollbar on '%2' (max=%3)")
+                                    .arg(sceneName, areaName)
+                                    .arg(hbar->maximum()));
+            }
+            if (auto* scroll = qobject_cast<QScrollArea*>(area); scroll && scroll->widget() && scroll->viewport()) {
+                const int contentW = scroll->widget()->width();
+                const int viewportW = scroll->viewport()->width();
+                if (viewportW > 0 && contentW > viewportW + 2) {
+                    failures.append(
+                        QStringLiteral("[%1] Horizontal overflow in QScrollArea '%2': content=%3px > viewport=%4px")
+                            .arg(sceneName, areaName)
+                            .arg(contentW)
+                            .arg(viewportW));
+                }
+            }
+        }
+
+        // 2. Three-pane splitter health on unlocked vault scenes.
+        if (expectThreePane) {
+            auto* splitter = root->findChild<QSplitter*>();
+            if (!splitter || !splitter->isVisible()) {
+                failures.append(
+                    QStringLiteral("[%1] Missing visible QSplitter in three-pane vault view").arg(sceneName));
+            } else {
+                const auto sizes = splitter->sizes();
+                if (sizes.size() < 3) {
+                    failures.append(
+                        QStringLiteral("[%1] Expected 3 splitter panes, found %2").arg(sceneName).arg(sizes.size()));
+                } else {
+                    for (int i = 0; i < 3; ++i) {
+                        if (sizes.at(i) < 120) {
+                            failures.append(QStringLiteral("[%1] Splitter pane %2 is crushed (%3px < 120px)")
+                                                .arg(sceneName)
+                                                .arg(i)
+                                                .arg(sizes.at(i)));
+                        }
+                    }
+                }
+                const QPoint topLeft = splitter->mapTo(root, QPoint(0, 0));
+                if (topLeft.x() + splitter->width() > root->width() + 2) {
+                    failures.append(QStringLiteral("[%1] Splitter overflows window width (%2 > %3)")
+                                        .arg(sceneName)
+                                        .arg(topLeft.x() + splitter->width())
+                                        .arg(root->width()));
+                }
+            }
+        }
+
+        // 3. No crushed (zero-sized) or horizontally clipped visible interactive controls.
+        const auto checkControls = [&](const auto& widgets) {
+            for (auto* w : widgets) {
+                if (!w || !w->isVisible() || isDescendantOfNamed(w, QStringLiteral("quickFilterChipScroll"))) {
+                    continue;
+                }
+                // Skip internal child buttons of QLineEdit/QSpinBox/QScrollBar/QComboBox.
+                if (qobject_cast<QLineEdit*>(w->parentWidget()) || qobject_cast<QScrollBar*>(w->parentWidget())) {
+                    continue;
+                }
+                const QString wName =
+                    w->objectName().isEmpty() ? QString::fromLatin1(w->metaObject()->className()) : w->objectName();
+                if (w->width() < 10 || w->height() < 10) {
+                    failures.append(QStringLiteral("[%1] Crushed visible control '%2' (%3x%4)")
+                                        .arg(sceneName, wName)
+                                        .arg(w->width())
+                                        .arg(w->height()));
+                    continue;
+                }
+                const QWidget* clipHost = root;
+                for (const QWidget* p = w->parentWidget(); p && p != root; p = p->parentWidget()) {
+                    if (const auto* area = qobject_cast<const QAbstractScrollArea*>(p); area && area->viewport()) {
+                        clipHost = area->viewport();
+                        break;
+                    }
+                }
+                const QPoint pos = w->mapTo(clipHost, QPoint(0, 0));
+                const int rightEdge = pos.x() + w->width();
+                if (pos.x() < -2 || rightEdge > clipHost->width() + 2) {
+                    failures.append(QStringLiteral("[%1] Control '%2' clipped horizontally (x=%3..%4, host width=%5)")
+                                        .arg(sceneName, wName)
+                                        .arg(pos.x())
+                                        .arg(rightEdge)
+                                        .arg(clipHost->width()));
+                }
+            }
+        };
+        checkControls(root->findChildren<QPushButton*>());
+        checkControls(root->findChildren<QLineEdit*>());
+        checkControls(root->findChildren<QComboBox*>());
+        checkControls(root->findChildren<QToolButton*>());
+    }
 } // namespace
 
 int main(int argc, char* argv[])
@@ -574,14 +713,20 @@ int main(int argc, char* argv[])
         QStringLiteral("theme"), QStringLiteral("light or dark"), QStringLiteral("theme"), QStringLiteral("light"));
     QCommandLineOption outOpt(QStringLiteral("out"), QStringLiteral("Output directory"), QStringLiteral("dir"));
     QCommandLineOption framesOpt(QStringLiteral("frames"), QStringLiteral("Frames directory"), QStringLiteral("dir"));
+    QCommandLineOption checkLayoutOpt(
+        QStringLiteral("check-layout"),
+        QStringLiteral("Fail with non-zero exit code if layout/overflow/clipping checks detect regressions"));
     parser.addOption(themeOpt);
     parser.addOption(outOpt);
     parser.addOption(framesOpt);
+    parser.addOption(checkLayoutOpt);
     parser.process(app);
 
     const auto theme = parser.value(themeOpt);
     const auto outDir = parser.value(outOpt);
     const auto framesDir = parser.value(framesOpt);
+    const bool checkLayout = parser.isSet(checkLayoutOpt);
+    QStringList layoutFailures;
     if (outDir.isEmpty()) {
         qWarning("--out is required");
         return 1;
@@ -664,6 +809,39 @@ int main(int argc, char* argv[])
             }
         }
         pumpUi(80);
+    };
+
+    // Websites & apps card in the detail view and in the editor
+    auto captureLinkShots = [&window, &rec](const QString& detailOut, const QString& editOut) {
+        const auto snapScrolledTo = [&](const QString& name, const QString& outPath) {
+            auto* target = window.findChild<QWidget*>(name);
+            for (auto* p = target ? target->parentWidget() : nullptr; p; p = p->parentWidget()) {
+                if (auto* scroll = qobject_cast<QScrollArea*>(p)) {
+                    scroll->ensureWidgetVisible(target, 0, 220);
+                    pumpUi(80);
+                    break;
+                }
+            }
+            rec.snap(&window, outPath);
+        };
+        auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (entries) {
+            entries->clearSelection();
+            if (auto* item = findEntryStartingWith(entries, QStringLiteral("GitHub (Demo)"))) {
+                entries->setCurrentItem(item, QItemSelectionModel::ClearAndSelect);
+            }
+        }
+        pumpUi(80);
+        snapScrolledTo(QStringLiteral("viewLinkValue"), detailOut);
+        if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
+            editBtn->click();
+        }
+        pumpUi(80);
+        snapScrolledTo(QStringLiteral("editorLinkInput"), editOut);
+        if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+            cancelBtn->click();
+        }
+        pumpUi(60);
     };
 
     auto captureCustomFieldsEditShot = [&window, &rec](const QString& outPath) {
@@ -758,16 +936,32 @@ int main(int argc, char* argv[])
     };
 #endif
 
+    auto maybeAudit = [&](QWidget* target, const QString& scene, bool expectThreePane = false) {
+        if (checkLayout) {
+            auditWidgetLayout(target, scene, layoutFailures, expectThreePane);
+        }
+    };
+
     if (theme == QStringLiteral("light")) {
         // 1. Unlock screen
         window.openDatabase(vaultPath);
         rec.snap(&window, outDir + QStringLiteral("/modern_01_unlock.png"));
+        maybeAudit(&window, QStringLiteral("light/unlock/1180x740"));
         rec.record(&window, 6);
 
         // 2. Unlocked 3-pane vault + live TOTP + icons + filters
         window.openDatabase(vaultPath, QStringLiteral("disposable"));
         selectDemoEntry();
         rec.snap(&window, outDir + QStringLiteral("/modern_02_vault_light.png"));
+        maybeAudit(&window, QStringLiteral("light/vault/1180x740"), true);
+        if (checkLayout) {
+            window.resize(960, 640);
+            pumpUi(80);
+            rec.snap(&window, outDir + QStringLiteral("/modern_02c_vault_compact_light.png"));
+            maybeAudit(&window, QStringLiteral("light/vault/960x640"), true);
+            window.resize(1180, 740);
+            pumpUi(60);
+        }
         if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
             if (auto* foldersHdr = findGroupByName(groups, QStringLiteral("Folders"))) {
                 groups->scrollToItem(foldersHdr);
@@ -782,7 +976,7 @@ int main(int argc, char* argv[])
             }
         }
         if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
-            if (auto* menu = syncBtn->menu()) {
+            if (auto* menu = window.findChild<QMenu*>(QStringLiteral("syncMenu"))) {
                 menu->popup(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())));
                 pumpUi(150);
                 QPixmap shot = window.grab();
@@ -793,6 +987,16 @@ int main(int argc, char* argv[])
                 shot.save(outDir + QStringLiteral("/modern_12_sync_menu_light.png"));
                 menu->close();
                 pumpUi(60);
+
+                if (auto* setup = menu->findChild<QAction*>(QStringLiteral("actionSetupRemoteSync"))) {
+                    setup->trigger();
+                    pumpUi(150);
+                    if (auto* page = window.findChild<QWidget*>(QStringLiteral("DatabaseSettingsWidgetRemote"))) {
+                        rec.snap(page->window(), outDir + QStringLiteral("/modern_12b_sync_settings_light.png"));
+                        page->window()->close();
+                        pumpUi(60);
+                    }
+                }
 
                 RemoteHandler::setRemoteProcessFunc(
                     [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
@@ -834,6 +1038,14 @@ int main(int argc, char* argv[])
             pinReveal->click();
         }
         rec.snap(&window, outDir + QStringLiteral("/modern_03_revealed_secrets.png"));
+        maybeAudit(&window, QStringLiteral("light/revealed_secrets/1180x740"), true);
+        if (checkLayout) {
+            window.resize(960, 640);
+            pumpUi(80);
+            maybeAudit(&window, QStringLiteral("light/revealed_secrets/960x640"), true);
+            window.resize(1180, 740);
+            pumpUi(60);
+        }
         rec.record(&window, 8);
 
         // 4. In-pane Edit mode
@@ -841,6 +1053,8 @@ int main(int argc, char* argv[])
             editBtn->click();
         }
         rec.snap(&window, outDir + QStringLiteral("/modern_04_in_pane_edit.png"));
+        // Compact 960x640 editor overflow is tracked in https://github.com/wmdanor/keepasswm-desktop/issues/60.
+        maybeAudit(&window, QStringLiteral("light/in_pane_edit/1180x740"), true);
         rec.record(&window, 10);
 
         // 5. Cancel and open + New entry with inline password generator drawer
@@ -849,6 +1063,8 @@ int main(int argc, char* argv[])
         }
         pumpUi(60);
         captureCustomFieldsEditShot(outDir + QStringLiteral("/modern_04b_custom_fields_light.png"));
+        captureLinkShots(outDir + QStringLiteral("/modern_04c_links_light.png"),
+                         outDir + QStringLiteral("/modern_04d_links_edit_light.png"));
         selectDemoEntry();
         if (auto* newBtn = window.findChild<QPushButton*>(QStringLiteral("newEntryButton"))) {
             newBtn->click();
@@ -997,9 +1213,18 @@ int main(int argc, char* argv[])
         window.openDatabase(vaultPath, QStringLiteral("disposable"));
         selectDemoEntry();
         rec.snap(&window, outDir + QStringLiteral("/modern_07_vault_dark.png"));
+        maybeAudit(&window, QStringLiteral("dark/vault/1180x740"), true);
+        if (checkLayout) {
+            window.resize(960, 640);
+            pumpUi(80);
+            rec.snap(&window, outDir + QStringLiteral("/modern_07c_vault_compact_dark.png"));
+            maybeAudit(&window, QStringLiteral("dark/vault/960x640"), true);
+            window.resize(1180, 740);
+            pumpUi(60);
+        }
 
         if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
-            if (auto* menu = syncBtn->menu()) {
+            if (auto* menu = window.findChild<QMenu*>(QStringLiteral("syncMenu"))) {
                 menu->popup(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())));
                 pumpUi(150);
                 QPixmap shot = window.grab();
@@ -1021,6 +1246,8 @@ int main(int argc, char* argv[])
             genToggle->click();
         }
         rec.snap(&window, outDir + QStringLiteral("/modern_08_edit_dark.png"));
+        // Compact 960x640 editor overflow is tracked in https://github.com/wmdanor/keepasswm-desktop/issues/60.
+        maybeAudit(&window, QStringLiteral("dark/in_pane_edit/1180x740"), true);
 
         if (auto* settingsBtn = window.findChild<QPushButton*>(QStringLiteral("settingsButton"))) {
             settingsBtn->click();
@@ -1090,6 +1317,8 @@ int main(int argc, char* argv[])
         }
 
         captureCustomFieldsEditShot(outDir + QStringLiteral("/modern_08b_custom_fields_dark.png"));
+        captureLinkShots(outDir + QStringLiteral("/modern_08c_links_dark.png"),
+                         outDir + QStringLiteral("/modern_08d_links_edit_dark.png"));
 
         if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
             if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {
@@ -1108,7 +1337,7 @@ int main(int argc, char* argv[])
         RemoteHandler::setRemoteProcessFunc(
             [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
         if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
-            if (auto* menu = syncBtn->menu()) {
+            if (auto* menu = window.findChild<QMenu*>(QStringLiteral("syncMenu"))) {
                 QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
                 if (auto* act = menu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Nextcloud"))) {
                     act->trigger();
@@ -1200,6 +1429,7 @@ int main(int argc, char* argv[])
             }
         }
         rec.snap(&window, outDir + QStringLiteral("/modern_01b_unlock_error_dark.png"));
+        maybeAudit(&window, QStringLiteral("dark/unlock_error/1000x660"));
 
         {
             QPointer<QuickUnlockDialog> quickDlg = new QuickUnlockDialog(true);
@@ -1226,5 +1456,15 @@ int main(int argc, char* argv[])
     }
 
     clipboard()->clearCopiedText();
+    if (checkLayout) {
+        if (!layoutFailures.isEmpty()) {
+            for (const auto& failure : layoutFailures) {
+                qWarning("LAYOUT FAIL: %s", qPrintable(failure));
+            }
+            return 1;
+        }
+        qInfo("PASS [layout-audit] theme=%s: all checked scenes passed geometry/overflow assertions.",
+              qPrintable(theme));
+    }
     return 0;
 }

@@ -32,11 +32,18 @@
 #include <QSettings>
 #include <QStandardPaths>
 
+#include <algorithm>
+
 using namespace BrowserShared;
 
 namespace
 {
     const QString HOST_NAME = QStringLiteral("org.keepassxc.keepassxc_browser");
+    // The KeePassWM extension looks for its own host name
+    const QString KEEPASSWM_HOST_NAME = QStringLiteral("io.github.wmdanor.keepasswm");
+    const QString KEEPASSWM_EXTENSION = QStringLiteral("keepasswm@wmdanor.dev");
+    // Follows from the key in the manifest of the extension for Chromium-based browsers
+    const QString KEEPASSWM_ORIGIN = QStringLiteral("chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/");
     const QStringList ALLOWED_EXTENSIONS = QStringList() << QStringLiteral("keepassxc-browser@keepassxc.org");
     const QStringList ALLOWED_ORIGINS = QStringList()
                                         << QStringLiteral("chrome-extension://pdffhmdngciaglkoonimfcmckehcpafo/")
@@ -72,6 +79,9 @@ namespace
         "/torbrowser/tbb/x86_64/tor-browser/Browser/TorBrowser/Data/Browser/.mozilla/native-messaging-hosts");
     const QString TARGET_DIR_BRAVE = QStringLiteral("/BraveSoftware/Brave-Browser/NativeMessagingHosts");
     const QString TARGET_DIR_EDGE = QStringLiteral("/microsoft-edge/NativeMessagingHosts");
+    // Brave Origin is a separate edition of Brave with its own profile folder
+    const QString PROFILE_DIR_BRAVE = QStringLiteral("/BraveSoftware/Brave-Browser/");
+    const QString PROFILE_DIR_BRAVE_ORIGIN = QStringLiteral("/BraveSoftware/Brave-Origin/");
 #endif
 } // namespace
 
@@ -87,7 +97,11 @@ bool NativeMessageInstaller::isBrowserEnabled(SupportedBrowsers browser)
     QSettings settings(getTargetPath(browser), QSettings::NativeFormat);
     return !settings.value("Default").isNull();
 #else
-    return QFile::exists(getNativeMessagePath(browser));
+    const auto paths = getNativeMessagePaths(browser);
+    return std::any_of(paths.cbegin(), paths.cend(), [&](const QString& path) {
+        return QFile::exists(path)
+               || (browser != SupportedBrowsers::TOR_BROWSER && QFile::exists(getKeePassWMMessagePath(path)));
+    });
 #endif
 }
 
@@ -106,7 +120,29 @@ void NativeMessageInstaller::setBrowserEnabled(SupportedBrowsers browser, bool e
         settings.setValue("Default", getNativeMessagePath(browser));
 #endif
         // Always create the script file
-        if (!createNativeMessageFile(browser)) {
+        const auto script = constructFile(browser);
+        bool saved = true;
+        for (const auto& path : getNativeMessagePaths(browser)) {
+            // Do not create a profile folder for an edition of the browser that is not installed
+            if (path != getNativeMessagePath(browser) && !QFileInfo::exists(QFileInfo(QFileInfo(path).path()).path())) {
+                continue;
+            }
+            saved = createNativeMessageFile(path, script) && saved;
+#ifndef Q_OS_WIN
+            if (browser != SupportedBrowsers::TOR_BROWSER) {
+                auto keepasswmScript = script;
+                keepasswmScript["name"] = KEEPASSWM_HOST_NAME;
+                keepasswmScript["description"] = QStringLiteral("KeePassWM integration with native messaging support");
+                if (keepasswmScript.contains("allowed_extensions")) {
+                    keepasswmScript["allowed_extensions"] = QJsonArray{KEEPASSWM_EXTENSION};
+                } else {
+                    keepasswmScript["allowed_origins"] = QJsonArray{KEEPASSWM_ORIGIN};
+                }
+                saved = createNativeMessageFile(getKeePassWMMessagePath(path), keepasswmScript) && saved;
+            }
+#endif
+        }
+        if (!saved) {
             QMessageBox::critical(
                 nullptr,
                 QObject::tr("Browser Plugin Failure"),
@@ -115,8 +151,14 @@ void NativeMessageInstaller::setBrowserEnabled(SupportedBrowsers browser, bool e
         }
     } else {
         // Remove the script file
-        const QString fileName = getNativeMessagePath(browser);
-        QFile::remove(fileName);
+        for (const auto& path : getNativeMessagePaths(browser)) {
+            QFile::remove(path);
+#ifndef Q_OS_WIN
+            if (browser != SupportedBrowsers::TOR_BROWSER) {
+                QFile::remove(getKeePassWMMessagePath(path));
+            }
+#endif
+        }
 #ifdef Q_OS_WIN
         // Remove the registry entry
         QSettings settings(getTargetPath(browser), QSettings::NativeFormat);
@@ -253,6 +295,36 @@ QString NativeMessageInstaller::getNativeMessagePath(SupportedBrowsers browser) 
     return QStringLiteral("%1%2/%3.json").arg(basePath, getTargetPath(browser), HOST_NAME);
 }
 
+/**
+ * Returns the paths of all native messaging JSON scripts for the selected browser. The first one is
+ * getNativeMessagePath(), the others are for editions of the same browser with their own profile folder
+ *
+ * @param browser Selected browser
+ * @return QStringList JSON script paths for the selected browser
+ */
+QStringList NativeMessageInstaller::getNativeMessagePaths(SupportedBrowsers browser) const
+{
+    QStringList paths{getNativeMessagePath(browser)};
+#if defined(Q_OS_LINUX) || (defined(Q_OS_UNIX) && !defined(Q_OS_MACOS))
+    if (browser == SupportedBrowsers::BRAVE) {
+        paths << QString(paths.first()).replace(PROFILE_DIR_BRAVE, PROFILE_DIR_BRAVE_ORIGIN);
+    }
+#endif
+    return paths;
+}
+
+/**
+ * Returns the path of the native messaging JSON script for the KeePassWM extension, next to the one for
+ * KeePassXC-Browser
+ *
+ * @param nativeMessagePath JSON script path for KeePassXC-Browser
+ * @return QString JSON script path for the KeePassWM extension
+ */
+QString NativeMessageInstaller::getKeePassWMMessagePath(const QString& nativeMessagePath) const
+{
+    return QFileInfo(nativeMessagePath).dir().filePath(KEEPASSWM_HOST_NAME + QStringLiteral(".json"));
+}
+
 #ifdef KEEPASSXC_DIST_FLATPAK
 /** Constructs a host accessible proxy path for use with flatpak
  *
@@ -359,14 +431,12 @@ QJsonObject NativeMessageInstaller::constructFile(SupportedBrowsers browser)
 /**
  * Saves a JSON script file
  *
- * @param browser Selected browser
+ * @param path Path of the script file
  * @param script JSON native messaging script object
  * @return bool Write succeeds
  */
-bool NativeMessageInstaller::createNativeMessageFile(SupportedBrowsers browser)
+bool NativeMessageInstaller::createNativeMessageFile(const QString& path, const QJsonObject& script)
 {
-    auto path = getNativeMessagePath(browser);
-
     // Make the parent directory path if necessary
     QDir().mkpath(QFileInfo(path).absolutePath());
 
@@ -380,7 +450,7 @@ bool NativeMessageInstaller::createNativeMessageFile(SupportedBrowsers browser)
 
         // We failed to write to `scriptFile`, but we can read it, so we assume that it's a read-only file.
         // Consider success if the read-only file already contains the content we would have written.
-        QJsonDocument expectedDoc(constructFile(browser));
+        QJsonDocument expectedDoc(script);
         QJsonDocument actualDoc = QJsonDocument::fromJson(scriptFile.readAll());
 
         if (expectedDoc != actualDoc) {
@@ -389,7 +459,7 @@ bool NativeMessageInstaller::createNativeMessageFile(SupportedBrowsers browser)
             return false;
         }
     } else {
-        QJsonDocument doc(constructFile(browser));
+        QJsonDocument doc(script);
         if (scriptFile.write(doc.toJson()) < 0) {
             qWarning() << "Browser Plugin: Failed to write native message file at " << scriptFile.fileName();
             qWarning() << scriptFile.errorString();

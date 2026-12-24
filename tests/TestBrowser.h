@@ -45,6 +45,7 @@ private slots:
     void testSearchEntriesByReference();
     void testSearchEntriesWithPort();
     void testSearchEntriesWithAdditionalURLs();
+    void testListedUrl();
     void testHandleURL_data();
     void testHandleURL();
     void testSearchEntriesWithWildcardURLs();

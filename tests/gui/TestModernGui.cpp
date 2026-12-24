@@ -31,6 +31,7 @@
 #include "core/Tools.h"
 #include "core/Totp.h"
 #include "crypto/Crypto.h"
+#include "crypto/Random.h"
 #include "gui/Application.h"
 #include "gui/ApplicationSettingsWidget.h"
 #include "gui/Clipboard.h"
@@ -38,6 +39,7 @@
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MergeDialog.h"
+#include "gui/MessageBox.h"
 #include "gui/SquareSvgWidget.h"
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
 #include "gui/osutils/OSUtils.h"
@@ -48,6 +50,7 @@
 #include "gui/remote/RemoteHandler.h"
 #include "gui/remote/RemoteProcess.h"
 #include "gui/remote/RemoteSettings.h"
+#include "gui/remote/RemoteSyncState.h"
 #include "gui/reports/ReportsDialog.h"
 #include "gui2/AutoTypeQuickDialog.h"
 #include "gui2/ClassicBridge.h"
@@ -60,7 +63,9 @@
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
 #include "gui2/QuickUnlockDialog.h"
-#include "gui2/RemoteSyncState.h"
+#ifdef KPXC_FEATURE_SSHAGENT
+#include "gui/remote/SftpConnection.h"
+#endif
 #include "gui2/TemplateEditorDialog.h"
 #include <QTabWidget>
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
@@ -104,16 +109,20 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QImage>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
@@ -126,20 +135,28 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QStyledItemDelegate>
 #include <QTabWidget>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextDocument>
 #include <QTextStream>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 
 #include <algorithm>
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <typeinfo>
 #ifdef Q_OS_UNIX
+#include <pwd.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace
@@ -363,17 +380,71 @@ private slots:
     void testRemoteProcessPropagatesSshAuthSock();
     void testSshKeyTemplateWorkflow();
     void testMalformedPemKeysAreRejected();
+    void testRemoteDownloadUsesPrivateFolder();
+    void testBrowserPromptsShowNamesLiterally();
+    void testProxyForwardsNonAsciiText();
+    void testProxyExitsWhenAppCloses();
+    void testFirefoxHostFilesFollowTheApp();
+    void testChromiumHostFilesFollowTheApp();
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
+    void testNewEntryDetailsShownWhileAutoSaving_data();
+    void testNewEntryDetailsShownWhileAutoSaving();
+    void testSelectingEntryWhileSavingShowsDetails();
+    void testListRefreshDuringSaveIsNotLost();
+    void testEditedEntryStaysInFilteredList();
+    void testSortOrderIsRemembered_data();
+    void testSortOrderIsRemembered();
+    void testUnknownSortOrderFallsBackToTitle();
+    void testAutoTypeQuickDialogKeepsLayoutWithoutMatches();
+    void testAmpersandsInMenusAndButtons();
+    void testSyncUploadsOnlyWhenNeeded_data();
+    void testSyncUploadsOnlyWhenNeeded();
+    void testSyncKeepsChangeMadeDuringSync_data();
+    void testSyncKeepsChangeMadeDuringSync();
+    void testInterruptedUploadKeepsServerCopy();
+    void testSyncFollowsSymbolicLinkOnServer();
+    void testSyncChecksServerIdentity();
+    void testSyncExplainsSetupProblems();
+    void testLockStopsSignIn_data();
+    void testLockStopsSignIn();
+    void testClosingSettingsDuringDownloadTest();
+    void testSyncStopsWhenDownloadIsUnreadable();
+    void testSyncTargetSettings();
+    void testSyncTargetNamesStayUnique();
+    void testMainSyncTarget();
+    void testAutomaticSync_data();
+    void testAutomaticSync();
+    void testAutomaticSyncNeedsApproval();
+    void testAutomaticSyncNeverAsks();
+    void testAutomaticSyncWaitsForUser();
+    void testAutomaticSyncAcrossSessions();
+    void testQuitDuringStalledSync();
+    void testSharingResumesAfterSync();
+    void testClosingSettingsDuringConnectionTest_data();
+    void testClosingSettingsDuringConnectionTest();
+    void testServerTextIsNotShownAsHtml();
 
 private:
+    bool startSshServer();
+    void addSyncTarget(const QSharedPointer<Database>& db, const QString& serverPath, bool direct);
+    void allowAutomaticSync(const QString& path);
+    QSharedPointer<Database> createSyncDatabase(const QString& path, const QString& entryTitle);
+    bool addEntryToFile(const QString& path, const QString& entryTitle);
+    QStringList entryTitlesInFile(const QString& path);
+    QString createSlowSavingVault(const QString& filename, int entryCount);
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
     void lockWindow();
 
     QTemporaryDir m_dir;
     QSharedPointer<CompositeKey> m_key;
     std::unique_ptr<ModernWindow> m_window;
+    std::unique_ptr<QProcess> m_sshServer;
+    int m_sshPort = 0;
+#ifdef KPXC_FEATURE_SSHAGENT
+    OpenSSHKey m_sshKey;
+#endif
 };
 
 int main(int argc, char* argv[])
@@ -454,6 +525,33 @@ QString TestModernGui::createDisposableVault(const QString& filename, QUuid* ent
     QString error;
     if (!db.saveAs(path, Database::Atomic, {}, &error)) {
         qWarning("Failed to save disposable vault: %s", qPrintable(error));
+        return {};
+    }
+    return path;
+}
+
+// A slow key derivation keeps the session busy long enough for list updates to run during a save.
+QString TestModernGui::createSlowSavingVault(const QString& filename, int entryCount)
+{
+    const auto path = m_dir.filePath(filename);
+    Database db;
+    if (!db.setKey(m_key)) {
+        return {};
+    }
+    const auto kdf = db.kdf()->clone();
+    if (!kdf->setRounds(kdf->benchmark(400)) || !db.changeKdf(kdf)) {
+        return {};
+    }
+    for (int i = 0; i < entryCount; ++i) {
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Entry %1").arg(i, 3, 10, QLatin1Char('0')));
+        entry->setUsername(QStringLiteral("user_%1").arg(i));
+        entry->setGroup(db.rootGroup());
+    }
+    QString error;
+    if (!db.saveAs(path, Database::Atomic, {}, &error)) {
+        qWarning("Failed to save slow vault: %s", qPrintable(error));
         return {};
     }
     return path;
@@ -1146,7 +1244,7 @@ void TestModernGui::testSyncButtonRemoteSyncAndMerge()
     });
 
     auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
-    QVERIFY(syncButton && syncButton->menu());
+    QVERIFY(syncButton && m_window->findChild<QMenu*>(QStringLiteral("syncMenu")));
     QVERIFY(!syncButton->isEnabled());
 
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
@@ -1156,7 +1254,7 @@ void TestModernGui::testSyncButtonRemoteSyncAndMerge()
     QVERIFY(syncButton->isEnabled());
 
     // Trigger dynamic Sync menu build and click "Cloud"
-    auto* syncMenu = syncButton->menu();
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     auto* cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
     auto* setupAction = syncMenu->findChild<QAction*>(QStringLiteral("actionSetupRemoteSync"));
@@ -3107,20 +3205,38 @@ void TestModernGui::testEntryAdvancedEditorsAndPasskeyActions()
     auto* browserHide = editor->findChild<QCheckBox*>(QStringLiteral("editorBrowserHideCheck"));
     auto* browserSkip = editor->findChild<QCheckBox*>(QStringLiteral("editorBrowserSkipAutoSubmitCheck"));
     auto* browserNotHttp = editor->findChild<QCheckBox*>(QStringLiteral("editorBrowserNotHttpAuthCheck"));
-    auto* browserUrlInput = editor->findChild<QLineEdit*>(QStringLiteral("editorBrowserUrlInput"));
-    auto* browserAddUrl = editor->findChild<QPushButton*>(QStringLiteral("editorBrowserAddUrl"));
-    auto* browserUrlsList = editor->findChild<QListWidget*>(QStringLiteral("editorBrowserUrlsList"));
-    QVERIFY(browserToggle && browserContainer && browserHide && browserSkip && browserNotHttp && browserUrlInput
-            && browserAddUrl && browserUrlsList);
+    QVERIFY(browserToggle && browserContainer && browserHide && browserSkip && browserNotHttp);
     browserToggle->click();
     QTRY_VERIFY(browserContainer->isVisible());
     browserHide->setChecked(true);
     browserSkip->setChecked(true);
     browserNotHttp->setChecked(true);
-    browserUrlInput->setText(QStringLiteral("https://sso.example.org"));
-    browserAddUrl->click();
-    QCOMPARE(browserUrlsList->count(), 1);
 #endif
+
+    // Websites & apps are visible without expanding anything
+    const auto visibleLinks = [](QWidget* parent, const QString& name) {
+        QStringList values;
+        for (auto* value : parent->findChildren<QWidget*>(name)) {
+            if (value->isVisible()) {
+                values << value->property("text").toString();
+            }
+        }
+        return values;
+    };
+    auto* linkInput = editor->findChild<QLineEdit*>(QStringLiteral("editorLinkInput"));
+    auto* linkAdd = editor->findChild<QPushButton*>(QStringLiteral("editorLinkAdd"));
+    QVERIFY(linkInput && linkAdd);
+    QVERIFY(linkInput->isVisible());
+    linkInput->setText(QStringLiteral("https://removed.example.org"));
+    linkAdd->click();
+    linkInput->setText(QStringLiteral("https://sso.example.org"));
+    linkAdd->click();
+    QTRY_COMPARE(visibleLinks(editor, QStringLiteral("editorLinkValue")).size(), 2);
+    editor->findChild<QPushButton*>(QStringLiteral("editorLinkRemove"))->click();
+    QTRY_COMPARE(visibleLinks(editor, QStringLiteral("editorLinkValue")),
+                 QStringList{QStringLiteral("https://sso.example.org")});
+    // Typed but not added: must be saved as well
+    linkInput->setText(QStringLiteral("androidapp://com.example.app"));
 
 #ifdef KPXC_FEATURE_SSHAGENT
     // SSH Agent card
@@ -3146,11 +3262,8 @@ void TestModernGui::testEntryAdvancedEditorsAndPasskeyActions()
     saveBtn->click();
     QTRY_VERIFY(editor.isNull());
 
-#ifdef KPXC_FEATURE_BROWSER
-    auto* additionalUrlsCard = m_window->findChild<QFrame*>(QStringLiteral("detailAdditionalUrlsCard"));
-    QVERIFY(additionalUrlsCard != nullptr);
-    QVERIFY(additionalUrlsCard->findChild<QLabel*>() != nullptr);
-#endif
+    const QStringList expectedLinks{QStringLiteral("https://sso.example.org"), QStringLiteral("com.example.app")};
+    QTRY_COMPARE(visibleLinks(m_window.get(), QStringLiteral("viewLinkValue")), expectedLinks);
 #ifdef KPXC_FEATURE_SSHAGENT
     QTRY_VERIFY(m_window->findChild<QFrame*>(QStringLiteral("detailSshKeyCard")) != nullptr);
 #endif
@@ -3168,11 +3281,9 @@ void TestModernGui::testEntryAdvancedEditorsAndPasskeyActions()
 
 #ifdef KPXC_FEATURE_BROWSER
     auto* browserHide2 = editor2->findChild<QCheckBox*>(QStringLiteral("editorBrowserHideCheck"));
-    auto* browserUrls2 = editor2->findChild<QListWidget*>(QStringLiteral("editorBrowserUrlsList"));
     QVERIFY(browserHide2 && browserHide2->isChecked());
-    QVERIFY(browserUrls2 && browserUrls2->count() == 1);
-    QCOMPARE(browserUrls2->item(0)->text(), QStringLiteral("https://sso.example.org"));
 #endif
+    QTRY_COMPARE(visibleLinks(editor2, QStringLiteral("editorLinkValue")), expectedLinks);
 
 #ifdef KPXC_FEATURE_SSHAGENT
     auto* sshEnable2 = editor2->findChild<QCheckBox*>(QStringLiteral("editorSshEnableCheck"));
@@ -4114,8 +4225,8 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     auto* retryBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncBannerRetryButton"));
     auto* detailsBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncBannerDetailsButton"));
     auto* dismissBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"));
-    QVERIFY(syncButton && syncButton->menu() && saveButton && banner && bannerTitle && bannerDetail && retryBtn
-            && detailsBtn && dismissBtn);
+    QVERIFY(syncButton && m_window->findChild<QMenu*>(QStringLiteral("syncMenu")) && saveButton && banner && bannerTitle
+            && bannerDetail && retryBtn && detailsBtn && dismissBtn);
 
     // 1. Open vault with remote profile -> Never synced
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
@@ -4127,7 +4238,7 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QVERIFY(syncButton->text().contains(QStringLiteral("Not synced")));
     QVERIFY(!banner->isVisible());
 
-    auto* syncMenu = syncButton->menu();
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     auto* card = syncMenu->findChild<QFrame*>(QStringLiteral("syncStatusCard"));
     auto* cardState = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
@@ -4515,7 +4626,7 @@ void TestModernGui::testRemoteSyncStateUnitAndCorruptConfig()
         }
         RemoteSyncState::DatabaseRecord rec;
         rec.lastProfile = QStringLiteral("Cloud");
-        rec.profiles.insert(QStringLiteral("Cloud"), {1000 + i, sha2, QStringLiteral("up_to_date")});
+        rec.profiles.insert(QStringLiteral("Cloud"), {1000 + i, sha2, QStringLiteral("up_to_date"), {}});
         RemoteSyncState::saveForDatabase(dbPath, rec);
     }
 
@@ -5291,7 +5402,7 @@ void TestModernGui::testReloadClosesStaleDatabaseDialogs()
     QTRY_VERIFY(host->isDatabaseOpened());
     QWeakPointer<Database> initialDb(host->activeDatabase());
 
-    auto* syncMenu = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"))->menu();
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     syncMenu->findChild<QAction*>(QStringLiteral("actionSetupRemoteSync"))->trigger();
     QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>() != nullptr);
@@ -5350,7 +5461,7 @@ void TestModernGui::testRemoteSyncStopsWhenVaultLocks()
     auto* host = GuiFrontendHost::activeHost();
     QTRY_VERIFY(host->isDatabaseOpened());
     auto* pages = m_window->findChild<QStackedWidget*>();
-    auto* syncMenu = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"))->menu();
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     auto* cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
     QVERIFY(cloudAction);
@@ -5609,10 +5720,10 @@ void TestModernGui::testLockClosesAndScrubsAllOpenModalVaultDialogs()
         QWeakPointer<Database> weakDb(host->activeDatabase());
         QVERIFY(!weakDb.isNull());
 
-        auto* syncBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
-        QVERIFY(syncBtn && syncBtn->menu());
-        QMetaObject::invokeMethod(syncBtn->menu(), "aboutToShow", Qt::DirectConnection);
-        auto* mergeAct = syncBtn->menu()->findChild<QAction*>(QStringLiteral("actionMergeDatabase"));
+        auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+        QVERIFY(syncMenu);
+        QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+        auto* mergeAct = syncMenu->findChild<QAction*>(QStringLiteral("actionMergeDatabase"));
         QVERIFY(mergeAct);
 
         bool sawMergeDialog = false;
@@ -7447,6 +7558,283 @@ void TestModernGui::testMalformedPemKeysAreRejected()
 #endif
 }
 
+void TestModernGui::testRemoteDownloadUsesPrivateFolder()
+{
+#ifdef Q_OS_UNIX
+    const auto oldTmpDir = qgetenv("TMPDIR");
+    const auto restoreTmpDir = qScopeGuard([&oldTmpDir] {
+        if (oldTmpDir.isNull()) {
+            qunsetenv("TMPDIR");
+        } else {
+            qputenv("TMPDIR", oldTmpDir);
+        }
+    });
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto tmpPath = dir.filePath(QStringLiteral("with a space"));
+    QVERIFY(QDir().mkpath(tmpPath));
+    qputenv("TMPDIR", QFile::encodeName(tmpPath));
+
+    const auto sourcePath = dir.filePath(QStringLiteral("source.kdbx"));
+    QFile source(sourcePath);
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    QCOMPARE(source.write("vault"), 5);
+    source.close();
+    QVERIFY(source.setPermissions(QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+
+    RemoteParams params;
+    params.downloadCommand = QStringLiteral("cp \"%1\" {TEMP_DATABASE}").arg(sourcePath);
+    params.downloadTimeoutMsec = 5000;
+    RemoteHandler handler;
+    const auto first = handler.download(&params);
+    QVERIFY2(first.success, qPrintable(first.errorMessage));
+    const auto second = handler.download(&params);
+    QVERIFY2(second.success, qPrintable(second.errorMessage));
+    QVERIFY(first.filePath != second.filePath);
+
+    for (const auto& path : {first.filePath, second.filePath}) {
+        QVERIFY(path.startsWith(tmpPath));
+        const auto folder = QFileInfo(path).absolutePath();
+        QVERIFY(folder != tmpPath);
+        struct stat info = {};
+        QCOMPARE(::stat(QFile::encodeName(folder).constData(), &info), 0);
+        QCOMPARE(info.st_mode & 0777, 0700u);
+    }
+
+    // The same path reaches the upload command as one argument
+    const auto uploadedPath = dir.filePath(QStringLiteral("uploaded.kdbx"));
+    params.uploadCommand = QStringLiteral("cp {TEMP_DATABASE} \"%1\"").arg(uploadedPath);
+    params.uploadTimeoutMsec = 5000;
+    const auto uploaded = handler.upload(first.filePath, &params);
+    QVERIFY2(uploaded.success, qPrintable(uploaded.errorMessage));
+    QVERIFY(QFile::exists(uploadedPath));
+#else
+    QSKIP("Requires Unix file permissions");
+#endif
+}
+
+void TestModernGui::testBrowserPromptsShowNamesLiterally()
+{
+#ifdef KPXC_FEATURE_BROWSER
+    auto db = QSharedPointer<Database>::create();
+    QString promptText;
+    handleNextMessageBox([&promptText](QMessageBox* box) {
+        promptText = box->text();
+        box->reject();
+    });
+    const auto result = browserService()->createNewGroup(QStringLiteral("<b>Markup</b>"), db);
+    QVERIFY(result.isEmpty());
+    QVERIFY2(promptText.contains(QStringLiteral("&lt;b&gt;Markup&lt;/b&gt;")), qPrintable(promptText));
+#else
+    QSKIP("Requires browser support");
+#endif
+}
+
+void TestModernGui::testProxyForwardsNonAsciiText()
+{
+#if defined(KPXC_FEATURE_BROWSER) && defined(Q_OS_LINUX)
+    const auto proxyPath = QDir(QCoreApplication::applicationDirPath())
+                               .absoluteFilePath(QStringLiteral("../../src/proxy/keepassxc-proxy"));
+    if (!QFile::exists(proxyPath)) {
+        QSKIP("The proxy has not been built");
+    }
+
+    // The proxy finds the app's socket through XDG_RUNTIME_DIR
+    QTemporaryDir runtimeDir;
+    QVERIFY(runtimeDir.isValid());
+    const auto socketFolder = runtimeDir.filePath(QStringLiteral("app/org.keepassxc.KeePassXC"));
+    QVERIFY(QDir().mkpath(socketFolder));
+    QLocalServer server;
+    QVERIFY(server.listen(socketFolder + QStringLiteral("/org.keepassxc.KeePassXC.BrowserServer")));
+
+    QProcess proxy;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("XDG_RUNTIME_DIR"), runtimeDir.path());
+    proxy.setProcessEnvironment(environment);
+    proxy.start(proxyPath, {});
+    QVERIFY(proxy.waitForStarted(5000));
+    const auto stopProxy = qScopeGuard([&proxy] {
+        proxy.closeWriteChannel();
+        if (!proxy.waitForFinished(5000)) {
+            proxy.kill();
+            proxy.waitForFinished(5000);
+        }
+    });
+    QTRY_VERIFY(server.hasPendingConnections());
+    auto* socket = server.nextPendingConnection();
+
+    const auto message = QStringLiteral("{\"name\":\"Zoë, Ігор, 日本\"}").toUtf8();
+    const auto length = static_cast<quint32>(message.size());
+    proxy.write(reinterpret_cast<const char*>(&length), sizeof(length));
+    proxy.write(message);
+    QTRY_COMPARE(socket->bytesAvailable(), message.size());
+    QCOMPARE(socket->readAll(), message);
+#else
+    QSKIP("Requires browser support on Linux");
+#endif
+}
+
+void TestModernGui::testProxyExitsWhenAppCloses()
+{
+#if defined(KPXC_FEATURE_BROWSER) && defined(Q_OS_LINUX)
+    const auto proxyPath = QDir(QCoreApplication::applicationDirPath())
+                               .absoluteFilePath(QStringLiteral("../../src/proxy/keepassxc-proxy"));
+    if (!QFile::exists(proxyPath)) {
+        QSKIP("The proxy has not been built");
+    }
+
+    // The proxy finds the app's socket through XDG_RUNTIME_DIR
+    QTemporaryDir runtimeDir;
+    QVERIFY(runtimeDir.isValid());
+    const auto socketFolder = runtimeDir.filePath(QStringLiteral("app/org.keepassxc.KeePassXC"));
+    QVERIFY(QDir().mkpath(socketFolder));
+    QLocalServer server;
+    QVERIFY(server.listen(socketFolder + QStringLiteral("/org.keepassxc.KeePassXC.BrowserServer")));
+
+    QProcess proxy;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("XDG_RUNTIME_DIR"), runtimeDir.path());
+    proxy.setProcessEnvironment(environment);
+    proxy.start(proxyPath, {});
+    QVERIFY(proxy.waitForStarted(5000));
+    const auto stopProxy = qScopeGuard([&proxy] {
+        proxy.closeWriteChannel();
+        if (!proxy.waitForFinished(5000)) {
+            proxy.kill();
+            proxy.waitForFinished(5000);
+        }
+    });
+    QTRY_VERIFY(server.hasPendingConnections());
+    auto* socket = server.nextPendingConnection();
+
+    // The browser reconnects only when the proxy exits, even though its input is still open
+    socket->disconnectFromServer();
+    QVERIFY(proxy.waitForFinished(5000));
+    QCOMPARE(proxy.exitStatus(), QProcess::NormalExit);
+#else
+    QSKIP("Requires browser support on Linux");
+#endif
+}
+
+void TestModernGui::testFirefoxHostFilesFollowTheApp()
+{
+#if defined(KPXC_FEATURE_BROWSER) && defined(Q_OS_LINUX)
+    QTemporaryDir home;
+    QVERIFY(home.isValid());
+    const auto oldHome = qgetenv("HOME");
+    const auto restoreHome = qScopeGuard([&oldHome] { qputenv("HOME", oldHome); });
+    qputenv("HOME", home.path().toLocal8Bit());
+
+    const QDir hosts(home.filePath(QStringLiteral(".mozilla/native-messaging-hosts")));
+    QVERIFY(QDir().mkpath(hosts.path()));
+    const auto extensionHost = hosts.filePath(QStringLiteral("io.github.wmdanor.keepasswm.json"));
+    const auto upstreamHost = hosts.filePath(QStringLiteral("org.keepassxc.keepassxc_browser.json"));
+    const auto readHost = [](const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+    };
+
+    // Nothing is written for a browser that was never set up
+    NativeMessageInstaller installer;
+    installer.updateBinaryPaths();
+    QVERIFY(hosts.isEmpty());
+
+    // The extension's install script wrote a path to an AppImage that has since been replaced
+    QFile file(extensionHost);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(R"({"name":"io.github.wmdanor.keepasswm","path":"/removed/KeePassWM.AppImage","type":"stdio"})");
+    file.close();
+    QVERIFY(installer.isBrowserEnabled(BrowserShared::SupportedBrowsers::FIREFOX));
+
+    installer.updateBinaryPaths();
+    auto host = readHost(extensionHost);
+    QCOMPARE(host["path"].toString(), installer.getProxyPath());
+    QCOMPARE(host["name"].toString(), QStringLiteral("io.github.wmdanor.keepasswm"));
+    QCOMPARE(host["allowed_extensions"].toArray(), QJsonArray{QStringLiteral("keepasswm@wmdanor.dev")});
+    host = readHost(upstreamHost);
+    QCOMPARE(host["path"].toString(), installer.getProxyPath());
+    QCOMPARE(host["allowed_extensions"].toArray(), QJsonArray{QStringLiteral("keepassxc-browser@keepassxc.org")});
+
+    installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::FIREFOX, false);
+    QVERIFY(hosts.isEmpty());
+#else
+    QSKIP("Requires browser support on Linux");
+#endif
+}
+
+void TestModernGui::testChromiumHostFilesFollowTheApp()
+{
+#if defined(KPXC_FEATURE_BROWSER) && defined(Q_OS_LINUX)
+    QTemporaryDir config;
+    QVERIFY(config.isValid());
+    const bool hadConfigHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    const auto oldConfigHome = qgetenv("XDG_CONFIG_HOME");
+    const auto restoreConfigHome = qScopeGuard([&] {
+        if (hadConfigHome) {
+            qputenv("XDG_CONFIG_HOME", oldConfigHome);
+        } else {
+            qunsetenv("XDG_CONFIG_HOME");
+        }
+    });
+    qputenv("XDG_CONFIG_HOME", config.path().toLocal8Bit());
+
+    const QDir hosts(config.filePath(QStringLiteral("chromium/NativeMessagingHosts")));
+    QVERIFY(QDir().mkpath(hosts.path()));
+    const auto extensionHost = hosts.filePath(QStringLiteral("io.github.wmdanor.keepasswm.json"));
+    const auto upstreamHost = hosts.filePath(QStringLiteral("org.keepassxc.keepassxc_browser.json"));
+    const auto readHost = [](const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+    };
+
+    // The extension's install script wrote a path to an AppImage that has since been replaced
+    QFile file(extensionHost);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(R"({"name":"io.github.wmdanor.keepasswm","path":"/removed/KeePassWM.AppImage","type":"stdio"})");
+    file.close();
+
+    NativeMessageInstaller installer;
+    QVERIFY(installer.isBrowserEnabled(BrowserShared::SupportedBrowsers::CHROMIUM));
+    QVERIFY(!installer.isBrowserEnabled(BrowserShared::SupportedBrowsers::BRAVE));
+    installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::CHROMIUM, true);
+
+    auto host = readHost(extensionHost);
+    QCOMPARE(host["path"].toString(), installer.getProxyPath());
+    QCOMPARE(host["name"].toString(), QStringLiteral("io.github.wmdanor.keepasswm"));
+    QCOMPARE(host["allowed_origins"].toArray(),
+             QJsonArray{QStringLiteral("chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/")});
+    QVERIFY(!host.contains("allowed_extensions"));
+
+    // The KeePassWM extension gets no access through the host of KeePassXC-Browser, and the other way round
+    host = readHost(upstreamHost);
+    QCOMPARE(host["path"].toString(), installer.getProxyPath());
+    QVERIFY(!host["allowed_origins"].toArray().contains(
+        QStringLiteral("chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/")));
+
+    installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::CHROMIUM, false);
+    QVERIFY(hosts.isEmpty());
+
+    // Brave Origin has its own profile folder, which is only used if that edition is installed
+    const auto brave = BrowserShared::SupportedBrowsers::BRAVE;
+    const QString originProfile = config.filePath(QStringLiteral("BraveSoftware/Brave-Origin"));
+    installer.setBrowserEnabled(brave, true);
+    QVERIFY(!QFileInfo::exists(originProfile));
+    QVERIFY(QDir().mkpath(originProfile));
+    installer.updateBinaryPaths();
+    const QDir braveHosts(config.filePath(QStringLiteral("BraveSoftware/Brave-Browser/NativeMessagingHosts")));
+    const QDir originHosts(originProfile + QStringLiteral("/NativeMessagingHosts"));
+    QCOMPARE(originHosts.entryList(QDir::Files).size(), 2);
+    for (const auto& name : originHosts.entryList(QDir::Files)) {
+        QCOMPARE(readHost(originHosts.filePath(name)), readHost(braveHosts.filePath(name)));
+    }
+    installer.setBrowserEnabled(brave, false);
+    QVERIFY(braveHosts.isEmpty());
+    QVERIFY(originHosts.isEmpty());
+#else
+    QSKIP("Requires browser support on Linux");
+#endif
+}
+
 void TestModernGui::testSshKeyTemplateWorkflow()
 {
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -7934,7 +8322,7 @@ void TestModernGui::testModernUpdateDialogAndBanner()
 #else
     auto* action = m_window->findChild<QAction*>(QStringLiteral("actionCheckForUpdates"));
     QVERIFY(action);
-    QCOMPARE(action->text(), QStringLiteral("Updates & Previews…"));
+    QCOMPARE(action->text(), QStringLiteral("Updates && Previews…"));
     action->trigger();
 
     QPointer<ModernUpdateDialog> dlg;
@@ -8027,8 +8415,48 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     QCOMPARE(updateBtn->text(), QStringLiteral("Install && Restart"));
     QCOMPARE(installedBtn->text(), QStringLiteral("Reinstall"));
     QCOMPARE(rollbackBtn->text(), QStringLiteral("Rollback && Restart"));
-    QCOMPARE(previewBtn->text(), QStringLiteral("Switch && Restart"));
+    QCOMPARE(previewBtn->text(), QStringLiteral("Install Preview && Restart"));
     QVERIFY(!previewBtn->isEnabled());
+
+    // A signed preview needs the preview key. The release key alone does not enable it.
+    catalog.previewReleases[0].hasSigningAssets = true;
+    dlg->setCatalogForTesting(catalog, keyId);
+    previewBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_pr-34"));
+    QVERIFY(previewBtn && !previewBtn->isEnabled());
+
+    keyId.pinnedPreviewEd25519PubKey = QByteArray(32, '\x43');
+    dlg->setCatalogForTesting(catalog, keyId);
+    previewBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_pr-34"));
+    QVERIFY(previewBtn && previewBtn->isEnabled());
+    QStringList badges;
+    for (auto* badge : previewBtn->parentWidget()->findChildren<QLabel*>(QStringLiteral("updateReleaseBadge"))) {
+        badges << badge->text();
+    }
+    QCOMPARE(badges, QStringList({QStringLiteral("Preview"), QStringLiteral("Unreviewed")}));
+
+    // Declining the warning starts nothing. Accepting it starts the install, which this local build then refuses.
+    auto* status = dlg->findChild<QLabel*>(QStringLiteral("updateStatusLabel"));
+    QVERIFY(status);
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+    previewBtn->click();
+    QVERIFY(status->text().isEmpty());
+    MessageBox::setNextAnswer(MessageBox::Continue);
+    previewBtn->click();
+    QVERIFY(!status->text().isEmpty());
+
+    // In a preview, the latest stable release is the highlighted way back
+    auto previewId = keyId;
+    previewId.channel = QStringLiteral("preview");
+    previewId.releaseTag = QStringLiteral("pr-34");
+    auto backCatalog = catalog;
+    backCatalog.stableReleases[0].installState = ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel;
+    backCatalog.latestStable = backCatalog.stableReleases[0];
+    backCatalog.hasStableUpdate = false;
+    dlg->setCatalogForTesting(backCatalog, previewId);
+    updateBtn = dlg->findChild<QPushButton*>(QStringLiteral("updateReleaseActionButton_2.8.0-wm.4"));
+    QVERIFY(updateBtn && updateBtn->isEnabled());
+    QCOMPARE(updateBtn->text(), QStringLiteral("Return to Stable && Restart"));
+    QCOMPARE(updateBtn->property("role").toString(), QStringLiteral("primaryAction"));
 
     // 3. Opt-in auto-check toggle persists
     auto* autoCheck = dlg->findChild<QCheckBox*>(QStringLiteral("updateAutoCheckBox"));
@@ -8061,6 +8489,1970 @@ void TestModernGui::testModernUpdateDialogAndBanner()
     QTRY_VERIFY(!banner->isVisible());
     QCOMPARE(config()->get(Config::GUI_ModernUpdateDismissedTag).toString(), QStringLiteral("2.8.0-wm.4"));
 #endif
+}
+
+void TestModernGui::testNewEntryDetailsShownWhileAutoSaving_data()
+{
+    QTest::addColumn<int>("entryCount");
+    QTest::newRow("small vault") << 3;
+    QTest::newRow("more than one list batch") << 90;
+    QTest::newRow("asynchronous query") << 150;
+    QTest::newRow("many list batches") << 1000;
+}
+
+void TestModernGui::testNewEntryDetailsShownWhileAutoSaving()
+{
+    QFETCH(int, entryCount);
+    const auto path = createSlowSavingVault(QStringLiteral("new-entry-%1.kdbx").arg(entryCount), entryCount);
+    QVERIFY(!path.isEmpty());
+    config()->set(Config::AutoSaveAfterEveryChange, true);
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* newButton = m_window->findChild<QPushButton*>(QStringLiteral("newEntryButton"));
+    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(entries && newButton && saveDbButton);
+    QTRY_COMPARE(entries->count(), entryCount);
+
+    newButton->click();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"))->setText(QStringLiteral("Zz Created"));
+    auto* userEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUsername"));
+    userEdit->setFocus();
+    QTest::keyClicks(userEdit, QStringLiteral("created@example.com"));
+    editor->findChild<QPushButton*>(QStringLiteral("editorSave"))->click();
+    QVERIFY(saveDbButton->isEnabled());
+
+    // The automatic save starts from the event loop and the list is filled while it runs
+    QTRY_VERIFY(!saveDbButton->isEnabled());
+    QTRY_COMPARE(entries->count(), entryCount + 1);
+    QTRY_VERIFY(entries->currentItem() && entries->currentItem()->text() == QStringLiteral("Zz Created"));
+    const auto detailTexts = [this] {
+        QStringList texts;
+        if (const auto* details = m_window->findChild<QWidget*>(QStringLiteral("entryDetails"))) {
+            for (const auto* text : details->findChildren<QLabel*>()) {
+                texts.append(text->text());
+            }
+        }
+        return texts;
+    };
+    QTRY_VERIFY(detailTexts().contains(QStringLiteral("Zz Created")));
+    QVERIFY(detailTexts().contains(QStringLiteral("created@example.com")));
+}
+
+void TestModernGui::testSelectingEntryWhileSavingShowsDetails()
+{
+    const auto path = createSlowSavingVault(QStringLiteral("select-while-saving.kdbx"), 3);
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(entries && saveDbButton);
+    QTRY_COMPARE(entries->count(), 3);
+
+    auto* favorite = m_window->findChild<QPushButton*>(QStringLiteral("viewFavoriteButton"));
+    QVERIFY(favorite);
+    favorite->click();
+    QVERIFY(saveDbButton->isEnabled());
+
+    bool selectedDuringSave = false;
+    QTimer::singleShot(50, this, [&] {
+        selectedDuringSave = !saveDbButton->isEnabled();
+        QTest::mouseClick(
+            entries->viewport(), Qt::LeftButton, Qt::NoModifier, entries->visualItemRect(entries->item(2)).center());
+    });
+    saveDbButton->click();
+    QVERIFY(selectedDuringSave);
+    QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle")));
+    QTRY_COMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Entry 002"));
+}
+
+void TestModernGui::testListRefreshDuringSaveIsNotLost()
+{
+    const auto path = createSlowSavingVault(QStringLiteral("refresh-while-saving.kdbx"), 150);
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
+    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(entries && sortCombo && saveDbButton);
+    QTRY_COMPARE(entries->count(), 150);
+
+    auto* favorite = m_window->findChild<QPushButton*>(QStringLiteral("viewFavoriteButton"));
+    QVERIFY(favorite);
+    favorite->click();
+    QTRY_COMPARE(entries->count(), 150);
+
+    bool sortedDuringSave = false;
+    QTimer::singleShot(50, this, [&] {
+        sortedDuringSave = !saveDbButton->isEnabled();
+        sortCombo->setCurrentIndex(sortCombo->findData(static_cast<int>(VaultSession::SortOrder::TitleDesc)));
+    });
+    saveDbButton->click();
+    QVERIFY(sortedDuringSave);
+    QTRY_COMPARE(entries->count(), 150);
+    QTRY_VERIFY(entries->item(0) && entries->item(0)->text() == QStringLiteral("Entry 149"));
+    QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle")));
+    QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Entry 000"));
+}
+
+void TestModernGui::testEditedEntryStaysInFilteredList()
+{
+    const auto path = m_dir.filePath(QStringLiteral("edited-filtered.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        for (const auto* title : {"Mail one", "Mail two", "Bank"}) {
+            auto* entry = new Entry;
+            entry->setUuid(QUuid::createUuid());
+            entry->setTitle(QString::fromLatin1(title));
+            entry->setTags(QStringLiteral("dev"));
+            entry->setGroup(db.rootGroup());
+        }
+        QString error;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+    }
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* search = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    QVERIFY(entries && search && groups);
+    QTRY_COMPARE(entries->count(), 3);
+    const auto titles = [entries] {
+        QStringList result;
+        for (int i = 0; i < entries->count(); ++i) {
+            result.append(entries->item(i)->text());
+        }
+        return result;
+    };
+    const auto editCurrent = [this](const QString& field, const QString& value) {
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        auto* edit = editor->findChild<QLineEdit*>(field);
+        edit->setFocus();
+        edit->selectAll();
+        QTest::keyClick(edit, Qt::Key_Delete);
+        QTest::keyClicks(edit, value);
+        editor->findChild<QPushButton*>(QStringLiteral("editorSave"))->click();
+    };
+
+    // The new title does not match the search
+    search->setText(QStringLiteral("mail"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Mail one"), QStringLiteral("Mail two")}));
+    editCurrent(QStringLiteral("editorTitle"), QStringLiteral("Renamed"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Mail two"), QStringLiteral("Renamed")}));
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Renamed"));
+    QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Renamed"));
+
+    // Another search applies normally, also when returning to the first one
+    search->setText(QStringLiteral("bank"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Bank")}));
+    search->setText(QStringLiteral("mail"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Mail two")}));
+    search->clear();
+    QTRY_COMPARE(entries->count(), 3);
+
+    // The entry loses the tag that the sidebar filters by
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("dev")));
+    QTRY_COMPARE(entries->count(), 3);
+    entries->setCurrentRow(2, QItemSelectionModel::ClearAndSelect);
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Renamed"));
+    editCurrent(QStringLiteral("editorTags"), QString());
+    QTRY_COMPARE(entries->count(), 3);
+    QCOMPARE(entries->currentItem()->text(), QStringLiteral("Renamed"));
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("All Items")));
+    QTRY_COMPARE(entries->count(), 3);
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("dev")));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Bank"), QStringLiteral("Mail two")}));
+
+    // A deleted entry is not kept
+    groups->setCurrentItem(findSidebarItem(groups, QStringLiteral("All Items")));
+    QTRY_COMPARE(entries->count(), 3);
+    search->setText(QStringLiteral("bank"));
+    QTRY_COMPARE(entries->count(), 1);
+    editCurrent(QStringLiteral("editorTitle"), QStringLiteral("Shop"));
+    QTRY_COMPARE(titles(), QStringList({QStringLiteral("Shop")}));
+    entries->setFocus();
+    QTest::keyClick(entries, Qt::Key_Delete);
+    QTRY_COMPARE(entries->count(), 0);
+}
+
+void TestModernGui::testSortOrderIsRemembered_data()
+{
+    QTest::addColumn<int>("order");
+    QTest::addColumn<QString>("stored");
+    QTest::newRow("title ascending") << int(VaultSession::SortOrder::TitleAsc) << QStringLiteral("TitleAsc");
+    QTest::newRow("title descending") << int(VaultSession::SortOrder::TitleDesc) << QStringLiteral("TitleDesc");
+    QTest::newRow("modified") << int(VaultSession::SortOrder::ModifiedDesc) << QStringLiteral("ModifiedDesc");
+    QTest::newRow("created") << int(VaultSession::SortOrder::CreatedDesc) << QStringLiteral("CreatedDesc");
+    QTest::newRow("group order") << int(VaultSession::SortOrder::GroupOrder) << QStringLiteral("GroupOrder");
+}
+
+void TestModernGui::testSortOrderIsRemembered()
+{
+    QFETCH(int, order);
+    QFETCH(QString, stored);
+    const auto path = createDisposableVault(QStringLiteral("sort-%1.kdbx").arg(stored));
+    QVERIFY(!path.isEmpty());
+    const auto currentOrder = [this] {
+        return m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"))->currentData().toInt();
+    };
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
+    QVERIFY(sortCombo);
+    // Start from another order, so that choosing the default one is a change too
+    sortCombo->setCurrentIndex((sortCombo->findData(order) + 1) % sortCombo->count());
+    sortCombo->setCurrentIndex(sortCombo->findData(order));
+    QCOMPARE(config()->get(Config::GUI_ModernEntrySortOrder).toString(), stored);
+
+    lockWindow();
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QCOMPARE(currentOrder(), order);
+
+    lockWindow();
+    m_window.reset();
+    m_window = std::make_unique<ModernWindow>(true);
+    m_window->show();
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QCOMPARE(currentOrder(), order);
+}
+
+void TestModernGui::testUnknownSortOrderFallsBackToTitle()
+{
+    for (const auto& stored : {QString(), QStringLiteral("Nonsense"), QStringLiteral("Default"), QStringLiteral("3")}) {
+        config()->set(Config::GUI_ModernEntrySortOrder, stored);
+        m_window = std::make_unique<ModernWindow>(true);
+        const auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
+        QVERIFY(sortCombo);
+        QCOMPARE(sortCombo->currentData().toInt(), static_cast<int>(VaultSession::SortOrder::TitleAsc));
+    }
+}
+
+void TestModernGui::testAutoTypeQuickDialogKeepsLayoutWithoutMatches()
+{
+    AutoTypeQuickDialog::clearRecentState();
+    auto db = QSharedPointer<Database>::create();
+    QVERIFY(db->setKey(m_key));
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle(QStringLiteral("GitHub Demo"));
+    entry->setUsername(QStringLiteral("octocat"));
+    entry->setGroup(db->rootGroup());
+
+    QPointer<AutoTypeQuickDialog> dlg = new AutoTypeQuickDialog();
+    dlg->setMatches({}, {db}, {}, {}, {}, [](const QPair<Entry*, QString>&, bool) {});
+    dlg->show();
+    QVERIFY(QTest::qWaitForWindowExposed(dlg));
+
+    auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+    auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+    auto* empty = dlg->findChild<QLabel*>(QStringLiteral("emptyHint"));
+    auto* actions = dlg->findChild<QFrame*>(QStringLiteral("autoTypeActionBar"));
+    QVERIFY(search && list && empty && actions);
+
+    search->setText(QStringLiteral("GitHub"));
+    QTRY_COMPARE(list->count(), 1);
+    QTRY_VERIFY(list->isVisible() && !empty->isVisible());
+    const auto area = [&](const QWidget* widget) { return QRect(widget->mapTo(dlg, QPoint()), widget->size()); };
+    const auto searchArea = area(search);
+    const auto listArea = area(list);
+    const auto actionsArea = area(actions);
+
+    search->setText(QStringLiteral("no such entry"));
+    QTRY_VERIFY(!list->isVisible() && empty->isVisible());
+    QApplication::processEvents();
+    QCOMPARE(area(search), searchArea);
+    QCOMPARE(area(actions), actionsArea);
+    QCOMPARE(area(empty), listArea);
+
+    search->setText(QStringLiteral("GitHub"));
+    QTRY_VERIFY(list->isVisible() && !empty->isVisible());
+    QCOMPARE(area(list), listArea);
+    dlg->close();
+}
+
+void TestModernGui::testAmpersandsInMenusAndButtons()
+{
+    const auto path = m_dir.filePath(QStringLiteral("salt & pepper.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* group = new Group;
+        group->setUuid(QUuid::createUuid());
+        group->setName(QStringLiteral("Home & Garden"));
+        group->setParent(db.rootGroup());
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Tagged"));
+        entry->setTags(QStringLiteral("R&D"));
+        entry->setGroup(db.rootGroup());
+        QString error;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+    }
+    config()->set(Config::RememberLastDatabases, true);
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(entries);
+    QTRY_COMPARE(entries->count(), 1);
+
+#ifdef KPXC_FEATURE_UPDATES
+    auto* updates = m_window->findChild<QAction*>(QStringLiteral("actionCheckForUpdates"));
+    QVERIFY(updates);
+    QCOMPARE(updates->text(), QStringLiteral("Updates && Previews…"));
+#endif
+
+    auto* recentMenu = m_window->findChild<QMenu*>(QStringLiteral("recentDatabasesMenu"));
+    QVERIFY(recentMenu);
+    emit recentMenu->aboutToShow();
+    auto* recent = recentMenu->findChild<QAction*>(QStringLiteral("actionRecentDatabase_0"));
+    QVERIFY(recent);
+    QVERIFY(recent->text().startsWith(QStringLiteral("salt && pepper.kdbx")));
+
+    const auto actionWithText = [this](const QString& text) -> QAction* {
+        for (auto* menu : m_window->findChildren<QMenu*>()) {
+            emit menu->aboutToShow();
+            for (auto* action : menu->actions()) {
+                if (action->text() == text) {
+                    return action;
+                }
+            }
+        }
+        return nullptr;
+    };
+    QVERIFY(actionWithText(QStringLiteral("R&&D")));
+    QVERIFY(actionWithText(QStringLiteral("Root / Home && Garden"))
+            || actionWithText(QStringLiteral("Passwords / Home && Garden")));
+
+    // The tag button in the editor shows the tag and still switches the right one
+    auto* editButton = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editButton);
+    editButton->click();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* tagsEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTags"));
+    QPushButton* tagButton = nullptr;
+    for (auto* button : editor->findChildren<QPushButton*>()) {
+        if (button->text() == QStringLiteral("R&&D")) {
+            tagButton = button;
+        }
+    }
+    QVERIFY(tagsEdit && tagButton);
+    QVERIFY(tagButton->isChecked());
+    tagButton->click();
+    QCOMPARE(tagsEdit->text(), QString());
+    QVERIFY(!tagButton->isChecked());
+    tagButton->click();
+    QCOMPARE(tagsEdit->text(), QStringLiteral("R&D"));
+    QVERIFY(tagButton->isChecked());
+    editor->findChild<QPushButton*>(QStringLiteral("editorSave"))->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+}
+
+// CI has to run these tests
+#define START_SSH_SERVER()                                                                                             \
+    QFile::remove(m_dir.filePath(QStringLiteral("known-hosts")));                                                      \
+    if (!startSshServer()) {                                                                                           \
+        QVERIFY(!qEnvironmentVariableIsSet("CI"));                                                                     \
+        QSKIP("No SSH server on this computer");                                                                       \
+    }                                                                                                                  \
+    MessageBox::setNextAnswer(MessageBox::Yes)
+
+// A real SSH server on this computer, which accepts the key from addSyncTarget()
+bool TestModernGui::startSshServer()
+{
+#if defined(KPXC_FEATURE_SSHAGENT) && defined(Q_OS_UNIX)
+    m_sshServer.reset();
+    const QString sshd = QStringLiteral("/usr/sbin/sshd");
+    if (!QFileInfo(sshd).isExecutable()) {
+        return false;
+    }
+    const auto write = [this](const QString& name, const QString& content, bool executable = false) {
+        QFile file(m_dir.filePath(name));
+        const bool success = file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(content.toUtf8()) > 0;
+        return success
+               && file.setPermissions(QFile::ReadOwner | QFile::WriteOwner
+                                      | (executable ? QFile::ExeOwner : QFile::Permissions()));
+    };
+    OpenSSHKey hostKey;
+    if (!OpenSSHKeyGen::generateEd25519(hostKey) || !write(QStringLiteral("ssh-host-key"), hostKey.privateKey())) {
+        return false;
+    }
+    if (m_sshPort == 0) {
+        QTcpServer freePort;
+        if (!OpenSSHKeyGen::generateEd25519(m_sshKey) || !freePort.listen(QHostAddress::LocalHost)) {
+            return false;
+        }
+        m_sshPort = freePort.serverPort();
+    }
+    QFile::remove(m_dir.filePath(QStringLiteral("sftp-log")));
+    QFile::remove(m_dir.filePath(QStringLiteral("sftp-limit")));
+    // With a "sftp-limit" file, the connection breaks after that many bytes
+    if (!write(QStringLiteral("ssh-authorized-keys"), m_sshKey.publicKey() + QLatin1Char('\n'))
+        || !write(QStringLiteral("sftp-command"),
+                  QStringLiteral("#!/bin/sh\n"
+                                 "echo run >> \"%1/sftp-log\"\n"
+                                 "for server in /usr/lib/openssh /usr/libexec/openssh /usr/lib/ssh /usr/libexec; do\n"
+                                 "  [ -x \"$server/sftp-server\" ] && break\n"
+                                 "done\n"
+                                 "if [ -f \"%1/sftp-limit\" ]; then\n"
+                                 "  dd bs=4096 iflag=count_bytes count=\"$(cat \"%1/sftp-limit\")\" 2>/dev/null |"
+                                 " \"$server/sftp-server\"\n"
+                                 "  exit 255\n"
+                                 "fi\n"
+                                 "exec \"$server/sftp-server\"\n")
+                      .arg(m_dir.path()),
+                  true)
+        || !write(QStringLiteral("sshd-config"),
+                  QStringLiteral("Port %1\n"
+                                 "ListenAddress 127.0.0.1\n"
+                                 "HostKey %2/ssh-host-key\n"
+                                 "AuthorizedKeysFile %2/ssh-authorized-keys\n"
+                                 "PidFile none\n"
+                                 "StrictModes no\n"
+                                 "UsePAM no\n"
+                                 "PasswordAuthentication no\n"
+                                 "PermitRootLogin yes\n"
+                                 "Subsystem sftp internal-sftp\n"
+                                 "ForceCommand %2/sftp-command\n")
+                      .arg(m_sshPort)
+                      .arg(m_dir.path()))) {
+        return false;
+    }
+    m_sshServer.reset(new QProcess);
+    m_sshServer->setProcessChannelMode(QProcess::MergedChannels);
+    m_sshServer->start(
+        sshd, {QStringLiteral("-D"), QStringLiteral("-e"), QStringLiteral("-f"), m_dir.filePath("sshd-config")});
+    QByteArray output;
+    while (!output.contains("Server listening")) {
+        if (!m_sshServer->waitForReadyRead(5000)) {
+            qWarning() << output << m_sshServer->errorString();
+            return false;
+        }
+        output += m_sshServer->readAll();
+    }
+    SftpConnection::setKnownHostsFile(m_dir.filePath(QStringLiteral("known-hosts")));
+    return true;
+#else
+    return false;
+#endif
+}
+
+void TestModernGui::addSyncTarget(const QSharedPointer<Database>& db, const QString& serverPath, bool direct)
+{
+    RemoteParams params;
+    params.name = QStringLiteral("Server");
+    params.downloadTimeoutMsec = 10000;
+    params.uploadTimeoutMsec = 10000;
+    if (!direct) {
+        params.downloadCommand = QStringLiteral("cp \"%1\" {TEMP_DATABASE}").arg(serverPath);
+        params.uploadCommand = QStringLiteral("cp {TEMP_DATABASE} \"%1\"").arg(serverPath);
+    }
+#ifdef KPXC_FEATURE_SSHAGENT
+    else {
+        auto* group = new Group;
+        group->setUuid(QUuid::createUuid());
+        group->setName(QStringLiteral("SSH keys"));
+        group->setParent(db->rootGroup());
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Sync key"));
+        entry->attachments()->set(QStringLiteral("id_ed25519"), m_sshKey.privateKey().toUtf8());
+        KeeAgentSettings settings;
+        settings.setSelectedType(QStringLiteral("attachment"));
+        settings.setAttachmentName(QStringLiteral("id_ed25519"));
+        settings.setUseConfirmConstraintWhenAdding(true);
+        settings.toEntry(entry);
+        entry->setGroup(group);
+
+        params.useSftp = true;
+        params.sftpHost = QStringLiteral("127.0.0.1");
+        params.sftpPort = m_sshPort;
+        params.sftpUser = QString::fromLocal8Bit(::getpwuid(::getuid())->pw_name);
+        params.sftpPath = serverPath;
+        params.sftpKeyEntry = entry->uuid();
+    }
+#endif
+    RemoteSettings settings(db);
+    settings.addRemoteParams(new RemoteParams(params));
+    settings.saveSettings();
+    qDeleteAll(settings.getAllRemoteParams());
+}
+
+QSharedPointer<Database> TestModernGui::createSyncDatabase(const QString& path, const QString& entryTitle)
+{
+    auto db = QSharedPointer<Database>::create();
+    db->setKey(m_key);
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle(entryTitle);
+    entry->setGroup(db->rootGroup());
+    QString error;
+    if (!db->saveAs(path, Database::Atomic, {}, &error)) {
+        qWarning() << error;
+        return {};
+    }
+    return db;
+}
+
+bool TestModernGui::addEntryToFile(const QString& path, const QString& entryTitle)
+{
+    Database db;
+    if (!db.open(path, m_key)) {
+        return false;
+    }
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle(entryTitle);
+    entry->setGroup(db.rootGroup());
+    return db.save();
+}
+
+QStringList TestModernGui::entryTitlesInFile(const QString& path)
+{
+    Database db;
+    QString error;
+    if (!db.open(path, m_key, &error)) {
+        return {error};
+    }
+    QStringList titles;
+    for (const auto* entry : db.rootGroup()->entries()) {
+        titles << entry->title();
+    }
+    titles.sort();
+    return titles;
+}
+
+void TestModernGui::testSyncUploadsOnlyWhenNeeded_data()
+{
+    QTest::addColumn<bool>("direct");
+    QTest::newRow("SFTP server") << true;
+    QTest::newRow("custom command") << false;
+}
+
+void TestModernGui::testSyncUploadsOnlyWhenNeeded()
+{
+    QFETCH(bool, direct);
+    if (direct) {
+        START_SSH_SERVER();
+    }
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("needed-server-%1.kdbx").arg(direct));
+    const auto localPath = m_dir.filePath(QStringLiteral("needed-local-%1.kdbx").arg(direct));
+    auto db = createSyncDatabase(serverPath, QStringLiteral("Shared"));
+    QVERIFY(db);
+    QVERIFY(QFile::copy(serverPath, localPath));
+    QVERIFY(QFile::setPermissions(serverPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup));
+    db = QSharedPointer<Database>::create();
+    QVERIFY(db->open(localPath, m_key));
+
+    addSyncTarget(db, serverPath, direct);
+    const auto sync = [&] {
+        return ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* error) {
+            return db->save(Database::Atomic, {}, error);
+        });
+    };
+
+    // 1. A new entry on this computer
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle(QStringLiteral("From desktop"));
+    entry->setGroup(db->rootGroup());
+    auto result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QVERIFY(result.uploaded);
+    QCOMPARE(QFile::permissions(serverPath) & (QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther),
+             QFile::Permissions(QFile::ReadGroup));
+
+    // 2. Nothing changed, so the server file stays as it is
+    const auto serverHash = RemoteSyncState::computeFileSha256(serverPath);
+    result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QVERIFY(!result.uploaded);
+    QVERIFY(!result.localChanged);
+    QVERIFY(!result.remoteChanged);
+    QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverHash);
+
+    // 3. Only the server has something new
+    QVERIFY(addEntryToFile(serverPath, QStringLiteral("From phone")));
+    result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QVERIFY(!result.uploaded);
+    QVERIFY(result.localChanged);
+    QCOMPARE(entryTitlesInFile(localPath), QStringList({"From desktop", "From phone", "Shared"}));
+
+    // 4. Editing an entry is enough for an upload
+    entry->setUpdateTimeinfo(false);
+    entry->setTitle(QStringLiteral("From desktop, edited"));
+    auto timeInfo = entry->timeInfo();
+    timeInfo.setLastModificationTime(Clock::currentDateTimeUtc().addSecs(5));
+    entry->setTimeInfo(timeInfo);
+    result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QVERIFY(result.uploaded);
+    QCOMPARE(entryTitlesInFile(serverPath), QStringList({"From desktop, edited", "From phone", "Shared"}));
+
+    if (direct) {
+        // One connection for each sync
+        QFile log(m_dir.filePath(QStringLiteral("sftp-log")));
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        QCOMPARE(log.readAll().count('\n'), 4);
+        QVERIFY(QDir(m_dir.path()).entryList({QFileInfo(serverPath).fileName() + QStringLiteral(".*")}).isEmpty());
+    }
+}
+
+void TestModernGui::testSyncKeepsChangeMadeDuringSync_data()
+{
+    testSyncUploadsOnlyWhenNeeded_data();
+}
+
+void TestModernGui::testSyncKeepsChangeMadeDuringSync()
+{
+    QFETCH(bool, direct);
+    if (direct) {
+        START_SSH_SERVER();
+    }
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("race-server-%1.kdbx").arg(direct));
+    const auto localPath = m_dir.filePath(QStringLiteral("race-local-%1.kdbx").arg(direct));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, direct);
+
+    // The phone uploads after the desktop has downloaded and merged, just before it uploads
+    int uploads = 0;
+    bool phoneSaved = false;
+    const auto result = ClassicBridge::syncWithRemote(
+        m_window.get(),
+        db,
+        QStringLiteral("Server"),
+        [&](QString* error) { return db->save(Database::Atomic, {}, error); },
+        [&](const QString& stage) {
+            if (stage == QObject::tr("Uploading…") && ++uploads == 1) {
+                phoneSaved = addEntryToFile(serverPath, QStringLiteral("From phone"));
+            }
+        });
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QVERIFY(phoneSaved);
+    QCOMPARE(uploads, 2);
+    const QStringList everything{"From phone", "On desktop", "On server"};
+    QCOMPARE(entryTitlesInFile(serverPath), everything);
+    QCOMPARE(entryTitlesInFile(localPath), everything);
+    QVERIFY(QDir(m_dir.path()).entryList({QFileInfo(serverPath).fileName() + QStringLiteral(".*")}).isEmpty());
+
+    // A server file that changes every time is never overwritten
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle(QStringLiteral("Later"));
+    entry->setGroup(db->rootGroup());
+    int phoneSaves = 0;
+    const auto busy = ClassicBridge::syncWithRemote(
+        m_window.get(),
+        db,
+        QStringLiteral("Server"),
+        [&](QString* error) { return db->save(Database::Atomic, {}, error); },
+        [&](const QString& stage) {
+            if (stage == QObject::tr("Uploading…")) {
+                addEntryToFile(serverPath, QStringLiteral("Phone %1").arg(++phoneSaves));
+            }
+        });
+    QVERIFY(!busy.success);
+    QVERIFY(!busy.uploaded);
+    QCOMPARE(entryTitlesInFile(serverPath).size(), everything.size() + phoneSaves);
+    QVERIFY(entryTitlesInFile(localPath).contains(QStringLiteral("Later")));
+}
+
+void TestModernGui::testInterruptedUploadKeepsServerCopy()
+{
+    START_SSH_SERVER();
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("interrupted-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("interrupted-local.kdbx"));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    db->rootGroup()->entries().first()->attachments()->set(QStringLiteral("large"),
+                                                           randomGen()->randomArray(1024 * 1024));
+    addSyncTarget(db, serverPath, true);
+    const auto sync = [&] {
+        return ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* error) {
+            return db->save(Database::Atomic, {}, error);
+        });
+    };
+
+    QFile limit(m_dir.filePath(QStringLiteral("sftp-limit")));
+    QVERIFY(limit.open(QIODevice::WriteOnly));
+    limit.write("400000");
+    limit.close();
+    const auto serverHash = RemoteSyncState::computeFileSha256(serverPath);
+    const QStringList leftovers{QFileInfo(serverPath).fileName() + QStringLiteral(".*.tmp")};
+
+    auto result = sync();
+    QVERIFY(!result.success);
+    QVERIFY(!result.errorMessage.isEmpty());
+    QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverHash);
+    // The upload had started, so this really was an interrupted one
+    QCOMPARE(QDir(m_dir.path()).entryList(leftovers).size(), 1);
+
+    // The next sync finishes the job and cleans up
+    QVERIFY(limit.remove());
+    result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QCOMPARE(entryTitlesInFile(serverPath), QStringList({"On desktop", "On server"}));
+    // The leftover could be an upload that is still running
+    const auto left = QDir(m_dir.path()).entryList(leftovers);
+    QCOMPARE(left.size(), 1);
+
+    // Later it is removed, but nothing else is
+    const QStringList otherFiles{QFileInfo(serverPath).fileName() + QStringLiteral(".backup.tmp"),
+                                 QStringLiteral("other.kdbx.0123456789ab.tmp")};
+    for (const auto& name : left + otherFiles) {
+        QFile file(m_dir.filePath(name));
+        QVERIFY(file.open(QIODevice::ReadWrite));
+        QVERIFY(file.setFileTime(QDateTime::currentDateTime().addDays(-2), QFileDevice::FileModificationTime));
+    }
+    db->rootGroup()->entries().first()->setNotes(QStringLiteral("Changed"));
+    result = sync();
+    QVERIFY2(result.success && result.uploaded, qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(m_dir.filePath(left.first())));
+    for (const auto& name : otherFiles) {
+        QVERIFY(QFile::exists(m_dir.filePath(name)));
+    }
+}
+
+void TestModernGui::testSyncFollowsSymbolicLinkOnServer()
+{
+    START_SSH_SERVER();
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("linked-server.kdbx"));
+    const auto linkPath = m_dir.filePath(QStringLiteral("link.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("linked-local.kdbx"));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    QVERIFY(QFile::link(serverPath, linkPath));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, linkPath, true);
+
+    const auto result =
+        ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* error) {
+            return db->save(Database::Atomic, {}, error);
+        });
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QVERIFY(QFileInfo(linkPath).isSymLink());
+    QCOMPARE(entryTitlesInFile(serverPath), QStringList({"On desktop", "On server"}));
+}
+
+void TestModernGui::testSyncChecksServerIdentity()
+{
+    START_SSH_SERVER();
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("identity-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("identity-local.kdbx"));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, true);
+    const auto serverHash = RemoteSyncState::computeFileSha256(serverPath);
+    const auto sync = [&] {
+        return ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* error) {
+            return db->save(Database::Atomic, {}, error);
+        });
+    };
+
+    // 1. Not trusted: the key is not even offered to the server
+    auto result = sync();
+    QVERIFY(!result.success);
+    QVERIFY(!result.downloaded);
+    QVERIFY2(result.errorMessage.contains(QStringLiteral("not trusted")), qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("sftp-log"))));
+
+    // 2. Trusted, and remembered for the next time. Another question would block here.
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QVERIFY(RemoteSyncState::computeFileSha256(serverPath) != serverHash);
+    result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+
+    // 3. Another server answers under the same name
+    QVERIFY(startSshServer());
+    result = sync();
+    QVERIFY(!result.success);
+    QVERIFY(!result.downloaded);
+    QVERIFY2(result.errorMessage.contains(QStringLiteral("has changed")), qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("sftp-log"))));
+}
+
+void TestModernGui::testSyncExplainsSetupProblems()
+{
+    START_SSH_SERVER();
+#ifdef KPXC_FEATURE_SSHAGENT
+    const auto serverPath = m_dir.filePath(QStringLiteral("problems-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("problems-local.kdbx"));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, true);
+    const auto syncError = [&] {
+        return ClassicBridge::syncWithRemote(
+                   m_window.get(), db, QStringLiteral("Server"), [&](QString*) { return true; })
+            .errorMessage;
+    };
+
+    auto error = syncError();
+    QVERIFY2(error.contains(serverPath) && error.contains(QStringLiteral("no such file")), qPrintable(error));
+
+    auto* entry = db->rootGroup()->findEntryByPath(QStringLiteral("SSH keys/Sync key"));
+    QVERIFY(entry);
+    OpenSSHKey otherKey;
+    QVERIFY(OpenSSHKeyGen::generateEd25519(otherKey));
+    entry->attachments()->set(QStringLiteral("id_ed25519"), otherKey.privateKey().toUtf8());
+    error = syncError();
+    QVERIFY2(error.contains(QStringLiteral("did not accept the SSH key")), qPrintable(error));
+
+    // Only the size counts here, the file takes no space
+    QFile huge(serverPath);
+    QVERIFY(huge.open(QIODevice::WriteOnly) && huge.resize(Q_INT64_C(1024) * 1024 * 1024 + 1));
+    huge.close();
+    entry->attachments()->set(QStringLiteral("id_ed25519"), m_sshKey.privateKey().toUtf8());
+    error = syncError();
+    QVERIFY(huge.remove());
+    QVERIFY2(error.contains(QStringLiteral("larger than")), qPrintable(error));
+
+    // The settings page cannot save such a port, but the database can come from somewhere else
+    const auto sftpSettings = db->metadata()->customData()->value(CustomData::SftpSyncSettings);
+    const auto port = QStringLiteral("\"port\":%1");
+    for (const int wrongPort : {-1, 0, 65536 + m_sshPort}) {
+        auto changed = sftpSettings;
+        changed.replace(port.arg(m_sshPort), port.arg(wrongPort));
+        QVERIFY(changed != sftpSettings);
+        db->metadata()->customData()->set(CustomData::SftpSyncSettings, changed);
+        error = syncError();
+        QVERIFY2(error.contains(QStringLiteral("port between")), qPrintable(error));
+    }
+    db->metadata()->customData()->set(CustomData::SftpSyncSettings, sftpSettings);
+
+    delete entry;
+    error = syncError();
+    QVERIFY2(error.contains(QStringLiteral("was not found")), qPrintable(error));
+
+    m_sshServer.reset();
+    addSyncTarget(db, serverPath, true);
+    error = syncError();
+    QVERIFY2(error.contains(QStringLiteral("Could not connect")), qPrintable(error));
+#endif
+}
+
+void TestModernGui::testLockStopsSignIn_data()
+{
+    QTest::addColumn<bool>("whileAsking");
+    QTest::newRow("while connecting") << false;
+    QTest::newRow("during the question") << true;
+}
+
+void TestModernGui::testLockStopsSignIn()
+{
+    QFETCH(bool, whileAsking);
+    START_SSH_SERVER();
+    if (whileAsking) {
+        MessageBox::setNextAnswer(MessageBox::NoButton); // Show the real question
+    }
+    const auto resetAnswer = qScopeGuard([] { MessageBox::setNextAnswer(MessageBox::NoButton); });
+
+    const auto path = m_dir.filePath(QStringLiteral("locked-sync.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, path, true);
+
+    bool locked = false;
+    QTimer timer;
+    connect(&timer, &QTimer::timeout, this, [&] {
+        auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (whileAsking && !question) {
+            return;
+        }
+        timer.stop();
+        locked = true;
+        if (question) {
+            for (auto* button : question->buttons()) {
+                if (question->buttonRole(button) != QMessageBox::RejectRole) {
+                    button->click();
+                    return;
+                }
+            }
+        }
+    });
+    timer.start(0);
+    const auto result = ClassicBridge::syncWithRemote(
+        m_window.get(), db, QStringLiteral("Server"), [](QString*) { return true; }, {}, [&] { return !locked; });
+
+    QVERIFY(locked);
+    QVERIFY(!result.success);
+    QVERIFY(!result.downloaded);
+    QVERIFY2(result.canceled, qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("known-hosts"))));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("sftp-log")))); // The key was not used
+}
+
+void TestModernGui::testClosingSettingsDuringDownloadTest()
+{
+    auto db = createSyncDatabase(m_dir.filePath(QStringLiteral("closed-download.kdbx")), QStringLiteral("On desktop"));
+    QVERIFY(db);
+    QPointer<QDialog> dialog(ClassicBridge::createDatabaseSettingsDialog(m_window.get(), db, 2, 0, {}));
+    auto* page = dialog->findChild<DatabaseSettingsWidgetRemote*>();
+    QVERIFY(page);
+    page->findChild<QLineEdit*>(QStringLiteral("downloadCommand"))->setText(QStringLiteral("sleep 1"));
+    QTimer::singleShot(0, this, [&] { delete dialog; });
+    page->findChild<QPushButton*>(QStringLiteral("testDownloadCommandButton"))->click();
+    QVERIFY(!dialog);
+}
+
+void TestModernGui::testSyncStopsWhenDownloadIsUnreadable()
+{
+    auto db = createSyncDatabase(m_dir.filePath(QStringLiteral("unreadable-local.kdbx")), QStringLiteral("On desktop"));
+    QVERIFY(db);
+    const auto uploaded = m_dir.filePath(QStringLiteral("unreadable-server.kdbx"));
+    addSyncTarget(db, uploaded, false);
+    // A folder cannot be read as a file, not even by root
+    auto settings = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    const auto download = QStringLiteral("cp \\\"%1\\\" {TEMP_DATABASE}").arg(uploaded);
+    QVERIFY(settings.contains(download));
+    settings.replace(download, QStringLiteral("mkdir {TEMP_DATABASE}"));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, settings);
+
+    const auto result =
+        ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [](QString*) { return true; });
+    QVERIFY(!result.success);
+    QVERIFY2(result.errorMessage.contains(QStringLiteral("Could not read")), qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(uploaded));
+}
+
+void TestModernGui::testSyncTargetSettings()
+{
+    START_SSH_SERVER();
+    const auto serverPath = m_dir.filePath(QStringLiteral("settings-server.kdbx"));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    auto db = createSyncDatabase(m_dir.filePath(QStringLiteral("settings-local.kdbx")), QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, true);
+    QUuid keyEntry;
+    {
+        // Only a custom command target, as made by an older version
+        RemoteSettings settings(db);
+        auto* params = settings.getRemoteParams(QStringLiteral("Server"));
+        QVERIFY(params);
+        keyEntry = params->sftpKeyEntry;
+        qDeleteAll(settings.getAllRemoteParams());
+    }
+    db->metadata()->customData()->remove(CustomData::SftpSyncSettings);
+    addSyncTarget(db, serverPath, false);
+    const auto commands = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    QVERIFY(!db->metadata()->customData()->contains(CustomData::SftpSyncSettings));
+
+    const auto openSettings = [&] {
+        return QPointer<QDialog>(ClassicBridge::createDatabaseSettingsDialog(m_window.get(), db, 2, 0, {}));
+    };
+    auto dialog = openSettings();
+    QVERIFY(dialog);
+    dialog->show();
+    auto* connection = dialog->findChild<QComboBox*>(QStringLiteral("connectionComboBox"));
+    auto* commandTabs = dialog->findChild<QWidget*>(QStringLiteral("commandTabWidget"));
+    auto* sftpFields = dialog->findChild<QWidget*>(QStringLiteral("sftpWidget"));
+    QVERIFY(connection && commandTabs && sftpFields);
+    QTRY_VERIFY(commandTabs->isVisible());
+    QVERIFY(!sftpFields->isVisible());
+
+    // Add a direct target next to it
+    connection->setCurrentIndex(0);
+    QVERIFY(sftpFields->isVisible());
+    QVERIFY(!commandTabs->isVisible());
+    dialog->findChild<QLineEdit*>(QStringLiteral("nameLineEdit"))->setText(QStringLiteral("Direct"));
+    dialog->findChild<QLineEdit*>(QStringLiteral("sftpHost"))->setText(QStringLiteral("127.0.0.1"));
+    dialog->findChild<QSpinBox*>(QStringLiteral("sftpPort"))->setValue(m_sshPort);
+    dialog->findChild<QLineEdit*>(QStringLiteral("sftpUser"))
+        ->setText(QString::fromLocal8Bit(::getpwuid(::getuid())->pw_name));
+    dialog->findChild<QLineEdit*>(QStringLiteral("sftpPath"))->setText(serverPath);
+    auto* save = dialog->findChild<QPushButton*>(QStringLiteral("saveSettingsButton"));
+    auto* targets = dialog->findChild<QListWidget*>(QStringLiteral("settingsListWidget"));
+    save->click();
+    QCOMPARE(targets->count(), 1); // No key selected yet
+    auto* keys = dialog->findChild<QComboBox*>(QStringLiteral("sftpKey"));
+    QCOMPARE(keys->count(), 2);
+    keys->setCurrentIndex(1);
+    QCOMPARE(keys->currentData().toUuid(), keyEntry);
+
+    auto* message =
+        dialog->findChild<DatabaseSettingsWidgetRemote*>()->findChild<QWidget*>(QStringLiteral("messageWidget"));
+    dialog->findChild<QPushButton*>(QStringLiteral("testSftpButton"))->click();
+    QTRY_COMPARE(message->property("text").toString(),
+                 QStringLiteral("The connection works and the database was found."));
+    save->click();
+    QCOMPARE(targets->count(), 2);
+    dialog->findChild<QDialogButtonBox*>(QStringLiteral("buttonBox"))->button(QDialogButtonBox::Ok)->click();
+    QTRY_VERIFY(!dialog);
+
+    // For the first target, automatic sync can be chosen before the name is typed
+    {
+        const auto firstPath = m_dir.filePath(QStringLiteral("settings-first.kdbx"));
+        const auto withoutTargets = createSyncDatabase(firstPath, QStringLiteral("On desktop"));
+        QVERIFY(withoutTargets);
+        DatabaseSettingsWidgetRemote page;
+        page.enableAutoSync();
+        page.loadSettings(withoutTargets);
+        auto* autoSync = page.findChild<QCheckBox*>(QStringLiteral("autoSyncCheckBox"));
+        autoSync->click();
+        page.findChild<QLineEdit*>(QStringLiteral("nameLineEdit"))->setText(QStringLiteral("First"));
+        QVERIFY(autoSync->isChecked());
+        page.findChild<QPushButton*>(QStringLiteral("saveSettingsButton"))->click();
+        // The name of another target shows the choice for that one
+        page.findChild<QLineEdit*>(QStringLiteral("nameLineEdit"))->setText(QStringLiteral("Second"));
+        QVERIFY(!autoSync->isChecked());
+    }
+
+    // KeePassXC still reads its own list, without the new kind of target
+    QCOMPARE(db->metadata()->customData()->value(CustomData::RemoteProgramSettings), commands);
+    RemoteSettings settings(db);
+    QCOMPARE(settings.getAllRemoteParams().size(), 2);
+    const auto* direct = settings.getRemoteParams(QStringLiteral("Direct"));
+    QVERIFY(direct && direct->useSftp);
+    QCOMPARE(direct->sftpPort, m_sshPort);
+    QCOMPARE(direct->sftpPath, serverPath);
+    QCOMPARE(direct->sftpKeyEntry, keyEntry);
+    QVERIFY(!settings.getRemoteParams(QStringLiteral("Server"))->useSftp);
+    qDeleteAll(settings.getAllRemoteParams());
+
+    const auto result =
+        ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Direct"), [&](QString* error) {
+            return db->save(Database::Atomic, {}, error);
+        });
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QCOMPARE(entryTitlesInFile(serverPath), QStringList({"On desktop", "On server"}));
+}
+
+void TestModernGui::testSyncTargetNamesStayUnique()
+{
+    auto db = createSyncDatabase(m_dir.filePath(QStringLiteral("names.kdbx")), QStringLiteral("On desktop"));
+    QVERIFY(db);
+    const auto add = [&](const QString& name, bool useSftp) {
+        RemoteSettings settings(db);
+        auto* params = new RemoteParams;
+        params->name = name;
+        params->useSftp = useSftp;
+        params->sftpHost = QStringLiteral("example.test");
+        params->downloadCommand = QStringLiteral("download");
+        settings.addRemoteParams(params);
+        settings.saveSettings();
+        qDeleteAll(settings.getAllRemoteParams());
+    };
+    add(QStringLiteral("Direct"), true);
+    add(QStringLiteral("Commands"), false);
+
+    // The Classic interface does not list the direct target, but must not replace it either
+    DatabaseSettingsWidgetRemote page;
+    page.loadSettings(db);
+    auto* targets = page.findChild<QListWidget*>(QStringLiteral("settingsListWidget"));
+    auto* name = page.findChild<QLineEdit*>(QStringLiteral("nameLineEdit"));
+    auto* save = page.findChild<QPushButton*>(QStringLiteral("saveSettingsButton"));
+    QCOMPARE(targets->count(), 1);
+    name->setText(QStringLiteral("Direct"));
+    save->click();
+    QCOMPARE(targets->count(), 1);
+    QCOMPARE(page.findChild<QWidget*>(QStringLiteral("messageWidget"))->property("text").toString(),
+             QStringLiteral("Another sync target already has this name."));
+
+    // Removing means the selected target, not the one whose name was typed in
+    page.findChild<QPushButton*>(QStringLiteral("removeSettingsButton"))->click();
+    QCOMPARE(targets->count(), 0);
+    QVERIFY(page.saveSettings());
+    {
+        RemoteSettings settings(db);
+        QVERIFY(settings.getRemoteParams(QStringLiteral("Direct")));
+        qDeleteAll(settings.getAllRemoteParams());
+    }
+    add(QStringLiteral("Commands"), false);
+    page.loadSettings(db);
+    QCOMPARE(targets->count(), 1);
+
+    // The selected target can still be changed
+    name->setText(QStringLiteral("Commands"));
+    page.findChild<QLineEdit*>(QStringLiteral("downloadCommand"))->setText(QStringLiteral("changed"));
+    save->click();
+    QVERIFY(page.saveSettings());
+
+    // KeePassXC can add a command target with the same name
+    auto commands = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    QVERIFY(commands.contains(QStringLiteral("changed")));
+    commands.replace(QStringLiteral("Commands"), QStringLiteral("Direct"));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, commands);
+    RemoteSettings settings(db);
+    QCOMPARE(settings.getAllRemoteParams().size(), 2);
+    QVERIFY(!settings.getRemoteParams(QStringLiteral("Direct"))->useSftp);
+    QVERIFY(settings.getRemoteParams(QStringLiteral("Direct (SFTP)"))->useSftp);
+    qDeleteAll(settings.getAllRemoteParams());
+}
+
+void TestModernGui::testClosingSettingsDuringConnectionTest_data()
+{
+    QTest::addColumn<bool>("lock");
+    QTest::addColumn<bool>("whileAsking");
+    QTest::newRow("closed while connecting") << false << false;
+    QTest::newRow("locked while connecting") << true << false;
+    QTest::newRow("locked during the question") << true << true;
+}
+
+void TestModernGui::testClosingSettingsDuringConnectionTest()
+{
+    QFETCH(bool, lock);
+    QFETCH(bool, whileAsking);
+    START_SSH_SERVER();
+    if (whileAsking) {
+        MessageBox::setNextAnswer(MessageBox::NoButton); // Show the real question
+    }
+    const auto knownHosts = m_dir.filePath(QStringLiteral("known-hosts"));
+    QFile::remove(knownHosts);
+
+    const auto path = m_dir.filePath(QStringLiteral("closed-settings.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, path, true);
+    QVERIFY(db->save());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* lockButton = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+    QTRY_VERIFY(lockButton->isEnabled());
+    m_window->findChild<QAction*>(QStringLiteral("actionDatabaseSettings"))->trigger();
+    QPointer<DatabaseSettingsWidgetRemote> page;
+    QTRY_VERIFY(page = m_window->findChild<DatabaseSettingsWidgetRemote*>());
+
+    bool asked = false;
+    QTimer timer;
+    connect(&timer, &QTimer::timeout, this, [&] {
+        if (whileAsking && !qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            return;
+        }
+        timer.stop();
+        asked = whileAsking;
+        if (lock) {
+            lockButton->click();
+        } else {
+            delete page->window();
+        }
+    });
+    timer.start(0);
+    page->findChild<QPushButton*>(QStringLiteral("testSftpButton"))->click();
+    MessageBox::setNextAnswer(MessageBox::NoButton);
+
+    QTRY_VERIFY(!page);
+    QCOMPARE(asked, whileAsking);
+    QVERIFY(!QFile::exists(knownHosts)); // Nobody trusted this server
+}
+
+void TestModernGui::testServerTextIsNotShownAsHtml()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    // This server ends the connection with a message of its own, before its identity is checked
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    connect(&server, &QTcpServer::newConnection, &server, [&server] {
+        const QByteArray text = "<a href='https://example.test'>Sign in</a>";
+        QByteArray payload;
+        QDataStream message(&payload, QIODevice::WriteOnly);
+        message << quint8(1) << quint32(11) << text << quint32(0);
+        const int padding = 8 - (payload.size() + 5) % 8 + 8;
+        QByteArray packet;
+        QDataStream header(&packet, QIODevice::WriteOnly);
+        header << quint32(payload.size() + 1 + padding) << quint8(padding);
+        server.nextPendingConnection()->write("SSH-2.0-test\r\n" + packet + payload + QByteArray(padding, '\0'));
+    });
+    m_sshPort = server.serverPort();
+    const auto resetPort = qScopeGuard([this] { m_sshPort = 0; });
+    QVERIFY(OpenSSHKeyGen::generateEd25519(m_sshKey));
+    const auto path = m_dir.filePath(QStringLiteral("server-text.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, path, true);
+
+    const std::unique_ptr<QDialog> dialog(ClassicBridge::createDatabaseSettingsDialog(m_window.get(), db, 2, 0, {}));
+    auto* page = dialog->findChild<DatabaseSettingsWidgetRemote*>();
+    page->findChild<QPushButton*>(QStringLiteral("testSftpButton"))->click();
+    const auto shown = page->findChild<QWidget*>(QStringLiteral("messageWidget"))->property("text").toString();
+    QVERIFY2(Qt::mightBeRichText(shown), qPrintable(shown));
+    QTextDocument document;
+    document.setHtml(shown);
+    QVERIFY2(document.toPlainText().contains(QStringLiteral("<a href='https://example.test'>")), qPrintable(shown));
+    QVERIFY2(!shown.contains(QStringLiteral("<a")), qPrintable(shown));
+#endif
+}
+
+void TestModernGui::allowAutomaticSync(const QString& path)
+{
+    Database db;
+    QVERIFY(db.open(path, m_key));
+    const QSharedPointer<Database> shared(&db, [](Database*) {});
+    auto record = RemoteSyncState::loadForDatabase(path);
+    record.autoSyncApproval = ClassicBridge::remoteSyncApproval(shared, QStringLiteral("Server"));
+    QVERIFY(!record.autoSyncApproval.isEmpty());
+    RemoteSyncState::saveForDatabase(path, record);
+}
+
+void TestModernGui::testMainSyncTarget()
+{
+    const auto serverPath = createDisposableVault(QStringLiteral("main-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("main-local.kdbx"));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    const auto addTarget = [&](const QString& name) {
+        RemoteSettings settings(db);
+        auto* params = new RemoteParams;
+        params->name = name;
+        params->downloadCommand = QStringLiteral("download ") + name;
+        params->downloadTimeoutMsec = 5000;
+        params->uploadTimeoutMsec = 5000;
+        settings.addRemoteParams(params);
+        settings.saveSettings();
+        qDeleteAll(settings.getAllRemoteParams());
+    };
+    addTarget(QStringLiteral("Backup"));
+    QVERIFY(db->save());
+
+    const auto cleanup = qScopeGuard([] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->remove(Config::GUI_RemoteSyncState);
+    });
+    config()->remove(Config::GUI_RemoteSyncState);
+    RemoteHandler::setRemoteProcessFunc([serverPath](QObject* parent) {
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, serverPath, {}));
+    });
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* menuButton = m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton"));
+    auto* menu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && menuButton && menu);
+    QVERIFY(!syncButton->menu());
+    QCOMPARE(menuButton->menu(), menu);
+
+    // 1. The only target is the main one, so one click syncs
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    QCOMPARE(RemoteSyncState::loadForDatabase(localPath).lastProfile, QStringLiteral("Backup"));
+    QVERIFY(syncButton->isEnabled() && menuButton->isEnabled());
+
+    // 2. With two targets, the user has to choose, so a click opens the menu
+    emit kpxcApp->lockRequested();
+    db = QSharedPointer<Database>::create();
+    QVERIFY(db->open(localPath, m_key));
+    addTarget(QStringLiteral("Server"));
+    QVERIFY(db->save());
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    bool menuOpened = false;
+    QTimer::singleShot(100, menu, [&] {
+        menuOpened = menu->isVisible();
+        menu->close();
+    });
+    syncButton->click();
+    QTRY_VERIFY(menuOpened);
+    QTRY_VERIFY(!menu->isVisible());
+
+    // The approved target is gone, for example because another device removed it. Saving ends the pause.
+    {
+        auto stale = RemoteSyncState::loadForDatabase(localPath);
+        stale.mainTarget = QStringLiteral("Gone");
+        stale.autoSyncApproval = QStringLiteral("approval");
+        RemoteSyncState::saveForDatabase(localPath, stale);
+        DatabaseSettingsWidgetRemote page;
+        page.enableAutoSync();
+        page.loadSettings(GuiFrontendHost::activeHost()->activeDatabase());
+        auto* mainTarget = page.findChild<QCheckBox*>(QStringLiteral("mainTargetCheckBox"));
+        QVERIFY(!mainTarget->isChecked());
+        page.findChild<QPushButton*>(QStringLiteral("saveSettingsButton"))->click();
+        QVERIFY(page.saveSettings());
+        QVERIFY(RemoteSyncState::loadForDatabase(localPath).autoSyncApproval.isEmpty());
+        // Without the other target, the last one is the main one
+        page.findChild<QPushButton*>(QStringLiteral("removeSettingsButton"))->click();
+        QVERIFY(mainTarget->isChecked());
+    }
+
+    // 3. Choose one in the settings
+    {
+        const auto openDb = GuiFrontendHost::activeHost()->activeDatabase();
+        DatabaseSettingsWidgetRemote page;
+        page.enableAutoSync();
+        page.loadSettings(openDb);
+        auto* targets = page.findChild<QListWidget*>(QStringLiteral("settingsListWidget"));
+        auto* mainTarget = page.findChild<QCheckBox*>(QStringLiteral("mainTargetCheckBox"));
+        auto* autoSync = page.findChild<QCheckBox*>(QStringLiteral("autoSyncCheckBox"));
+        targets->setCurrentItem(targets->findItems(QStringLiteral("Server"), Qt::MatchExactly).first());
+        QVERIFY(mainTarget->isEnabled() && !mainTarget->isChecked());
+        QVERIFY(!autoSync->isEnabled());
+        mainTarget->click();
+        QVERIFY(autoSync->isEnabled() && !autoSync->isChecked());
+        page.findChild<QPushButton*>(QStringLiteral("saveSettingsButton"))->click();
+        QVERIFY(page.saveSettings());
+        QVERIFY(!mainTarget->isEnabled() && mainTarget->isChecked());
+
+        // Not the main one, and neither is a new one
+        targets->setCurrentItem(targets->findItems(QStringLiteral("Backup"), Qt::MatchExactly).first());
+        QVERIFY(mainTarget->isEnabled() && !mainTarget->isChecked());
+        page.findChild<QLineEdit*>(QStringLiteral("nameLineEdit"))->setText(QStringLiteral("New"));
+        QVERIFY(mainTarget->isEnabled() && !mainTarget->isChecked());
+    }
+    emit kpxcApp->lockRequested();
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    const auto record = RemoteSyncState::loadForDatabase(localPath);
+    QCOMPARE(record.lastProfile, QStringLiteral("Server"));
+    QCOMPARE(record.mainTarget, QStringLiteral("Server"));
+    QVERIFY(record.autoSyncApproval.isEmpty());
+    QVERIFY(!m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"))->isActive());
+}
+
+void TestModernGui::testAutomaticSync_data()
+{
+    testSyncUploadsOnlyWhenNeeded_data();
+}
+
+void TestModernGui::testAutomaticSync()
+{
+    QFETCH(bool, direct);
+    if (direct) {
+        START_SSH_SERVER();
+    }
+    const auto cleanup = qScopeGuard([] { config()->remove(Config::GUI_RemoteSyncState); });
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    // Every sync has to remove its temporary files again
+    const auto tempPath = m_dir.filePath(QStringLiteral("auto-temp-%1").arg(direct));
+    QVERIFY(QDir().mkpath(tempPath));
+    const auto oldTempPath = qgetenv("TMPDIR");
+    qputenv("TMPDIR", QFile::encodeName(tempPath));
+    const auto restoreTempPath = qScopeGuard([&oldTempPath] {
+        if (oldTempPath.isNull()) {
+            qunsetenv("TMPDIR");
+        } else {
+            qputenv("TMPDIR", oldTempPath);
+        }
+    });
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("auto-server-%1.kdbx").arg(direct));
+    const auto localPath = m_dir.filePath(QStringLiteral("auto-local-%1.kdbx").arg(direct));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, direct);
+    QVERIFY(db->save());
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* banner = m_window->findChild<QFrame*>(QStringLiteral("syncStatusBanner"));
+    auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(syncButton && banner && timer && entries);
+
+    // 1. Off until allowed here. This also confirms the server.
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(!timer->isActive());
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QVERIFY(!timer->isActive());
+    {
+        DatabaseSettingsWidgetRemote page;
+        page.enableSftp();
+        page.enableAutoSync();
+        page.loadSettings(GuiFrontendHost::activeHost()->activeDatabase());
+        auto* autoSync = page.findChild<QCheckBox*>(QStringLiteral("autoSyncCheckBox"));
+        QVERIFY(autoSync->isEnabled() && !autoSync->isChecked());
+        autoSync->click();
+        page.findChild<QPushButton*>(QStringLiteral("saveSettingsButton"))->click();
+        QVERIFY(page.saveSettings());
+        QVERIFY(autoSync->isChecked());
+    }
+    emit kpxcApp->lockRequested();
+
+    // 2. After unlocking, a change on the server arrives without a message
+    QVERIFY(addEntryToFile(serverPath, QStringLiteral("From phone")));
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(timer->isActive());
+    QTRY_VERIFY_WITH_TIMEOUT(entryTitlesInFile(localPath).contains(QStringLiteral("From phone")), 10000);
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QVERIFY(!banner->isVisible());
+    QVERIFY(syncButton->isEnabled());
+    const auto listed = [&](const QString& title) {
+        for (int i = 0; i < entries->count(); ++i) {
+            if (entries->item(i)->text().contains(title)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    QTRY_VERIFY(listed(QStringLiteral("From phone")));
+    // The next one is minutes away
+    QTRY_VERIFY(timer->isActive() && timer->remainingTime() > 60000);
+
+    // 3. A change here is uploaded soon after it was saved
+    auto openDb = GuiFrontendHost::activeHost()->activeDatabase();
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle(QStringLiteral("Added here"));
+    entry->setGroup(openDb->rootGroup());
+    QVERIFY(openDb->save());
+    QVERIFY(timer->remainingTime() <= 4000);
+    QTRY_VERIFY_WITH_TIMEOUT(entryTitlesInFile(serverPath).contains(QStringLiteral("Added here")), 10000);
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QVERIFY(!banner->isVisible());
+
+    // 4. Nothing changed: no merge, so the user does not even have to be idle
+    const auto record = RemoteSyncState::loadForDatabase(localPath).profiles.value(QStringLiteral("Server"));
+    QCOMPARE(record.syncedFileSha256, RemoteSyncState::computeFileSha256(localPath));
+    QCOMPARE(record.serverFileSha256, RemoteSyncState::computeFileSha256(serverPath));
+    ClassicBridge::AutomaticSync automatic;
+    automatic.localSha256 = record.syncedFileSha256;
+    automatic.serverSha256 = record.serverFileSha256;
+    automatic.mayMerge = [] { return false; };
+    const auto sync = [&] {
+        return ClassicBridge::syncWithRemote(
+            m_window.get(), openDb, QStringLiteral("Server"), [](QString*) { return false; }, {}, {}, automatic);
+    };
+    auto result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QVERIFY(!result.uploaded && !result.localChanged);
+
+    // With a change, the same call leaves everything as it is
+    QVERIFY(addEntryToFile(serverPath, QStringLiteral("Not yet")));
+    result = sync();
+    QVERIFY(!result.success);
+    QCOMPARE(result.problem, ClassicBridge::SyncProblem::Postponed);
+    QVERIFY(!openDb->isModified());
+    QVERIFY(!openDb->rootGroup()->findEntryByPath(QStringLiteral("/Not yet")));
+
+    // A failed download leaves nothing behind either
+    QVERIFY(QFile::remove(serverPath));
+    result = sync();
+    QVERIFY(!result.success);
+    QCOMPARE(QDir(tempPath).entryList(QDir::Dirs | QDir::NoDotAndDotDot), QStringList());
+
+    // 5. A lock stops it
+    emit kpxcApp->lockRequested();
+    QVERIFY(!timer->isActive());
+}
+
+void TestModernGui::testAutomaticSyncNeedsApproval()
+{
+    const auto cleanup = qScopeGuard([] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->remove(Config::GUI_RemoteSyncState);
+    });
+    config()->remove(Config::GUI_RemoteSyncState);
+    const auto serverPath = createDisposableVault(QStringLiteral("approval-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("approval-local.kdbx"));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, false);
+    QVERIFY(db->save());
+    allowAutomaticSync(localPath);
+
+    // Any change of the target needs another approval, also when only the target type or the database differs
+    RemoteParams params;
+    params.downloadTimeoutMsec = params.uploadTimeoutMsec = 1000;
+    params.downloadCommand = QStringLiteral("download");
+    const auto approval = RemoteSyncState::approvalFor(params, db);
+    QCOMPARE(RemoteSyncState::approvalFor(params, db), approval);
+    QSet<QString> approvals{approval, RemoteSyncState::approvalFor(params, QSharedPointer<Database>::create())};
+    const QList<std::function<void(RemoteParams&)>> changes{
+        [](RemoteParams& p) { p.downloadCommand += QLatin1Char('x'); },
+        [](RemoteParams& p) { p.downloadInput = QStringLiteral("x"); },
+        [](RemoteParams& p) { p.uploadCommand = QStringLiteral("x"); },
+        [](RemoteParams& p) { p.uploadInput = QStringLiteral("x"); },
+        [](RemoteParams& p) { p.useSftp = true; },
+        [](RemoteParams& p) { p.sftpHost = QStringLiteral("x"); },
+        [](RemoteParams& p) { p.sftpPort = 23; },
+        [](RemoteParams& p) { p.sftpUser = QStringLiteral("x"); },
+        [](RemoteParams& p) { p.sftpPath = QStringLiteral("x"); },
+        [](RemoteParams& p) { p.sftpKeyEntry = QUuid::createUuid(); }};
+    for (const auto& change : changes) {
+        change(params);
+        approvals << RemoteSyncState::approvalFor(params, db);
+    }
+    QCOMPARE(approvals.size(), changes.size() + 2);
+
+    // Another device changes the command
+    std::atomic<int> commandsRun{0};
+    RemoteHandler::setRemoteProcessFunc([&commandsRun, serverPath](QObject* parent) {
+        ++commandsRun;
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, serverPath, serverPath));
+    });
+    auto commands = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    commands.replace(QStringLiteral("cp "), QStringLiteral("download; upload; cp "));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, commands);
+    QVERIFY(db->save());
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(!timer->isActive());
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("attention"));
+    timer->start(0); // Even then
+    QTest::qWait(200);
+    QCOMPARE(commandsRun.load(), 0);
+
+    // The button leads to the settings instead of running the new command
+    syncButton->click();
+    QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>());
+    QPointer<QDialog> dialog = qobject_cast<QDialog*>(m_window->findChild<DatabaseSettingsDialog*>()->window());
+    QVERIFY(dialog);
+    QCOMPARE(commandsRun.load(), 0);
+    auto* page = dialog->findChild<DatabaseSettingsWidgetRemote*>();
+    auto* autoSync = page->findChild<QCheckBox*>(QStringLiteral("autoSyncCheckBox"));
+    QVERIFY(autoSync->isVisible() && autoSync->isEnabled() && !autoSync->isChecked());
+    QVERIFY(page->findChild<QWidget*>(QStringLiteral("messageWidget"))->isVisible());
+
+    // Closing it without a decision changes nothing
+    const auto ok = [&] {
+        dialog->findChild<QDialogButtonBox*>(QStringLiteral("buttonBox"))->button(QDialogButtonBox::Ok)->click();
+    };
+    ok();
+    QTRY_VERIFY(!dialog);
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("attention"));
+
+    syncButton->click();
+    QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>());
+    dialog = qobject_cast<QDialog*>(m_window->findChild<DatabaseSettingsDialog*>()->window());
+    page = dialog->findChild<DatabaseSettingsWidgetRemote*>();
+    page->findChild<QCheckBox*>(QStringLiteral("autoSyncCheckBox"))->click();
+    page->findChild<QPushButton*>(QStringLiteral("saveSettingsButton"))->click();
+    ok();
+    QTRY_VERIFY(!dialog);
+    QVERIFY(timer->isActive());
+    GuiFrontendHost::activeHost()->activeDatabase()->save();
+    QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("synced"), 10000);
+    QVERIFY(commandsRun > 0);
+}
+
+void TestModernGui::testAutomaticSyncNeverAsks()
+{
+    START_SSH_SERVER();
+    MessageBox::setNextAnswer(MessageBox::NoButton); // A question would be shown
+    const auto cleanup = qScopeGuard([] { config()->remove(Config::GUI_RemoteSyncState); });
+    config()->remove(Config::GUI_RemoteSyncState);
+    const auto serverPath = m_dir.filePath(QStringLiteral("quiet-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("quiet-local.kdbx"));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, true);
+    QVERIFY(db->save());
+    allowAutomaticSync(localPath);
+    {
+        Database other;
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("other password")));
+        QVERIFY(other.setKey(key));
+        QVERIFY(other.saveAs(serverPath));
+    }
+    const auto serverHash = RemoteSyncState::computeFileSha256(serverPath);
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* banner = m_window->findChild<QFrame*>(QStringLiteral("syncStatusBanner"));
+    auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
+    bool asked = false;
+    QTimer watch;
+    connect(&watch, &QTimer::timeout, this, [&] {
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+            asked = true;
+            dialog->reject();
+        }
+    });
+    watch.start(10);
+
+    // 1. A server that this computer does not know. The key is not used.
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("attention"), 10000);
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("does not know the server")));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("known-hosts"))));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("sftp-log"))));
+    QTRY_VERIFY(timer->isActive());
+    QVERIFY(timer->remainingTime() > 60000);
+
+    // 2. Another password on the server
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    db = GuiFrontendHost::activeHost()->activeDatabase();
+    SftpConnection connection([&] {
+        RemoteSettings settings(db);
+        const RemoteParams params = *settings.getRemoteParams(QStringLiteral("Server"));
+        qDeleteAll(settings.getAllRemoteParams());
+        return params;
+    }());
+    QString error;
+    QVERIFY2(connection.open(m_window.get(), db, &error), qPrintable(error));
+    timer->start(0);
+    QTRY_VERIFY_WITH_TIMEOUT(syncButton->toolTip().contains(QStringLiteral("could not be opened")), 10000);
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("attention"));
+
+    // Saving does not repeat it right away
+    QTRY_VERIFY(timer->isActive());
+    QVERIFY(db->save());
+    QVERIFY(timer->remainingTime() > 60000);
+
+    // 3. No server. The next attempts come sooner, but less and less often.
+    m_sshServer.reset();
+    timer->start(0);
+    QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("offline"), 10000);
+    QCOMPARE(syncButton->text(), QStringLiteral("Server not reachable"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* targetAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Server"));
+    QVERIFY(targetAction->text().contains(QStringLiteral("Server not reachable")));
+    QTRY_VERIFY(timer->isActive());
+    QVERIFY(timer->remainingTime() <= 40000);
+    timer->start(0);
+    QTRY_VERIFY_WITH_TIMEOUT(timer->isActive() && timer->remainingTime() > 35000, 10000);
+
+    QVERIFY(!asked);
+    QVERIFY(!banner->isVisible());
+    QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverHash);
+}
+
+void TestModernGui::testAutomaticSyncWaitsForUser()
+{
+    const auto cleanup = qScopeGuard([] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->remove(Config::GUI_RemoteSyncState);
+    });
+    config()->remove(Config::GUI_RemoteSyncState);
+    const auto serverPath = m_dir.filePath(QStringLiteral("waits-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("waits-local.kdbx"));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, false);
+    auto commands = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    commands.replace(QStringLiteral("cp \\\""), QStringLiteral("download \\\""));
+    commands.replace(QStringLiteral("cp {"), QStringLiteral("upload {"));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, commands);
+    QVERIFY(db->save());
+    allowAutomaticSync(localPath);
+
+    // Each command waits until the test has done what is planned for it. This happens in the event loop of the sync.
+    std::atomic<int> commandsStarted{0};
+    QSemaphore gate;
+    int commandsHandled = 0;
+    std::function<void()> duringNextCommand;
+    std::function<void()> duringUploadCheck;
+    QTimer commandWatch;
+    connect(&commandWatch, &QTimer::timeout, this, [&] {
+        if (commandsStarted > commandsHandled) {
+            ++commandsHandled;
+            if (const auto action = std::exchange(duringNextCommand, std::exchange(duringUploadCheck, {}))) {
+                action();
+            }
+            gate.release();
+        }
+    });
+    commandWatch.start(5);
+    RemoteHandler::setRemoteProcessFunc([&, serverPath](QObject* parent) {
+        ++commandsStarted;
+        gate.tryAcquire(1, 10000);
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, serverPath, serverPath));
+    });
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* editButton = [this] { return m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton")); }();
+    auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    const auto edit = [&] {
+        entries->setCurrentRow(0);
+        QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton")));
+        editButton = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+        editButton->click();
+        QVERIFY(m_window->findChild<EntryEditorWidget*>());
+    };
+    const auto stopEditing = [&] {
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    };
+
+    // 1. The editor is open, so it does not even start
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(entries->count(), 1);
+    edit();
+    timer->start(0);
+    QTest::qWait(100);
+    QCOMPARE(commandsStarted.load(), 0);
+    QVERIFY(timer->isActive());
+    stopEditing();
+
+    // 2. The user starts editing during the download, so the merge has to wait
+    const auto state = [&] { return syncButton->property("syncState").toString(); };
+    QString stateDuringSync;
+    duringNextCommand = [&] {
+        stateDuringSync = state();
+        edit();
+    };
+    timer->start(0);
+    QTRY_COMPARE(commandsStarted.load(), 1);
+    QTRY_VERIFY(state() != QLatin1String("syncing"));
+    QCOMPARE(stateDuringSync, QStringLiteral("syncing"));
+    auto openDb = GuiFrontendHost::activeHost()->activeDatabase();
+    QVERIFY(m_window->findChild<EntryEditorWidget*>());
+    QVERIFY(!openDb->isModified());
+    QCOMPARE(openDb->rootGroup()->entries().size(), 1);
+    QVERIFY(timer->isActive() && timer->remainingTime() <= 6000);
+    stopEditing();
+
+    // 3. A save during the check before the upload is not lost and counts as not synced yet
+    int listedDuringSync = 0;
+    duringNextCommand = [] {};
+    duringUploadCheck = [&] {
+        // Already merged and shown
+        QTRY_COMPARE(entries->count(), 2);
+        listedDuringSync = entries->count();
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("During upload"));
+        entry->setGroup(openDb->rootGroup());
+        QVERIFY(openDb->save());
+    };
+    timer->start(0);
+    QTRY_COMPARE(state(), QStringLiteral("pending"));
+    QCOMPARE(commandsStarted.load(), 4);
+    QCOMPARE(listedDuringSync, 2);
+    QCOMPARE(entryTitlesInFile(serverPath), QStringList({"On desktop", "On server"}));
+    QVERIFY(timer->isActive() && timer->remainingTime() <= 4000);
+
+    // 4. A click during an automatic sync starts one with the usual messages right after it
+    auto* banner = m_window->findChild<QFrame*>(QStringLiteral("syncStatusBanner"));
+    bool bannerBefore = true;
+    bool bannerAfter = false;
+    duringNextCommand = [&] {
+        bannerBefore = banner->isVisible();
+        syncButton->click();
+        bannerAfter = banner->isVisible();
+    };
+    timer->start(0);
+    QTRY_COMPARE(banner->property("bannerState").toString(), QStringLiteral("success"));
+    QVERIFY(!bannerBefore && bannerAfter);
+    QCOMPARE(entryTitlesInFile(serverPath), QStringList({"During upload", "On desktop", "On server"}));
+
+    // The database cannot move to another file during a sync
+    bool saveAsAsked = false;
+    bool acted = false;
+    QTimer dialogWatch;
+    connect(&dialogWatch, &QTimer::timeout, this, [&] {
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+            saveAsAsked = true;
+            dialog->reject();
+        }
+    });
+    dialogWatch.start(10);
+    auto* saveAs = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabaseAs"));
+    QVERIFY(saveAs && saveAs->isEnabled());
+    duringNextCommand = [&] {
+        saveAs->trigger();
+        acted = true;
+    };
+    timer->start(0);
+    QTRY_VERIFY(acted);
+    QVERIFY(!saveAsAsked);
+    QTRY_VERIFY(state() != QLatin1String("syncing"));
+    saveAs->trigger();
+    QVERIFY(saveAsAsked);
+    dialogWatch.stop();
+
+    // 5. Locked during the download: nothing is merged or uploaded
+    QVERIFY(addEntryToFile(serverPath, QStringLiteral("Too late")));
+    const int before = commandsStarted;
+    duringNextCommand = [] { emit kpxcApp->lockRequested(); };
+    timer->start(0);
+    QTRY_COMPARE(commandsStarted.load(), before + 1);
+    QTest::qWait(200);
+    QCOMPARE(commandsStarted.load(), before + 1);
+    QVERIFY(!timer->isActive());
+    QVERIFY(!entryTitlesInFile(localPath).contains(QStringLiteral("Too late")));
+}
+
+// The user can lock and unlock while an automatic sync still waits for the server
+void TestModernGui::testAutomaticSyncAcrossSessions()
+{
+    const auto cleanup = qScopeGuard([] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->remove(Config::AutoReloadOnChange);
+    });
+    config()->remove(Config::GUI_RemoteSyncState);
+    config()->set(Config::AutoReloadOnChange, true);
+    const auto serverPath = m_dir.filePath(QStringLiteral("sessions-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("sessions-local.kdbx"));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, false);
+    auto commands = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    commands.replace(QStringLiteral("cp \\\""), QStringLiteral("download \\\""));
+    commands.replace(QStringLiteral("cp {"), QStringLiteral("upload {"));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, commands);
+    QVERIFY(db->save());
+    QVERIFY(QFile::copy(localPath, serverPath));
+    allowAutomaticSync(localPath);
+
+    std::atomic<bool> commandWaits{false};
+    QSemaphore gate;
+    RemoteHandler::setRemoteProcessFunc([&, serverPath](QObject* parent) {
+        commandWaits = true;
+        gate.tryAcquire(1, 10000);
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, serverPath, serverPath));
+    });
+    std::function<void()> duringCommand;
+    QTimer commandWatch;
+    connect(&commandWatch, &QTimer::timeout, this, [&] {
+        if (commandWaits.exchange(false)) {
+            if (const auto action = std::exchange(duringCommand, {})) {
+                action();
+            }
+            gate.release();
+        }
+    });
+    commandWatch.start(5);
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenuButton = m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton"));
+    auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+
+    // 1. Both files are the same, so this sync saves nothing. Meanwhile, another program replaces the local file. That
+    // file was never synced, so it must not be recorded as synced.
+    const auto syncedHash = RemoteSyncState::computeFileSha256(localPath);
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QString recordedHash;
+    bool replaced = false;
+    duringCommand = [&] {
+        // The app has not noticed it yet
+        GuiFrontendHost::activeHost()->activeDatabase()->blockSignals(true);
+        replaced = addEntryToFile(localPath, QStringLiteral("Other program"));
+    };
+    timer->start(0);
+    QTRY_VERIFY(
+        !(recordedHash =
+              RemoteSyncState::loadForDatabase(localPath).profiles.value(QStringLiteral("Server")).syncedFileSha256)
+             .isEmpty());
+    QVERIFY(replaced);
+    QCOMPARE(recordedHash, syncedHash);
+
+    // 2. A new session during the sync
+    emit kpxcApp->lockRequested();
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_COMPARE(entries->count(), 2);
+    bool unlockedAgain = false;
+    bool acted = false;
+    duringCommand = [&] {
+        emit kpxcApp->lockRequested();
+        // Another database cannot be opened now, but the same one can be unlocked
+        for (auto* field : pages->widget(0)->findChildren<QLineEdit*>()) {
+            if (field->echoMode() == QLineEdit::Password) {
+                field->setText(QStringLiteral("disposable"));
+                emit field->returnPressed();
+            }
+        }
+        unlockedAgain = GuiFrontendHost::activeHost()->isDatabaseOpened();
+        // The old sync has not ended yet
+        if (unlockedAgain && addEntryToFile(localPath, QStringLiteral("After unlocking"))) {
+            emit GuiFrontendHost::activeHost() -> activeDatabase()->databaseFileChanged(false);
+        }
+        acted = true;
+    };
+    timer->start(0);
+    QTRY_VERIFY(acted);
+    QVERIFY(unlockedAgain);
+    QTRY_VERIFY(syncButton->isEnabled() && syncMenuButton->isEnabled());
+    QTRY_COMPARE(entries->count(), 3); // Reloaded
+}
+
+// Quitting ends all event loops, also the one that watches for a server that stopped answering
+void TestModernGui::testQuitDuringStalledSync()
+{
+    START_SSH_SERVER();
+    const auto path = m_dir.filePath(QStringLiteral("stalled.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, path, true);
+    RemoteSettings settings(db);
+    const RemoteParams params = *settings.getRemoteParams(QStringLiteral("Server"));
+    qDeleteAll(settings.getAllRemoteParams());
+    const auto started = m_dir.filePath(QStringLiteral("stalled"));
+    QFile command(m_dir.filePath(QStringLiteral("sftp-command")));
+    QVERIFY(command.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    command.write(QStringLiteral("#!/bin/sh\ntouch \"%1\"\nexec sleep 30\n").arg(started).toUtf8());
+    command.close();
+
+    // Only the event loops matter here, not what the app does when it really ends
+    const QSignalBlocker noAboutToQuit(qApp);
+    bool opened = true;
+    QElapsedTimer sinceQuit;
+    QTimer watch;
+    connect(&watch, &QTimer::timeout, this, [&] {
+        if (QFile::exists(started)) {
+            watch.stop();
+            sinceQuit.start();
+            QCoreApplication::quit();
+        }
+    });
+    watch.start(20);
+    QTimer::singleShot(0, this, [&] {
+        SftpConnection connection(params);
+        QString error;
+        opened = connection.open(m_window.get(), db, &error);
+    });
+    QCoreApplication::exec(); // Later event loops only work again after this has returned
+    QVERIFY(!opened);
+    QVERIFY(sinceQuit.isValid());
+    QVERIFY2(sinceQuit.elapsed() < 5000, qPrintable(QString::number(sinceQuit.elapsed())));
+}
+
+// A sync pauses KeeShare, and saving during the pause ends the watching of shared files
+void TestModernGui::testSharingResumesAfterSync()
+{
+    const auto original = KeeShare::active();
+    const auto restore = qScopeGuard([&] { KeeShare::setActive(original); });
+    KeeShareSettings::Active active;
+    active.in = true;
+    KeeShare::setActive(active);
+
+    const auto sharePath = m_dir.filePath(QStringLiteral("resumed-share.kdbx"));
+    const auto path = m_dir.filePath(QStringLiteral("resumed.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    auto* group = new Group;
+    group->setUuid(QUuid::createUuid());
+    group->setName(QStringLiteral("Shared"));
+    group->setParent(db->rootGroup());
+    KeeShareSettings::Reference reference;
+    reference.type = KeeShareSettings::ImportFrom;
+    reference.uuid = group->uuid();
+    reference.path = sharePath;
+    reference.password = QStringLiteral("disposable");
+    KeeShare::setReferenceTo(group, reference);
+    QVERIFY(createSyncDatabase(sharePath, QStringLiteral("Shared before")));
+    KeeShare::instance()->connectDatabase(db, {});
+    const auto disconnectDatabase = qScopeGuard([&] { KeeShare::instance()->connectDatabase({}, db); });
+    QTRY_COMPARE(group->entries().size(), 1);
+
+    QVERIFY(KeeShare::instance()->setSharingEnabled(db, false));
+    emit db->modified();
+    QVERIFY(addEntryToFile(sharePath, QStringLiteral("Shared meanwhile")));
+    QVERIFY(KeeShare::instance()->setSharingEnabled(db, true));
+    QTRY_COMPARE(group->entries().size(), 2);
 }
 
 #include "TestModernGui.moc"

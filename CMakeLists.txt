@@ -194,15 +194,23 @@ if(NOT KEEPASSXC_MODERN_RELEASE_TAG MATCHES "^[A-Za-z0-9._-]*$")
 endif()
 
 set(KEEPASSXC_MODERN_UPDATE_PUBKEY "6d51b6094eacf41dff39dfa990f361811457a5189d009ba5679f921c4d766477" CACHE STRING "Pinned 32-byte Ed25519 release signing public key (64 hex chars)")
-string(STRIP "${KEEPASSXC_MODERN_UPDATE_PUBKEY}" KEEPASSXC_MODERN_UPDATE_PUBKEY)
-if(NOT KEEPASSXC_MODERN_UPDATE_PUBKEY STREQUAL "")
-    string(LENGTH "${KEEPASSXC_MODERN_UPDATE_PUBKEY}" _modern_pubkey_len)
-    if(_modern_pubkey_len EQUAL 64 AND KEEPASSXC_MODERN_UPDATE_PUBKEY MATCHES "^[0-9a-fA-F]+$")
-        string(TOLOWER "${KEEPASSXC_MODERN_UPDATE_PUBKEY}" KEEPASSXC_MODERN_UPDATE_PUBKEY)
-    else()
-        message(WARNING "Ignoring invalid KEEPASSXC_MODERN_UPDATE_PUBKEY (expected 64 hex chars)")
-        set(KEEPASSXC_MODERN_UPDATE_PUBKEY "")
+# Previews are unreviewed pull request code, so they have their own key and never share the release key.
+# Empty means that this build cannot install previews.
+set(KEEPASSXC_MODERN_PREVIEW_PUBKEY "fda8c7fc662e3f60d0376113b7102299787735ba20a75847f41cab7fda396d17" CACHE STRING "Pinned 32-byte Ed25519 preview signing public key (64 hex chars)")
+foreach(_modern_key_var KEEPASSXC_MODERN_UPDATE_PUBKEY KEEPASSXC_MODERN_PREVIEW_PUBKEY)
+    string(STRIP "${${_modern_key_var}}" ${_modern_key_var})
+    if(NOT ${_modern_key_var} STREQUAL "")
+        string(LENGTH "${${_modern_key_var}}" _modern_pubkey_len)
+        if(_modern_pubkey_len EQUAL 64 AND ${_modern_key_var} MATCHES "^[0-9a-fA-F]+$")
+            string(TOLOWER "${${_modern_key_var}}" ${_modern_key_var})
+        else()
+            message(WARNING "Ignoring invalid ${_modern_key_var} (expected 64 hex chars)")
+            set(${_modern_key_var} "")
+        endif()
     endif()
+endforeach()
+if(NOT KEEPASSXC_MODERN_PREVIEW_PUBKEY STREQUAL "" AND KEEPASSXC_MODERN_PREVIEW_PUBKEY STREQUAL KEEPASSXC_MODERN_UPDATE_PUBKEY)
+    message(FATAL_ERROR "The preview signing key must not be the release signing key")
 endif()
 
 # Standards
@@ -627,6 +635,11 @@ if(UNIX AND NOT APPLE)
     if("${CMAKE_SYSTEM}" MATCHES "Linux")
         find_library(KEYUTILS_LIBRARIES NAMES keyutils REQUIRED)
     endif()
+endif()
+
+# Find libssh or build it, for syncing over SFTP
+if(KPXC_FEATURE_SSHAGENT)
+    include(cmake/Libssh.cmake)
 endif()
 
 # Find zxcvbn or use the bundled version

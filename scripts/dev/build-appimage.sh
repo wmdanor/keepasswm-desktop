@@ -62,6 +62,7 @@ if [[ -z "$OUTPUT" ]]; then
 fi
 OUTPUT="$(realpath -m "$OUTPUT")"
 BUILD_DIR="$(realpath "$BUILD_DIR")"
+CACHE_DIR="$(realpath -m "$CACHE_DIR")"
 
 for tool in cmake patchelf curl sha256sum python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -350,18 +351,23 @@ if mixed:
 print(f"Bundled {len([n for n in os.listdir(usr_lib) if '.so' in n])} shared libraries into usr/lib/.")
 PY
 
-# Firefox starts the AppImage with <manifest path> <extension ID>, which must reach the proxy and not the GUI.
+# Firefox starts the AppImage with <manifest path> <extension ID> and Chromium with <extension origin>, which must reach the proxy and not the GUI.
 STUB_DIR="$WORK_DIR/launcher-test"
 mkdir -p "$STUB_DIR/usr/bin"
 printf '#!/bin/sh\necho proxy\n' >"$STUB_DIR/usr/bin/keepassxc-proxy"
 printf '#!/bin/sh\necho gui\n' >"$STUB_DIR/usr/bin/keepassxc"
 chmod 0755 "$STUB_DIR/usr/bin/keepassxc-proxy" "$STUB_DIR/usr/bin/keepassxc"
-for ext_id in keepassxc-browser@keepassxc.org keepasswm@wmdanor.dev keepassxc-modern@wmdanor.dev; do
+for browser_args in \
+    "/path/to/native-host.json keepassxc-browser@keepassxc.org" \
+    "/path/to/native-host.json keepasswm@wmdanor.dev" \
+    "/path/to/native-host.json keepassxc-modern@wmdanor.dev" \
+    "chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/"; do
+    read -ra launch_args <<<"$browser_args"
     target="$(env -u CHROME_WRAPPER -u MOZ_LAUNCHED_CHILD -u ARGV0 -u XDG_RUNTIME_DIR \
         HOME="$STUB_DIR" XDG_CONFIG_HOME="$STUB_DIR" APPDIR="$STUB_DIR" \
-        "$APPDIR/AppRun" /path/to/native-host.json "$ext_id")"
+        "$APPDIR/AppRun" "${launch_args[@]}")"
     if [[ "$target" != "proxy" ]]; then
-        echo "ERROR: AppRun sent browser extension $ext_id to '$target' instead of the proxy." >&2
+        echo "ERROR: AppRun sent '$browser_args' to '$target' instead of the proxy." >&2
         exit 1
     fi
 done
@@ -433,8 +439,17 @@ import sys
 
 appimage, update_info = sys.argv[1:]
 name = os.path.basename(appimage)
-with open(appimage + ".zsync", "rb") as fh:
-    header = dict(line.split(": ", 1) for line in fh.read().split(b"\n\n", 1)[0].decode().splitlines())
+zsync_path = appimage + ".zsync"
+with open(zsync_path, "rb") as fh:
+    raw = fh.read()
+if b"\n\n" not in raw:
+    sys.exit(f"ERROR: {zsync_path} is missing the .zsync header terminator")
+header = {}
+for line in raw.split(b"\n\n", 1)[0].decode("utf-8").splitlines():
+    if ": " not in line:
+        sys.exit(f"ERROR: malformed .zsync header line in {zsync_path}: {line!r}")
+    key, value = line.split(": ", 1)
+    header[key] = value
 with open(appimage, "rb") as fh:
     sha1 = hashlib.file_digest(fh, "sha1").hexdigest()
 
@@ -442,7 +457,12 @@ expected = {"Filename": name, "URL": name, "Length": str(os.path.getsize(appimag
 wrong = {key: header.get(key) for key, value in expected.items() if header.get(key) != value}
 if wrong:
     sys.exit(f"ERROR: the .zsync file does not describe {name}: {wrong}")
-pattern = update_info.rsplit("|", 1)[-1]
+parts = update_info.split("|")
+if len(parts) < 2 or any(not p for p in parts):
+    sys.exit(f"ERROR: malformed update information string: {update_info!r}")
+if parts[0] == "gh-releases-zsync" and len(parts) != 5:
+    sys.exit(f"ERROR: gh-releases-zsync requires 5 pipe-delimited fields: {update_info!r}")
+pattern = parts[-1]
 if not fnmatch.fnmatchcase(name + ".zsync", pattern):
     sys.exit(f"ERROR: {name}.zsync does not match the update information pattern {pattern}")
 print(f"OK [update info]: {update_info}")
@@ -473,7 +493,11 @@ if [[ "$SKIP_GUI_SMOKE" -eq 0 ]] && command -v xvfb-run >/dev/null 2>&1; then
         rm -rf "$SMOKE_DIR"
         exit 1
     fi
-    rm -rf "$SMOKE_DIR"
+    # timeout only waits for xvfb-run. The app can still be saving its settings, which makes rm fail.
+    for _ in {1..10}; do
+        rm -rf "$SMOKE_DIR" 2>/dev/null && break
+        sleep 1
+    done
     echo "OK [gui smoke]: AppImage launched cleanly under Xvfb."
 fi
 

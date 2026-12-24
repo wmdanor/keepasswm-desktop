@@ -8,7 +8,7 @@ BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build}"
 mode="quick"
 while [[ $# -gt 0 ]]; do
     case "$1" in
-    quick | unit | gui | smoke | all)
+    quick | unit | gui | smoke | e2e | all)
         mode="$1"
         shift
         ;;
@@ -18,7 +18,7 @@ while [[ $# -gt 0 ]]; do
         ;;
     -h | --help)
         cat <<'EOF'
-Usage: ./scripts/dev/test.sh [quick|unit|gui|smoke|all] [--build-dir <dir>]
+Usage: ./scripts/dev/test.sh [quick|unit|gui|smoke|e2e|all] [--build-dir <dir>]
 
 Modes:
   quick  Build & run fast switcher/session tests (testconfig, testvaultsession if built,
@@ -27,7 +27,9 @@ Modes:
   gui    Run Xvfb GUI/CLI CTests (excludes testguifdosecrets, which hangs in bare Xvfb).
   smoke  Launch KeePassXC cleanly under Xvfb across default_classic, config_modern,
          and env_override_classic configs and verify clean SIGTERM shutdown.
-  all    Run unit + gui + smoke.
+  e2e    Run black-box real-app E2E tests (testguimodernrealapp) against the compiled
+         keepassxc, keepassxc-cli, and keepassxc-proxy binaries under Xvfb.
+  all    Run unit + gui + smoke + e2e.
 EOF
         exit 0
         ;;
@@ -197,6 +199,15 @@ for name, env_override, extra_args, ini_content, verify_lock_ipc in cases:
 PY
 }
 
+run_e2e() {
+    local targets=(keepassxc keepassxc-cli testguimodernrealapp)
+    if target_exists keepassxc-proxy; then
+        targets+=(keepassxc-proxy)
+    fi
+    cmake --build "$BUILD_DIR" --target "${targets[@]}" -j"$(nproc)"
+    run_xvfb "$BUILD_DIR/tests/gui/testguimodernrealapp"
+}
+
 case "$mode" in
 quick)
     run_quick
@@ -210,9 +221,13 @@ gui)
 smoke)
     run_smoke
     ;;
+e2e)
+    run_e2e
+    ;;
 all)
     run_unit
     run_gui
     run_smoke
+    run_e2e
     ;;
 esac

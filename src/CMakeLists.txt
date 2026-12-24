@@ -188,6 +188,7 @@ set(gui_SOURCES
         gui/remote/RemoteHandler.cpp
         gui/remote/RemoteProcess.cpp
         gui/remote/RemoteSettings.cpp
+        gui/remote/RemoteSyncState.cpp
         gui/reports/ReportsWidget.cpp
         gui/reports/ReportsDialog.cpp
         gui/reports/ReportsWidgetHealthcheck.cpp
@@ -337,7 +338,8 @@ set(keeshare_LIB keeshare)
 
 add_subdirectory(sshagent)
 if(KPXC_FEATURE_SSHAGENT)
-    set(sshagent_LIB sshagent)
+    set(sshagent_LIB sshagent ssh::ssh)
+    list(APPEND gui_SOURCES gui/remote/SftpConnection.cpp)
 endif()
 
 add_subdirectory(fdosecrets)
@@ -419,7 +421,6 @@ add_library(keepassxc_gui_2 STATIC
         gui2/ModernWindow.cpp
         gui2/PasswordGeneratorPanel.cpp
         gui2/QuickUnlockDialog.cpp
-        gui2/RemoteSyncState.cpp
         gui2/TemplateEditorDialog.cpp
         gui2/modern.qrc)
 target_link_libraries(keepassxc_gui_2 PRIVATE keepassxc_gui)

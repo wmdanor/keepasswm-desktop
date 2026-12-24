@@ -1,0 +1,155 @@
+name: "modern-ui PR Preview"
+
+# Signs and publishes the AppImage that "modern-ui AppImage Release" built for a pull request.
+#
+# On pull_request events the workflow file comes from the pull request, so any branch could change it to print the
+# preview key. workflow_run always uses the file from the default branch. The key is in the `preview` environment, which
+# must be limited to the modern-ui branch in the repository settings, so no pull request run can read it.
+#
+# The AppImage is unreviewed code. This workflow never runs it, and takes nothing but the file itself from the build.
+on:
+  workflow_run:
+    workflows: ["modern-ui AppImage Release"]
+    types: [completed]
+
+concurrency:
+  group: modern-ui-preview-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish-preview:
+    name: Sign & Publish PR Preview
+    if: >-
+      github.repository == 'wmdanor/keepasswm-desktop' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'wmdanor' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: preview
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Find the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+        run: |
+          set -euo pipefail
+          # Skips a build that is no longer the newest commit of an open pull request.
+          PR_NUMBER="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=modern-ui -f "head=$GITHUB_REPOSITORY_OWNER:$HEAD_BRANCH" \
+            | jq -r --arg sha "$HEAD_SHA" '[.[] | select(.head.sha == $sha)][0].number // empty')"
+          if [ -z "$PR_NUMBER" ]; then
+            echo "::notice::$HEAD_SHA is not the newest commit of an open pull request. Nothing to publish."
+            exit 0
+          fi
+          {
+            echo "number=$PR_NUMBER"
+            echo "tag=pr-$PR_NUMBER"
+            echo "version=2.8.0-wm.0-pr.$PR_NUMBER.$RUN_NUMBER"
+            echo "asset_name=KeePassWM-pr-$PR_NUMBER-x86_64.AppImage"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout signing script from modern-ui
+        if: steps.pr.outputs.number != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download AppImage
+        if: steps.pr.outputs.number != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: appimage
+          path: ${{ runner.temp }}/preview
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Sign preview manifest with Ed25519
+        id: sign
+        if: steps.pr.outputs.number != ''
+        env:
+          MODERN_PREVIEW_ED25519_PRIVATE_KEY_B64: ${{ secrets.MODERN_PREVIEW_ED25519_PRIVATE_KEY_B64 }}
+          APP_PATH: ${{ runner.temp }}/preview/${{ steps.pr.outputs.asset_name }}
+          RELEASE_TAG: ${{ steps.pr.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.pr.outputs.version }}
+          BUILD_NUM: ${{ github.event.workflow_run.run_number }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$APP_PATH" ] || [ -L "$APP_PATH" ]; then
+            echo "::error::The build has no $(basename "$APP_PATH")."
+            exit 1
+          fi
+          # The app only trusts the key pinned in CMakeLists.txt, so signing with any other key must fail.
+          PINNED_PUB="$(sed -nE 's/^set\(KEEPASSXC_MODERN_PREVIEW_PUBKEY "([0-9a-fA-F]{64})" CACHE.*/\1/p' CMakeLists.txt)"
+          if [ -z "$PINNED_PUB" ]; then
+            echo "::notice::CMakeLists.txt pins no preview public key, so this preview is published unsigned."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$MODERN_PREVIEW_ED25519_PRIVATE_KEY_B64" ]; then
+            echo "::error::The preview environment has no signing key. Run scripts/dev/generate-release-signing-key.sh --preview and pin its public key."
+            exit 1
+          fi
+          python3 scripts/dev/sign-release-manifest.py \
+            --appimage "$APP_PATH" \
+            --channel preview \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --build-number "$BUILD_NUM" \
+            --commit-sha "$COMMIT_SHA" \
+            --arch x86_64 \
+            --expected-pubkey "$PINNED_PUB"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub prerelease
+        if: steps.pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_PATH: ${{ runner.temp }}/preview/${{ steps.pr.outputs.asset_name }}
+          SIGNED: ${{ steps.sign.outputs.signed }}
+          RELEASE_TAG: ${{ steps.pr.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.pr.outputs.version }}
+          BUILD_NUM: ${{ github.event.workflow_run.run_number }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          PR_TITLE="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER" --jq .title)"
+          APP_SHA="$(sha256sum "$APP_PATH" | awk '{print $1}')"
+          ASSETS=("$APP_PATH")
+          if [ "$SIGNED" = true ]; then
+            ASSETS+=("$APP_PATH.manifest.json" "$APP_PATH.manifest.json.sig")
+            NOTE="PR preview of unreviewed code. The signature only shows that it was built in this repository. Use it with a copy of your database."
+          else
+            NOTE="Unsigned PR preview of unreviewed code. The in-app updater does not install it; download it here and use it with a copy of your database."
+          fi
+          NOTES_FILE="$(mktemp)"
+          printf '**PR Title:** %s\n**PR:** #%s\n**Version:** `%s`\n**Build:** `%s`\n**Commit:** `%s`\n**SHA-256:** `%s`\n\n%s\n' \
+            "$PR_TITLE" "$PR_NUMBER" "$RELEASE_VERSION" "$BUILD_NUM" "$COMMIT_SHA" "$APP_SHA" "$NOTE" >"$NOTES_FILE"
+          TITLE="PR #${PR_NUMBER} Preview — ${PR_TITLE}"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # Keep only the latest build on a preview release.
+            gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | while IFS= read -r old_name; do
+              gh release delete-asset "$RELEASE_TAG" "$old_name" --yes
+            done
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA" --prerelease
+          else
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --title "$TITLE" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA" --prerelease
+          fi
