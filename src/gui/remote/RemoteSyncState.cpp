@@ -18,6 +18,9 @@
 #include "RemoteSyncState.h"
 
 #include "core/Config.h"
+#include "core/Database.h"
+#include "core/Group.h"
+#include "gui/remote/RemoteSettings.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -107,12 +110,15 @@ namespace RemoteSyncState
         }
 
         record.lastProfile = dbObj.value(QStringLiteral("lastProfile")).toString();
+        record.mainTarget = dbObj.value(QStringLiteral("mainTarget")).toString();
+        record.autoSyncApproval = dbObj.value(QStringLiteral("autoSyncApproval")).toString();
         const QJsonObject profilesObj = dbObj.value(QStringLiteral("profiles")).toObject();
         for (auto it = profilesObj.constBegin(); it != profilesObj.constEnd(); ++it) {
             const QJsonObject pObj = it.value().toObject();
             ProfileRecord pRec;
             pRec.lastSyncEpochSec = pObj.value(QStringLiteral("lastSync")).toInteger(0);
             pRec.syncedFileSha256 = pObj.value(QStringLiteral("sha256")).toString();
+            pRec.serverFileSha256 = pObj.value(QStringLiteral("serverSha256")).toString();
             pRec.lastOutcome = pObj.value(QStringLiteral("outcome")).toString();
             if (!it.key().isEmpty()) {
                 record.profiles.insert(it.key(), pRec);
@@ -145,12 +151,15 @@ namespace RemoteSyncState
             QJsonObject pObj;
             pObj.insert(QStringLiteral("lastSync"), static_cast<qint64>(it.value().lastSyncEpochSec));
             pObj.insert(QStringLiteral("sha256"), it.value().syncedFileSha256);
+            pObj.insert(QStringLiteral("serverSha256"), it.value().serverFileSha256);
             pObj.insert(QStringLiteral("outcome"), it.value().lastOutcome);
             profilesObj.insert(it.key(), pObj);
         }
 
         QJsonObject dbObj;
         dbObj.insert(QStringLiteral("lastProfile"), record.lastProfile);
+        dbObj.insert(QStringLiteral("mainTarget"), record.mainTarget);
+        dbObj.insert(QStringLiteral("autoSyncApproval"), record.autoSyncApproval);
         dbObj.insert(QStringLiteral("profiles"), profilesObj);
         rootObj.insert(dbKey, dbObj);
 
@@ -178,6 +187,41 @@ namespace RemoteSyncState
         config()->set(Config::GUI_RemoteSyncState,
                       QString::fromUtf8(QJsonDocument(rootObj).toJson(QJsonDocument::Compact)));
         config()->sync();
+    }
+
+    QString mainTarget(const DatabaseRecord& record, const QStringList& targets)
+    {
+        if (targets.size() == 1) {
+            return targets.first();
+        }
+        return targets.contains(record.mainTarget) ? record.mainTarget : QString();
+    }
+
+    QString approvalFor(const RemoteParams& params, const QSharedPointer<Database>& db)
+    {
+        if (!db || !db->rootGroup()) {
+            return {};
+        }
+        QJsonObject object;
+        // Only known to someone who can open the database, so the stored value does not help to guess the settings
+        object["database"] = db->rootGroup()->uuid().toString(QUuid::WithoutBraces);
+        object["useSftp"] = params.useSftp;
+        if (params.useSftp) {
+            object["host"] = params.sftpHost;
+            object["port"] = params.sftpPort;
+            object["user"] = params.sftpUser;
+            object["path"] = params.sftpPath;
+            object["keyEntry"] = params.sftpKeyEntry.toString(QUuid::WithoutBraces);
+        } else {
+            object["downloadCommand"] = params.downloadCommand;
+            object["downloadInput"] = params.downloadInput;
+            object["downloadTimeoutMsec"] = params.downloadTimeoutMsec;
+            object["uploadCommand"] = params.uploadCommand;
+            object["uploadInput"] = params.uploadInput;
+            object["uploadTimeoutMsec"] = params.uploadTimeoutMsec;
+        }
+        const auto json = QJsonDocument(object).toJson(QJsonDocument::Compact);
+        return QString::fromLatin1(QCryptographicHash::hash(json, QCryptographicHash::Sha256).toHex());
     }
 
     QString outcomeCode(bool localChanged, bool remoteChanged, bool uploaded)

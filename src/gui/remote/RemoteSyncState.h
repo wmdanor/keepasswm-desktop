@@ -19,8 +19,13 @@
 #define KEEPASSXC_REMOTESYNCSTATE_H
 
 #include <QMap>
+#include <QSharedPointer>
 #include <QString>
+#include <QStringList>
 #include <QtGlobal>
+
+class Database;
+struct RemoteParams;
 
 namespace RemoteSyncState
 {
@@ -39,11 +44,17 @@ namespace RemoteSyncState
         qint64 lastSyncEpochSec = 0;
         QString syncedFileSha256;
         QString lastOutcome;
+        // The server file at the last sync. If neither file changed since, an automatic sync has nothing to merge.
+        QString serverFileSha256;
     };
 
     struct DatabaseRecord
     {
         QString lastProfile;
+        // The target that the Sync button uses. Chosen on each computer, like everything here.
+        QString mainTarget;
+        // Set while automatic sync is allowed on this computer, see approvalFor()
+        QString autoSyncApproval;
         QMap<QString, ProfileRecord> profiles;
     };
 
@@ -52,6 +63,14 @@ namespace RemoteSyncState
 
     DatabaseRecord loadForDatabase(const QString& filePath);
     void saveForDatabase(const QString& filePath, const DatabaseRecord& record);
+
+    /// The chosen main target, or the only one there is. Empty if the user has to choose.
+    QString mainTarget(const DatabaseRecord& record, const QStringList& targets);
+
+    /// Identifies the exact settings of a sync target. They come from the database, and custom commands among them can
+    /// run any program. Someone else who changes the database must not start such a command, so automatic sync only
+    /// runs while this value is the one that the user allowed on this computer.
+    QString approvalFor(const RemoteParams& params, const QSharedPointer<Database>& db);
 
     QString outcomeCode(bool localChanged, bool remoteChanged, bool uploaded);
     QString formatOutcomeText(const QString& outcome);

@@ -32,18 +32,24 @@
 namespace
 {
     // Each download gets its own folder that only the current user can open, whatever permissions the
-    // download command gives the file. The folders are kept until exit because the file is used after this returns.
+    // download command gives the file. The file is used after download() returns, so the folders are kept until
+    // removeDownload() or exit.
+    QMutex tempDirsMutex;
+    std::vector<std::unique_ptr<QTemporaryDir>> tempDirs;
+
+    QString downloadPath(const QTemporaryDir& tempDir)
+    {
+        return QDir::toNativeSeparators(tempDir.filePath("RemoteDatabase.kdbx"));
+    }
+
     QString getTempFileLocation()
     {
-        static QMutex mutex;
-        static std::vector<std::unique_ptr<QTemporaryDir>> tempDirs;
-
         auto tempDir = std::make_unique<QTemporaryDir>();
         if (!tempDir->isValid()) {
             return {};
         }
-        const auto filePath = QDir::toNativeSeparators(tempDir->filePath("RemoteDatabase.kdbx"));
-        QMutexLocker locker(&mutex);
+        const auto filePath = downloadPath(*tempDir);
+        QMutexLocker locker(&tempDirsMutex);
         tempDirs.push_back(std::move(tempDir));
         return filePath;
     }
@@ -74,6 +80,12 @@ RemoteHandler::RemoteHandler(QObject* parent)
 void RemoteHandler::setRemoteProcessFunc(std::function<QScopedPointer<RemoteProcess>(QObject*)> func)
 {
     m_createRemoteProcess = std::move(func);
+}
+
+void RemoteHandler::removeDownload(const QString& filePath)
+{
+    QMutexLocker locker(&tempDirsMutex);
+    std::erase_if(tempDirs, [&filePath](const auto& tempDir) { return downloadPath(*tempDir) == filePath; });
 }
 
 RemoteHandler::RemoteResult RemoteHandler::download(const RemoteParams* params)
@@ -128,6 +140,9 @@ RemoteHandler::RemoteResult RemoteHandler::download(const RemoteParams* params)
             result.success = false;
             result.errorMessage =
                 tr("Command `%1` did not finish in time. Process was killed.").arg(params->downloadCommand);
+        }
+        if (!result.success) {
+            removeDownload(filePath);
         }
 
         return result;

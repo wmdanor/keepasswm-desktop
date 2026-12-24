@@ -17,8 +17,6 @@
 
 #include "ClassicBridge.h"
 
-#include "RemoteSyncState.h"
-
 #include "config-keepassx.h"
 #ifdef KPXC_FEATURE_BROWSER
 #include "gui/passkeys/PasskeyImporter.h"
@@ -42,6 +40,7 @@
 #include "gui/export/ExportDialog.h"
 #include "gui/remote/RemoteHandler.h"
 #include "gui/remote/RemoteSettings.h"
+#include "gui/remote/RemoteSyncState.h"
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "gui/remote/SftpConnection.h"
 #endif
@@ -363,6 +362,15 @@ namespace ClassicBridge
         return names;
     }
 
+    QString remoteSyncApproval(const QSharedPointer<Database>& db, const QString& profileName)
+    {
+        RemoteSettings settings(db);
+        const auto params = settings.getAllRemoteParams();
+        const auto cleanup = qScopeGuard([&params] { qDeleteAll(params); });
+        const auto* target = settings.getRemoteParams(profileName);
+        return target ? RemoteSyncState::approvalFor(*target, db) : QString();
+    }
+
     QSharedPointer<Database> promptUnlockDatabase(QWidget* parent, const QString& filePath, const QString& title)
     {
         if (filePath.isEmpty()) {
@@ -399,7 +407,8 @@ namespace ClassicBridge
                                     const QString& profileName,
                                     std::function<bool(QString*)> saveLocalDb,
                                     std::function<void(const QString&)> onProgress,
-                                    std::function<bool()> isSessionValid)
+                                    std::function<bool()> isSessionValid,
+                                    const std::optional<AutomaticSync>& automatic)
     {
         RemoteSyncResult result;
         // Every stage below can run a nested event loop, during which the vault may lock.
@@ -440,15 +449,36 @@ namespace ClassicBridge
                 onProgress(stage);
             }
         };
+        // True if this file is still the one that the last sync left on this computer
+        const auto localUnchanged = [&db, &automatic] {
+            return automatic && !automatic->localSha256.isEmpty() && !db->isModified()
+                   && RemoteSyncState::computeFileSha256(db->filePath()) == automatic->localSha256;
+        };
+        const auto postponed = [&result, &automatic] {
+            if (!automatic || !automatic->mayMerge || automatic->mayMerge()) {
+                return false;
+            }
+            result.problem = SyncProblem::Postponed;
+            return true;
+        };
         RemoteHandler remoteHandler(parent);
 
         if (!params->useSftp && params->downloadCommand.isEmpty()) {
+            if (localUnchanged()) {
+                result.success = true;
+                return result;
+            }
+            if (postponed()) {
+                return result;
+            }
             if (db->filePath().isEmpty() || db->isModified()) {
                 QString saveError;
                 if (saveLocalDb && !saveLocalDb(&saveError)) {
                     result.errorMessage = QObject::tr("Error while saving local database: %1").arg(saveError);
                     return result;
                 }
+                // Before the upload, because the user can save more changes meanwhile
+                result.savedLocalSha256 = RemoteSyncState::computeFileSha256(db->filePath());
             }
             if (db->filePath().isEmpty()) {
                 result.errorMessage = QObject::tr("Save the database to a file before uploading.");
@@ -472,7 +502,7 @@ namespace ClassicBridge
         QStringList tempFiles;
         const auto tempCleanup = qScopeGuard([&tempFiles] {
             for (const auto& file : asConst(tempFiles)) {
-                QFile::remove(file);
+                RemoteHandler::removeDownload(file);
             }
         });
 
@@ -488,6 +518,13 @@ namespace ClassicBridge
             return sftpDir.filePath(QStringLiteral("RemoteDatabase-%1.kdbx").arg(++sftpFileCount));
         };
         std::unique_ptr<SftpConnection> sftp;
+        const auto noteSftpProblem = [&result, &sftp] {
+            if (sftp->isServerUnreachable()) {
+                result.problem = SyncProblem::ServerUnreachable;
+            } else if (sftp->needsConfirmation()) {
+                result.problem = SyncProblem::NeedsUser;
+            }
+        };
         if (params->useSftp) {
             if (!sftpDir.isValid()) {
                 result.errorMessage = QObject::tr("Unable to create a temporary folder for the download.");
@@ -498,12 +535,17 @@ namespace ClassicBridge
                 return result;
             }
             sftp = std::make_unique<SftpConnection>(*params);
-            const bool opened = sftp->open(parent, db, &result.errorMessage, isSessionValid);
-            if (sessionEnded() || !opened) {
+            const bool opened = sftp->open(parent, db, &result.errorMessage, isSessionValid, !automatic);
+            if (sessionEnded()) {
+                return result;
+            }
+            if (!opened) {
+                noteSftpProblem();
                 return result;
             }
             remotePath = nextSftpFile();
             if (!sftp->download(remotePath, &result.errorMessage)) {
+                noteSftpProblem();
                 return result;
             }
         } else
@@ -533,9 +575,22 @@ namespace ClassicBridge
                 return result;
             }
 
+            if (localUnchanged() && downloadedSha256 == automatic->serverSha256) {
+                result.serverSha256 = downloadedSha256;
+                result.success = true;
+                return result;
+            }
+
             QString openError;
             auto remoteDb = QSharedPointer<Database>::create();
             if (!remoteDb->open(remotePath, remoteKey, &openError)) {
+                if (automatic) {
+                    result.problem = SyncProblem::NeedsUser;
+                    result.errorMessage = QObject::tr("The database on the server could not be opened with the key of "
+                                                      "this database. Sync yourself to unlock it.\n%1")
+                                              .arg(openError);
+                    return result;
+                }
                 remoteDb = promptUnlockDatabase(parent, remotePath, QObject::tr("Unlock remote database"));
                 if (!remoteDb) {
                     result.canceled = true;
@@ -550,7 +605,8 @@ namespace ClassicBridge
             remoteDb->markAsTemporaryDatabase();
 
             progress(QObject::tr("Merging…"));
-            if (sessionEnded()) {
+            // Nothing may run an event loop between this check and the merge
+            if (sessionEnded() || postponed()) {
                 return result;
             }
             Merger localToRemote(db.data(), remoteDb.data());
@@ -561,9 +617,14 @@ namespace ClassicBridge
 
             QString saveError;
             if (localChanged || remoteChanged || db->isModified()) {
+                const bool modified = db->isModified();
                 if (saveLocalDb && !saveLocalDb(&saveError)) {
                     result.errorMessage = QObject::tr("Error while saving local database: %1").arg(saveError);
                     return result;
+                }
+                // Before the upload, because the user can save more changes meanwhile
+                if (modified) {
+                    result.savedLocalSha256 = RemoteSyncState::computeFileSha256(db->filePath());
                 }
                 if (sessionEnded()) {
                     return result;
@@ -571,6 +632,7 @@ namespace ClassicBridge
             }
             if (!remoteChanged || (!params->useSftp && params->uploadCommand.isEmpty())) {
                 // The server already has everything, or this target only downloads
+                result.serverSha256 = downloadedSha256;
                 result.remoteChanged = remoteChanged;
                 result.success = true;
                 return result;
@@ -592,6 +654,7 @@ namespace ClassicBridge
                 const auto replaced = sftp->replace(
                     remotePath, QByteArray::fromHex(downloadedSha256.toLatin1()), currentPath, &result.errorMessage);
                 if (replaced == SftpConnection::ReplaceResult::Failed) {
+                    noteSftpProblem();
                     return result;
                 }
                 result.uploaded = replaced == SftpConnection::ReplaceResult::Replaced;
@@ -619,6 +682,7 @@ namespace ClassicBridge
                 }
             }
             if (result.uploaded) {
+                result.serverSha256 = RemoteSyncState::computeFileSha256(remotePath);
                 result.remoteChanged = true;
                 result.success = true;
                 return result;

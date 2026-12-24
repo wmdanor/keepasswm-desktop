@@ -10,7 +10,7 @@ It is an **unofficial fork of [KeePassXC](https://keepassxc.org)**, not made or 
 - **Quicker ways to find things.** Filters for logins, one-time codes, passkeys and favorites, and lists of weak, reused and expired passwords.
 - **Item templates.** Credit card, bank account, secure note, Wi-Fi network, identity and SSH key are built in. You can add your own, and custom fields keep the order you give them.
 - **Auto-Type picker.** Search for an entry and choose what to type. If the database is locked, a small window asks you to unlock it first.
-- **Sync status.** The window shows whether your changes have reached the remote copy, if you use KeePassXC's remote sync.
+- **One-click and automatic sync.** The Sync button syncs with your main target and shows whether your changes have reached it. If you allow it, KeePassWM also syncs by itself.
 - **In-app updates.** KeePassWM installs new versions of the AppImage itself, after checking their signature.
 - **The classic window is still there.** The theme menu switches between the Modern and the Classic (KeePassXC) interface. Settings, reports and imports use KeePassXC's own dialogs in both.
 
@@ -53,6 +53,15 @@ The computer and the phone share the database file, not an account. Put the file
 - If the server locks the user into a folder (`ChrootDirectory` in OpenSSH), write the path as seen from inside it. Put the database in a subfolder that belongs to the user, because OpenSSH requires that the locked folder itself does not.
 - After an upload, the file belongs to this user and their group. Keep that in mind if other accounts on the server read it.
 - `@revoked` lines in `known_hosts` are not checked. For a server that is not known yet, compare the fingerprint before you confirm it.
+
+**Automatic sync.** The Sync button syncs with your main target, and the arrow next to it opens the status, the other targets and the setup. If you have several targets, choose the main one under **Database Settings > Remote Sync**. There you can also turn on **Sync automatically on this computer**. KeePassWM then syncs after you unlock the database, after you save, when the network comes back and every five minutes.
+
+- Both settings are kept on this computer, not in the database. Turn automatic sync on once on each computer.
+- If the target changes in any way, for example because another device edited it, automatic sync pauses until you check the target and turn it on again.
+- Automatic sync never asks you anything and doesn't interrupt your work. It waits while you edit an entry or have unsaved changes. When it needs you, for example to confirm a new server, the Sync button says so.
+- It works with custom commands too, and runs them without asking each time.
+- The settings of the target are checked for changes, but not the content of the SSH key entry.
+- If your database needs a touch of a hardware key, merging changes from the server can need one too.
 
 **Custom commands** are still there for everything else and run exactly as you wrote them. KeePassWM checks for changes right before the upload, but an interrupted upload can leave an incomplete file on the server.
 

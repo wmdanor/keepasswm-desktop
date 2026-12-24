@@ -23,6 +23,10 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 
 ### Remote sync
 - **New: direct SFTP connection.** Enter the server, user, path and an entry with an SSH key in **Database Settings > Remote Sync**. KeePassWM then connects by itself. The key is only used inside the app, so sync never asks for approval, and other programs still have to. The server is confirmed once on each computer, and sync stops if its identity changes. Existing targets keep running as custom commands. To switch, change **Connection** to **SFTP server**.
+- **New: sync with one click.** The Sync button now syncs with your main target right away. The arrow next to it opens the status, the other targets and the setup. The only target is the main one by itself. If you have several, choose it in **Database Settings > Remote Sync**.
+- **New: automatic sync.** Turn on **Sync automatically on this computer** for the main target, and KeePassWM syncs after unlocking, after saving, when the network comes back and every five minutes. It is off until you turn it on, separately on each computer. It never asks anything, waits while you edit, and pauses if the target changes until you check it.
+- An unreachable server is shown as **Server not reachable** instead of a failed sync, and automatic sync tries again soon.
+- A sync over SFTP stops when the database locks, and after ten minutes in one step, so a very slow server cannot hold it forever.
 - Syncing no longer overwrites a change that another device uploads at the same time. KeePassWM checks the file on the server again right before it replaces it, and merges again if it changed.
 - With a direct connection, an interrupted upload leaves the old file on the server intact. The new one is uploaded next to it and then replaces it in one step, with the same permissions.
 - Nothing is uploaded when the server already has everything.

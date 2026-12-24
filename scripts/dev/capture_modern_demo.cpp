@@ -15,13 +15,13 @@
 #include "gui/remote/RemoteHandler.h"
 #include "gui/remote/RemoteProcess.h"
 #include "gui/remote/RemoteSettings.h"
+#include "gui/remote/RemoteSyncState.h"
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/ModernReleaseUpdateHelper.h"
 #include "gui2/ModernUpdateDialog.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
 #include "gui2/QuickUnlockDialog.h"
-#include "gui2/RemoteSyncState.h"
 #include "gui2/TemplateEditorDialog.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
@@ -976,7 +976,7 @@ int main(int argc, char* argv[])
             }
         }
         if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
-            if (auto* menu = syncBtn->menu()) {
+            if (auto* menu = window.findChild<QMenu*>(QStringLiteral("syncMenu"))) {
                 menu->popup(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())));
                 pumpUi(150);
                 QPixmap shot = window.grab();
@@ -987,6 +987,16 @@ int main(int argc, char* argv[])
                 shot.save(outDir + QStringLiteral("/modern_12_sync_menu_light.png"));
                 menu->close();
                 pumpUi(60);
+
+                if (auto* setup = menu->findChild<QAction*>(QStringLiteral("actionSetupRemoteSync"))) {
+                    setup->trigger();
+                    pumpUi(150);
+                    if (auto* page = window.findChild<QWidget*>(QStringLiteral("DatabaseSettingsWidgetRemote"))) {
+                        rec.snap(page->window(), outDir + QStringLiteral("/modern_12b_sync_settings_light.png"));
+                        page->window()->close();
+                        pumpUi(60);
+                    }
+                }
 
                 RemoteHandler::setRemoteProcessFunc(
                     [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
@@ -1214,7 +1224,7 @@ int main(int argc, char* argv[])
         }
 
         if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
-            if (auto* menu = syncBtn->menu()) {
+            if (auto* menu = window.findChild<QMenu*>(QStringLiteral("syncMenu"))) {
                 menu->popup(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())));
                 pumpUi(150);
                 QPixmap shot = window.grab();
@@ -1327,7 +1337,7 @@ int main(int argc, char* argv[])
         RemoteHandler::setRemoteProcessFunc(
             [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
         if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
-            if (auto* menu = syncBtn->menu()) {
+            if (auto* menu = window.findChild<QMenu*>(QStringLiteral("syncMenu"))) {
                 QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
                 if (auto* act = menu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Nextcloud"))) {
                     act->trigger();

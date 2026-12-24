@@ -27,10 +27,11 @@
 #include <QSystemTrayIcon>
 #include <QTimer>
 
-#include "RemoteSyncState.h"
+#include "ClassicBridge.h"
 #include "config-keepassx.h"
 #include "core/VaultSession.h"
 #include "gui/DatabaseIcons.h"
+#include "gui/remote/RemoteSyncState.h"
 #include "keys/drivers/YubiKey.h"
 
 #include <optional>
@@ -189,6 +190,16 @@ private:
     bool confirmDiscardDraft();
     void syncWithRemote(const QString& profileName);
     void triggerQuickSync();
+    void
+    recordSync(const QString& profileName, const ClassicBridge::RemoteSyncResult& result, const QString& fileBefore);
+    void updateSyncButtonsEnabled();
+    void updateSyncTargets();
+    QString displayedSyncTarget() const;
+    QString remoteSyncNote() const;
+    void scheduleAutoSync(int delayMs);
+    void scheduleAutoSyncAfterChange();
+    void runAutoSync();
+    bool isUserOccupied() const;
     void mergeFromDatabase();
     void refreshRemoteSyncContext();
     void refreshCurrentDbFileHash(bool allowAsync = true);
@@ -445,12 +456,28 @@ private:
     QString m_activeSyncStage;
     QString m_lastSyncError;
     QString m_lastSyncErrorProfile;
+    ClassicBridge::SyncProblem m_lastSyncProblem = ClassicBridge::SyncProblem::None;
+    enum class AutoSync
+    {
+        Off,
+        On,
+        // The target is not the one that was allowed on this computer
+        Paused
+    };
+    AutoSync m_autoSync = AutoSync::Off;
+    bool m_autoSyncing = false;
+    int m_unreachableCount = 0;
+    QString m_mainSyncTarget;
+    // Requested by the user during an automatic sync
+    QString m_queuedSyncProfile;
     QString m_bannerFullError;
     QTimer m_syncAgeTimer;
+    QTimer m_autoSyncTimer;
     QTimer m_syncBannerTimer;
     int m_syncBannerAutoHideMs = 0;
 
     QPushButton* m_syncButton = nullptr;
+    QPushButton* m_syncMenuButton = nullptr;
     QMenu* m_syncMenu = nullptr;
     QFrame* m_syncBanner = nullptr;
 

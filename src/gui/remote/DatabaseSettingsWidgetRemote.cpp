@@ -18,6 +18,7 @@
 #include "DatabaseSettingsWidgetRemote.h"
 #include "ui_DatabaseSettingsWidgetRemote.h"
 
+#include "core/Database.h"
 #include "core/Entry.h"
 #include "core/Global.h"
 #include "core/Metadata.h"
@@ -28,6 +29,7 @@
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "SftpConnection.h"
 #endif
+#include "RemoteSyncState.h"
 #include "gui/MessageBox.h"
 
 #include <QFile>
@@ -66,6 +68,20 @@ DatabaseSettingsWidgetRemote::DatabaseSettingsWidgetRemote(QWidget* parent)
             &DatabaseSettingsWidgetRemote::updateConnectionType);
     updateConnectionType();
 
+    m_ui->autoSyncWidget->setVisible(false);
+    connect(m_ui->nameLineEdit, &QLineEdit::textChanged, this, [this](const QString& name) {
+        // Keep the choices for a new target while its name is typed
+        if (m_autoSyncFieldsKnown || m_remoteSettings->getRemoteParams(name)) {
+            updateAutoSyncFields();
+        }
+    });
+    connect(m_ui->mainTargetCheckBox, &QCheckBox::toggled, this, [this](bool checked) {
+        m_ui->autoSyncCheckBox->setEnabled(checked);
+        if (!checked) {
+            m_ui->autoSyncCheckBox->setChecked(false);
+        }
+    });
+
     auto setModified = [this]() { m_modified = true; };
     connect(m_ui->nameLineEdit, &QLineEdit::textChanged, setModified);
     connect(m_ui->downloadCommand, &QLineEdit::textChanged, setModified);
@@ -80,6 +96,8 @@ DatabaseSettingsWidgetRemote::DatabaseSettingsWidgetRemote(QWidget* parent)
     connect(m_ui->sftpUser, &QLineEdit::textChanged, setModified);
     connect(m_ui->sftpPath, &QLineEdit::textChanged, setModified);
     connect(m_ui->sftpKey, &QComboBox::currentIndexChanged, setModified);
+    connect(m_ui->mainTargetCheckBox, &QCheckBox::clicked, setModified);
+    connect(m_ui->autoSyncCheckBox, &QCheckBox::clicked, setModified);
 }
 
 DatabaseSettingsWidgetRemote::~DatabaseSettingsWidgetRemote() = default;
@@ -90,6 +108,41 @@ void DatabaseSettingsWidgetRemote::enableSftp()
     m_sftpEnabled = true;
     updateConnectionType();
 #endif
+}
+
+/**
+ * Offer the settings of automatic sync, which only the Modern interface has.
+ */
+void DatabaseSettingsWidgetRemote::enableAutoSync()
+{
+    m_autoSyncEnabled = true;
+}
+
+// Falls back to the only target, if there is just one
+void DatabaseSettingsWidgetRemote::chooseMainTarget(const QString& name)
+{
+    RemoteSyncState::DatabaseRecord record;
+    record.mainTarget = name;
+    QStringList names;
+    for (const auto* params : m_remoteSettings->getAllRemoteParams()) {
+        names << params->name;
+    }
+    m_mainTarget = RemoteSyncState::mainTarget(record, names);
+}
+
+// Shows what applies to the target with the entered name
+void DatabaseSettingsWidgetRemote::updateAutoSyncFields()
+{
+    const auto name = m_ui->nameLineEdit->text();
+    const auto* params = m_remoteSettings->getRemoteParams(name);
+    m_autoSyncFieldsKnown = params != nullptr;
+    const bool isMain = m_remoteSettings->getAllRemoteParams().isEmpty() || (params && name == m_mainTarget);
+    m_ui->mainTargetCheckBox->setChecked(isMain);
+    // Another target takes over this role when it is chosen
+    m_ui->mainTargetCheckBox->setEnabled(!isMain);
+    m_ui->autoSyncCheckBox->setEnabled(isMain);
+    m_ui->autoSyncCheckBox->setChecked(isMain && params && !m_autoSyncApproval.isEmpty()
+                                       && m_autoSyncApproval == RemoteSyncState::approvalFor(*params, m_db));
 }
 
 bool DatabaseSettingsWidgetRemote::useSftp() const
@@ -143,12 +196,30 @@ void DatabaseSettingsWidgetRemote::initialize()
 {
     clearFields();
     m_remoteSettings->setDatabase(m_db);
+    // Without a file there is nothing on this computer that the settings could belong to
+    const bool showAutoSync = m_autoSyncEnabled && m_db && !m_db->filePath().isEmpty();
+    m_ui->autoSyncWidget->setVisible(showAutoSync);
+    if (showAutoSync) {
+        const auto record = RemoteSyncState::loadForDatabase(m_db->filePath());
+        chooseMainTarget(record.mainTarget);
+        m_autoSyncApproval = record.autoSyncApproval;
+    }
     updateSettingsList();
     if (m_ui->settingsListWidget->count() > 0) {
-        m_ui->settingsListWidget->setCurrentRow(0);
+        const auto mainItems = m_ui->settingsListWidget->findItems(m_mainTarget, Qt::MatchExactly);
+        m_ui->settingsListWidget->setCurrentRow(mainItems.isEmpty() ? 0
+                                                                    : m_ui->settingsListWidget->row(mainItems.first()));
         m_ui->removeSettingsButton->setEnabled(true);
     } else {
         m_ui->removeSettingsButton->setDisabled(true);
+    }
+    if (showAutoSync && !m_autoSyncApproval.isEmpty() && !m_ui->autoSyncCheckBox->isChecked()) {
+        m_ui->messageWidget->showMessage(
+            tr("Automatic sync is paused, because the sync target changed since you allowed it on this computer. "
+               "Check the settings below. Then tick \"Sync automatically\" to allow them, or leave it off, and click "
+               "Save below."),
+            MessageWidget::Warning,
+            MessageWidget::DisableAutoHide);
     }
 }
 
@@ -176,6 +247,14 @@ bool DatabaseSettingsWidgetRemote::saveSettings()
     }
 
     m_remoteSettings->saveSettings();
+    if (!m_ui->autoSyncWidget->isHidden()) {
+        auto record = RemoteSyncState::loadForDatabase(m_db->filePath());
+        if (record.mainTarget != m_mainTarget || record.autoSyncApproval != m_autoSyncApproval) {
+            record.mainTarget = m_mainTarget;
+            record.autoSyncApproval = m_autoSyncApproval;
+            RemoteSyncState::saveForDatabase(m_db->filePath(), record);
+        }
+    }
     return true;
 }
 
@@ -222,6 +301,15 @@ void DatabaseSettingsWidgetRemote::saveCurrentSettings()
 
 void DatabaseSettingsWidgetRemote::finishSaving(const QString& name)
 {
+    if (m_ui->mainTargetCheckBox->isChecked()) {
+        m_mainTarget = name;
+        m_autoSyncApproval = m_ui->autoSyncCheckBox->isChecked()
+                                 ? RemoteSyncState::approvalFor(*m_remoteSettings->getRemoteParams(name), m_db)
+                                 : QString();
+    } else if (m_mainTarget.isEmpty()) {
+        // The approved target is gone
+        m_autoSyncApproval.clear();
+    }
     updateSettingsList();
 
     auto item = findItemByName(name);
@@ -243,6 +331,11 @@ void DatabaseSettingsWidgetRemote::removeCurrentSettings()
         return;
     }
     m_remoteSettings->removeRemoteParams(selected->text());
+    if (selected->text() == m_mainTarget) {
+        m_mainTarget.clear();
+        m_autoSyncApproval.clear();
+    }
+    chooseMainTarget(m_mainTarget);
     updateSettingsList();
     if (m_ui->settingsListWidget->count() > 0) {
         m_ui->settingsListWidget->setCurrentRow(0);
@@ -274,6 +367,7 @@ void DatabaseSettingsWidgetRemote::editCurrentSettings()
     m_ui->uploadCommand->setText(params->uploadCommand);
     m_ui->inputForUpload->setPlainText(params->uploadInput);
     m_ui->uploadTimeoutSec->setValue(params->uploadTimeoutMsec / 1000);
+    updateAutoSyncFields();
     m_modified = false;
 }
 
@@ -301,6 +395,7 @@ void DatabaseSettingsWidgetRemote::clearFields()
     m_ui->uploadCommand->setText("");
     m_ui->inputForUpload->setPlainText("");
     m_ui->uploadTimeoutSec->setValue(10);
+    updateAutoSyncFields();
     m_modified = false;
 }
 
