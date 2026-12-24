@@ -175,6 +175,35 @@ def parse_iso_timestamp(ts: str) -> Optional[datetime]:
     return dt
 
 
+GOVERNANCE_DOCS_LOWER = {p.lower() for p in GOVERNANCE_DOCS}
+
+
+def extract_changed_paths(
+    pr_files: List[Any],
+    expected_count: Optional[int] = None,
+) -> Optional[List[str]]:
+    """Extract both `filename` and `previous_filename` from GitHub PR file entries; fail closed on truncation."""
+    if not isinstance(pr_files, list) or not pr_files:
+        return None
+    if expected_count is not None and len(pr_files) < expected_count:
+        return None
+
+    paths: List[str] = []
+    for item in pr_files:
+        if not isinstance(item, dict):
+            return None
+        fname = item.get("filename")
+        if not isinstance(fname, str) or not fname.strip():
+            return None
+        paths.append(fname)
+        prev = item.get("previous_filename")
+        if prev is not None:
+            if not isinstance(prev, str) or not prev.strip():
+                return None
+            paths.append(prev)
+    return paths
+
+
 def classify_pr_risk(changed_files: Optional[List[str]]) -> str:
     """Return 'light' only when changed_files is non-empty and every file is docs-only or tests-only."""
     if not changed_files:
@@ -184,7 +213,7 @@ def classify_pr_risk(changed_files: Optional[List[str]]) -> str:
         norm = posixpath.normpath(raw_path.replace("\\", "/").lstrip("/"))
         if not norm or norm.startswith("..") or "/../" in norm:
             return "full"
-        if norm in GOVERNANCE_DOCS:
+        if norm.lower() in GOVERNANCE_DOCS_LOWER:
             return "full"
         if norm in LIGHT_ROOT_DOCS:
             continue
@@ -534,7 +563,8 @@ def validate_single_report(
     review_state: str,
     risk_tier: str,
     expected_commitment: Optional[Tuple[str, str, str, Optional[str]]],
-    earliest_peer_entry: Optional[Dict[str, Any]],
+    independent_peer_entries: List[Dict[str, Any]],
+    earliest_author_entry: Optional[Dict[str, Any]],
 ) -> Optional[str]:
     """Validate one provider's latest report on `head_sha`. Return error string or None if PASS."""
     short_head = head_sha[:7].lower()
@@ -580,10 +610,11 @@ def validate_single_report(
         if commit_updated_dt > commit_created_dt:
             return f"Author audit commitment comment was edited after creation for {short_head}."
 
-        author_created_dt = parse_iso_timestamp(_entry_created_timestamp(entry))
-        if earliest_peer_entry is not None:
-            peer_created_dt = parse_iso_timestamp(_entry_created_timestamp(earliest_peer_entry))
-            peer_updated_dt = _entry_updated_dt(earliest_peer_entry)
+        author_reveal_entry = earliest_author_entry or entry
+        author_created_dt = parse_iso_timestamp(_entry_created_timestamp(author_reveal_entry))
+        for peer_entry in independent_peer_entries:
+            peer_created_dt = parse_iso_timestamp(_entry_created_timestamp(peer_entry))
+            peer_updated_dt = _entry_updated_dt(peer_entry)
             if peer_created_dt is None or author_created_dt is None:
                 return f"Missing timestamps to verify blind audit order for {short_head}."
             if commit_created_dt > peer_created_dt:
@@ -669,21 +700,25 @@ def evaluate_audit_entries(
 
     # Partition reports into current HEAD, malformed commit lines (fail-closed!), and clearly stale SHAs.
     current_head_reports: List[Tuple[Dict[str, Any], str, bool, str]] = []
-    malformed_commit_reports: List[Tuple[Dict[str, Any], str, str, str]] = []
+    malformed_commit_reports: List[Tuple[Dict[str, Any], str, bool, str, str]] = []
 
     for entry, sanitized_body, ended_unclosed, review_state in authorized_reports:
         kind, detail = _classify_commit_lines(head_sha, sanitized_body)
         if kind == "current":
             current_head_reports.append((entry, sanitized_body, ended_unclosed, review_state))
         elif kind == "malformed":
-            malformed_commit_reports.append((entry, sanitized_body, detail or "malformed commit", review_state))
+            malformed_commit_reports.append(
+                (entry, sanitized_body, ended_unclosed, detail or "malformed commit", review_state)
+            )
 
-    # Fail closed if ANY malformed-commit report is blocking (non-PASS / unparseable status / CHANGES_REQUESTED)
+    # Fail closed if ANY malformed-commit report is blocking (non-PASS / unparseable status / CHANGES_REQUESTED / unclosed HTML comment)
     # OR is newer than the newest current-HEAD report.
     newest_current_dt = _entry_created_dt(current_head_reports[0][0]) if current_head_reports else EPOCH_MIN
-    for entry, sanitized_body, detail, review_state in malformed_commit_reports:
+    for entry, sanitized_body, ended_unclosed, detail, review_state in malformed_commit_reports:
         verdict, status_err = _check_status_lines(sanitized_body)
-        is_blocking = status_err is not None or verdict != "PASS" or review_state == "CHANGES_REQUESTED"
+        is_blocking = (
+            ended_unclosed or status_err is not None or verdict != "PASS" or review_state == "CHANGES_REQUESTED"
+        )
         is_newer = not current_head_reports or _entry_created_dt(entry) >= newest_current_dt
         if is_blocking or is_newer:
             return (
@@ -702,21 +737,24 @@ def evaluate_audit_entries(
             latest_url,
         )
 
-    # Keep newest report per allowlisted Audited-By provider for current HEAD.
+    # Keep newest report per allowlisted Audited-By provider for current HEAD, plus earliest author/peer entries per provider.
     # Fail closed immediately on unknown provider, conflicting metadata, or any blocking/unparseable status.
     latest_by_provider: Dict[str, Tuple[str, Dict[str, Any], str, bool, str]] = {}
-    earliest_peer_entry: Optional[Dict[str, Any]] = None
+    earliest_peer_by_provider: Dict[str, Dict[str, Any]] = {}
+    earliest_author_by_provider: Dict[str, Dict[str, Any]] = {}
     metadata_error: Optional[Tuple[str, Optional[str]]] = None
 
     for entry, sanitized_body, ended_unclosed, review_state in current_head_reports:
         providers = _unique_normalized_matches(PROVIDER_LINE_RE, sanitized_body)
         roles = _unique_normalized_matches(ROLE_LINE_RE, sanitized_body)
         verdict, status_err = _check_status_lines(sanitized_body)
-        is_blocking = status_err is not None or verdict != "PASS" or review_state == "CHANGES_REQUESTED"
+        is_blocking = (
+            ended_unclosed or status_err is not None or verdict != "PASS" or review_state == "CHANGES_REQUESTED"
+        )
 
         if len(providers) != 1 or providers[0] not in ALLOWED_PROVIDERS or len(roles) != 1:
             if is_blocking:
-                reason = verdict or review_state or status_err or "FAIL"
+                reason = verdict or review_state or status_err or ("unclosed HTML comment" if ended_unclosed else "FAIL")
                 return (
                     False,
                     f"Blocking Security Audit ({reason}) for {short_head} blocks merge (missing/invalid Audited-By/Audit-Role).",
@@ -753,8 +791,13 @@ def evaluate_audit_entries(
         provider = providers[0]
         role = roles[0]
         if role == "peer":
-            if earliest_peer_entry is None or _entry_created_dt(entry) < _entry_created_dt(earliest_peer_entry):
-                earliest_peer_entry = entry
+            prev = earliest_peer_by_provider.get(provider)
+            if prev is None or _entry_created_dt(entry) < _entry_created_dt(prev):
+                earliest_peer_by_provider[provider] = entry
+        else:
+            prev = earliest_author_by_provider.get(provider)
+            if prev is None or _entry_created_dt(entry) < _entry_created_dt(prev):
+                earliest_author_by_provider[provider] = entry
         if provider not in latest_by_provider:
             latest_by_provider[provider] = (role, entry, sanitized_body, ended_unclosed, review_state)
 
@@ -768,6 +811,11 @@ def evaluate_audit_entries(
     newest_url: Optional[str] = current_head_reports[0][0].get("html_url")
 
     for provider, (role, entry, sanitized_body, ended_unclosed, review_state) in latest_by_provider.items():
+        independent_peer_entries = [
+            earliest_peer_by_provider[peer_prov]
+            for peer_prov, (peer_role, _, _, _, _) in latest_by_provider.items()
+            if peer_role == "peer" and peer_prov != provider and peer_prov in earliest_peer_by_provider
+        ]
         err = validate_single_report(
             head_sha,
             provider,
@@ -778,7 +826,8 @@ def evaluate_audit_entries(
             review_state,
             risk_tier,
             expected_commitment,
-            earliest_peer_entry,
+            independent_peer_entries,
+            earliest_author_by_provider.get(provider),
         )
         if err is not None:
             return False, err, entry.get("html_url")
@@ -1325,14 +1374,54 @@ def run_self_test() -> int:
     ok, msg, _ = evaluate_audit_entries(head, [short_sha_h, peer_entry, reveal_entry])
     assert not ok and "malformed or <12-char head_sha" in msg, msg
 
-    # 27. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
+    # 27. Re-posting an early author reveal after peer posts STILL FAILS (earliest author reveal is locked)
+    early_h, early_r, _ = _make_sealed_round(
+        head, "antigravity", author_body, commit_ts="2026-12-09T10:00:00Z", reveal_ts="2026-12-09T10:03:00Z"
+    )
+    reposted_r = {**early_r, "created_at": "2026-12-09T10:12:00Z", "updated_at": "2026-12-09T10:12:00Z"}
+    ok, msg, _ = evaluate_audit_entries(head, [early_h, early_r, peer_entry, reposted_r])
+    assert not ok and "revealed before peer audit" in msg, msg
+
+    # 28. Same-provider 'peer' comment at t1 cannot satisfy blindness for author reveal at t2 before real peer at t3
+    fake_self_peer = {
+        "body": _make_report(head, "antigravity", "peer"),
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:01:00Z",
+        "updated_at": "2026-12-09T10:01:00Z",
+    }
+    early_author_r = {**early_r, "created_at": "2026-12-09T10:02:00Z", "updated_at": "2026-12-09T10:02:00Z"}
+    ok, msg, _ = evaluate_audit_entries(head, [early_h, fake_self_peer, early_author_r, peer_entry])
+    assert not ok and "revealed before peer audit" in msg, msg
+
+    # 29. Renamed governance/CI files (previous_filename), truncated file lists, case-insensitive governance, and unclosed HTML comment blocking
+    renamed_gov = extract_changed_paths(
+        [{"filename": "docs/old.md", "previous_filename": "docs/CROSS_AGENT_WORKFLOW.md"}],
+        expected_count=1,
+    )
+    assert classify_pr_risk(renamed_gov) == "full"
+    assert classify_pr_risk(["docs/cross_agent_workflow.md"]) == "full"
+    assert extract_changed_paths([{"filename": "README.md"}], expected_count=2) is None
+    assert classify_pr_risk(extract_changed_paths([{"filename": "README.md"}], expected_count=2)) == "full"
+
+    unclosed_malformed = {
+        "body": (
+            "<!-- security-audit-report -->\n## Security Audit\n"
+            f"- **Audited-Commit:** `{head}`\n- **Audit-Status:** `PASS`\n<!-- hides rest"
+        ),
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:15:00Z",
+    }
+    ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, unclosed_malformed])
+    assert not ok and "Blocking Security Audit" in msg, msg
+
+    # 30. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
     assert should_ignore_status_forbidden("pull_request", 403)
     assert not should_ignore_status_forbidden("issue_comment", 403)
     assert not should_ignore_status_forbidden("pull_request_review", 403)
     assert not should_ignore_status_forbidden("pull_request", 500)
     assert not should_ignore_status_forbidden("", 403)
 
-    print("PASS: check-pr-security-audit.py --self-test (27/27 test groups).")
+    print("PASS: check-pr-security-audit.py --self-test (30/30 test groups).")
     return 0
 
 
@@ -1390,7 +1479,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     pr_files = fetch_paginated(f"{api_url}/repos/{repo}/pulls/{pr_number}/files", token)
-    changed_files = [str(f.get("filename") or "") for f in pr_files if isinstance(f, dict) and f.get("filename")]
+    expected_files = pr.get("changed_files")
+    changed_files = extract_changed_paths(pr_files, expected_count=expected_files if isinstance(expected_files, int) else None)
     comments = fetch_paginated(f"{api_url}/repos/{repo}/issues/{pr_number}/comments", token)
     reviews = fetch_paginated(f"{api_url}/repos/{repo}/pulls/{pr_number}/reviews", token)
     passed, description, target_url = evaluate_audit_entries(head_sha, comments + reviews, changed_files=changed_files)
