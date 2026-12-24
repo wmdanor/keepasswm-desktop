@@ -241,6 +241,7 @@ FORK_WORKFLOWS = (
     ".github/workflows/modern-ui-release.yml",
     ".github/workflows/modern-ui-preview.yml",
     ".github/workflows/security-audit-gate.yml",
+    ".github/workflows/cross-agent-timeout.yml",
 )
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 errors = []

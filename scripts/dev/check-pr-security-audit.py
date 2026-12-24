@@ -26,12 +26,19 @@ standard-library primitives (`hashlib`, `hmac`, `secrets`, `datetime`, `urllib`,
   - The full `author` report (marker, commit, allowlisted provider, `author` role,
     `PASS` status, and all 5 required `###` headings) is verified strictly inside
     `<!-- sealed-audit-start -->...<!-- sealed-audit-end -->` in constant time.
+- **2-hour handoff timeout enforcement (`--check-timeouts`):**
+  - Scans open non-draft PRs targeting the protected base branch for active
+    `action-required:<agent>` labels older than 2 hours (measured from the latest
+    of the authorized handoff comment and the label-added event), notes any
+    authorized `<!-- agent-started:v1 ... -->` marker, posts an idempotent
+    `<!-- agent-timeout:v1 ... -->` escalation, and swaps the label to
+    `action-required:human`.
 """
 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -48,6 +55,10 @@ from typing import Any, Dict, List, Optional, Tuple
 CONTEXT_NAME = "security-audit/transparent-review"
 AUTHORIZED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 ALLOWED_PROVIDERS = {"antigravity", "claude", "codex", "human"}
+AGENT_PROVIDERS = ALLOWED_PROVIDERS - {"human"}
+ACTION_REQUIRED_PREFIX = "action-required:"
+HUMAN_ACTION_LABEL = f"{ACTION_REQUIRED_PREFIX}human"
+DEFAULT_TIMEOUT_MINUTES = 120
 EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
 
 LIGHT_ROOT_DOCS = {"README.md", "MODERN_UI.md", "RELEASE_NOTES.md", "CONTRIBUTING.md"}
@@ -96,8 +107,9 @@ FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 EXACT_REPORT_COMMENT_RE = re.compile(r"^\s*security-audit-report\s*$", re.IGNORECASE)
 HANDOFF_COMMENT_PREFIX_RE = re.compile(r"^\s*agent-handoff:v1\s*(?:\n|$)", re.IGNORECASE)
+STARTED_COMMENT_PREFIX_RE = re.compile(r"^\s*agent-started:v1\s*(?:\n|$)", re.IGNORECASE)
+TIMEOUT_COMMENT_PREFIX_RE = re.compile(r"^\s*agent-timeout:v1\s*(?:\n|$)", re.IGNORECASE)
 
-HANDOFF_BLOCK_RE = re.compile(r"<!--\s*agent-handoff:v1\s*\n(.*?)-->", re.IGNORECASE | re.DOTALL)
 HANDOFF_RAW_SHA_RE = re.compile(r"^[ \t]*head_sha[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_SHA_RE = re.compile(r"^[ \t]*head_sha[ \t]*:[ \t]*`?([0-9a-fA-F]{12,40})`?[ \t]*$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_RAW_COMMITMENT_RE = re.compile(r"^[ \t]*author_audit_commitment[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
@@ -109,6 +121,27 @@ HANDOFF_COMMITMENT_RE = re.compile(
 HANDOFF_RAW_AUTHOR_RE = re.compile(r"^[ \t]*author[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_AUTHOR_RE = re.compile(
     r"^[ \t]*author[ \t]*:[ \t]*`?([a-z0-9][a-z0-9._-]{1,31})`?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+HANDOFF_TO_RE = re.compile(
+    r"^[ \t]*to[ \t]*:[ \t]*`?([a-z0-9][a-z0-9._-]{1,31})`?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+HANDOFF_STATUS_RE = re.compile(
+    r"^[ \t]*status[ \t]*:[ \t]*`?([a-z0-9_-]{1,32})`?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+HANDOFF_ID_RE = re.compile(
+    r"^[ \t]*id[ \t]*:[ \t]*`?([a-z0-9._-]{1,64})`?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+STARTED_AGENT_RE = re.compile(
+    r"^[ \t]*agent[ \t]*:[ \t]*`?([a-z0-9][a-z0-9._-]{1,31})`?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+TIMEOUT_AGENT_RE = re.compile(
+    r"^[ \t]*agent[ \t]*:[ \t]*`?([a-z0-9][a-z0-9._-]{1,31})`?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -397,11 +430,13 @@ def _scan_markdown_lines(
     body: str,
     *,
     preserve_handoff: bool = False,
+    preserve_started: bool = False,
+    preserve_timeout: bool = False,
     extract_sealed: bool = False,
-) -> Tuple[str, bool, Optional[str]]:
+) -> Tuple[str, bool, Optional[str], Dict[str, List[str]]]:
     """Shared CommonMark-ordered single-pass O(N) scanner for fences, quotes, indented code, HTML comments, and sealed blocks.
 
-    Returns `(cleaned_text, ended_in_unclosed_comment, sealed_payload)`.
+    Returns `(cleaned_text, ended_in_unclosed_comment, sealed_payload, structured_blocks)`.
     Inline code spans (`...`, including multi-line spans bounded by paragraph-interrupting
     blocks) are skipped when searching for `<!--` so quoting a comment opener inside
     backticks does not open an HTML comment.
@@ -411,7 +446,8 @@ def _scan_markdown_lines(
     fence_len = 0
     fence_from_list = False
     in_html_comment = False
-    keep_html_comment = False
+    keep_comment_kind: Optional[str] = None
+    keep_comment_offset = 0
     html_buf: List[str] = []
     code_span_ticks = 0
     para_last_tick_line: Optional[Dict[int, int]] = None
@@ -423,13 +459,22 @@ def _scan_markdown_lines(
     inner_fence_from_list = False
     sealed_lines: List[str] = []
     sealed_result: Optional[str] = None
+    structured_blocks: Dict[str, List[str]] = {"handoff": [], "started": [], "timeout": []}
 
-    def _should_keep_comment(inner: str) -> bool:
-        if EXACT_REPORT_COMMENT_RE.match(inner):
-            return True
-        if preserve_handoff and HANDOFF_COMMENT_PREFIX_RE.match(inner):
-            return True
-        return False
+    def _match_structured_comment(inner: str) -> Optional[Tuple[str, int]]:
+        if preserve_handoff:
+            m = HANDOFF_COMMENT_PREFIX_RE.match(inner)
+            if m:
+                return "handoff", m.end()
+        if preserve_started:
+            m = STARTED_COMMENT_PREFIX_RE.match(inner)
+            if m:
+                return "started", m.end()
+        if preserve_timeout:
+            m = TIMEOUT_COMMENT_PREFIX_RE.match(inner)
+            if m:
+                return "timeout", m.end()
+        return None
 
     lines = _split_lines_strict(body)
     for line_idx, raw_line in enumerate(lines):
@@ -486,15 +531,18 @@ def _scan_markdown_lines(
             if in_html_comment:
                 end_idx = raw_line.find("-->", pos)
                 if end_idx == -1:
-                    if keep_html_comment:
+                    if keep_comment_kind is not None:
                         html_buf.append(raw_line[pos:])
                     pos = line_len
                 else:
-                    if keep_html_comment:
+                    if keep_comment_kind is not None:
                         html_buf.append(raw_line[pos:end_idx])
-                        out_parts.append("<!--" + "\n".join(html_buf) + "-->")
+                        full_inner = "\n".join(html_buf)
+                        structured_blocks[keep_comment_kind].append(full_inner[keep_comment_offset:])
+                        out_parts.append("<!--" + full_inner + "-->")
                     in_html_comment = False
-                    keep_html_comment = False
+                    keep_comment_kind = None
+                    keep_comment_offset = 0
                     html_buf = []
                     pos = end_idx + 3
             elif code_span_ticks > 0:
@@ -548,35 +596,80 @@ def _scan_markdown_lines(
                     end_idx = raw_line.find("-->", after_open)
                     if end_idx != -1:
                         inner = raw_line[after_open:end_idx]
-                        if _should_keep_comment(inner):
+                        matched = _match_structured_comment(inner)
+                        if matched is not None:
+                            structured_blocks[matched[0]].append(inner[matched[1] :])
+                            out_parts.append(raw_line[next_comment : end_idx + 3])
+                        elif EXACT_REPORT_COMMENT_RE.match(inner):
                             out_parts.append(raw_line[next_comment : end_idx + 3])
                         pos = end_idx + 3
                     else:
                         in_html_comment = True
                         rest = raw_line[after_open:]
-                        keep_html_comment = bool(preserve_handoff and HANDOFF_COMMENT_PREFIX_RE.match(rest))
-                        html_buf = [rest] if keep_html_comment else []
+                        matched = _match_structured_comment(rest)
+                        if matched is not None:
+                            keep_comment_kind, keep_comment_offset = matched
+                            html_buf = [rest]
+                        else:
+                            keep_comment_kind = None
+                            keep_comment_offset = 0
+                            html_buf = []
                         pos = line_len
 
         emitted = "".join(out_parts)
         if emitted or (not in_html_comment and raw_line == ""):
             cleaned_lines.append(emitted)
 
-    return "\n".join(cleaned_lines), in_html_comment, sealed_result
+    return "\n".join(cleaned_lines), in_html_comment, sealed_result, structured_blocks
 
 
-def strip_non_authoritative_markdown_checked(body: str, *, preserve_handoff: bool = False) -> Tuple[str, bool]:
-    cleaned, unclosed, _ = _scan_markdown_lines(body, preserve_handoff=preserve_handoff, extract_sealed=False)
+def strip_non_authoritative_markdown_checked(
+    body: str,
+    *,
+    preserve_handoff: bool = False,
+    preserve_started: bool = False,
+    preserve_timeout: bool = False,
+) -> Tuple[str, bool]:
+    cleaned, unclosed, _, _ = _scan_markdown_lines(
+        body,
+        preserve_handoff=preserve_handoff,
+        preserve_started=preserve_started,
+        preserve_timeout=preserve_timeout,
+        extract_sealed=False,
+    )
     return cleaned, unclosed
 
 
-def strip_non_authoritative_markdown(body: str, *, preserve_handoff: bool = False) -> str:
-    cleaned, _ = strip_non_authoritative_markdown_checked(body, preserve_handoff=preserve_handoff)
+def strip_non_authoritative_markdown(
+    body: str,
+    *,
+    preserve_handoff: bool = False,
+    preserve_started: bool = False,
+    preserve_timeout: bool = False,
+) -> str:
+    cleaned, _ = strip_non_authoritative_markdown_checked(
+        body,
+        preserve_handoff=preserve_handoff,
+        preserve_started=preserve_started,
+        preserve_timeout=preserve_timeout,
+    )
     return cleaned
 
 
+def extract_structured_comments(body: str, kind: str) -> List[str]:
+    """Extract closed structured HTML comment payloads (`handoff`, `started`, or `timeout`) outside code/quotes in O(N)."""
+    _, _, _, blocks = _scan_markdown_lines(
+        body,
+        preserve_handoff=(kind == "handoff"),
+        preserve_started=(kind == "started"),
+        preserve_timeout=(kind == "timeout"),
+        extract_sealed=False,
+    )
+    return blocks[kind]
+
+
 def extract_sealed_payload(raw_body: str) -> Optional[str]:
-    _, _, sealed = _scan_markdown_lines(raw_body, preserve_handoff=False, extract_sealed=True)
+    _, _, sealed, _ = _scan_markdown_lines(raw_body, preserve_handoff=False, extract_sealed=True)
     return sealed
 
 
@@ -647,12 +740,11 @@ def inspect_handoff_commitments(
         assoc = str(entry.get("author_association") or "NONE").upper()
         if assoc not in AUTHORIZED_ASSOCIATIONS:
             continue
-        sanitized = strip_non_authoritative_markdown(entry.get("body") or "", preserve_handoff=True)
         matched_head_handoff = False
         commitment_hex: Optional[str] = None
         entry_author: Optional[str] = None
 
-        for block in HANDOFF_BLOCK_RE.findall(sanitized):
+        for block in extract_structured_comments(entry.get("body") or "", "handoff"):
             raw_shas = HANDOFF_RAW_SHA_RE.findall(block)
             valid_shas = [s.lower() for s in HANDOFF_SHA_RE.findall(block)]
             raw_commitments = HANDOFF_RAW_COMMITMENT_RE.findall(block)
@@ -1382,7 +1474,369 @@ def verify_seal_cli(path: str, nonce: str, commitment: str) -> int:
         print(f"OK: commitment verified (sha256:{actual}).")
         return 0
     print(f"FAIL: commitment mismatch (expected sha256:{expected}, got sha256:{actual}).", file=sys.stderr)
+    if extract_sealed_payload(raw) is not None or NONCE_LINE_RE.search(raw):
+        print(
+            "Hint: input appears to contain sealed-audit markers or a nonce header; "
+            "--verify-seal expects the original unsealed report markdown passed to --seal.",
+            file=sys.stderr,
+        )
     return 1
+
+
+def _is_github_actions_bot(entry: Dict[str, Any]) -> bool:
+    user = entry.get("user")
+    if not isinstance(user, dict):
+        return False
+    return str(user.get("login") or "").lower() == "github-actions[bot]" and str(user.get("type") or "") == "Bot"
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_pr_action_labels(pr: Dict[str, Any]) -> Tuple[List[Tuple[str, str]], bool]:
+    """Return `(agent_labels, has_human_label)` where `agent_labels` is `[(provider, exact_label_name), ...]`."""
+    agent_labels: List[Tuple[str, str]] = []
+    seen_agents: set[str] = set()
+    has_human = False
+    for raw_label in pr.get("labels") or []:
+        if not isinstance(raw_label, dict):
+            continue
+        name = str(raw_label.get("name") or "").strip()
+        lower = name.lower()
+        if not lower.startswith(ACTION_REQUIRED_PREFIX):
+            continue
+        target = lower[len(ACTION_REQUIRED_PREFIX) :]
+        if target == "human":
+            has_human = True
+        elif target in AGENT_PROVIDERS and target not in seen_agents:
+            seen_agents.add(target)
+            agent_labels.append((target, name))
+    return agent_labels, has_human
+
+
+def _latest_label_added_dt(events: List[Dict[str, Any]], label_name_lower: str) -> Optional[datetime]:
+    latest: Optional[datetime] = None
+    for ev in events:
+        if not isinstance(ev, dict) or str(ev.get("event") or "").lower() != "labeled":
+            continue
+        label = ev.get("label")
+        if not isinstance(label, dict):
+            continue
+        if str(label.get("name") or "").strip().lower() != label_name_lower:
+            continue
+        dt = parse_iso_timestamp(str(ev.get("created_at") or ""))
+        if dt is not None and (latest is None or dt > latest):
+            latest = dt
+    return latest
+
+
+def _latest_handoff_to_agent(
+    comments: List[Dict[str, Any]],
+    agent: str,
+) -> Tuple[Optional[datetime], Optional[str]]:
+    """Return `(created_dt, handoff_id)` for the latest authorized non-terminal handoff targeting `agent`."""
+    latest_dt: Optional[datetime] = None
+    latest_id: Optional[str] = None
+    for entry in comments:
+        if not isinstance(entry, dict) or "state" in entry:
+            continue
+        assoc = str(entry.get("author_association") or "NONE").upper()
+        if assoc not in AUTHORIZED_ASSOCIATIONS:
+            continue
+        dt = parse_iso_timestamp(str(entry.get("created_at") or ""))
+        if dt is None:
+            continue
+        for block in extract_structured_comments(entry.get("body") or "", "handoff"):
+            targets = _unique_normalized_matches(HANDOFF_TO_RE, block)
+            if agent not in targets:
+                continue
+            statuses = _unique_normalized_matches(HANDOFF_STATUS_RE, block)
+            if any(st in {"blocked", "ready_for_human"} for st in statuses):
+                continue
+            ids = _unique_normalized_matches(HANDOFF_ID_RE, block)
+            if latest_dt is None or dt >= latest_dt:
+                latest_dt = dt
+                latest_id = ids[0] if ids else None
+    return latest_dt, latest_id
+
+
+def _latest_started_after(
+    comments: List[Dict[str, Any]],
+    agent: str,
+    since_dt: datetime,
+    pr_head_sha: str,
+) -> Optional[datetime]:
+    """Return latest authorized `agent-started:v1` timestamp for `agent` at or after `since_dt`."""
+    latest_dt: Optional[datetime] = None
+    head_lower = pr_head_sha.lower() if FULL_HEX_SHA_RE.match(pr_head_sha) else ""
+    for entry in comments:
+        if not isinstance(entry, dict) or "state" in entry:
+            continue
+        assoc = str(entry.get("author_association") or "NONE").upper()
+        if assoc not in AUTHORIZED_ASSOCIATIONS:
+            continue
+        dt = parse_iso_timestamp(str(entry.get("created_at") or ""))
+        if dt is None or dt < since_dt:
+            continue
+        for block in extract_structured_comments(entry.get("body") or "", "started"):
+            agents = _unique_normalized_matches(STARTED_AGENT_RE, block)
+            if agents != [agent]:
+                continue
+            shas = _unique_normalized_matches(HANDOFF_SHA_RE, block)
+            if head_lower and shas and not any(head_lower.startswith(s) for s in shas):
+                continue
+            if latest_dt is None or dt > latest_dt:
+                latest_dt = dt
+    return latest_dt
+
+
+def _has_escalation_since(
+    comments: List[Dict[str, Any]],
+    agent: str,
+    since_dt: datetime,
+) -> bool:
+    """Return True if a trusted timeout or blocked handoff comment already exists at or after `since_dt`."""
+    for entry in comments:
+        if not isinstance(entry, dict) or "state" in entry:
+            continue
+        dt = parse_iso_timestamp(str(entry.get("created_at") or ""))
+        if dt is None or dt < since_dt:
+            continue
+        assoc = str(entry.get("author_association") or "NONE").upper()
+        is_authorized = assoc in AUTHORIZED_ASSOCIATIONS
+        is_bot = _is_github_actions_bot(entry)
+        if not (is_authorized or is_bot):
+            continue
+        body = entry.get("body") or ""
+        for block in extract_structured_comments(body, "timeout"):
+            agents = _unique_normalized_matches(TIMEOUT_AGENT_RE, block)
+            if not agents or agent in agents:
+                return True
+        if is_authorized:
+            for block in extract_structured_comments(body, "handoff"):
+                statuses = _unique_normalized_matches(HANDOFF_STATUS_RE, block)
+                if "blocked" in statuses:
+                    return True
+    return False
+
+
+def evaluate_pr_timeout(
+    pr: Dict[str, Any],
+    comments: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    now: datetime,
+    *,
+    timeout_minutes: int = DEFAULT_TIMEOUT_MINUTES,
+) -> Optional[Dict[str, Any]]:
+    """Evaluate whether an open non-draft PR has exceeded the cross-agent handoff timeout.
+
+    Returns an action dict `{labels_to_remove, add_human_label, should_post_comment,
+    comment_body, timed_out_agents}` or `None` when no action is needed.
+    """
+    if pr.get("draft"):
+        return None
+    agent_labels, has_human = _extract_pr_action_labels(pr)
+    if not agent_labels:
+        return None
+
+    now_utc = now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    threshold = timedelta(minutes=timeout_minutes)
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    short_head = head_sha[:12].lower() if FULL_HEX_SHA_RE.match(head_sha) else "unknown"
+    head_field = head_sha.lower() if FULL_HEX_SHA_RE.match(head_sha) else "unknown"
+
+    evaluated: List[Dict[str, Any]] = []
+    for agent, label_name in agent_labels:
+        label_dt = _latest_label_added_dt(events, label_name.lower())
+        handoff_dt, handoff_id = _latest_handoff_to_agent(comments, agent)
+        candidates = [dt for dt in (label_dt, handoff_dt) if dt is not None]
+        if candidates:
+            turn_start = max(candidates)
+        else:
+            fallback = parse_iso_timestamp(str(pr.get("created_at") or ""))
+            if fallback is None:
+                continue
+            turn_start = fallback
+        already_escalated = _has_escalation_since(comments, agent, turn_start)
+        elapsed = now_utc - turn_start
+        is_timed_out = elapsed >= threshold
+        started_dt = _latest_started_after(comments, agent, turn_start, head_sha)
+        evaluated.append(
+            {
+                "agent": agent,
+                "label": label_name,
+                "turn_start": turn_start,
+                "handoff_id": handoff_id,
+                "already_escalated": already_escalated,
+                "is_timed_out": is_timed_out,
+                "started_dt": started_dt,
+            }
+        )
+
+    if not evaluated:
+        return None
+
+    # If action-required:human is already present, only clean up stale agent labels from a prior timeout escalation.
+    if has_human:
+        stale_labels = [item["label"] for item in evaluated if item["already_escalated"]]
+        if not stale_labels:
+            return None
+        return {
+            "labels_to_remove": stale_labels,
+            "add_human_label": False,
+            "should_post_comment": False,
+            "comment_body": "",
+            "timed_out_agents": [item["agent"] for item in evaluated if item["already_escalated"]],
+        }
+
+    # Skip if any active agent label is still within the timeout window (avoids racing mid-swap).
+    if any(not item["is_timed_out"] for item in evaluated):
+        return None
+
+    unnotified = [item for item in evaluated if not item["already_escalated"]]
+    comment_body = ""
+    if unnotified:
+        duration_label = "2 hours" if timeout_minutes == 120 else f"{timeout_minutes} minutes"
+        marker_lines = ["<!-- agent-timeout:v1"]
+        summary_lines: List[str] = []
+        for item in unnotified:
+            turn_iso = _format_utc_iso(item["turn_start"])
+            started_iso = _format_utc_iso(item["started_dt"]) if item["started_dt"] is not None else "none"
+            marker_lines.append(f"agent: {item['agent']}")
+            if item["handoff_id"]:
+                marker_lines.append(f"in_reply_to: {item['handoff_id']}")
+            marker_lines.append(f"head_sha: {head_field}")
+            marker_lines.append(f"turn_started_at: {turn_iso}")
+            marker_lines.append(f"started_at: {started_iso}")
+            marker_lines.append(f"timeout_minutes: {timeout_minutes}")
+            if item["started_dt"] is not None:
+                started_note = f"`{item['agent']}` posted a started comment at `{started_iso}` but did not finish"
+            else:
+                started_note = f"`{item['agent']}` did not post a started comment or complete its turn"
+            summary_lines.append(
+                f"- `{item['label']}` has been active since `{turn_iso}` on `{short_head}` ({started_note} within {duration_label})."
+            )
+        marker_lines.append("-->")
+        retry_labels = ", ".join(f"`{item['label']}`" for item in unnotified)
+        comment_body = (
+            "\n".join(marker_lines)
+            + f"\n**Timeout escalation ({duration_label}):**\n"
+            + "\n".join(summary_lines)
+            + f"\n\nSwapping label to `{HUMAN_ACTION_LABEL}`. To retry, remove `{HUMAN_ACTION_LABEL}` and add {retry_labels}."
+        )
+
+    return {
+        "labels_to_remove": [item["label"] for item in evaluated],
+        "add_human_label": True,
+        "should_post_comment": bool(unnotified),
+        "comment_body": comment_body,
+        "timed_out_agents": [item["agent"] for item in evaluated],
+    }
+
+
+def check_timeouts_cli(
+    *,
+    timeout_minutes: int = DEFAULT_TIMEOUT_MINUTES,
+    dry_run: bool = False,
+) -> int:
+    if timeout_minutes < 1:
+        print(f"ERROR: --timeout-minutes must be >= 1 (got {timeout_minutes}).", file=sys.stderr)
+        return 2
+
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    target_branch = os.environ.get("TARGET_BRANCH", "").strip()
+
+    if not repo or not token:
+        print("ERROR: GITHUB_REPOSITORY and GITHUB_TOKEN are required for --check-timeouts.", file=sys.stderr)
+        return 2
+    if not is_valid_repo_name(repo):
+        print(f"ERROR: GITHUB_REPOSITORY must be owner/repo format (got '{repo}').", file=sys.stderr)
+        return 2
+    parsed_api = urllib.parse.urlparse(api_url)
+    if parsed_api.scheme != "https" or not parsed_api.netloc:
+        print(f"ERROR: GITHUB_API_URL must be an https:// URL (got '{api_url}').", file=sys.stderr)
+        return 2
+
+    if not target_branch:
+        repo_meta = github_request("GET", f"{api_url}/repos/{repo}", token)
+        target_branch = str((repo_meta or {}).get("default_branch") or "").strip()
+        if not target_branch:
+            print(f"ERROR: could not determine default branch for '{repo}'.", file=sys.stderr)
+            return 2
+
+    encoded_base = urllib.parse.quote(target_branch, safe="")
+    open_prs = fetch_paginated(f"{api_url}/repos/{repo}/pulls?state=open&base={encoded_base}", token)
+    now = datetime.now(timezone.utc)
+    errors = 0
+    escalated = 0
+
+    for pr in open_prs:
+        if not isinstance(pr, dict) or pr.get("draft"):
+            continue
+        if (pr.get("base") or {}).get("ref") != target_branch:
+            continue
+        agent_labels, _ = _extract_pr_action_labels(pr)
+        if not agent_labels:
+            continue
+        pr_num = pr.get("number")
+        if not isinstance(pr_num, int) or pr_num <= 0:
+            continue
+        try:
+            comments = fetch_paginated(f"{api_url}/repos/{repo}/issues/{pr_num}/comments", token)
+            events = fetch_paginated(f"{api_url}/repos/{repo}/issues/{pr_num}/events", token)
+            action = evaluate_pr_timeout(pr, comments, events, now, timeout_minutes=timeout_minutes)
+            if action is None:
+                print(f"PR #{pr_num}: no timeout escalation needed.")
+                continue
+            escalated += 1
+            if dry_run:
+                print(
+                    f"[dry-run] PR #{pr_num}: would escalate {action['timed_out_agents']} "
+                    f"(post_comment={action['should_post_comment']}, add_human={action['add_human_label']}, "
+                    f"remove={action['labels_to_remove']})."
+                )
+                continue
+            if action["should_post_comment"]:
+                github_request(
+                    "POST",
+                    f"{api_url}/repos/{repo}/issues/{pr_num}/comments",
+                    token,
+                    {"body": action["comment_body"]},
+                )
+            if action["add_human_label"]:
+                github_request(
+                    "POST",
+                    f"{api_url}/repos/{repo}/issues/{pr_num}/labels",
+                    token,
+                    {"labels": [HUMAN_ACTION_LABEL]},
+                )
+            for label_name in action["labels_to_remove"]:
+                encoded_label = urllib.parse.quote(label_name, safe="")
+                try:
+                    github_request("DELETE", f"{api_url}/repos/{repo}/issues/{pr_num}/labels/{encoded_label}", token)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:
+                        raise
+            print(
+                f"PR #{pr_num}: escalated {action['timed_out_agents']} to {HUMAN_ACTION_LABEL} "
+                f"(posted_comment={action['should_post_comment']}, removed={action['labels_to_remove']})."
+            )
+        except urllib.error.HTTPError as exc:
+            errors += 1
+            err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            print(f"ERROR processing timeout check for PR #{pr_num}: HTTP {exc.code}: {err_body}", file=sys.stderr)
+        except Exception as exc:
+            errors += 1
+            print(f"ERROR processing timeout check for PR #{pr_num}: {exc}", file=sys.stderr)
+
+    print(
+        f"Checked {len(open_prs)} open PR(s) targeting '{target_branch}' in {repo}: "
+        f"{escalated} escalation(s), {errors} error(s)."
+    )
+    return 1 if errors else 0
 
 
 def _make_report(
@@ -2066,7 +2520,181 @@ def run_self_test() -> int:
     )
     assert not ok and "edit/delete comment" in msg, msg
 
-    print("PASS: check-pr-security-audit.py --self-test (41/41 test groups).")
+    # 42. Timeout checker: <2h no-op, >=2h escalates, draft & human-only PRs skipped
+    base_pr = {
+        "number": 42,
+        "draft": False,
+        "head": {"sha": head},
+        "base": {"ref": "main"},
+        "labels": [{"name": "action-required:claude"}],
+        "created_at": "2026-12-09T09:50:00Z",
+        "updated_at": "2026-12-09T10:00:00Z",
+    }
+    label_events = [
+        {"event": "labeled", "label": {"name": "action-required:claude"}, "created_at": "2026-12-09T10:00:05Z"},
+    ]
+    t_119m = parse_iso_timestamp("2026-12-09T11:59:00Z")
+    t_121m = parse_iso_timestamp("2026-12-09T12:01:00Z")
+    assert t_119m is not None and t_121m is not None
+    assert evaluate_pr_timeout(base_pr, [handoff_entry], label_events, t_119m) is None
+    act = evaluate_pr_timeout(base_pr, [handoff_entry], label_events, t_121m)
+    assert act is not None, act
+    assert act["should_post_comment"] and act["add_human_label"], act
+    assert act["labels_to_remove"] == ["action-required:claude"], act
+    assert "<!-- agent-timeout:v1" in act["comment_body"] and "started_at: none" in act["comment_body"], act
+    assert "did not post a started comment" in act["comment_body"], act
+    assert evaluate_pr_timeout({**base_pr, "draft": True}, [handoff_entry], label_events, t_121m) is None
+    assert (
+        evaluate_pr_timeout(
+            {**base_pr, "labels": [{"name": "action-required:human"}]}, [handoff_entry], label_events, t_121m
+        )
+        is None
+    )
+
+    # 43. agent-started:v1 handling: authorized started comment noted (still times out if unfinished), outsider/stale/fenced ignored
+    started_comment = {
+        "body": (
+            f"<!-- agent-started:v1\nin_reply_to: pr1-r1\nagent: claude\nhead_sha: {head}\n-->\n"
+            f"**Claude** started working on `{head[:12]}`."
+        ),
+        "author_association": "OWNER",
+        "user": {"login": "wmdanor", "type": "User"},
+        "created_at": "2026-12-09T10:04:00Z",
+        "updated_at": "2026-12-09T10:04:00Z",
+    }
+    act_started = evaluate_pr_timeout(base_pr, [handoff_entry, started_comment], label_events, t_121m)
+    assert act_started is not None and "started_at: 2026-12-09T10:04:00Z" in act_started["comment_body"], act_started
+    assert "posted a started comment at `2026-12-09T10:04:00Z` but did not finish" in act_started["comment_body"], act_started
+
+    outsider_started = {**started_comment, "author_association": "NONE"}
+    stale_round_started = {**started_comment, "created_at": "2026-12-09T09:55:00Z"}
+    fenced_started = {**started_comment, "body": f"```markdown\n{started_comment['body']}\n```\n"}
+    for ignored_started in (outsider_started, stale_round_started, fenced_started):
+        act_ign = evaluate_pr_timeout(base_pr, [handoff_entry, ignored_started], label_events, t_121m)
+        assert act_ign is not None and "started_at: none" in act_ign["comment_body"], act_ign
+
+    # 44. Recovery clock reset (label re-apply & newer handoff) + mid-swap race protection
+    retriggered_events = label_events + [
+        {"event": "unlabeled", "label": {"name": "action-required:claude"}, "created_at": "2026-12-09T11:50:00Z"},
+        {"event": "labeled", "label": {"name": "action-required:claude"}, "created_at": "2026-12-09T11:50:05Z"},
+    ]
+    assert evaluate_pr_timeout(base_pr, [handoff_entry], retriggered_events, t_121m) is None
+    t_after_retry = parse_iso_timestamp("2026-12-09T13:55:00Z")
+    assert t_after_retry is not None
+    act_retry_timeout = evaluate_pr_timeout(base_pr, [handoff_entry], retriggered_events, t_after_retry)
+    assert act_retry_timeout is not None and "turn_started_at: 2026-12-09T11:50:05Z" in act_retry_timeout["comment_body"], act_retry_timeout
+
+    newer_handoff = {**handoff_entry, "created_at": "2026-12-09T11:00:00Z", "updated_at": "2026-12-09T11:00:00Z"}
+    assert evaluate_pr_timeout(base_pr, [handoff_entry, newer_handoff], label_events, t_121m) is None
+
+    # Mid-swap race: old antigravity label (>2h) + fresh claude label (10s old) -> skip safely
+    swap_pr = {
+        **base_pr,
+        "labels": [{"name": "action-required:antigravity"}, {"name": "action-required:claude"}],
+    }
+    swap_events = [
+        {"event": "labeled", "label": {"name": "action-required:antigravity"}, "created_at": "2026-12-09T09:50:00Z"},
+        {"event": "labeled", "label": {"name": "action-required:claude"}, "created_at": "2026-12-09T12:00:50Z"},
+    ]
+    assert evaluate_pr_timeout(swap_pr, [handoff_entry], swap_events, t_121m) is None
+
+    # 45. Timeout idempotency, partial-failure label cleanup, and outsider spoofing defense
+    bot_timeout_comment = {
+        "body": act["comment_body"],
+        "author_association": "NONE",
+        "user": {"login": "github-actions[bot]", "type": "Bot"},
+        "created_at": "2026-12-09T12:01:05Z",
+        "updated_at": "2026-12-09T12:01:05Z",
+    }
+    act_dup = evaluate_pr_timeout(base_pr, [handoff_entry, bot_timeout_comment], label_events, t_121m)
+    assert act_dup is not None and not act_dup["should_post_comment"] and act_dup["labels_to_remove"] == ["action-required:claude"], act_dup
+
+    # Partial failure recovery: human label was added, agent label removal failed on run 1 -> run 2 cleans up agent label only
+    partial_pr = {**base_pr, "labels": [{"name": "action-required:human"}, {"name": "action-required:claude"}]}
+    act_cleanup = evaluate_pr_timeout(partial_pr, [handoff_entry, bot_timeout_comment], label_events, t_121m)
+    assert act_cleanup is not None and not act_cleanup["should_post_comment"] and not act_cleanup["add_human_label"], act_cleanup
+    assert act_cleanup["labels_to_remove"] == ["action-required:claude"], act_cleanup
+
+    # Without prior timeout escalation, human + agent labels together do NOT trigger a false timeout alarm
+    assert evaluate_pr_timeout(partial_pr, [handoff_entry], label_events, t_121m) is None
+
+    # Outsider spoofed agent-timeout:v1 comment must NOT suppress real timeout escalation
+    spoofed_timeout_comment = {
+        "body": act["comment_body"],
+        "author_association": "NONE",
+        "user": {"login": "random-attacker", "type": "User"},
+        "created_at": "2026-12-09T12:00:30Z",
+        "updated_at": "2026-12-09T12:00:30Z",
+    }
+    act_spoof = evaluate_pr_timeout(base_pr, [handoff_entry, spoofed_timeout_comment], label_events, t_121m)
+    assert act_spoof is not None and act_spoof["should_post_comment"], act_spoof
+
+    # 46. agent-started:v1 and agent-timeout:v1 never break audit gate; --verify-seal accepts original report and hints on sealed_markdown
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [handoff_entry, started_comment, bot_timeout_comment, peer_entry, reveal_entry],
+    )
+    assert ok and "[commitment verified]" in msg, msg
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [light_handoff, started_comment, bot_timeout_comment, peer_entry],
+        changed_files=["README.md"],
+    )
+    assert ok and "Light docs/tests peer review PASS" in msg, msg
+
+    import io
+    import tempfile
+    from contextlib import redirect_stderr, redirect_stdout
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as orig_f:
+        orig_f.write(author_body)
+        orig_path = orig_f.name
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as wrapped_f:
+        wrapped_f.write(reveal_entry["body"])
+        wrapped_path = wrapped_f.name
+    try:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc_orig = verify_seal_cli(orig_path, "0123456789abcdef0123456789abcdef", f"sha256:{digest}")
+        assert rc_orig == 0 and "OK: commitment verified" in out_buf.getvalue(), (rc_orig, out_buf.getvalue())
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc_wrap = verify_seal_cli(wrapped_path, "0123456789abcdef0123456789abcdef", f"sha256:{digest}")
+        assert rc_wrap == 1 and "original unsealed report" in err_buf.getvalue(), (rc_wrap, err_buf.getvalue())
+    finally:
+        os.unlink(orig_path)
+        os.unlink(wrapped_path)
+
+    # 47. Multi-line inline code spans cannot spoof structured comments, extraction is linear-time, and fallback uses immutable created_at
+    inline_quoted_timeout = {
+        "body": "Example: `<!-- agent-timeout:v1\nagent: claude\n-->` and `<!-- agent-started:v1\nagent: claude\n-->`.",
+        "author_association": "OWNER",
+        "user": {"login": "wmdanor", "type": "User"},
+        "created_at": "2026-12-09T12:00:30Z",
+        "updated_at": "2026-12-09T12:00:30Z",
+    }
+    act_inline = evaluate_pr_timeout(base_pr, [handoff_entry, inline_quoted_timeout], label_events, t_121m)
+    assert act_inline is not None and act_inline["should_post_comment"] and "started_at: none" in act_inline["comment_body"], act_inline
+
+    assert extract_structured_comments("`<!-- agent-handoff:v1\nto: claude\n-->`", "handoff") == []
+    t_lin = time.monotonic()
+    many_openers = ("`<!-- agent-timeout:v1\n` " * 3000)
+    assert extract_structured_comments(many_openers, "timeout") == []
+    assert (time.monotonic() - t_lin) < 1.0
+
+    # Fallback without handoff or labeled event uses immutable created_at (ignoring outsider-bumpable updated_at)
+    fallback_pr = {
+        **base_pr,
+        "created_at": "2026-12-09T09:50:00Z",
+        "updated_at": "2026-12-09T12:00:00Z",
+    }
+    act_fb = evaluate_pr_timeout(fallback_pr, [], [], t_121m)
+    assert act_fb is not None and "turn_started_at: 2026-12-09T09:50:00Z" in act_fb["comment_body"], act_fb
+
+    print("PASS: check-pr-security-audit.py --self-test (47/47 test groups).")
     return 0
 
 
@@ -2074,9 +2702,29 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="KeePassWM Risk-Scaled Dual-Provider PR Security Audit Gate")
     parser.add_argument("--self-test", action="store_true", help="Run offline self-test suite")
     parser.add_argument("--seal", metavar="FILE", help="Validate & seal an audit markdown file (or '-' for stdin)")
-    parser.add_argument("--verify-seal", metavar="FILE", help="Verify an audit markdown file against nonce and commitment")
+    parser.add_argument(
+        "--verify-seal",
+        metavar="FILE",
+        help="Verify an original unsealed audit markdown file (not sealed_markdown or JSON) against nonce and commitment",
+    )
     parser.add_argument("--nonce", default="", help="Hex nonce for --verify-seal")
     parser.add_argument("--commitment", default="", help="sha256:<hex> commitment for --verify-seal")
+    parser.add_argument(
+        "--check-timeouts",
+        action="store_true",
+        help="Check open non-draft PRs for expired cross-agent handoff timeouts and escalate to action-required:human",
+    )
+    parser.add_argument(
+        "--timeout-minutes",
+        type=int,
+        default=DEFAULT_TIMEOUT_MINUTES,
+        help=f"Timeout threshold in minutes for --check-timeouts (default: {DEFAULT_TIMEOUT_MINUTES})",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --check-timeouts, print planned escalations without posting comments or changing labels",
+    )
     return parser.parse_args(argv)
 
 
@@ -2092,6 +2740,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("ERROR: --verify-seal requires --nonce and --commitment.", file=sys.stderr)
             return 2
         return verify_seal_cli(args.verify_seal, args.nonce, args.commitment)
+    if args.check_timeouts:
+        dry_run = args.dry_run or os.environ.get("DRY_RUN", "").strip().lower() == "true"
+        return check_timeouts_cli(timeout_minutes=args.timeout_minutes, dry_run=dry_run)
 
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     token = os.environ.get("GITHUB_TOKEN", "").strip()
