@@ -465,7 +465,6 @@ namespace ClassicBridge
 
         if (!params->useSftp && params->downloadCommand.isEmpty()) {
             if (localUnchanged()) {
-                result.localSha256 = automatic->localSha256;
                 result.success = true;
                 return result;
             }
@@ -478,6 +477,8 @@ namespace ClassicBridge
                     result.errorMessage = QObject::tr("Error while saving local database: %1").arg(saveError);
                     return result;
                 }
+                // Before the upload, because the user can save more changes meanwhile
+                result.savedLocalSha256 = RemoteSyncState::computeFileSha256(db->filePath());
             }
             if (db->filePath().isEmpty()) {
                 result.errorMessage = QObject::tr("Save the database to a file before uploading.");
@@ -487,7 +488,6 @@ namespace ClassicBridge
             if (sessionEnded()) {
                 return result;
             }
-            result.localSha256 = RemoteSyncState::computeFileSha256(db->filePath());
             const auto ul = remoteHandler.upload(db->filePath(), params);
             if (!ul.success) {
                 result.errorMessage = ul.errorMessage;
@@ -576,7 +576,6 @@ namespace ClassicBridge
             }
 
             if (localUnchanged() && downloadedSha256 == automatic->serverSha256) {
-                result.localSha256 = automatic->localSha256;
                 result.serverSha256 = downloadedSha256;
                 result.success = true;
                 return result;
@@ -618,16 +617,19 @@ namespace ClassicBridge
 
             QString saveError;
             if (localChanged || remoteChanged || db->isModified()) {
+                const bool modified = db->isModified();
                 if (saveLocalDb && !saveLocalDb(&saveError)) {
                     result.errorMessage = QObject::tr("Error while saving local database: %1").arg(saveError);
                     return result;
+                }
+                // Before the upload, because the user can save more changes meanwhile
+                if (modified) {
+                    result.savedLocalSha256 = RemoteSyncState::computeFileSha256(db->filePath());
                 }
                 if (sessionEnded()) {
                     return result;
                 }
             }
-            // Before the upload, because the user can save more changes meanwhile
-            result.localSha256 = RemoteSyncState::computeFileSha256(db->filePath());
             if (!remoteChanged || (!params->useSftp && params->uploadCommand.isEmpty())) {
                 // The server already has everything, or this target only downloads
                 result.serverSha256 = downloadedSha256;

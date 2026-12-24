@@ -190,7 +190,9 @@ private:
     bool confirmDiscardDraft();
     void syncWithRemote(const QString& profileName);
     void triggerQuickSync();
-    void recordSync(const QString& profileName, const ClassicBridge::RemoteSyncResult& result);
+    void
+    recordSync(const QString& profileName, const ClassicBridge::RemoteSyncResult& result, const QString& fileBefore);
+    void updateSyncButtonsEnabled();
     void updateSyncTargets();
     QString displayedSyncTarget() const;
     QString remoteSyncNote() const;

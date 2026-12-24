@@ -77,6 +77,8 @@ private:
     bool m_autoSyncEnabled = false;
     QString m_mainTarget;
     QString m_autoSyncApproval;
+    // The name field holds the name of a saved target
+    bool m_autoSyncFieldsKnown = false;
 };
 
 #endif // KEEPASSX_DATABASESETTINGSWIDGETREMOTE_H

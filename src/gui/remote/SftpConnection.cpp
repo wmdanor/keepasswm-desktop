@@ -19,7 +19,6 @@
 
 #include "RemoteSettings.h"
 
-#include "core/AsyncTask.h"
 #include "core/Database.h"
 #include "core/Group.h"
 #include "gui/MessageBox.h"
@@ -28,10 +27,13 @@
 
 #include <QCryptographicHash>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
+#include <QFutureWatcher>
 #include <QPointer>
 #include <QTimer>
 #include <QUuid>
+#include <QtConcurrent>
 
 #include <botan/mem_ops.h>
 #include <libssh/libssh.h>
@@ -233,11 +235,23 @@ bool SftpConnection::run(const std::function<bool(QString*)>& task, QString* err
         timer.start(1000);
     }
 
-    const bool success = AsyncTask::runAndWaitForFuture([&] {
+    auto future = QtConcurrent::run([&] {
         const bool result = task(error);
         finished = true;
         return result;
     });
+    QEventLoop loop;
+    QFutureWatcher<bool> watcher;
+    QObject::connect(&watcher, &QFutureWatcher<bool>::finished, &loop, &QEventLoop::quit);
+    watcher.setFuture(future);
+    loop.exec();
+    if (d->connected && !finished) {
+        // Quitting the app ends every event loop, and with it the timer above, but the task can still wait for the
+        // server
+        locked = true;
+        shutDownSocket(ssh_get_fd(d->session));
+    }
+    const bool success = future.result();
     if (!success && locked) {
         *error = tr("The connection was canceled.");
     } else if (!success && d->timedOut) {

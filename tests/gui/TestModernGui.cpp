@@ -419,6 +419,9 @@ private slots:
     void testAutomaticSyncNeedsApproval();
     void testAutomaticSyncNeverAsks();
     void testAutomaticSyncWaitsForUser();
+    void testAutomaticSyncAcrossSessions();
+    void testQuitDuringStalledSync();
+    void testSharingResumesAfterSync();
     void testClosingSettingsDuringConnectionTest_data();
     void testClosingSettingsDuringConnectionTest();
     void testServerTextIsNotShownAsHtml();
@@ -9490,6 +9493,24 @@ void TestModernGui::testSyncTargetSettings()
     dialog->findChild<QDialogButtonBox*>(QStringLiteral("buttonBox"))->button(QDialogButtonBox::Ok)->click();
     QTRY_VERIFY(!dialog);
 
+    // For the first target, automatic sync can be chosen before the name is typed
+    {
+        const auto firstPath = m_dir.filePath(QStringLiteral("settings-first.kdbx"));
+        const auto withoutTargets = createSyncDatabase(firstPath, QStringLiteral("On desktop"));
+        QVERIFY(withoutTargets);
+        DatabaseSettingsWidgetRemote page;
+        page.enableAutoSync();
+        page.loadSettings(withoutTargets);
+        auto* autoSync = page.findChild<QCheckBox*>(QStringLiteral("autoSyncCheckBox"));
+        autoSync->click();
+        page.findChild<QLineEdit*>(QStringLiteral("nameLineEdit"))->setText(QStringLiteral("First"));
+        QVERIFY(autoSync->isChecked());
+        page.findChild<QPushButton*>(QStringLiteral("saveSettingsButton"))->click();
+        // The name of another target shows the choice for that one
+        page.findChild<QLineEdit*>(QStringLiteral("nameLineEdit"))->setText(QStringLiteral("Second"));
+        QVERIFY(!autoSync->isChecked());
+    }
+
     // KeePassXC still reads its own list, without the new kind of target
     QCOMPARE(db->metadata()->customData()->value(CustomData::RemoteProgramSettings), commands);
     RemoteSettings settings(db);
@@ -10037,6 +10058,11 @@ void TestModernGui::testAutomaticSyncNeverAsks()
     QTRY_VERIFY_WITH_TIMEOUT(syncButton->toolTip().contains(QStringLiteral("could not be opened")), 10000);
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("attention"));
 
+    // Saving does not repeat it right away
+    QTRY_VERIFY(timer->isActive());
+    QVERIFY(db->save());
+    QVERIFY(timer->remainingTime() > 60000);
+
     // 3. No server. The next attempts come sooner, but less and less often.
     m_sshServer.reset();
     timer->start(0);
@@ -10185,6 +10211,181 @@ void TestModernGui::testAutomaticSyncWaitsForUser()
     QCOMPARE(commandsStarted.load(), before + 1);
     QVERIFY(!timer->isActive());
     QVERIFY(!entryTitlesInFile(localPath).contains(QStringLiteral("Too late")));
+}
+
+// The user can lock and unlock while an automatic sync still waits for the server
+void TestModernGui::testAutomaticSyncAcrossSessions()
+{
+    const auto cleanup = qScopeGuard([] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->remove(Config::AutoReloadOnChange);
+    });
+    config()->remove(Config::GUI_RemoteSyncState);
+    config()->set(Config::AutoReloadOnChange, true);
+    const auto serverPath = m_dir.filePath(QStringLiteral("sessions-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("sessions-local.kdbx"));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, false);
+    auto commands = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    commands.replace(QStringLiteral("cp \\\""), QStringLiteral("download \\\""));
+    commands.replace(QStringLiteral("cp {"), QStringLiteral("upload {"));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, commands);
+    QVERIFY(db->save());
+    QVERIFY(QFile::copy(localPath, serverPath));
+    allowAutomaticSync(localPath);
+
+    std::atomic<bool> commandWaits{false};
+    QSemaphore gate;
+    RemoteHandler::setRemoteProcessFunc([&, serverPath](QObject* parent) {
+        commandWaits = true;
+        gate.tryAcquire(1, 10000);
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, serverPath, serverPath));
+    });
+    std::function<void()> duringCommand;
+    QTimer commandWatch;
+    connect(&commandWatch, &QTimer::timeout, this, [&] {
+        if (commandWaits.exchange(false)) {
+            if (const auto action = std::exchange(duringCommand, {})) {
+                action();
+            }
+            gate.release();
+        }
+    });
+    commandWatch.start(5);
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenuButton = m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton"));
+    auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+
+    // 1. Both files are the same, so this sync saves nothing. Meanwhile, another program replaces the local file. That
+    // file was never synced, so it must not be recorded as synced.
+    const auto syncedHash = RemoteSyncState::computeFileSha256(localPath);
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QString recordedHash;
+    bool replaced = false;
+    duringCommand = [&] {
+        // The app has not noticed it yet
+        GuiFrontendHost::activeHost()->activeDatabase()->blockSignals(true);
+        replaced = addEntryToFile(localPath, QStringLiteral("Other program"));
+    };
+    timer->start(0);
+    QTRY_VERIFY(
+        !(recordedHash =
+              RemoteSyncState::loadForDatabase(localPath).profiles.value(QStringLiteral("Server")).syncedFileSha256)
+             .isEmpty());
+    QVERIFY(replaced);
+    QCOMPARE(recordedHash, syncedHash);
+
+    // 2. A new session during the sync
+    emit kpxcApp->lockRequested();
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_COMPARE(entries->count(), 2);
+    bool unlockedAgain = false;
+    bool acted = false;
+    duringCommand = [&] {
+        emit kpxcApp->lockRequested();
+        // Another database cannot be opened now, but the same one can be unlocked
+        for (auto* field : pages->widget(0)->findChildren<QLineEdit*>()) {
+            if (field->echoMode() == QLineEdit::Password) {
+                field->setText(QStringLiteral("disposable"));
+                emit field->returnPressed();
+            }
+        }
+        unlockedAgain = GuiFrontendHost::activeHost()->isDatabaseOpened();
+        // The old sync has not ended yet
+        if (unlockedAgain && addEntryToFile(localPath, QStringLiteral("After unlocking"))) {
+            emit GuiFrontendHost::activeHost() -> activeDatabase()->databaseFileChanged(false);
+        }
+        acted = true;
+    };
+    timer->start(0);
+    QTRY_VERIFY(acted);
+    QVERIFY(unlockedAgain);
+    QTRY_VERIFY(syncButton->isEnabled() && syncMenuButton->isEnabled());
+    QTRY_COMPARE(entries->count(), 3); // Reloaded
+}
+
+// Quitting ends all event loops, also the one that watches for a server that stopped answering
+void TestModernGui::testQuitDuringStalledSync()
+{
+    START_SSH_SERVER();
+    const auto path = m_dir.filePath(QStringLiteral("stalled.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, path, true);
+    RemoteSettings settings(db);
+    const RemoteParams params = *settings.getRemoteParams(QStringLiteral("Server"));
+    qDeleteAll(settings.getAllRemoteParams());
+    const auto started = m_dir.filePath(QStringLiteral("stalled"));
+    QFile command(m_dir.filePath(QStringLiteral("sftp-command")));
+    QVERIFY(command.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    command.write(QStringLiteral("#!/bin/sh\ntouch \"%1\"\nexec sleep 30\n").arg(started).toUtf8());
+    command.close();
+
+    // Only the event loops matter here, not what the app does when it really ends
+    const QSignalBlocker noAboutToQuit(qApp);
+    bool opened = true;
+    QElapsedTimer sinceQuit;
+    QTimer watch;
+    connect(&watch, &QTimer::timeout, this, [&] {
+        if (QFile::exists(started)) {
+            watch.stop();
+            sinceQuit.start();
+            QCoreApplication::quit();
+        }
+    });
+    watch.start(20);
+    QTimer::singleShot(0, this, [&] {
+        SftpConnection connection(params);
+        QString error;
+        opened = connection.open(m_window.get(), db, &error);
+    });
+    QCoreApplication::exec(); // Later event loops only work again after this has returned
+    QVERIFY(!opened);
+    QVERIFY(sinceQuit.isValid());
+    QVERIFY2(sinceQuit.elapsed() < 5000, qPrintable(QString::number(sinceQuit.elapsed())));
+}
+
+// A sync pauses KeeShare, and saving during the pause ends the watching of shared files
+void TestModernGui::testSharingResumesAfterSync()
+{
+    const auto original = KeeShare::active();
+    const auto restore = qScopeGuard([&] { KeeShare::setActive(original); });
+    KeeShareSettings::Active active;
+    active.in = true;
+    KeeShare::setActive(active);
+
+    const auto sharePath = m_dir.filePath(QStringLiteral("resumed-share.kdbx"));
+    const auto path = m_dir.filePath(QStringLiteral("resumed.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    auto* group = new Group;
+    group->setUuid(QUuid::createUuid());
+    group->setName(QStringLiteral("Shared"));
+    group->setParent(db->rootGroup());
+    KeeShareSettings::Reference reference;
+    reference.type = KeeShareSettings::ImportFrom;
+    reference.uuid = group->uuid();
+    reference.path = sharePath;
+    reference.password = QStringLiteral("disposable");
+    KeeShare::setReferenceTo(group, reference);
+    QVERIFY(createSyncDatabase(sharePath, QStringLiteral("Shared before")));
+    KeeShare::instance()->connectDatabase(db, {});
+    const auto disconnectDatabase = qScopeGuard([&] { KeeShare::instance()->connectDatabase({}, db); });
+    QTRY_COMPARE(group->entries().size(), 1);
+
+    QVERIFY(KeeShare::instance()->setSharingEnabled(db, false));
+    emit db->modified();
+    QVERIFY(addEntryToFile(sharePath, QStringLiteral("Shared meanwhile")));
+    QVERIFY(KeeShare::instance()->setSharingEnabled(db, true));
+    QTRY_COMPARE(group->entries().size(), 2);
 }
 
 #include "TestModernGui.moc"

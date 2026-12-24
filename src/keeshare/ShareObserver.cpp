@@ -63,7 +63,12 @@ ShareObserver::~ShareObserver()
 
 void ShareObserver::setEnabled(bool enabled)
 {
+    const bool resumed = enabled && !m_enabled;
     m_enabled = enabled;
+    if (resumed) {
+        // A change in the meantime has ended the watching of shared files
+        QTimer::singleShot(0, this, &ShareObserver::handleDatabaseChanged);
+    }
 }
 
 void ShareObserver::deinitialize()

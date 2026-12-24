@@ -2077,7 +2077,10 @@ void ModernWindow::connectDatabaseSignals(const QSharedPointer<Database>& db)
             if (!m_syncing) {
                 refreshCurrentDbFileHash();
                 updateSyncUi();
-                scheduleAutoSync(AutoSyncSaveMs);
+                // Many saves must not become many refused attempts to sign in
+                const bool refused =
+                    !m_lastSyncError.isEmpty() && m_lastSyncProblem != ClassicBridge::SyncProblem::ServerUnreachable;
+                scheduleAutoSync(refused ? AutoSyncIntervalMs : AutoSyncSaveMs);
             }
         });
         connect(m_connectedDatabase, &Database::databaseFileChanged, this, &ModernWindow::handleDatabaseFileChanged);
@@ -2184,6 +2187,7 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
     if (m_autoSyncing && m_session.isUnlocked()) {
         // Handled when the automatic sync is done
         m_pendingReload = true;
+        m_pendingReloadTriggeredBySave = m_pendingReloadTriggeredBySave || triggeredBySave;
         return;
     }
     if (!m_session.isUnlocked() || m_session.isBusy() || m_reloading || m_syncing || m_confirming) {
@@ -4185,6 +4189,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     }
 
     ClassicBridge::RemoteSyncResult result;
+    const auto fileBefore = m_currentDbFileSha256;
     const auto shareDb = m_session.legacyDatabase();
     const auto isSessionValid = [this, shareDb] {
         return m_session.isUnlocked() && m_session.legacyDatabase() == shareDb;
@@ -4248,6 +4253,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
             isSessionValid);
     }
 
+    updateSyncButtonsEnabled();
     if (!isSessionValid()) {
         hideSyncBanner();
         updateSyncUi();
@@ -4256,8 +4262,6 @@ void ModernWindow::syncWithRemote(const QString& profileName)
 
     if (m_session.isUnlocked()) {
         const bool editable = m_session.canEdit() && !m_session.isBusy();
-        m_syncButton->setEnabled(editable);
-        m_syncMenuButton->setEnabled(editable);
         m_newGroupButton->setEnabled(editable);
         m_newEntryButton->setEnabled(editable);
         m_newTemplateButton->setEnabled(editable);
@@ -4272,7 +4276,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     m_lastSyncProblem = result.problem;
     m_unreachableCount = 0;
     if (result.success) {
-        recordSync(targetProfile, result);
+        recordSync(targetProfile, result, fileBefore);
         const auto record = m_syncRecord.profiles.value(targetProfile);
         const qint64 nowSec = record.lastSyncEpochSec;
         const QString outcomeText = RemoteSyncState::formatOutcomeText(record.lastOutcome);
@@ -4307,12 +4311,16 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     updateSaveAction();
 }
 
-void ModernWindow::recordSync(const QString& profileName, const ClassicBridge::RemoteSyncResult& result)
+// fileBefore is the hash of the file that the open database was last known to match. It is recorded if the sync did not
+// save, because another program can have replaced the file on disk with one that was never synced.
+void ModernWindow::recordSync(const QString& profileName,
+                              const ClassicBridge::RemoteSyncResult& result,
+                              const QString& fileBefore)
 {
     m_syncRecord.lastProfile = profileName;
     RemoteSyncState::ProfileRecord record;
     record.lastSyncEpochSec = Clock::currentDateTimeUtc().toSecsSinceEpoch();
-    record.syncedFileSha256 = result.localSha256;
+    record.syncedFileSha256 = result.savedLocalSha256.isEmpty() ? fileBefore : result.savedLocalSha256;
     record.serverFileSha256 = result.serverSha256;
     record.lastOutcome = RemoteSyncState::outcomeCode(result.localChanged,
                                                       result.downloaded ? result.remoteChanged
@@ -4342,6 +4350,15 @@ void ModernWindow::triggerQuickSync()
     } else if (m_syncMenuButton->isEnabled()) {
         m_syncMenuButton->showMenu();
     }
+}
+
+void ModernWindow::updateSyncButtonsEnabled()
+{
+    // A click during an automatic sync starts another one after it
+    const bool enabled =
+        m_session.isUnlocked() && m_session.canEdit() && !m_session.isBusy() && (!m_syncing || m_autoSyncing);
+    m_syncButton->setEnabled(enabled);
+    m_syncMenuButton->setEnabled(enabled);
 }
 
 void ModernWindow::updateSyncTargets()
@@ -4420,6 +4437,7 @@ void ModernWindow::runAutoSync()
     }
 
     const auto target = m_mainSyncTarget;
+    const auto fileBefore = m_currentDbFileSha256;
     const auto db = m_session.legacyDatabase();
     const auto isSessionValid = [this, db] { return m_session.isUnlocked() && m_session.legacyDatabase() == db; };
     bool sharingPaused = false;
@@ -4483,14 +4501,21 @@ void ModernWindow::runAutoSync()
         m_activeSyncStage.clear();
     }
 
-    const auto queued = std::exchange(m_queuedSyncProfile, {});
-    if (!isSessionValid()) {
-        // Another session has its own schedule, but it could not start a sync until now
-        updateSyncUi();
+    // The user may have locked and unlocked meanwhile. What the new session wanted had to wait for this sync as well.
+    updateSyncButtonsEnabled();
+    const auto handleDeferred = qScopeGuard([this] {
+        const auto queued = std::exchange(m_queuedSyncProfile, {});
+        if (m_pendingReload && !m_editor) {
+            m_pendingReload = false;
+            handleDatabaseFileChanged(std::exchange(m_pendingReloadTriggeredBySave, false));
+        }
         if (!queued.isEmpty()) {
             hideSyncBanner();
             syncWithRemote(queued);
         }
+    });
+    if (!isSessionValid()) {
+        updateSyncUi();
         return;
     }
 
@@ -4503,8 +4528,9 @@ void ModernWindow::runAutoSync()
         m_lastSyncErrorProfile = result.success ? QString() : target;
         m_lastSyncProblem = result.problem;
         if (result.success) {
-            recordSync(target, result);
-            if (m_session.hasChanges() || m_currentDbFileSha256 != result.localSha256) {
+            recordSync(target, result, fileBefore);
+            if (m_session.hasChanges()
+                || m_currentDbFileSha256 != m_syncRecord.profiles.value(target).syncedFileSha256) {
                 nextMs = AutoSyncSaveMs;
             }
         }
@@ -4517,16 +4543,6 @@ void ModernWindow::runAutoSync()
     updateSyncTargets();
     scheduleAutoSync(nextMs);
     updateSaveAction();
-
-    if (m_pendingReload && !m_editor) {
-        m_pendingReload = false;
-        const bool triggeredBySave = std::exchange(m_pendingReloadTriggeredBySave, false);
-        QTimer::singleShot(0, this, [this, triggeredBySave] { handleDatabaseFileChanged(triggeredBySave); });
-    }
-    if (!queued.isEmpty()) {
-        hideSyncBanner();
-        syncWithRemote(queued);
-    }
 }
 
 void ModernWindow::mergeFromDatabase()
@@ -4563,8 +4579,7 @@ void ModernWindow::mergeFromDatabase()
 
     if (m_session.isUnlocked()) {
         const bool editable = m_session.canEdit() && !m_session.isBusy();
-        m_syncButton->setEnabled(editable);
-        m_syncMenuButton->setEnabled(editable);
+        updateSyncButtonsEnabled();
         m_newGroupButton->setEnabled(editable);
         m_newEntryButton->setEnabled(editable);
         m_newTemplateButton->setEnabled(editable);
@@ -5793,8 +5808,7 @@ void ModernWindow::updateSession(bool unlocked)
     m_fileLabel->setText((unlocked || selected) ? dbTitle : tr("KeePassWM"));
     m_lockButton->setEnabled(unlocked);
     const bool canEdit = unlocked && m_session.canEdit() && !m_session.isBusy();
-    m_syncButton->setEnabled(canEdit && !m_syncing);
-    m_syncMenuButton->setEnabled(canEdit && !m_syncing);
+    updateSyncButtonsEnabled();
     m_newGroupButton->setEnabled(canEdit);
     m_newEntryButton->setEnabled(canEdit);
     m_newTemplateButton->setEnabled(canEdit);

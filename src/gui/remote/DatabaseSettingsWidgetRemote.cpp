@@ -69,7 +69,12 @@ DatabaseSettingsWidgetRemote::DatabaseSettingsWidgetRemote(QWidget* parent)
     updateConnectionType();
 
     m_ui->autoSyncWidget->setVisible(false);
-    connect(m_ui->nameLineEdit, &QLineEdit::textChanged, this, &DatabaseSettingsWidgetRemote::updateAutoSyncFields);
+    connect(m_ui->nameLineEdit, &QLineEdit::textChanged, this, [this](const QString& name) {
+        // Keep the choices for a new target while its name is typed
+        if (m_autoSyncFieldsKnown || m_remoteSettings->getRemoteParams(name)) {
+            updateAutoSyncFields();
+        }
+    });
     connect(m_ui->mainTargetCheckBox, &QCheckBox::toggled, this, [this](bool checked) {
         m_ui->autoSyncCheckBox->setEnabled(checked);
         if (!checked) {
@@ -130,6 +135,7 @@ void DatabaseSettingsWidgetRemote::updateAutoSyncFields()
 {
     const auto name = m_ui->nameLineEdit->text();
     const auto* params = m_remoteSettings->getRemoteParams(name);
+    m_autoSyncFieldsKnown = params != nullptr;
     const bool isMain = m_remoteSettings->getAllRemoteParams().isEmpty() || (params && name == m_mainTarget);
     m_ui->mainTargetCheckBox->setChecked(isMain);
     // Another target takes over this role when it is chosen

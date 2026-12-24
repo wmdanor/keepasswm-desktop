@@ -58,8 +58,9 @@ namespace ClassicBridge
         bool uploaded = false;
         QString errorMessage;
         SyncProblem problem = SyncProblem::None;
-        /// The files that this sync left on both sides. Empty if unknown.
-        QString localSha256;
+        /// The database file, if this sync saved it
+        QString savedLocalSha256;
+        /// The file that this sync left on the server. Empty if unknown.
         QString serverSha256;
     };
 
