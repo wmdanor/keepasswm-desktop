@@ -16,6 +16,10 @@ permissions:
   issues: read
   statuses: write
 
+concurrency:
+  group: security-audit-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
   audit-gate:
     name: Sync Security Audit Status
@@ -23,11 +27,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      # Intentionally check out only trusted base branch scripts; never untrusted PR head code.
+      # Check out the base branch gate script instead of PR head code; branch protection guards workflow edits.
       - name: Checkout trusted gate script from modern-ui
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: modern-ui
+          persist-credentials: false
 
       - name: Evaluate transparent PR security audit & post commit status
         env:
