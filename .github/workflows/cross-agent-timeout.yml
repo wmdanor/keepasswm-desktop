@@ -1,0 +1,39 @@
+name: "Cross-Agent Handoff Timeout"
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Log planned timeout escalations without commenting or changing labels"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: cross-agent-timeout
+  cancel-in-progress: false
+
+jobs:
+  check-timeouts:
+    name: Check Cross-Agent 2-Hour Timeouts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout trusted timeout checker
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Check open PRs for 2-hour agent handoff timeouts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python3 scripts/dev/check-pr-security-audit.py --check-timeouts
