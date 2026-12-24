@@ -55,41 +55,41 @@ LIGHT_TEST_PREFIXES = ("tests/", "src/Kp2aModern.Tests/", "src/Kp2aAutofillParse
 GOVERNANCE_DOCS = {"docs/CROSS_AGENT_WORKFLOW.md"}
 
 REPORT_MARKER_RE = re.compile(
-    r"(?:^[ ]{0,3}<!--\s*security-audit-report\s*-->[ \t]*$|^[ ]{0,3}#{1,6}[ \t]+Security Audit[ \t]*#*?[ \t]*$)",
+    r"(?:^[ ]{0,3}<!--\s*security-audit-report\s*-->[ \t]*$|^[ ]{0,3}#{1,6}[ \t]+Security Audit(?:[ \t]+#+)?[ \t]*$)",
     re.IGNORECASE | re.MULTILINE,
 )
 RAW_COMMIT_LINE_RE = re.compile(
-    r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audited-Commit\*{0,2}\s*:(.*)$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*{0,2}Audited-Commit\*{0,2}[ \t]*:(.*)$",
     re.IGNORECASE | re.MULTILINE,
 )
 COMMIT_LINE_RE = re.compile(
-    r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audited-Commit\*{0,2}\s*:\s*\*{0,2}\s*`?([0-9a-fA-F]{12,40})`?\*{0,2}[ \t]*$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*{0,2}Audited-Commit\*{0,2}[ \t]*:[ \t]*(?:\*{1,2}[ \t]*)?`?([0-9a-fA-F]{12,40})`?\*{0,2}[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 SHORT_HEX_TOKEN_RE = re.compile(r"`?([0-9a-fA-F]{4,40})`?")
 
 RAW_STATUS_LINE_RE = re.compile(
-    r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audit-Status\*{0,2}\s*:(.*)$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*{0,2}Audit-Status\*{0,2}[ \t]*:(.*)$",
     re.IGNORECASE | re.MULTILINE,
 )
 STATUS_LINE_RE = re.compile(
-    r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audit-Status\*{0,2}\s*:\s*\*{0,2}\s*`?(PASS|FAIL|BLOCKED)`?\*{0,2}[ \t]*$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*{0,2}Audit-Status\*{0,2}[ \t]*:[ \t]*(?:\*{1,2}[ \t]*)?`?(PASS|FAIL|BLOCKED)`?\*{0,2}[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 PROVIDER_LINE_RE = re.compile(
-    r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audited-By\*{0,2}\s*:\s*\*{0,2}\s*`?([a-z0-9][a-z0-9._-]{1,31})`?\*{0,2}[ \t]*$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*{0,2}Audited-By\*{0,2}[ \t]*:[ \t]*(?:\*{1,2}[ \t]*)?`?([a-z0-9][a-z0-9._-]{1,31})`?\*{0,2}[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 ROLE_LINE_RE = re.compile(
-    r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audit-Role\*{0,2}\s*:\s*\*{0,2}\s*`?(author|peer)`?\*{0,2}[ \t]*$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*{0,2}Audit-Role\*{0,2}[ \t]*:[ \t]*(?:\*{1,2}[ \t]*)?`?(author|peer)`?\*{0,2}[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 RAW_NONCE_LINE_RE = re.compile(
-    r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audit-Commitment-Nonce\*{0,2}\s*:(.*)$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*{0,2}Audit-Commitment-Nonce\*{0,2}[ \t]*:(.*)$",
     re.IGNORECASE | re.MULTILINE,
 )
 NONCE_LINE_RE = re.compile(
-    r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audit-Commitment-Nonce\*{0,2}\s*:\s*\*{0,2}\s*`?([0-9a-fA-F]{16,128})`?\*{0,2}[ \t]*$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*{0,2}Audit-Commitment-Nonce\*{0,2}[ \t]*:[ \t]*(?:\*{1,2}[ \t]*)?`?([0-9a-fA-F]{16,128})`?\*{0,2}[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -98,17 +98,17 @@ EXACT_REPORT_COMMENT_RE = re.compile(r"^\s*security-audit-report\s*$", re.IGNORE
 HANDOFF_COMMENT_PREFIX_RE = re.compile(r"^\s*agent-handoff:v1\s*(?:\n|$)", re.IGNORECASE)
 
 HANDOFF_BLOCK_RE = re.compile(r"<!--\s*agent-handoff:v1\s*\n(.*?)-->", re.IGNORECASE | re.DOTALL)
-HANDOFF_RAW_SHA_RE = re.compile(r"^[ \t]*head_sha\s*:(.*)$", re.IGNORECASE | re.MULTILINE)
-HANDOFF_SHA_RE = re.compile(r"^[ \t]*head_sha\s*:\s*`?([0-9a-fA-F]{12,40})`?[ \t]*$", re.IGNORECASE | re.MULTILINE)
-HANDOFF_RAW_COMMITMENT_RE = re.compile(r"^[ \t]*author_audit_commitment\s*:(.*)$", re.IGNORECASE | re.MULTILINE)
+HANDOFF_RAW_SHA_RE = re.compile(r"^[ \t]*head_sha[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+HANDOFF_SHA_RE = re.compile(r"^[ \t]*head_sha[ \t]*:[ \t]*`?([0-9a-fA-F]{12,40})`?[ \t]*$", re.IGNORECASE | re.MULTILINE)
+HANDOFF_RAW_COMMITMENT_RE = re.compile(r"^[ \t]*author_audit_commitment[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_NONE_COMMITMENT_RE = re.compile(r"^[ \t]*`?none`?[ \t]*$", re.IGNORECASE)
 HANDOFF_COMMITMENT_RE = re.compile(
-    r"^[ \t]*author_audit_commitment\s*:\s*`?sha256:([0-9a-fA-F]{64})`?[ \t]*$",
+    r"^[ \t]*author_audit_commitment[ \t]*:[ \t]*`?sha256:([0-9a-fA-F]{64})`?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
-HANDOFF_RAW_AUTHOR_RE = re.compile(r"^[ \t]*author\s*:(.*)$", re.IGNORECASE | re.MULTILINE)
+HANDOFF_RAW_AUTHOR_RE = re.compile(r"^[ \t]*author[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_AUTHOR_RE = re.compile(
-    r"^[ \t]*author\s*:\s*`?([a-z0-9][a-z0-9._-]{1,31})`?[ \t]*$",
+    r"^[ \t]*author[ \t]*:[ \t]*`?([a-z0-9][a-z0-9._-]{1,31})`?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -118,33 +118,37 @@ SEALED_END_RE = re.compile(r"^[ ]{0,3}<!--\s*sealed-audit-end\s*-->[ \t]*$", re.
 REQUIRED_SECTION_RES: List[Tuple[str, re.Pattern[str]]] = [
     (
         "Scope / Threat Surface",
-        re.compile(r"^[ ]{0,3}#{2,4}\s+[^\n]*\b(scope|threat\s+surface|attack\s+surface)\b", re.IGNORECASE | re.MULTILINE),
+        re.compile(r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\b(scope|threat[ \t]+surface|attack[ \t]+surface)\b", re.IGNORECASE | re.MULTILINE),
     ),
     (
         "Secrets / Memory / Clipboard",
-        re.compile(r"^[ ]{0,3}#{2,4}\s+[^\n]*\b(secrets?|memory|clipboard|crypto)\b", re.IGNORECASE | re.MULTILINE),
+        re.compile(r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\b(secrets?|memory|clipboard|crypto)\b", re.IGNORECASE | re.MULTILINE),
     ),
     (
         "Input / Validation / UI Safety",
         re.compile(
-            r"^[ ]{0,3}#{2,4}\s+[^\n]*\b(input|validation|injection|plain\s*text|ui\s+safety)\b",
+            r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\b(input|validation|injection|plain[ \t]*text|ui[ \t]+safety)\b",
             re.IGNORECASE | re.MULTILINE,
         ),
     ),
     (
         "Regression / Verification",
-        re.compile(r"^[ ]{0,3}#{2,4}\s+[^\n]*\b(regression|tests?|verification)\b", re.IGNORECASE | re.MULTILINE),
+        re.compile(r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\b(regression|tests?|verification)\b", re.IGNORECASE | re.MULTILINE),
     ),
-    ("Findings", re.compile(r"^[ ]{0,3}#{2,4}\s+[^\n]*\bfindings\b", re.IGNORECASE | re.MULTILINE)),
+    ("Findings", re.compile(r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\bfindings\b", re.IGNORECASE | re.MULTILINE)),
 ]
 
-# CommonMark-compliant fenced code block delimiters: backtick info strings cannot contain backticks.
+# CommonMark-compliant fenced code block and paragraph-interrupting block delimiters.
 FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(?:(`{3,})[^`\n]*|(~{3,})[^\n]*)$")
 FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
 LIST_FENCE_OPEN_RE = re.compile(
     r"^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?:(`{3,})[^`\n]*|(~{3,})[^\n]*)$"
 )
 LIST_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+HTML_BLOCK_OPEN_RE = re.compile(r"^[ ]{0,3}<!--")
+ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
+THEMATIC_BREAK_RE = re.compile(r"^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+LIST_ITEM_START_RE = re.compile(r"^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+")
 IGNORED_REVIEW_STATES = {"DISMISSED", "PENDING"}
 
 
@@ -194,12 +198,21 @@ TEST_DISALLOWED_FILE_NAMES = {
     "makefile",
     "package.json",
     "package-lock.json",
+    "packages.config",
+    "packages.lock.json",
     "tsconfig.json",
     "global.json",
     "nuget.config",
     "directory.build.props",
     "directory.build.targets",
     "directory.build.rsp",
+    "requirements.txt",
+    "constraints.txt",
+    "pipfile",
+    "pipfile.lock",
+    "pyproject.toml",
+    "setup.cfg",
+    "setup.py",
 }
 LIGHT_TEST_ALLOWED_EXTS = (
     ".cpp",
@@ -261,6 +274,18 @@ def extract_changed_paths(
     return paths
 
 
+def _is_disallowed_test_config_or_manifest(base: str) -> bool:
+    if base in TEST_DISALLOWED_FILE_NAMES:
+        return True
+    if base.startswith("tsconfig.") and base.endswith(".json"):
+        return True
+    if base.startswith(("requirements", "constraints")) and base.endswith(".txt"):
+        return True
+    if base.endswith((".runtimeconfig.json", ".deps.json")):
+        return True
+    return False
+
+
 def classify_pr_risk(changed_files: Optional[List[str]]) -> str:
     """Return 'light' only when changed_files is non-empty and every file is docs-only or tests-only."""
     if not changed_files:
@@ -282,7 +307,7 @@ def classify_pr_risk(changed_files: Optional[List[str]]) -> str:
         if norm.startswith("docs/") and lower.endswith(".md"):
             continue
         if any(norm.startswith(prefix) for prefix in LIGHT_TEST_PREFIXES):
-            if base in TEST_DISALLOWED_FILE_NAMES or (base.startswith("tsconfig.") and base.endswith(".json")):
+            if _is_disallowed_test_config_or_manifest(base):
                 return "full"
             if not base.endswith(LIGHT_TEST_ALLOWED_EXTS):
                 return "full"
@@ -327,26 +352,41 @@ def _find_exact_tick_run(line: str, start: int, tick_len: int) -> Optional[int]:
     return None
 
 
-def _find_inline_code_end(line: str, start: int) -> Optional[int]:
-    """Given `line[start] == '`'`, return index after matching closing backtick run on this line, or None."""
-    n = len(line)
-    run_end = start
-    while run_end < n and line[run_end] == "`":
-        run_end += 1
-    return _find_exact_tick_run(line, run_end, run_end - start)
-
-
-def _has_closing_ticks_in_paragraph(lines: List[str], line_idx: int, tick_len: int) -> bool:
-    """Return True if a closing backtick run of exact length `tick_len` appears before the paragraph ends."""
-    for next_idx in range(line_idx + 1, len(lines)):
-        nxt = lines[next_idx]
-        if nxt.strip() == "" or nxt.startswith("\t") or nxt.startswith("    "):
-            return False
-        if nxt.lstrip(" ").startswith(">") or _match_fence_open(nxt) is not None:
-            return False
-        if _find_exact_tick_run(nxt, 0, tick_len) is not None:
-            return True
+def _is_paragraph_interrupting_block(line: str) -> bool:
+    """Return True if `line` opens a CommonMark block that interrupts an active paragraph."""
+    if line.strip() == "" or line.startswith("\t") or line.startswith("    "):
+        return True
+    if line.lstrip(" ").startswith(">") or _match_fence_open(line) is not None:
+        return True
+    if (
+        HTML_BLOCK_OPEN_RE.match(line)
+        or ATX_HEADING_RE.match(line)
+        or THEMATIC_BREAK_RE.match(line)
+        or LIST_ITEM_START_RE.match(line)
+    ):
+        return True
     return False
+
+
+def _index_paragraph_tick_runs(lines: List[str], start_idx: int) -> Dict[int, int]:
+    """Scan once forward through the current paragraph and map each backtick run length to its last line index."""
+    last_line_for_len: Dict[int, int] = {}
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        if idx > start_idx and _is_paragraph_interrupting_block(line):
+            break
+        n = len(line)
+        pos = 0
+        while pos < n:
+            tick = line.find("`", pos)
+            if tick == -1:
+                break
+            end = tick
+            while end < n and line[end] == "`":
+                end += 1
+            last_line_for_len[end - tick] = idx
+            pos = end
+    return last_line_for_len
 
 
 def _scan_markdown_lines(
@@ -355,12 +395,12 @@ def _scan_markdown_lines(
     preserve_handoff: bool = False,
     extract_sealed: bool = False,
 ) -> Tuple[str, bool, Optional[str]]:
-    """Shared CommonMark-ordered single-pass scanner for fences, quotes, indented code, HTML comments, and sealed blocks.
+    """Shared CommonMark-ordered single-pass O(N) scanner for fences, quotes, indented code, HTML comments, and sealed blocks.
 
     Returns `(cleaned_text, ended_in_unclosed_comment, sealed_payload)`.
-    Inline code spans (`...`, including multi-line paragraph spans) are skipped when
-    searching for `<!--` so quoting a comment opener inside backticks does not open
-    an HTML comment.
+    Inline code spans (`...`, including multi-line spans bounded by paragraph-interrupting
+    blocks) are skipped when searching for `<!--` so quoting a comment opener inside
+    backticks does not open an HTML comment.
     """
     cleaned_lines: List[str] = []
     fence_char: Optional[str] = None
@@ -370,6 +410,7 @@ def _scan_markdown_lines(
     keep_html_comment = False
     html_buf: List[str] = []
     code_span_ticks = 0
+    para_last_tick_line: Optional[Dict[int, int]] = None
 
     capturing_sealed = False
     inner_fence_char: Optional[str] = None
@@ -412,21 +453,18 @@ def _scan_markdown_lines(
             continue
 
         if not in_html_comment:
-            if raw_line.strip() == "":
+            if _is_paragraph_interrupting_block(raw_line):
                 code_span_ticks = 0
+                para_last_tick_line = None
             if raw_line.startswith("\t") or raw_line.startswith("    "):
-                code_span_ticks = 0
                 continue
             if raw_line.lstrip(" ").startswith(">"):
-                code_span_ticks = 0
                 continue
             opened = _match_fence_open(raw_line)
             if opened is not None:
-                code_span_ticks = 0
                 fence_char, fence_len, fence_from_list = opened
                 continue
             if extract_sealed and sealed_result is None and SEALED_START_RE.match(raw_line):
-                code_span_ticks = 0
                 capturing_sealed = True
                 inner_fence_char = None
                 inner_fence_len = 0
@@ -475,7 +513,9 @@ def _scan_markdown_lines(
                         out_parts.append(raw_line[pos:code_end])
                         pos = code_end
                         continue
-                    if _has_closing_ticks_in_paragraph(lines, line_idx, tick_len):
+                    if para_last_tick_line is None:
+                        para_last_tick_line = _index_paragraph_tick_runs(lines, line_idx)
+                    if para_last_tick_line.get(tick_len, -1) > line_idx:
                         code_span_ticks = tick_len
                         out_parts.append(raw_line[pos:])
                         pos = line_len
@@ -557,8 +597,13 @@ def _entry_numeric_id(item: Dict[str, Any]) -> int:
 
 
 def _entry_is_blocking_tiebreak(item: Dict[str, Any]) -> int:
-    """Return 1 if an entry carries a blocking verdict so same-second ties fail closed."""
+    """Return 1 if an authorized entry carries a blocking verdict so same-second ties fail closed."""
+    assoc = str(item.get("author_association") or "NONE").upper()
+    if assoc not in AUTHORIZED_ASSOCIATIONS:
+        return 0
     review_state = str(item.get("state") or "").strip().upper()
+    if review_state in IGNORED_REVIEW_STATES:
+        return 0
     if review_state == "CHANGES_REQUESTED":
         return 1
     sanitized, ended_unclosed = strip_non_authoritative_markdown_checked(item.get("body") or "")
@@ -717,12 +762,12 @@ def _classify_commit_lines(head_sha: str, sanitized_body: str) -> Tuple[str, Opt
     """Classify a report's Audited-Commit lines as 'current', 'stale', or 'malformed'."""
     head_lower = head_sha.lower()
     raw_lines = RAW_COMMIT_LINE_RE.findall(sanitized_body)
-    valid_shas = _unique_normalized_matches(COMMIT_LINE_RE, sanitized_body)
-
     if not raw_lines:
         return "malformed", "missing 'Audited-Commit'"
-    if len(valid_shas) == 0 or len(COMMIT_LINE_RE.findall(sanitized_body)) != len(raw_lines):
+    all_valid = COMMIT_LINE_RE.findall(sanitized_body)
+    if not all_valid or len(all_valid) != len(raw_lines):
         return "malformed", "malformed or <12-char 'Audited-Commit'"
+    valid_shas = list(dict.fromkeys(s.lower() for s in all_valid))
     if len(valid_shas) > 1:
         if any(head_lower.startswith(s) for s in valid_shas):
             return "malformed", "conflicting 'Audited-Commit' values"
@@ -737,11 +782,12 @@ def _classify_commit_lines(head_sha: str, sanitized_body: str) -> Tuple[str, Opt
 def _check_status_lines(sanitized_body: str) -> Tuple[Optional[str], Optional[str]]:
     """Return `(verdict_if_clean, blocking_error)` checking ALL raw Audit-Status lines."""
     raw_lines = RAW_STATUS_LINE_RE.findall(sanitized_body)
-    valid_statuses = _unique_normalized_matches(STATUS_LINE_RE, sanitized_body, upper=True)
     if not raw_lines:
         return None, "missing 'Audit-Status: PASS|FAIL'"
-    if len(STATUS_LINE_RE.findall(sanitized_body)) != len(raw_lines):
+    all_valid = STATUS_LINE_RE.findall(sanitized_body)
+    if len(all_valid) != len(raw_lines):
         return None, "unparseable 'Audit-Status' line"
+    valid_statuses = list(dict.fromkeys(s.upper() for s in all_valid))
     non_pass = [s for s in valid_statuses if s != "PASS"]
     if non_pass:
         return non_pass[0], f"reported Audit-Status: {non_pass[0]}"
@@ -906,24 +952,33 @@ def evaluate_audit_entries(
     if handoff_error is not None:
         return False, handoff_error[0], handoff_error[1]
 
+    # Partition authorized entries first so untrusted outsider comments are never scanned when authorized reports exist.
+    authorized_candidates: List[Dict[str, Any]] = []
+    unauthorized_candidates: List[Dict[str, Any]] = []
+    for entry in entries:
+        review_state = str(entry.get("state") or "").strip().upper()
+        if review_state in IGNORED_REVIEW_STATES:
+            continue
+        assoc = str(entry.get("author_association") or "NONE").upper()
+        if assoc in AUTHORIZED_ASSOCIATIONS:
+            authorized_candidates.append(entry)
+        else:
+            unauthorized_candidates.append(entry)
+
     # Order strictly by creation time (with same-second ties breaking fail-closed toward blocking entries, then id).
     ordered = sorted(
-        entries,
+        authorized_candidates,
         key=lambda e: (_entry_created_dt(e), _entry_is_blocking_tiebreak(e), _entry_numeric_id(e)),
         reverse=True,
     )
 
     authorized_reports: List[Tuple[Dict[str, Any], str, bool, str]] = []
-    unauthorized_found = False
 
     for entry in ordered:
         review_state = str(entry.get("state") or "").strip().upper()
-        if review_state in IGNORED_REVIEW_STATES:
-            continue
         raw_body = entry.get("body") or ""
         sanitized_body, ended_unclosed = strip_non_authoritative_markdown_checked(raw_body)
-        assoc = str(entry.get("author_association") or "NONE").upper()
-        if assoc in AUTHORIZED_ASSOCIATIONS and _raw_has_hidden_blocking_verdict(head_sha, raw_body, sanitized_body):
+        if _raw_has_hidden_blocking_verdict(head_sha, raw_body, sanitized_body):
             return (
                 False,
                 f"Blocking Security Audit verdict hidden by markdown formatting for {short_head}.",
@@ -931,12 +986,13 @@ def evaluate_audit_entries(
             )
         if not REPORT_MARKER_RE.search(sanitized_body):
             continue
-        if assoc not in AUTHORIZED_ASSOCIATIONS:
-            unauthorized_found = True
-            continue
         authorized_reports.append((entry, sanitized_body, ended_unclosed, review_state))
 
     if not authorized_reports:
+        unauthorized_found = any(
+            REPORT_MARKER_RE.search(strip_non_authoritative_markdown(entry.get("body") or ""))
+            for entry in unauthorized_candidates
+        )
         if unauthorized_found:
             return False, f"Audit comment rejected (author must be OWNER/MEMBER/COLLABORATOR) for {short_head}.", None
         needed = "peer review/audit" if risk_tier == "light" else "author + peer"
@@ -1263,6 +1319,8 @@ def validate_author_report_for_sealing(raw_report: str) -> Optional[str]:
     verdict, status_err = _check_status_lines(sanitized)
     if status_err is not None or verdict != "PASS":
         return f"Only PASS author reports may be sealed ({status_err or verdict})."
+    if _raw_has_hidden_blocking_verdict(valid_commits[0], sealed_markdown, sanitized):
+        return "Report contains a non-PASS Audit-Status line inside stripped markdown that the gate would reject."
 
     providers = _unique_normalized_matches(PROVIDER_LINE_RE, sanitized)
     if len(providers) != 1 or providers[0] not in ALLOWED_PROVIDERS:
@@ -1858,7 +1916,7 @@ def run_self_test() -> int:
     assert not is_valid_repo_name("owner/..")
     assert not is_valid_repo_name("../..")
 
-    # 38. Nested agent instructions and test build/config files always classify as full (G3/L2)
+    # 38. Nested agent instructions and test build/dependency/config files always classify as full (G3/L2/F1)
     for full_path in (
         "docs/AGENTS.md",
         "docs/CLAUDE.md",
@@ -1870,12 +1928,69 @@ def run_self_test() -> int:
         "src/Kp2aModern.Tests/Directory.Build.rsp",
         "tests/package.json",
         "tests/tsconfig.e2e.json",
+        "tests/e2e/requirements.txt",
+        "tests/requirements-dev.txt",
+        "tests/constraints.txt",
+        "src/Kp2aModern.Tests/packages.lock.json",
+        "src/Kp2aModern.Tests/app.runtimeconfig.json",
         "tests/helper.py",
         "tests/run.sh",
     ):
         assert classify_pr_risk([full_path]) == "full", full_path
 
-    print("PASS: check-pr-security-audit.py --self-test (38/38 test groups).")
+    # 39. CommonMark Type-2 HTML block (`<!--`) interrupts paragraph even after unclosed backtick (F2), and --seal rejects hidden FAIL lines
+    hidden_pass_after_tick = (
+        "unclosed `tick\n"
+        "<!--\n"
+        f"{plain_peer}\n"
+        "-->\n"
+        "closing `tick\n"
+    )
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [light_handoff, {**peer_entry, "body": hidden_pass_after_tick}],
+        changed_files=["README.md"],
+    )
+    assert not ok and "Missing transparent Security Audit" in msg, msg
+
+    quoted_fail_in_author = author_body + "\n```markdown\n- **Audit-Status:** `FAIL`\n```\n"
+    assert validate_author_report_for_sealing(quoted_fail_in_author) is not None
+
+    # 40. Linear-time ReDoS & backtick-scan resistance against large untrusted and authorized comments (M1)
+    import time
+
+    redos_payload = (
+        "## Security Audit" + (" " * 20000) + "x\n"
+        "Audit-Status:" + (" " * 20000) + "x\n"
+        "Audited-Commit:" + (" " * 20000) + "x\n"
+    )
+    backtick_payload = "\n".join(f"{'`' * ((i % 20) + 1)} line {i}" for i in range(2000))
+    t0 = time.monotonic()
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            handoff_entry,
+            peer_entry,
+            reveal_entry,
+            {"body": redos_payload, "author_association": "NONE", "created_at": "2026-12-09T10:15:00Z"},
+            {"body": backtick_payload, "author_association": "NONE", "created_at": "2026-12-09T10:16:00Z"},
+        ],
+    )
+    elapsed_with_auth = time.monotonic() - t0
+    assert ok and elapsed_with_auth < 1.0, (ok, msg, elapsed_with_auth)
+
+    t1 = time.monotonic()
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": redos_payload, "author_association": "NONE", "created_at": "2026-12-09T10:15:00Z"},
+            {"body": backtick_payload, "author_association": "OWNER", "created_at": "2026-12-09T10:16:00Z"},
+        ],
+    )
+    elapsed_direct = time.monotonic() - t1
+    assert not ok and elapsed_direct < 1.0, (ok, msg, elapsed_direct)
+
+    print("PASS: check-pr-security-audit.py --self-test (40/40 test groups).")
     return 0
 
 
