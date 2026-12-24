@@ -1,16 +1,28 @@
 #!/usr/bin/env python3
-"""GitHub PR Transparent Security Audit Gate & offline self-test suite.
+"""GitHub PR Dual-Provider Transparent Security Audit Gate & commitment helper.
 
-Validates that PRs targeting `modern-ui` have a transparent, public security audit
-report posted in the PR conversation or reviews by an authorized maintainer for
-the exact current HEAD commit SHA.
+Validates that PRs targeting the protected base branch have independent, public
+security audit reports posted in the PR conversation or reviews by authorized
+maintainers/collaborators for the exact current HEAD commit SHA from at least
+two distinct providers covering both roles (`author` + `peer`), even when both
+providers post through the same GitHub user account.
+
+When an authorized `<!-- agent-handoff:v1 ... -->` comment pre-commits an
+`author_audit_commitment: sha256:<hex>` for the current HEAD SHA, the author's
+revealed report must include a matching `Audit-Commitment-Nonce` and
+`<!-- sealed-audit-start -->...<!-- sealed-audit-end -->` block verified in
+constant time.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
 import urllib.error
 import urllib.request
@@ -19,7 +31,10 @@ from typing import Any, Dict, List, Optional, Tuple
 CONTEXT_NAME = "security-audit/transparent-review"
 AUTHORIZED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
-REPORT_MARKER_RE = re.compile(r"(?:<!--\s*security-audit-report\s*-->|^\s*##\s*Security Audit\b)", re.IGNORECASE | re.MULTILINE)
+REPORT_MARKER_RE = re.compile(
+    r"(?:<!--\s*security-audit-report\s*-->|^\s*##\s*Security Audit\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
 COMMIT_LINE_RE = re.compile(
     r"^\s*(?:[-*]\s*)?\*{0,2}Audited-Commit\*{0,2}\s*:\s*\*{0,2}\s*`?([0-9a-fA-F]{12,40})`?\*{0,2}\s*$",
     re.IGNORECASE | re.MULTILINE,
@@ -28,6 +43,28 @@ STATUS_LINE_RE = re.compile(
     r"^\s*(?:[-*]\s*)?\*{0,2}Audit-Status\*{0,2}\s*:\s*\*{0,2}\s*`?(PASS|FAIL|BLOCKED)`?\*{0,2}\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
+PROVIDER_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}Audited-By\*{0,2}\s*:\s*\*{0,2}\s*`?([a-z0-9][a-z0-9._-]{1,31})`?\*{0,2}\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+ROLE_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}Audit-Role\*{0,2}\s*:\s*\*{0,2}\s*`?(author|peer)`?\*{0,2}\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+NONCE_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}Audit-Commitment-Nonce\*{0,2}\s*:\s*\*{0,2}\s*`?([0-9a-fA-F]{16,128})`?\*{0,2}\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+HANDOFF_BLOCK_RE = re.compile(r"<!--\s*agent-handoff:v1\s*\n(.*?)-->", re.IGNORECASE | re.DOTALL)
+HANDOFF_SHA_RE = re.compile(r"^\s*head_sha\s*:\s*`?([0-9a-fA-F]{12,40})`?\s*$", re.IGNORECASE | re.MULTILINE)
+HANDOFF_COMMITMENT_RE = re.compile(
+    r"^\s*author_audit_commitment\s*:\s*`?sha256:([0-9a-fA-F]{64})`?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+SEALED_START_RE = re.compile(r"^\s*<!--\s*sealed-audit-start\s*-->\s*$", re.IGNORECASE)
+SEALED_END_RE = re.compile(r"^\s*<!--\s*sealed-audit-end\s*-->\s*$", re.IGNORECASE)
 
 REQUIRED_SECTION_RES: List[Tuple[str, re.Pattern[str]]] = [
     (
@@ -55,6 +92,18 @@ REQUIRED_SECTION_RES: List[Tuple[str, re.Pattern[str]]] = [
 FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
 FENCE_CLOSE_RE = re.compile(r"^(`{3,}|~{3,})\s*$")
 IGNORED_REVIEW_STATES = {"DISMISSED", "PENDING"}
+
+
+def canonicalize_audit_text(text: str) -> str:
+    """Normalize line endings and outer whitespace for deterministic commitment hashing."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def compute_commitment_digest(nonce: str, report_text: str) -> str:
+    """Return lowercase SHA-256 hex digest over `<nonce>\\n<canonical_report>`."""
+    canonical = canonicalize_audit_text(report_text)
+    payload = f"{nonce.lower()}\n{canonical}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def strip_non_authoritative_markdown(body: str) -> str:
@@ -85,18 +134,151 @@ def strip_non_authoritative_markdown(body: str) -> str:
     return "\n".join(cleaned_lines)
 
 
+def extract_sealed_payload(raw_body: str) -> Optional[str]:
+    """Extract raw verbatim lines between top-level sealed-audit markers.
+
+    Markers inside outer fenced code blocks or blockquotes are ignored, while
+    code blocks *inside* an authentic sealed report are preserved verbatim so
+    the commitment hash matches the original report text.
+    """
+    fence_char: Optional[str] = None
+    fence_len = 0
+    capturing = False
+    captured: List[str] = []
+
+    for raw_line in raw_body.splitlines():
+        if capturing:
+            if SEALED_END_RE.match(raw_line):
+                return "\n".join(captured)
+            captured.append(raw_line)
+            continue
+
+        stripped = raw_line.lstrip()
+        if fence_char is None:
+            if stripped.startswith(">"):
+                continue
+            open_match = FENCE_OPEN_RE.match(stripped)
+            if open_match:
+                token = open_match.group(1)
+                fence_char = token[0]
+                fence_len = len(token)
+                continue
+            if SEALED_START_RE.match(raw_line):
+                capturing = True
+                captured = []
+        else:
+            close_match = FENCE_CLOSE_RE.match(stripped)
+            if close_match and close_match.group(1)[0] == fence_char and len(close_match.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
+
+    return None
+
+
+def _entry_timestamp(item: Dict[str, Any]) -> str:
+    return str(item.get("updated_at") or item.get("submitted_at") or item.get("created_at") or "")
+
+
+def _entry_created_timestamp(item: Dict[str, Any]) -> str:
+    return str(item.get("created_at") or item.get("submitted_at") or item.get("updated_at") or "")
+
+
+def extract_earliest_commitment(head_sha: str, entries: List[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
+    """Return `(sha256_hex, created_ts)` for the earliest authorized handoff commitment matching `head_sha`."""
+    chronological = sorted(entries, key=_entry_created_timestamp)
+    head_lower = head_sha.lower()
+
+    for entry in chronological:
+        review_state = str(entry.get("state") or "").strip().upper()
+        if review_state in IGNORED_REVIEW_STATES:
+            continue
+        assoc = str(entry.get("author_association") or "NONE").upper()
+        if assoc not in AUTHORIZED_ASSOCIATIONS:
+            continue
+        sanitized = strip_non_authoritative_markdown(entry.get("body") or "")
+        for block in HANDOFF_BLOCK_RE.findall(sanitized):
+            sha_m = HANDOFF_SHA_RE.search(block)
+            com_m = HANDOFF_COMMITMENT_RE.search(block)
+            if not sha_m or not com_m:
+                continue
+            if head_lower.startswith(sha_m.group(1).lower()):
+                return com_m.group(1).lower(), _entry_created_timestamp(entry)
+    return None
+
+
+def validate_single_report(
+    head_sha: str,
+    provider: str,
+    role: str,
+    entry: Dict[str, Any],
+    sanitized_body: str,
+    review_state: str,
+    expected_commitment: Optional[Tuple[str, str]],
+) -> Optional[str]:
+    """Validate one provider's latest report on `head_sha`. Return error string or None if PASS."""
+    short_head = head_sha[:7].lower()
+
+    status_match = STATUS_LINE_RE.search(sanitized_body)
+    if not status_match:
+        return f"Security Audit by '{provider}' for {short_head} is missing 'Audit-Status: PASS|FAIL'."
+
+    verdict = status_match.group(1).upper()
+    if verdict != "PASS":
+        return f"Security Audit by '{provider}' for {short_head} reported Audit-Status: {verdict}."
+
+    if review_state == "CHANGES_REQUESTED":
+        return f"Security Audit by '{provider}' in CHANGES_REQUESTED review cannot grant PASS for {short_head}."
+
+    missing_sections = [name for name, pattern in REQUIRED_SECTION_RES if not pattern.search(sanitized_body)]
+    if missing_sections:
+        joined = ", ".join(missing_sections)
+        return f"Security Audit by '{provider}' missing required section(s): {joined}."[:138]
+
+    if role == "author" and expected_commitment is not None:
+        expected_hex, _ = expected_commitment
+        nonce_match = NONCE_LINE_RE.search(sanitized_body)
+        if not nonce_match:
+            return f"Author audit by '{provider}' for {short_head} is missing 'Audit-Commitment-Nonce'."
+        nonce = nonce_match.group(1).lower()
+        sealed_payload = extract_sealed_payload(entry.get("body") or "")
+        if sealed_payload is None:
+            return f"Author audit by '{provider}' for {short_head} is missing sealed-audit start/end markers."
+        actual_hex = compute_commitment_digest(nonce, sealed_payload)
+        if not hmac.compare_digest(expected_hex, actual_hex):
+            return f"Author audit commitment mismatch for '{provider}' on {short_head}."
+
+        # Ensure the sealed payload itself is an authentic PASS author audit for head_sha (not a dummy blob).
+        sealed_sanitized = strip_non_authoritative_markdown(sealed_payload)
+        sealed_commit = COMMIT_LINE_RE.search(sealed_sanitized)
+        sealed_status = STATUS_LINE_RE.search(sealed_sanitized)
+        sealed_provider = PROVIDER_LINE_RE.search(sealed_sanitized)
+        sealed_role = ROLE_LINE_RE.search(sealed_sanitized)
+        if (
+            not REPORT_MARKER_RE.search(sealed_sanitized)
+            or not sealed_commit
+            or not head_sha.lower().startswith(sealed_commit.group(1).lower())
+            or not sealed_status
+            or sealed_status.group(1).upper() != "PASS"
+            or not sealed_provider
+            or sealed_provider.group(1).lower() != provider
+            or not sealed_role
+            or sealed_role.group(1).lower() != "author"
+        ):
+            return f"Sealed author payload for '{provider}' on {short_head} does not match PASS audit report."
+
+    return None
+
+
 def evaluate_audit_entries(head_sha: str, entries: List[Dict[str, Any]]) -> Tuple[bool, str, Optional[str]]:
-    """Evaluate PR comments/reviews newest-first and return (passed, status_description, target_url)."""
+    """Evaluate PR comments/reviews and require independent author + peer PASS audits for `head_sha`."""
     if not head_sha:
         return False, "Missing PR head commit SHA.", None
 
     short_head = head_sha[:7].lower()
+    head_lower = head_sha.lower()
 
-    # Normalize & sort newest first by updated/submitted/created timestamp
-    def entry_ts(item: Dict[str, Any]) -> str:
-        return str(item.get("updated_at") or item.get("submitted_at") or item.get("created_at") or "")
-
-    ordered = sorted(entries, key=entry_ts, reverse=True)
+    ordered = sorted(entries, key=_entry_timestamp, reverse=True)
+    expected_commitment = extract_earliest_commitment(head_sha, entries)
 
     authorized_reports: List[Tuple[Dict[str, Any], str, str]] = []
     unauthorized_found = False
@@ -117,45 +299,110 @@ def evaluate_audit_entries(head_sha: str, entries: List[Dict[str, Any]]) -> Tupl
     if not authorized_reports:
         if unauthorized_found:
             return False, f"Audit comment rejected (author must be OWNER/MEMBER/COLLABORATOR) for {short_head}.", None
-        return False, f"Missing transparent Security Audit comment for commit {short_head}.", None
+        return False, f"Missing transparent Security Audit comments (author + peer) for {short_head}.", None
 
-    # Inspect newest authorized audit first, checking SHA match
-    latest, latest_body, latest_state = authorized_reports[0]
-    latest_url = latest.get("html_url")
-    commit_match = COMMIT_LINE_RE.search(latest_body)
-    if not commit_match:
-        return False, f"Latest Security Audit is missing valid 12-40 hex 'Audited-Commit' for {short_head}.", latest_url
+    # Partition authorized reports into current HEAD vs stale/missing commit SHA
+    current_head_reports: List[Tuple[Dict[str, Any], str, str]] = []
+    for entry, sanitized_body, review_state in authorized_reports:
+        commit_match = COMMIT_LINE_RE.search(sanitized_body)
+        if commit_match and head_lower.startswith(commit_match.group(1).lower()):
+            current_head_reports.append((entry, sanitized_body, review_state))
 
-    audited_sha = commit_match.group(1).lower()
-    if not head_sha.lower().startswith(audited_sha):
+    if not current_head_reports:
+        latest, latest_body, _ = authorized_reports[0]
+        latest_url = latest.get("html_url")
+        commit_match = COMMIT_LINE_RE.search(latest_body)
+        if not commit_match:
+            return (
+                False,
+                f"Latest Security Audit is missing valid 12-40 hex 'Audited-Commit' for {short_head}.",
+                latest_url,
+            )
+        audited_sha = commit_match.group(1).lower()
         return (
             False,
             f"Stale Security Audit ({audited_sha[:7]} != {short_head}); re-audit latest commit.",
             latest_url,
         )
 
-    status_match = STATUS_LINE_RE.search(latest_body)
-    if not status_match:
-        return False, f"Latest Security Audit for {short_head} is missing 'Audit-Status: PASS|FAIL'.", latest_url
+    # Keep the newest report per distinct Audited-By provider for current HEAD
+    latest_by_provider: Dict[str, Tuple[str, Dict[str, Any], str, str]] = {}
+    metadata_error: Optional[Tuple[str, Optional[str]]] = None
 
-    verdict = status_match.group(1).upper()
-    if verdict != "PASS":
-        return False, f"Security Audit for {short_head} reported Audit-Status: {verdict}.", latest_url
+    for entry, sanitized_body, review_state in current_head_reports:
+        provider_match = PROVIDER_LINE_RE.search(sanitized_body)
+        role_match = ROLE_LINE_RE.search(sanitized_body)
+        if not provider_match:
+            if metadata_error is None:
+                metadata_error = (
+                    f"Security Audit for {short_head} is missing 'Audited-By: <provider>'.",
+                    entry.get("html_url"),
+                )
+            continue
+        if not role_match:
+            if metadata_error is None:
+                metadata_error = (
+                    f"Security Audit by '{provider_match.group(1).lower()}' for {short_head} is missing 'Audit-Role: author|peer'.",
+                    entry.get("html_url"),
+                )
+            continue
 
-    if latest_state == "CHANGES_REQUESTED":
+        provider = provider_match.group(1).lower()
+        role = role_match.group(1).lower()
+        if provider not in latest_by_provider:
+            latest_by_provider[provider] = (role, entry, sanitized_body, review_state)
+
+    if not latest_by_provider:
+        assert metadata_error is not None
+        return False, metadata_error[0], metadata_error[1]
+
+    # Validate each provider's newest audit on HEAD; any FAIL/invalid blocks merge immediately
+    passing_authors: List[str] = []
+    passing_peers: List[str] = []
+    newest_url: Optional[str] = current_head_reports[0][0].get("html_url")
+
+    for provider, (role, entry, sanitized_body, review_state) in latest_by_provider.items():
+        err = validate_single_report(
+            head_sha,
+            provider,
+            role,
+            entry,
+            sanitized_body,
+            review_state,
+            expected_commitment,
+        )
+        if err is not None:
+            return False, err, entry.get("html_url")
+        if role == "author":
+            passing_authors.append(provider)
+        else:
+            passing_peers.append(provider)
+
+    # Because latest_by_provider is keyed by distinct provider names, having >=1 author and >=1 peer
+    # guarantees at least two distinct providers (even when posted via the same GitHub user account).
+    if not passing_peers:
+        authors_str = ", ".join(sorted(passing_authors))
         return (
             False,
-            f"Security Audit in CHANGES_REQUESTED review cannot grant PASS for {short_head}.",
-            latest_url,
+            f"Waiting for independent peer Security Audit (have author: {authors_str}) for {short_head}.",
+            newest_url,
+        )
+    if not passing_authors:
+        peers_str = ", ".join(sorted(passing_peers))
+        return (
+            False,
+            f"Waiting for author Security Audit reveal (have peer: {peers_str}) for {short_head}.",
+            newest_url,
         )
 
-    missing_sections = [name for name, pattern in REQUIRED_SECTION_RES if not pattern.search(latest_body)]
-    if missing_sections:
-        joined = ", ".join(missing_sections)
-        msg = f"Security Audit missing required section(s): {joined}."
-        return False, msg[:138], latest_url
-
-    return True, f"Transparent security audit PASS verified for {short_head}.", latest_url
+    author_list = ",".join(sorted(passing_authors))
+    peer_list = ",".join(sorted(passing_peers))
+    commitment_note = " [commitment verified]" if expected_commitment is not None else ""
+    return (
+        True,
+        f"Dual security audit PASS (author: {author_list}; peer: {peer_list}){commitment_note} for {short_head}."[:140],
+        newest_url,
+    )
 
 
 def github_request(
@@ -169,7 +416,7 @@ def github_request(
         "Accept": "application/vnd.github+json",
         "Authorization": f"Bearer {token}",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "keepassxc-modern-security-audit-gate",
+        "User-Agent": "keepasswm-security-audit-gate",
     }
     if data is not None:
         headers["Content-Type"] = "application/json"
@@ -198,11 +445,14 @@ def fetch_paginated(base_url: str, token: str) -> List[Dict[str, Any]]:
 def print_audit_template(head_sha: str) -> None:
     print(
         f"""
-Required transparent Security Audit PR comment format for commit {head_sha[:12]}:
+Required dual-provider transparent Security Audit PR comment format for commit {head_sha[:12]}
+(requires BOTH `Audit-Role: peer` and `Audit-Role: author` from two distinct `Audited-By` providers):
 
 <!-- security-audit-report -->
 ## Security Audit
 - **Audited-Commit:** `{head_sha}`
+- **Audited-By:** `<antigravity|claude|codex|human>`
+- **Audit-Role:** `<peer|author>`
 - **Audit-Status:** `PASS`
 
 ### Scope & Threat Surface
@@ -212,7 +462,7 @@ Required transparent Security Audit PR comment format for commit {head_sha[:12]}
 - Confirmation of secret lifetime, zeroization, and lock/clipboard hygiene.
 
 ### Input Validation & UI Safety
-- Confirmation of escaping (`Qt::PlainText`), scheme allowlists, path containment, and bounds checks.
+- Confirmation of escaping, scheme allowlists, path containment, and bounds checks.
 
 ### Regression Verification
 - Commands run and pass counts (including added regression tests).
@@ -228,140 +478,232 @@ def should_ignore_status_forbidden(event_name: str, http_code: int) -> bool:
     return http_code == 403 and event_name == "pull_request"
 
 
-def run_self_test() -> int:
-    head = "0123456789abcdef0123456789abcdef01234567"
-    valid_body = (
+def seal_file_cli(path: str) -> int:
+    raw = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
+    nonce = secrets.token_hex(16)
+    canonical = canonicalize_audit_text(raw)
+    digest = compute_commitment_digest(nonce, canonical)
+    sealed_markdown = (
+        f"- **Audit-Commitment-Nonce:** `{nonce}`\n\n"
+        f"<!-- sealed-audit-start -->\n{canonical}\n<!-- sealed-audit-end -->\n"
+    )
+    print(
+        json.dumps(
+            {
+                "nonce": nonce,
+                "commitment": f"sha256:{digest}",
+                "sealed_markdown": sealed_markdown,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def verify_seal_cli(path: str, nonce: str, commitment: str) -> int:
+    raw = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
+    expected = commitment.strip().lower()
+    if expected.startswith("sha256:"):
+        expected = expected[len("sha256:") :]
+    actual = compute_commitment_digest(nonce.strip(), raw)
+    if hmac.compare_digest(expected, actual):
+        print(f"OK: commitment verified (sha256:{actual}).")
+        return 0
+    print(f"FAIL: commitment mismatch (expected sha256:{expected}, got sha256:{actual}).", file=sys.stderr)
+    return 1
+
+
+def _make_report(
+    head: str,
+    provider: str,
+    role: str,
+    status: str = "PASS",
+    extra_sections: str = "",
+) -> str:
+    return (
         "<!-- security-audit-report -->\n"
         "## Security Audit\n"
-        f"- **Audited-Commit:** `{head[:12]}`\n"
-        "- **Audit-Status:** `PASS`\n\n"
-        "### Scope & Threat Surface\nReviewed VaultSession.\n"
-        "### Secrets, Memory & Clipboard\nNo secret retention on lock.\n"
-        "### Input Validation & UI Safety\nPlainText labels enforced.\n"
-        "### Regression Verification\nAll unit & GUI tests pass.\n"
+        f"- **Audited-Commit:** `{head}`\n"
+        f"- **Audited-By:** `{provider}`\n"
+        f"- **Audit-Role:** `{role}`\n"
+        f"- **Audit-Status:** `{status}`\n\n"
+        "### Scope & Threat Surface\nReviewed diff and trust boundaries.\n"
+        "### Secrets, Memory & Clipboard\nNo secret retention or clipboard leaks.\n"
+        "### Input Validation & UI Safety\nPlainText rendering and URL parsing enforced.\n"
+        "### Regression Verification\nAll unit & regression tests pass.\n"
         "### Findings\nNone.\n"
+        f"{extra_sections}"
     )
+
+
+def run_self_test() -> int:
+    head = "0123456789abcdef0123456789abcdef01234567"
+    author_body = _make_report(head[:12], "antigravity", "author")
+    peer_body = _make_report(head[:12], "claude", "peer")
 
     # 1. Missing audit comment
     ok, msg, _ = evaluate_audit_entries(head, [])
     assert not ok and "Missing transparent Security Audit" in msg, msg
 
-    # 2. Unauthorized commenter (fork PR author or external commenter with NONE association)
+    # 2. Unauthorized commenter (NONE association)
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
-            {
-                "body": valid_body,
-                "author_association": "NONE",
-                "created_at": "2026-12-09T10:00:00Z",
-                "html_url": "https://example.invalid/1",
-            }
+            {"body": peer_body, "author_association": "NONE", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": author_body, "author_association": "NONE", "created_at": "2026-12-09T10:05:00Z"},
         ],
     )
     assert not ok and "author must be OWNER/MEMBER/COLLABORATOR" in msg, msg
 
     # 3. Stale SHA from previous commit
-    stale_body = valid_body.replace(head[:12], "deadbeef0000")
+    stale_body = _make_report("deadbeef0000", "claude", "peer")
     ok, msg, _ = evaluate_audit_entries(
         head,
         [{"body": stale_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"}],
     )
     assert not ok and "Stale Security Audit" in msg, msg
 
-    # 4. Audit-Status: FAIL blocks merge
-    fail_body = valid_body.replace("`PASS`", "`FAIL`")
+    # 4. Single author audit alone waits for peer
     ok, msg, _ = evaluate_audit_entries(
         head,
-        [{"body": fail_body, "author_association": "COLLABORATOR", "created_at": "2026-12-09T10:00:00Z"}],
+        [{"body": author_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"}],
+    )
+    assert not ok and "Waiting for independent peer" in msg, msg
+
+    # 5. Single peer audit alone waits for author reveal
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [{"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"}],
+    )
+    assert not ok and "Waiting for author" in msg, msg
+
+    # 6. Same provider posting both author and peer does NOT satisfy dual-provider requirement
+    same_provider_peer = _make_report(head[:12], "antigravity", "peer")
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": author_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": same_provider_peer, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+        ],
+    )
+    assert not ok and "Waiting for author" in msg, msg
+
+    # 7. Two distinct providers with same role (both peer, no author) fails
+    second_peer = _make_report(head[:12], "codex", "peer")
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": second_peer, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+        ],
+    )
+    assert not ok and "Waiting for author" in msg, msg
+
+    # 8. Two distinct providers (author + peer) posted by the SAME GitHub OWNER account PASSES
+    ok, msg, url = evaluate_audit_entries(
+        head,
+        [
+            {
+                "body": peer_body,
+                "author_association": "OWNER",
+                "user": {"login": "wmdanor"},
+                "created_at": "2026-12-09T10:00:00Z",
+                "html_url": "https://example.invalid/comment/1",
+            },
+            {
+                "body": author_body,
+                "author_association": "OWNER",
+                "user": {"login": "wmdanor"},
+                "created_at": "2026-12-09T10:05:00Z",
+                "html_url": "https://example.invalid/comment/2",
+            },
+        ],
+    )
+    assert ok and "antigravity" in msg and "claude" in msg and url == "https://example.invalid/comment/2", (ok, msg, url)
+
+    # 9. Audit-Status: FAIL from either provider blocks merge even if the other passed
+    fail_peer = _make_report(head[:12], "claude", "peer", status="FAIL")
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": fail_peer, "author_association": "COLLABORATOR", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": author_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+        ],
     )
     assert not ok and "FAIL" in msg, msg
 
-    # 5. Missing required section blocks merge
-    incomplete_body = valid_body.replace("### Findings\nNone.\n", "")
+    # 10. Newer PASS from peer overrides older FAIL from that same peer
     ok, msg, _ = evaluate_audit_entries(
         head,
-        [{"body": incomplete_body, "author_association": "MEMBER", "created_at": "2026-12-09T10:00:00Z"}],
+        [
+            {"body": fail_peer, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": peer_body, "state": "APPROVED", "author_association": "OWNER", "submitted_at": "2026-12-09T10:05:00Z"},
+            {"body": author_body, "author_association": "OWNER", "created_at": "2026-12-09T10:06:00Z"},
+        ],
+    )
+    assert ok, msg
+
+    # 11. Newer FAIL from peer overrides older PASS from peer
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": author_body, "author_association": "OWNER", "created_at": "2026-12-09T10:02:00Z"},
+            {"body": fail_peer, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+        ],
+    )
+    assert not ok and "FAIL" in msg, msg
+
+    # 12. Missing required section blocks merge
+    incomplete_peer = peer_body.replace("### Findings\nNone.\n", "")
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": incomplete_peer, "author_association": "MEMBER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": author_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+        ],
     )
     assert not ok and "Findings" in msg, msg
 
-    # 6. Valid OWNER issue comment passes
-    ok, msg, url = evaluate_audit_entries(
+    # 13. Missing Audited-By or Audit-Role is rejected
+    no_provider = author_body.replace("- **Audited-By:** `antigravity`\n", "")
+    ok, msg, _ = evaluate_audit_entries(
         head,
-        [
-            {
-                "body": valid_body,
-                "author_association": "OWNER",
-                "created_at": "2026-12-09T10:00:00Z",
-                "html_url": "https://example.invalid/comment/2",
-            }
-        ],
+        [{"body": no_provider, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"}],
     )
-    assert ok and url == "https://example.invalid/comment/2", (ok, msg, url)
+    assert not ok and "Audited-By" in msg, msg
 
-    # 7. Valid APPROVED PR review body passes even if an earlier FAIL comment exists
-    ok, msg, url = evaluate_audit_entries(
+    no_role = author_body.replace("- **Audit-Role:** `author`\n", "")
+    ok, msg, _ = evaluate_audit_entries(
         head,
-        [
-            {"body": fail_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
-            {
-                "body": valid_body,
-                "state": "APPROVED",
-                "author_association": "OWNER",
-                "submitted_at": "2026-12-09T10:05:00Z",
-                "html_url": "https://example.invalid/review/3",
-            },
-        ],
+        [{"body": no_role, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"}],
     )
-    assert ok and url == "https://example.invalid/review/3", (ok, msg, url)
+    assert not ok and "Audit-Role" in msg, msg
 
-    # 8. Newer FAIL overrides older PASS on same SHA
+    # 14. DISMISSED and PENDING PR reviews are ignored (SEC-010)
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
-            {"body": valid_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
-            {"body": fail_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
-        ],
-    )
-    assert not ok and "FAIL" in msg, msg
-
-    # 9. DISMISSED and PENDING PR reviews are ignored and never authorize merge (SEC-010)
-    ok, msg, _ = evaluate_audit_entries(
-        head,
-        [
-            {
-                "body": valid_body,
-                "state": "DISMISSED",
-                "author_association": "OWNER",
-                "submitted_at": "2026-12-09T10:10:00Z",
-            },
-            {
-                "body": valid_body,
-                "state": "PENDING",
-                "author_association": "OWNER",
-                "submitted_at": "2026-12-09T10:11:00Z",
-            },
+            {"body": peer_body, "state": "DISMISSED", "author_association": "OWNER", "submitted_at": "2026-12-09T10:10:00Z"},
+            {"body": author_body, "state": "PENDING", "author_association": "OWNER", "submitted_at": "2026-12-09T10:11:00Z"},
         ],
     )
     assert not ok and "Missing transparent Security Audit" in msg, msg
 
-    # 10. CHANGES_REQUESTED review cannot grant PASS even if template body contains PASS (SEC-010)
+    # 15. CHANGES_REQUESTED review cannot grant PASS (SEC-010)
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
-            {
-                "body": valid_body,
-                "state": "CHANGES_REQUESTED",
-                "author_association": "OWNER",
-                "submitted_at": "2026-12-09T10:12:00Z",
-            }
+            {"body": peer_body, "state": "CHANGES_REQUESTED", "author_association": "OWNER", "submitted_at": "2026-12-09T10:12:00Z"},
+            {"body": author_body, "author_association": "OWNER", "created_at": "2026-12-09T10:13:00Z"},
         ],
     )
     assert not ok and "CHANGES_REQUESTED" in msg, msg
 
-    # 11. Audit templates inside fenced code blocks (``` / ~~~) or blockquotes (>) are ignored (SEC-010)
-    fenced_body = f"Example template:\n```markdown\n{valid_body}\n```\n"
-    tilde_body = f"Example template:\n~~~\n{valid_body}\n~~~\n"
-    quoted_body = "\n".join(f"> {line}" for line in valid_body.splitlines())
+    # 16. Fenced code blocks and blockquotes are ignored (SEC-010)
+    fenced_body = f"Example:\n```markdown\n{peer_body}\n```\n"
+    tilde_body = f"Example:\n~~~\n{peer_body}\n~~~\n"
+    quoted_body = "\n".join(f"> {line}" for line in peer_body.splitlines())
     for non_auth_body in (fenced_body, tilde_body, quoted_body):
         ok, msg, _ = evaluate_audit_entries(
             head,
@@ -369,43 +711,145 @@ def run_self_test() -> int:
         )
         assert not ok and "Missing transparent Security Audit" in msg, msg
 
-    # 12. Prose mentioning keywords without Markdown ### headings is rejected (SEC-010)
-    prose_only_body = (
+    # 17. Prose without ### headings is rejected (SEC-010)
+    prose_only = (
         "<!-- security-audit-report -->\n"
         f"- **Audited-Commit:** `{head}`\n"
+        "- **Audited-By:** `claude`\n"
+        "- **Audit-Role:** `peer`\n"
         "- **Audit-Status:** `PASS`\n"
-        "We checked scope, secret memory, input validation, regression test, and findings in one sentence.\n"
+        "Checked scope, secret memory, input validation, regression test, and findings.\n"
     )
     ok, msg, _ = evaluate_audit_entries(
         head,
-        [{"body": prose_only_body, "author_association": "OWNER", "created_at": "2026-12-09T10:16:00Z"}],
+        [{"body": prose_only, "author_association": "OWNER", "created_at": "2026-12-09T10:16:00Z"}],
     )
     assert not ok and "missing required section" in msg, msg
 
-    # 13. Short <12-char commit SHA prefixes are rejected (SEC-010)
-    short_sha_body = valid_body.replace(head[:12], head[:7])
+    # 18. Short <12-char commit SHA prefixes are rejected (SEC-010)
+    short_sha_body = peer_body.replace(head[:12], head[:7])
     ok, msg, _ = evaluate_audit_entries(
         head,
         [{"body": short_sha_body, "author_association": "OWNER", "created_at": "2026-12-09T10:17:00Z"}],
     )
     assert not ok and "12-40 hex" in msg, msg
 
-    # 14. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
-    assert should_ignore_status_forbidden("pull_request", 403)
+    # 19. Cryptographic commit-reveal verification PASSES (including code block inside sealed report)
+    nonce = "0123456789abcdef0123456789abcdef"
+    sealed_report_with_code = _make_report(
+        head,
+        "antigravity",
+        "author",
+        extra_sections="\n```text\npytest: 19 passed\n```\n",
+    )
+    digest = compute_commitment_digest(nonce, sealed_report_with_code)
+    handoff_comment = (
+        f"<!-- agent-handoff:v1\n"
+        f"id: pr1-r1\n"
+        f"from: antigravity\n"
+        f"to: claude\n"
+        f"author: antigravity\n"
+        f"head_sha: {head}\n"
+        f"status: waiting_for_peer\n"
+        f"author_audit_commitment: sha256:{digest}\n"
+        f"-->\n"
+        "Ready for blind peer review and security audit."
+    )
+    revealed_author_comment = (
+        f"- **Audit-Commitment-Nonce:** `{nonce}`\n\n"
+        f"<!-- sealed-audit-start -->\n{sealed_report_with_code.strip()}\n<!-- sealed-audit-end -->\n"
+    )
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": handoff_comment, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+            {"body": revealed_author_comment, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
+        ],
+    )
+    assert ok and "[commitment verified]" in msg, msg
 
-    # 15. Never ignore 403 on issue_comment/pull_request_review/unknown event or non-403 HTTP errors
+    # 20. Tampering with revealed author audit after commitment FAILS
+    tampered_reveal = revealed_author_comment.replace("None.", "Fixed after reading peer.")
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": handoff_comment, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+            {"body": tampered_reveal, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
+        ],
+    )
+    assert not ok and "commitment mismatch" in msg, msg
+
+    # 21. Sealing a dummy string while placing real audit text outside sealed markers FAILS
+    dummy_digest = compute_commitment_digest(nonce, "dummy text")
+    dummy_handoff = handoff_comment.replace(digest, dummy_digest)
+    dummy_reveal = (
+        f"{author_body}\n"
+        f"- **Audit-Commitment-Nonce:** `{nonce}`\n"
+        "<!-- sealed-audit-start -->\ndummy text\n<!-- sealed-audit-end -->\n"
+    )
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": dummy_handoff, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+            {"body": dummy_reveal, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
+        ],
+    )
+    assert not ok and "does not match PASS audit report" in msg, msg
+
+    # 22. Sealing a peer-role report while claiming author role outside sealed markers FAILS
+    peer_digest = compute_commitment_digest(nonce, peer_body)
+    wrong_role_handoff = handoff_comment.replace(digest, peer_digest)
+    wrong_role_reveal = (
+        f"{author_body}\n"
+        f"- **Audit-Commitment-Nonce:** `{nonce}`\n"
+        f"<!-- sealed-audit-start -->\n{peer_body.strip()}\n<!-- sealed-audit-end -->\n"
+    )
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": wrong_role_handoff, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+            {"body": wrong_role_reveal, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
+        ],
+    )
+    assert not ok and "does not match PASS audit report" in msg, msg
+
+    # 23. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
+    assert should_ignore_status_forbidden("pull_request", 403)
     assert not should_ignore_status_forbidden("issue_comment", 403)
     assert not should_ignore_status_forbidden("pull_request_review", 403)
     assert not should_ignore_status_forbidden("pull_request", 500)
     assert not should_ignore_status_forbidden("", 403)
 
-    print("PASS: check-pr-security-audit.py --self-test (15/15 cases).")
+    print("PASS: check-pr-security-audit.py --self-test (23/23 cases).")
     return 0
 
 
-def main() -> int:
-    if "--self-test" in sys.argv[1:]:
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="KeePassWM Dual-Provider PR Security Audit Gate")
+    parser.add_argument("--self-test", action="store_true", help="Run offline self-test suite")
+    parser.add_argument("--seal", metavar="FILE", help="Seal an audit markdown file (or '-' for stdin) and print JSON")
+    parser.add_argument("--verify-seal", metavar="FILE", help="Verify an audit markdown file against nonce and commitment")
+    parser.add_argument("--nonce", default="", help="Hex nonce for --verify-seal")
+    parser.add_argument("--commitment", default="", help="sha256:<hex> commitment for --verify-seal")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.self_test:
         return run_self_test()
+    if args.seal:
+        return seal_file_cli(args.seal)
+    if args.verify_seal:
+        if not args.nonce or not args.commitment:
+            print("ERROR: --verify-seal requires --nonce and --commitment.", file=sys.stderr)
+            return 2
+        return verify_seal_cli(args.verify_seal, args.nonce, args.commitment)
 
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -445,7 +889,7 @@ def main() -> int:
             print(
                 f"Notice: GITHUB_TOKEN lacks statuses:write on {event_name} (e.g. fork PR); "
                 f"required '{CONTEXT_NAME}' status remains unset/pending (fail-closed) "
-                "until an authorized maintainer posts a transparent security audit comment or review."
+                "until authorized dual-provider security audits are posted."
             )
             print(f"[{CONTEXT_NAME}] (not posted) -> {status_payload['state']}: {status_payload['description']}")
             if not passed:
