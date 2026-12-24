@@ -43,6 +43,7 @@ jobs:
           cmake \
           libbotan-2-dev \
           libkeyutils-dev \
+          libssl-dev \
           libminizip-dev \
           libpcsclite-dev \
           libqrencode-dev \

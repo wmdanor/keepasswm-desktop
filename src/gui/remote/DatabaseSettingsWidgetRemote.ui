@@ -48,7 +48,7 @@
    <item>
     <widget class="QGroupBox" name="syncCommandsGroupBox">
      <property name="title">
-      <string>Sync Commands</string>
+      <string>Sync Targets</string>
      </property>
      <layout class="QHBoxLayout" name="horizontalLayout">
       <item>
@@ -93,7 +93,7 @@
       </sizepolicy>
      </property>
      <property name="title">
-      <string>Command Settings</string>
+      <string>Target Settings</string>
      </property>
      <layout class="QVBoxLayout" name="verticalLayout_3">
       <property name="sizeConstraint">
@@ -122,7 +122,159 @@
           </item>
          </layout>
         </item>
+        <item row="1" column="0">
+         <widget class="QLabel" name="connectionLabel">
+          <property name="text">
+           <string>Connection</string>
+          </property>
+         </widget>
+        </item>
         <item row="1" column="1">
+         <widget class="QComboBox" name="connectionComboBox">
+          <property name="accessibleName">
+           <string>Connection</string>
+          </property>
+          <item>
+           <property name="text">
+            <string>SFTP server</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>Custom commands</string>
+           </property>
+          </item>
+         </widget>
+        </item>
+        <item row="2" column="1">
+         <widget class="QWidget" name="sftpWidget" native="true">
+          <layout class="QGridLayout" name="sftpLayout">
+           <property name="leftMargin">
+            <number>0</number>
+           </property>
+           <property name="rightMargin">
+            <number>0</number>
+           </property>
+           <item row="0" column="0">
+            <widget class="QLabel" name="sftpHostLabel">
+             <property name="text">
+              <string>Server:</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="1">
+            <layout class="QHBoxLayout" name="sftpHostLayout" stretch="1,0,0">
+             <item>
+              <widget class="QLineEdit" name="sftpHost">
+               <property name="accessibleName">
+                <string>Server</string>
+               </property>
+               <property name="placeholderText">
+                <string>e.g.: example.com</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLabel" name="sftpPortLabel">
+               <property name="text">
+                <string>Port:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QSpinBox" name="sftpPort">
+               <property name="accessibleName">
+                <string>Port</string>
+               </property>
+               <property name="minimum">
+                <number>1</number>
+               </property>
+               <property name="maximum">
+                <number>65535</number>
+               </property>
+               <property name="value">
+                <number>22</number>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </item>
+           <item row="1" column="0">
+            <widget class="QLabel" name="sftpUserLabel">
+             <property name="text">
+              <string>User:</string>
+             </property>
+            </widget>
+           </item>
+           <item row="1" column="1">
+            <widget class="QLineEdit" name="sftpUser">
+             <property name="accessibleName">
+              <string>User</string>
+             </property>
+            </widget>
+           </item>
+           <item row="2" column="0">
+            <widget class="QLabel" name="sftpKeyLabel">
+             <property name="text">
+              <string>SSH key:</string>
+             </property>
+            </widget>
+           </item>
+           <item row="2" column="1">
+            <widget class="QComboBox" name="sftpKey">
+             <property name="accessibleName">
+              <string>SSH key</string>
+             </property>
+             <property name="toolTip">
+              <string>An entry of this database with an SSH key. The key is only used inside KeePassWM and never asks for confirmation here.</string>
+             </property>
+            </widget>
+           </item>
+           <item row="3" column="0">
+            <widget class="QLabel" name="sftpPathLabel">
+             <property name="text">
+              <string>Path:</string>
+             </property>
+            </widget>
+           </item>
+           <item row="3" column="1">
+            <layout class="QHBoxLayout" name="sftpPathLayout">
+             <item>
+              <widget class="QLineEdit" name="sftpPath">
+               <property name="accessibleName">
+                <string>Path of the database on the server</string>
+               </property>
+               <property name="placeholderText">
+                <string>e.g.: /keepass/Passwords.kdbx</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QPushButton" name="testSftpButton">
+               <property name="text">
+                <string>Test</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </item>
+           <item row="4" column="0" colspan="2">
+            <spacer name="sftpSpacer">
+             <property name="orientation">
+              <enum>Qt::Vertical</enum>
+             </property>
+             <property name="sizeHint" stdset="0">
+              <size>
+               <width>20</width>
+               <height>0</height>
+              </size>
+             </property>
+            </spacer>
+           </item>
+          </layout>
+         </widget>
+        </item>
+        <item row="3" column="1">
          <widget class="QTabWidget" name="commandTabWidget">
           <property name="currentIndex">
            <number>0</number>

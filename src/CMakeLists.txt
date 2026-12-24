@@ -337,7 +337,8 @@ set(keeshare_LIB keeshare)
 
 add_subdirectory(sshagent)
 if(KPXC_FEATURE_SSHAGENT)
-    set(sshagent_LIB sshagent)
+    set(sshagent_LIB sshagent ssh::ssh)
+    list(APPEND gui_SOURCES gui/remote/SftpConnection.cpp)
 endif()
 
 add_subdirectory(fdosecrets)

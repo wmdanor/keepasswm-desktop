@@ -79,6 +79,7 @@ jobs:
             libpcsclite-dev \
             libusb-1.0-0-dev \
             libkeyutils-dev \
+            libssl-dev \
             libreadline-dev \
             qt6-base-dev \
             qt6-base-dev-tools \
@@ -89,7 +90,8 @@ jobs:
             xauth \
             xclip \
             xdotool \
-            dbus-x11
+            dbus-x11 \
+            openssh-server
 
       - name: Restore ccache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

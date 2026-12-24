@@ -270,8 +270,8 @@ Merger::resolveGroupConflict(const MergeContext& context, const Group* sourceChi
     const QDateTime timeExisting = targetChildGroup->timeInfo().lastModificationTime();
     const QDateTime timeOther = sourceChildGroup->timeInfo().lastModificationTime();
 
-    // only if the other group is newer, update the existing one.
-    if (timeExisting < timeOther) {
+    // only if the other group is newer, update the existing one. A saved database has no milliseconds.
+    if (compare(timeExisting, timeOther, CompareItemIgnoreMilliseconds) < 0) {
         QStringList modifications;
         auto updateIfNecessary = [&modifications, this](const auto& targetValue,
                                                         const auto& sourceValue,
