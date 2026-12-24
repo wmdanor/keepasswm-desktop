@@ -117,7 +117,7 @@ Valid `status` values:
    - **If `risk: full`, Round 1:** Perform a full blind code review and blind `## Security Audit`.
    - **If `risk: full`, Round 2+:** Review `git diff <previous_head_sha>..<head_sha>` and verify every earlier finding/comment was addressed or replied to (do not re-audit untouched code). Once all High/Medium findings are resolved, run **one full check of the final commit** (`git diff <base>..<head_sha>`) before issuing final `PASS`.
 4. Mark `Audit-Status: FAIL` **only** for unresolved **High** or **Medium** findings. Low/Informational findings do not block `PASS`.
-5. Post review comments + `## Security Audit`, then post `<!-- agent-handoff:v1 ... -->` (`status: peer_done`) and swap label `action-required:<peer>` → `action-required:<author>`.
+5. Post code review comments + `## Security Audit` (always post `## Security Audit` as a PR **issue comment**, not inside a PR review, because GitHub's REST API omits `updated_at` on PR reviews), then post `<!-- agent-handoff:v1 ... -->` (`status: peer_done`) and swap label `action-required:<peer>` → `action-required:<author>`.
    - *(Shortcut for `risk: light` when `Audit-Status: PASS` and no comments need author action: peer may hand straight to `action-required:human` with the short maintainer summary.)*
 
 ### Step 3 — Author Reveals Sealed Audit, Addresses Feedback, or Hands to Human

@@ -176,6 +176,9 @@ def parse_iso_timestamp(ts: str) -> Optional[datetime]:
 
 
 GOVERNANCE_DOCS_LOWER = {p.lower() for p in GOVERNANCE_DOCS}
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+TEST_BUILD_FILE_NAMES = {"cmakelists.txt", "makefile", "package.json", "package-lock.json"}
+TEST_BUILD_FILE_EXTS = (".csproj", ".targets", ".props", ".cmake", ".sln", ".sh", ".py", ".mjs", ".cjs")
 
 
 def extract_changed_paths(
@@ -213,13 +216,17 @@ def classify_pr_risk(changed_files: Optional[List[str]]) -> str:
         norm = posixpath.normpath(raw_path.replace("\\", "/").lstrip("/"))
         if not norm or norm.startswith("..") or "/../" in norm:
             return "full"
-        if norm.lower() in GOVERNANCE_DOCS_LOWER:
+        lower = norm.lower()
+        if lower in GOVERNANCE_DOCS_LOWER:
             return "full"
         if norm in LIGHT_ROOT_DOCS:
             continue
-        if norm.startswith("docs/") and norm.lower().endswith(".md"):
+        if norm.startswith("docs/") and lower.endswith(".md"):
             continue
         if any(norm.startswith(prefix) for prefix in LIGHT_TEST_PREFIXES):
+            base = posixpath.basename(lower)
+            if base in TEST_BUILD_FILE_NAMES or base.endswith(TEST_BUILD_FILE_EXTS):
+                return "full"
             continue
         return "full"
 
@@ -563,7 +570,7 @@ def validate_single_report(
     review_state: str,
     risk_tier: str,
     expected_commitment: Optional[Tuple[str, str, str, Optional[str]]],
-    independent_peer_entries: List[Dict[str, Any]],
+    independent_peer_pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]],
     earliest_author_entry: Optional[Dict[str, Any]],
 ) -> Optional[str]:
     """Validate one provider's latest report on `head_sha`. Return error string or None if PASS."""
@@ -612,16 +619,24 @@ def validate_single_report(
 
         author_reveal_entry = earliest_author_entry or entry
         author_created_dt = parse_iso_timestamp(_entry_created_timestamp(author_reveal_entry))
-        for peer_entry in independent_peer_entries:
-            peer_created_dt = parse_iso_timestamp(_entry_created_timestamp(peer_entry))
-            peer_updated_dt = _entry_updated_dt(peer_entry)
-            if peer_created_dt is None or author_created_dt is None:
+        for earliest_peer, latest_peer in independent_peer_pairs:
+            if "state" in latest_peer:
+                return f"Full-mode peer audit for {short_head} must be an issue comment (PR reviews omit updated_at)."
+            earliest_peer_dt = parse_iso_timestamp(_entry_created_timestamp(earliest_peer))
+            latest_peer_dt = parse_iso_timestamp(_entry_created_timestamp(latest_peer))
+            latest_peer_updated_dt = _entry_updated_dt(latest_peer)
+            if (
+                earliest_peer_dt is None
+                or latest_peer_dt is None
+                or latest_peer_updated_dt is None
+                or author_created_dt is None
+            ):
                 return f"Missing timestamps to verify blind audit order for {short_head}."
-            if commit_created_dt > peer_created_dt:
+            if commit_created_dt > earliest_peer_dt:
                 return f"Author audit commitment was posted after peer audit for {short_head}."
-            if author_created_dt <= peer_created_dt:
+            if author_created_dt <= earliest_peer_dt or author_created_dt <= latest_peer_dt:
                 return f"Author audit was revealed before peer audit posted for {short_head}."
-            if peer_updated_dt is not None and peer_updated_dt > author_created_dt:
+            if latest_peer_updated_dt > author_created_dt:
                 return f"Peer audit was edited after author reveal for {short_head}."
 
         nonce_matches = _unique_normalized_matches(NONCE_LINE_RE, sanitized_body)
@@ -810,10 +825,11 @@ def evaluate_audit_entries(
     passing_peers: List[str] = []
     newest_url: Optional[str] = current_head_reports[0][0].get("html_url")
 
-    for provider, (role, entry, sanitized_body, ended_unclosed, review_state) in latest_by_provider.items():
-        independent_peer_entries = [
-            earliest_peer_by_provider[peer_prov]
-            for peer_prov, (peer_role, _, _, _, _) in latest_by_provider.items()
+    ordered_providers = sorted(latest_by_provider.items(), key=lambda kv: 0 if kv[1][0] == "peer" else 1)
+    for provider, (role, entry, sanitized_body, ended_unclosed, review_state) in ordered_providers:
+        independent_peer_pairs = [
+            (earliest_peer_by_provider[peer_prov], peer_latest_entry)
+            for peer_prov, (peer_role, peer_latest_entry, _, _, _) in latest_by_provider.items()
             if peer_role == "peer" and peer_prov != provider and peer_prov in earliest_peer_by_provider
         ]
         err = validate_single_report(
@@ -826,7 +842,7 @@ def evaluate_audit_entries(
             review_state,
             risk_tier,
             expected_commitment,
-            independent_peer_entries,
+            independent_peer_pairs,
             earliest_author_by_provider.get(provider),
         )
         if err is not None:
@@ -1414,14 +1430,42 @@ def run_self_test() -> int:
     ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, unclosed_malformed])
     assert not ok and "Blocking Security Audit" in msg, msg
 
-    # 30. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
+    # 30. Post-reveal new peer PASS comment after earlier peer FAIL/stub FAILS (M1)
+    early_peer_fail = {
+        "body": _make_report(head, "claude", "peer", status="FAIL"),
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:02:00Z",
+        "updated_at": "2026-12-09T10:02:00Z",
+    }
+    post_reveal_peer_pass = {
+        "body": peer_body,
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:12:00Z",
+        "updated_at": "2026-12-09T10:12:00Z",
+    }
+    ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, early_peer_fail, reveal_entry, post_reveal_peer_pass])
+    assert not ok and "revealed before peer audit" in msg, msg
+
+    # 31. Full-mode peer audit submitted as PR review (omits updated_at) FAILS (M2), and test build files require full (L1)
+    pr_review_peer = {
+        "body": peer_body,
+        "state": "APPROVED",
+        "author_association": "OWNER",
+        "submitted_at": "2026-12-09T10:05:00Z",
+    }
+    ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, pr_review_peer, reveal_entry])
+    assert not ok and "must be an issue comment" in msg, msg
+    assert classify_pr_risk(["tests/CMakeLists.txt"]) == "full"
+    assert classify_pr_risk(["src/Kp2aModern.Tests/Kp2aModern.Tests.csproj"]) == "full"
+
+    # 32. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
     assert should_ignore_status_forbidden("pull_request", 403)
     assert not should_ignore_status_forbidden("issue_comment", 403)
     assert not should_ignore_status_forbidden("pull_request_review", 403)
     assert not should_ignore_status_forbidden("pull_request", 500)
     assert not should_ignore_status_forbidden("", 403)
 
-    print("PASS: check-pr-security-audit.py --self-test (30/30 test groups).")
+    print("PASS: check-pr-security-audit.py --self-test (32/32 test groups).")
     return 0
 
 
@@ -1457,6 +1501,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not repo or not token or not pr_number:
         print("ERROR: GITHUB_REPOSITORY, GITHUB_TOKEN, and PR_NUMBER are required.", file=sys.stderr)
+        return 2
+    if not REPO_NAME_RE.match(repo):
+        print(f"ERROR: GITHUB_REPOSITORY must be owner/repo format (got '{repo}').", file=sys.stderr)
         return 2
     if not (pr_number.isascii() and pr_number.isdigit()):
         print(f"ERROR: PR_NUMBER must be ASCII digits (got '{pr_number}').", file=sys.stderr)
