@@ -7,7 +7,7 @@ maintainers/collaborators for the exact current HEAD commit SHA from at least
 two distinct providers covering both roles (`author` + `peer`), even when both
 providers post through the same GitHub user account.
 
-When an authorized `<!-- agent-handoff:v1 ... -->` comment pre-commits an
+When an authorized `<!-- agent-handoff:v1 ... -->` issue comment pre-commits an
 `author_audit_commitment: sha256:<hex>` for the current HEAD SHA, the author's
 revealed report must include a matching `Audit-Commitment-Nonce` and
 `<!-- sealed-audit-start -->...<!-- sealed-audit-end -->` block verified in
@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 CONTEXT_NAME = "security-audit/transparent-review"
 AUTHORIZED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
 
 REPORT_MARKER_RE = re.compile(
     r"(?:^[ ]{0,3}<!--\s*security-audit-report\s*-->[ \t]*$|^[ ]{0,3}##\s*Security Audit\b)",
@@ -58,10 +59,10 @@ NONCE_LINE_RE = re.compile(
     r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audit-Commitment-Nonce\*{0,2}\s*:\s*\*{0,2}\s*`?([0-9a-fA-F]{16,128})`?\*{0,2}[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
+FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
-HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
 EXACT_REPORT_COMMENT_RE = re.compile(r"^\s*security-audit-report\s*$", re.IGNORECASE)
-HANDOFF_COMMENT_PREFIX_RE = re.compile(r"^\s*agent-handoff:v1\s*\n", re.IGNORECASE)
+HANDOFF_COMMENT_PREFIX_RE = re.compile(r"^\s*agent-handoff:v1\s*(?:\n|$)", re.IGNORECASE)
 
 HANDOFF_BLOCK_RE = re.compile(r"<!--\s*agent-handoff:v1\s*\n(.*?)-->", re.IGNORECASE | re.DOTALL)
 HANDOFF_SHA_RE = re.compile(r"^[ \t]*head_sha\s*:\s*`?([0-9a-fA-F]{12,40})`?[ \t]*$", re.IGNORECASE | re.MULTILINE)
@@ -130,17 +131,38 @@ def parse_iso_timestamp(ts: str) -> Optional[datetime]:
 
 
 def strip_non_authoritative_markdown(body: str, *, preserve_handoff: bool = False) -> str:
-    """Strip fenced code blocks, indented code blocks, blockquotes, and non-marker HTML comments."""
+    """Single-pass CommonMark-ordered stripper for fences, indented code, quotes, and HTML comments.
+
+    Respects whichever construct opens first (fenced code block vs HTML comment) so
+    a fence marker inside an HTML comment cannot desync fence state and vice versa.
+    Unclosed `<!--` comments discard the remainder of the body (fail closed).
+    """
     cleaned_lines: List[str] = []
     fence_char: Optional[str] = None
     fence_len = 0
+    in_html_comment = False
+    keep_html_comment = False
+    html_buf: List[str] = []
+
+    def _should_keep_comment(inner: str) -> bool:
+        if EXACT_REPORT_COMMENT_RE.match(inner):
+            return True
+        if preserve_handoff and HANDOFF_COMMENT_PREFIX_RE.match(inner):
+            return True
+        return False
 
     for raw_line in body.splitlines():
-        if fence_char is None:
+        if fence_char is not None:
+            close_match = FENCE_CLOSE_RE.match(raw_line)
+            if close_match and close_match.group(1)[0] == fence_char and len(close_match.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
+            continue
+
+        if not in_html_comment:
             if raw_line.startswith("\t") or raw_line.startswith("    "):
                 continue
-            stripped = raw_line.lstrip(" ")
-            if stripped.startswith(">"):
+            if raw_line.lstrip(" ").startswith(">"):
                 continue
             open_match = FENCE_OPEN_RE.match(raw_line)
             if open_match:
@@ -148,37 +170,66 @@ def strip_non_authoritative_markdown(body: str, *, preserve_handoff: bool = Fals
                 fence_char = token[0]
                 fence_len = len(token)
                 continue
-            cleaned_lines.append(raw_line)
-        else:
-            close_match = FENCE_CLOSE_RE.match(raw_line)
-            if close_match and close_match.group(1)[0] == fence_char and len(close_match.group(1)) >= fence_len:
-                fence_char = None
-                fence_len = 0
-            continue
 
-    joined = "\n".join(cleaned_lines)
+        # Scan the line for HTML comment boundaries (`<!--` / `-->`)
+        pos = 0
+        out_parts: List[str] = []
+        line_len = len(raw_line)
+        while pos < line_len:
+            if in_html_comment:
+                end_idx = raw_line.find("-->", pos)
+                if end_idx == -1:
+                    if keep_html_comment:
+                        html_buf.append(raw_line[pos:])
+                    pos = line_len
+                else:
+                    if keep_html_comment:
+                        html_buf.append(raw_line[pos:end_idx])
+                        out_parts.append("<!--" + "\n".join(html_buf) + "-->")
+                    in_html_comment = False
+                    keep_html_comment = False
+                    html_buf = []
+                    pos = end_idx + 3
+            else:
+                start_idx = raw_line.find("<!--", pos)
+                if start_idx == -1:
+                    out_parts.append(raw_line[pos:])
+                    pos = line_len
+                else:
+                    out_parts.append(raw_line[pos:start_idx])
+                    after_open = start_idx + 4
+                    end_idx = raw_line.find("-->", after_open)
+                    if end_idx != -1:
+                        inner = raw_line[after_open:end_idx]
+                        if _should_keep_comment(inner):
+                            out_parts.append(raw_line[start_idx : end_idx + 3])
+                        pos = end_idx + 3
+                    else:
+                        in_html_comment = True
+                        rest = raw_line[after_open:]
+                        keep_html_comment = bool(preserve_handoff and HANDOFF_COMMENT_PREFIX_RE.match(rest))
+                        html_buf = [rest] if keep_html_comment else []
+                        pos = line_len
 
-    def _filter_html_comment(match: re.Match[str]) -> str:
-        inner = match.group(1)
-        if EXACT_REPORT_COMMENT_RE.match(inner):
-            return match.group(0)
-        if preserve_handoff and HANDOFF_COMMENT_PREFIX_RE.match(inner):
-            return match.group(0)
-        return ""
+        emitted = "".join(out_parts)
+        if emitted or (not in_html_comment and raw_line == ""):
+            cleaned_lines.append(emitted)
 
-    return HTML_COMMENT_RE.sub(_filter_html_comment, joined)
+    # Unclosed HTML comments are intentionally dropped (fail-closed)
+    return "\n".join(cleaned_lines)
 
 
 def extract_sealed_payload(raw_body: str) -> Optional[str]:
     """Extract raw verbatim lines between top-level sealed-audit markers.
 
-    Markers inside outer fenced code blocks, indented code blocks, or blockquotes
-    are ignored. Inner fenced code blocks inside an authentic sealed report are
-    tracked so a literal sealed-end example inside a code block cannot truncate
-    the payload early.
+    Markers inside outer fenced code blocks, indented code blocks, blockquotes,
+    or outer non-marker HTML comments are ignored. Inner fenced code blocks
+    inside an authentic sealed report are tracked so a literal sealed-end
+    example inside a code block cannot truncate the payload early.
     """
     fence_char: Optional[str] = None
     fence_len = 0
+    in_outer_html_comment = False
     capturing = False
     inner_fence_char: Optional[str] = None
     inner_fence_len = 0
@@ -206,63 +257,133 @@ def extract_sealed_payload(raw_body: str) -> Optional[str]:
             captured.append(raw_line)
             continue
 
-        if fence_char is None:
-            if raw_line.startswith("\t") or raw_line.startswith("    "):
-                continue
-            stripped = raw_line.lstrip(" ")
-            if stripped.startswith(">"):
-                continue
-            open_match = FENCE_OPEN_RE.match(raw_line)
-            if open_match:
-                token = open_match.group(1)
-                fence_char = token[0]
-                fence_len = len(token)
-                continue
-            if SEALED_START_RE.match(raw_line):
-                capturing = True
-                inner_fence_char = None
-                inner_fence_len = 0
-                captured = []
-        else:
+        if fence_char is not None:
             close_match = FENCE_CLOSE_RE.match(raw_line)
             if close_match and close_match.group(1)[0] == fence_char and len(close_match.group(1)) >= fence_len:
                 fence_char = None
                 fence_len = 0
+            continue
+
+        if in_outer_html_comment:
+            if "-->" in raw_line:
+                in_outer_html_comment = False
+            continue
+
+        if raw_line.startswith("\t") or raw_line.startswith("    "):
+            continue
+        if raw_line.lstrip(" ").startswith(">"):
+            continue
+        open_match = FENCE_OPEN_RE.match(raw_line)
+        if open_match:
+            token = open_match.group(1)
+            fence_char = token[0]
+            fence_len = len(token)
+            continue
+        if SEALED_START_RE.match(raw_line):
+            capturing = True
+            inner_fence_char = None
+            inner_fence_len = 0
+            captured = []
+            continue
+        # Track unclosed outer HTML comments so markers hidden inside <!-- ... --> are ignored
+        pos = 0
+        while True:
+            start_idx = raw_line.find("<!--", pos)
+            if start_idx == -1:
+                break
+            end_idx = raw_line.find("-->", start_idx + 4)
+            if end_idx == -1:
+                in_outer_html_comment = True
+                break
+            pos = end_idx + 3
 
     return None
 
 
-def _entry_timestamp(item: Dict[str, Any]) -> str:
-    return str(item.get("updated_at") or item.get("submitted_at") or item.get("created_at") or "")
+def _entry_timestamp_dt(item: Dict[str, Any]) -> datetime:
+    raw = str(item.get("updated_at") or item.get("submitted_at") or item.get("created_at") or "")
+    return parse_iso_timestamp(raw) or EPOCH_MIN
 
 
 def _entry_created_timestamp(item: Dict[str, Any]) -> str:
     return str(item.get("created_at") or item.get("submitted_at") or item.get("updated_at") or "")
 
 
-def extract_earliest_commitment(head_sha: str, entries: List[Dict[str, Any]]) -> Optional[Tuple[str, str, str]]:
-    """Return `(sha256_hex, created_ts, updated_ts)` for earliest authorized handoff commitment on `head_sha`."""
-    chronological = sorted(entries, key=_entry_created_timestamp)
+def _entry_created_dt(item: Dict[str, Any]) -> datetime:
+    return parse_iso_timestamp(_entry_created_timestamp(item)) or EPOCH_MIN
+
+
+def inspect_handoff_commitments(
+    head_sha: str,
+    entries: List[Dict[str, Any]],
+) -> Tuple[Optional[Tuple[str, str, str]], Optional[Tuple[str, Optional[str]]]]:
+    """Inspect authorized issue-comment handoffs for `head_sha`.
+
+    Returns `(earliest_commitment, tamper_error)`.
+    - PR review objects (`"state" in entry`) are skipped because GitHub's PR
+      Reviews REST API omits `updated_at` and cannot detect body edits.
+    - If *any* authorized `agent-handoff:v1` issue comment matching `head_sha`
+      was edited after creation (`updated_dt > created_dt`), fail closed to
+      block edit-to-strip commitment tampering.
+    - If a commitment comment lacks a parseable `created_at` or `updated_at`,
+      fail closed.
+    """
+    chronological = sorted(entries, key=_entry_created_dt)
     head_lower = head_sha.lower()
+    short_head = head_sha[:7].lower()
+    earliest_commitment: Optional[Tuple[str, str, str]] = None
 
     for entry in chronological:
-        review_state = str(entry.get("state") or "").strip().upper()
-        if review_state in IGNORED_REVIEW_STATES:
+        if "state" in entry:
             continue
         assoc = str(entry.get("author_association") or "NONE").upper()
         if assoc not in AUTHORIZED_ASSOCIATIONS:
             continue
         sanitized = strip_non_authoritative_markdown(entry.get("body") or "", preserve_handoff=True)
+        matched_head_handoff = False
+        commitment_hex: Optional[str] = None
         for block in HANDOFF_BLOCK_RE.findall(sanitized):
             sha_m = HANDOFF_SHA_RE.search(block)
-            com_m = HANDOFF_COMMITMENT_RE.search(block)
-            if not sha_m or not com_m:
+            if not sha_m or not head_lower.startswith(sha_m.group(1).lower()):
                 continue
-            if head_lower.startswith(sha_m.group(1).lower()):
-                created_ts = _entry_created_timestamp(entry)
-                updated_ts = str(entry.get("updated_at") or "")
-                return com_m.group(1).lower(), created_ts, updated_ts
-    return None
+            matched_head_handoff = True
+            com_m = HANDOFF_COMMITMENT_RE.search(block)
+            if com_m and commitment_hex is None:
+                commitment_hex = com_m.group(1).lower()
+
+        if not matched_head_handoff:
+            continue
+
+        created_ts = str(entry.get("created_at") or "")
+        updated_ts = str(entry.get("updated_at") or "")
+        created_dt = parse_iso_timestamp(created_ts)
+        updated_dt = parse_iso_timestamp(updated_ts)
+
+        if created_dt is not None and updated_dt is not None and updated_dt > created_dt:
+            return None, (
+                f"Handoff comment for {short_head} was edited after creation; post a fresh unedited handoff.",
+                entry.get("html_url"),
+            )
+
+        if commitment_hex is not None:
+            if created_dt is None or updated_dt is None:
+                return None, (
+                    f"Author audit commitment comment for {short_head} is missing valid created_at/updated_at timestamps.",
+                    entry.get("html_url"),
+                )
+            if earliest_commitment is None:
+                earliest_commitment = (commitment_hex, created_ts, updated_ts)
+
+    return earliest_commitment, None
+
+
+def _unique_normalized_matches(pattern: re.Pattern[str], text: str, *, upper: bool = False) -> List[str]:
+    values: List[str] = []
+    for raw in pattern.findall(text):
+        norm = raw.upper() if upper else raw.lower()
+        if norm not in values:
+            values.append(norm)
+    return values
 
 
 def validate_single_report(
@@ -278,13 +399,24 @@ def validate_single_report(
     """Validate one provider's latest report on `head_sha`. Return error string or None if PASS."""
     short_head = head_sha[:7].lower()
 
-    status_match = STATUS_LINE_RE.search(sanitized_body)
-    if not status_match:
+    statuses = _unique_normalized_matches(STATUS_LINE_RE, sanitized_body, upper=True)
+    if not statuses:
         return f"Security Audit by '{provider}' for {short_head} is missing 'Audit-Status: PASS|FAIL'."
+    non_pass = [s for s in statuses if s != "PASS"]
+    if non_pass:
+        return f"Security Audit by '{provider}' for {short_head} reported Audit-Status: {non_pass[0]}."
 
-    verdict = status_match.group(1).upper()
-    if verdict != "PASS":
-        return f"Security Audit by '{provider}' for {short_head} reported Audit-Status: {verdict}."
+    commits = _unique_normalized_matches(COMMIT_LINE_RE, sanitized_body)
+    if any(not head_sha.lower().startswith(c) for c in commits):
+        return f"Security Audit by '{provider}' contains conflicting 'Audited-Commit' values for {short_head}."
+
+    providers = _unique_normalized_matches(PROVIDER_LINE_RE, sanitized_body)
+    if len(providers) != 1:
+        return f"Security Audit by '{provider}' contains conflicting 'Audited-By' values for {short_head}."
+
+    roles = _unique_normalized_matches(ROLE_LINE_RE, sanitized_body)
+    if len(roles) != 1:
+        return f"Security Audit by '{provider}' contains conflicting 'Audit-Role' values for {short_head}."
 
     if review_state == "CHANGES_REQUESTED":
         return f"Security Audit by '{provider}' in CHANGES_REQUESTED review cannot grant PASS for {short_head}."
@@ -299,17 +431,19 @@ def validate_single_report(
 
         created_dt = parse_iso_timestamp(commit_created_ts)
         updated_dt = parse_iso_timestamp(commit_updated_ts)
-        if created_dt is not None and updated_dt is not None and updated_dt > created_dt:
+        if created_dt is None or updated_dt is None:
+            return f"Author audit commitment comment for {short_head} is missing valid timestamps."
+        if updated_dt > created_dt:
             return f"Author audit commitment comment was edited after creation for {short_head}."
 
         peer_dt = parse_iso_timestamp(earliest_peer_ts or "")
-        if created_dt is not None and peer_dt is not None and created_dt > peer_dt:
+        if peer_dt is not None and created_dt > peer_dt:
             return f"Author audit commitment was posted after peer audit for {short_head}."
 
-        nonce_match = NONCE_LINE_RE.search(sanitized_body)
-        if not nonce_match:
-            return f"Author audit by '{provider}' for {short_head} is missing 'Audit-Commitment-Nonce'."
-        nonce = nonce_match.group(1).lower()
+        nonce_matches = _unique_normalized_matches(NONCE_LINE_RE, sanitized_body)
+        if len(nonce_matches) != 1:
+            return f"Author audit by '{provider}' for {short_head} must contain one 'Audit-Commitment-Nonce'."
+        nonce = nonce_matches[0]
         sealed_payload = extract_sealed_payload(entry.get("body") or "")
         if sealed_payload is None:
             return f"Author audit by '{provider}' for {short_head} is missing sealed-audit start/end markers."
@@ -319,21 +453,18 @@ def validate_single_report(
 
         # Validate the entire author audit strictly from inside the sealed payload (blocks header-only stub bypass).
         sealed_sanitized = strip_non_authoritative_markdown(sealed_payload)
-        sealed_commit = COMMIT_LINE_RE.search(sealed_sanitized)
-        sealed_status = STATUS_LINE_RE.search(sealed_sanitized)
-        sealed_provider = PROVIDER_LINE_RE.search(sealed_sanitized)
-        sealed_role = ROLE_LINE_RE.search(sealed_sanitized)
+        sealed_commits = _unique_normalized_matches(COMMIT_LINE_RE, sealed_sanitized)
+        sealed_statuses = _unique_normalized_matches(STATUS_LINE_RE, sealed_sanitized, upper=True)
+        sealed_providers = _unique_normalized_matches(PROVIDER_LINE_RE, sealed_sanitized)
+        sealed_roles = _unique_normalized_matches(ROLE_LINE_RE, sealed_sanitized)
         sealed_missing = [name for name, pattern in REQUIRED_SECTION_RES if not pattern.search(sealed_sanitized)]
         if (
             not REPORT_MARKER_RE.search(sealed_sanitized)
-            or not sealed_commit
-            or not head_sha.lower().startswith(sealed_commit.group(1).lower())
-            or not sealed_status
-            or sealed_status.group(1).upper() != "PASS"
-            or not sealed_provider
-            or sealed_provider.group(1).lower() != provider
-            or not sealed_role
-            or sealed_role.group(1).lower() != "author"
+            or not sealed_commits
+            or any(not head_sha.lower().startswith(c) for c in sealed_commits)
+            or sealed_statuses != ["PASS"]
+            or sealed_providers != [provider]
+            or sealed_roles != ["author"]
             or sealed_missing
         ):
             return f"Sealed author payload for '{provider}' on {short_head} does not match full PASS audit report."
@@ -349,8 +480,11 @@ def evaluate_audit_entries(head_sha: str, entries: List[Dict[str, Any]]) -> Tupl
     short_head = head_sha[:7].lower()
     head_lower = head_sha.lower()
 
-    ordered = sorted(entries, key=_entry_timestamp, reverse=True)
-    expected_commitment = extract_earliest_commitment(head_sha, entries)
+    expected_commitment, handoff_tamper_error = inspect_handoff_commitments(head_sha, entries)
+    if handoff_tamper_error is not None:
+        return False, handoff_tamper_error[0], handoff_tamper_error[1]
+
+    ordered = sorted(entries, key=_entry_timestamp_dt, reverse=True)
 
     authorized_reports: List[Tuple[Dict[str, Any], str, str]] = []
     unauthorized_found = False
@@ -376,61 +510,71 @@ def evaluate_audit_entries(head_sha: str, entries: List[Dict[str, Any]]) -> Tupl
     # Partition authorized reports into current HEAD vs stale/missing commit SHA
     current_head_reports: List[Tuple[Dict[str, Any], str, str]] = []
     for entry, sanitized_body, review_state in authorized_reports:
-        commit_match = COMMIT_LINE_RE.search(sanitized_body)
-        if commit_match and head_lower.startswith(commit_match.group(1).lower()):
+        commits = _unique_normalized_matches(COMMIT_LINE_RE, sanitized_body)
+        if commits and all(head_lower.startswith(c) for c in commits):
             current_head_reports.append((entry, sanitized_body, review_state))
 
     if not current_head_reports:
         latest, latest_body, _ = authorized_reports[0]
         latest_url = latest.get("html_url")
-        commit_match = COMMIT_LINE_RE.search(latest_body)
-        if not commit_match:
+        commits = _unique_normalized_matches(COMMIT_LINE_RE, latest_body)
+        if not commits:
             return (
                 False,
                 f"Latest Security Audit is missing valid 12-40 hex 'Audited-Commit' for {short_head}.",
                 latest_url,
             )
-        audited_sha = commit_match.group(1).lower()
         return (
             False,
-            f"Stale Security Audit ({audited_sha[:7]} != {short_head}); re-audit latest commit.",
+            f"Stale Security Audit ({commits[0][:7]} != {short_head}); re-audit latest commit.",
             latest_url,
         )
 
     # Keep the newest report per distinct Audited-By provider for current HEAD.
-    # Fail closed immediately if any authorized report missing Audited-By/Audit-Role blocks merge (FAIL/BLOCKED/CHANGES_REQUESTED).
+    # Fail closed immediately if any authorized report missing Audited-By/Audit-Role blocks merge.
     latest_by_provider: Dict[str, Tuple[str, Dict[str, Any], str, str]] = {}
     earliest_peer_ts: Optional[str] = None
     metadata_error: Optional[Tuple[str, Optional[str]]] = None
 
     for entry, sanitized_body, review_state in current_head_reports:
-        provider_match = PROVIDER_LINE_RE.search(sanitized_body)
-        role_match = ROLE_LINE_RE.search(sanitized_body)
-        if not provider_match or not role_match:
-            status_match = STATUS_LINE_RE.search(sanitized_body)
-            verdict = status_match.group(1).upper() if status_match else ""
-            if verdict in {"FAIL", "BLOCKED"} or review_state == "CHANGES_REQUESTED":
-                reason = verdict or review_state
+        providers = _unique_normalized_matches(PROVIDER_LINE_RE, sanitized_body)
+        roles = _unique_normalized_matches(ROLE_LINE_RE, sanitized_body)
+        statuses = _unique_normalized_matches(STATUS_LINE_RE, sanitized_body, upper=True)
+        non_pass = [s for s in statuses if s != "PASS"]
+
+        if len(providers) != 1 or len(roles) != 1:
+            if non_pass or review_state == "CHANGES_REQUESTED":
+                reason = non_pass[0] if non_pass else review_state
                 return (
                     False,
-                    f"Blocking Security Audit ({reason}) for {short_head} blocks merge (missing Audited-By/Audit-Role).",
+                    f"Blocking Security Audit ({reason}) for {short_head} blocks merge (missing/conflicting Audited-By/Audit-Role).",
                     entry.get("html_url"),
                 )
             if metadata_error is None:
-                if not provider_match:
+                if not providers:
                     metadata_error = (
                         f"Security Audit for {short_head} is missing 'Audited-By: <provider>'.",
                         entry.get("html_url"),
                     )
+                elif len(providers) > 1:
+                    metadata_error = (
+                        f"Security Audit for {short_head} contains conflicting 'Audited-By' values.",
+                        entry.get("html_url"),
+                    )
+                elif not roles:
+                    metadata_error = (
+                        f"Security Audit by '{providers[0]}' for {short_head} is missing 'Audit-Role: author|peer'.",
+                        entry.get("html_url"),
+                    )
                 else:
                     metadata_error = (
-                        f"Security Audit by '{provider_match.group(1).lower()}' for {short_head} is missing 'Audit-Role: author|peer'.",
+                        f"Security Audit by '{providers[0]}' for {short_head} contains conflicting 'Audit-Role' values.",
                         entry.get("html_url"),
                     )
             continue
 
-        provider = provider_match.group(1).lower()
-        role = role_match.group(1).lower()
+        provider = providers[0]
+        role = roles[0]
         if role == "peer":
             ts = _entry_created_timestamp(entry)
             ts_dt = parse_iso_timestamp(ts)
@@ -750,7 +894,18 @@ def run_self_test() -> int:
     )
     assert not ok and "FAIL" in msg, msg
 
-    # 12. Missing required section blocks merge
+    # 12. Duplicate Audit-Status: PASS followed by Audit-Status: FAIL fails closed
+    conflicting_status_peer = peer_body + "\n- **Audit-Status:** `FAIL`\n"
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {"body": conflicting_status_peer, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            {"body": author_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+        ],
+    )
+    assert not ok and "FAIL" in msg, msg
+
+    # 13. Missing required section blocks merge
     incomplete_peer = peer_body.replace("### Findings\nNone.\n", "")
     ok, msg, _ = evaluate_audit_entries(
         head,
@@ -761,7 +916,7 @@ def run_self_test() -> int:
     )
     assert not ok and "Findings" in msg, msg
 
-    # 13. Missing Audited-By or Audit-Role is rejected; a blocking FAIL without metadata fails closed
+    # 14. Missing Audited-By or Audit-Role is rejected
     no_provider = author_body.replace("- **Audited-By:** `antigravity`\n", "")
     ok, msg, _ = evaluate_audit_entries(
         head,
@@ -776,7 +931,7 @@ def run_self_test() -> int:
     )
     assert not ok and "Audit-Role" in msg, msg
 
-    # 14. Malformed blocking FAIL report without Audited-By/Audit-Role still blocks merge after prior PASS
+    # 15. Malformed blocking FAIL report without Audited-By/Audit-Role still blocks merge after prior PASS
     maintainer_fail = (
         "<!-- security-audit-report -->\n"
         "## Security Audit\n"
@@ -793,7 +948,7 @@ def run_self_test() -> int:
     )
     assert not ok and "Blocking Security Audit (FAIL)" in msg, msg
 
-    # 15. DISMISSED and PENDING PR reviews are ignored (SEC-010)
+    # 16. DISMISSED and PENDING PR reviews are ignored (SEC-010)
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
@@ -803,7 +958,7 @@ def run_self_test() -> int:
     )
     assert not ok and "Missing transparent Security Audit" in msg, msg
 
-    # 16. CHANGES_REQUESTED review cannot grant PASS (SEC-010)
+    # 17. CHANGES_REQUESTED review cannot grant PASS (SEC-010)
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
@@ -813,21 +968,35 @@ def run_self_test() -> int:
     )
     assert not ok and "CHANGES_REQUESTED" in msg, msg
 
-    # 17. Fenced code blocks, indented code blocks, blockquotes, and HTML comments are ignored
+    # 18. Fences, indented code, blockquotes, closed/unclosed HTML comments, and HTML+fence desyncs are all ignored
+    plain_peer = peer_body.replace("<!-- security-audit-report -->\n", "")
     fenced_body = f"Example:\n```markdown\n{peer_body}\n```\n"
     tilde_body = f"Example:\n~~~\n{peer_body}\n~~~\n"
     quoted_body = "\n".join(f"> {line}" for line in peer_body.splitlines())
     indented_body = "\n".join(f"    {line}" for line in peer_body.splitlines())
     tab_body = "\n".join(f"\t{line}" for line in peer_body.splitlines())
-    hidden_html_body = f"<!--\n{peer_body.replace('<!-- security-audit-report -->', '')}\n-->\n"
-    for non_auth_body in (fenced_body, tilde_body, quoted_body, indented_body, tab_body, hidden_html_body):
+    hidden_html_body = f"<!--\n{plain_peer}\n-->\n"
+    unclosed_html_body = f"<!--\n{plain_peer}\n"
+    html_with_fence_body = f"<!--\n{plain_peer}\n```\n-->\n"
+    fence_desync_body = f"<!-- ``` -->\n```markdown\n{peer_body}\n```\n"
+    for non_auth_body in (
+        fenced_body,
+        tilde_body,
+        quoted_body,
+        indented_body,
+        tab_body,
+        hidden_html_body,
+        unclosed_html_body,
+        html_with_fence_body,
+        fence_desync_body,
+    ):
         ok, msg, _ = evaluate_audit_entries(
             head,
             [{"body": non_auth_body, "author_association": "OWNER", "created_at": "2026-12-09T10:15:00Z"}],
         )
-        assert not ok and "Missing transparent Security Audit" in msg, (non_auth_body[:30], msg)
+        assert not ok and "Missing transparent Security Audit" in msg, (non_auth_body[:40], msg)
 
-    # 18. Prose without ### headings is rejected (SEC-010)
+    # 19. Prose without ### headings is rejected (SEC-010)
     prose_only = (
         "<!-- security-audit-report -->\n"
         f"- **Audited-Commit:** `{head}`\n"
@@ -842,7 +1011,7 @@ def run_self_test() -> int:
     )
     assert not ok and "missing required section" in msg, msg
 
-    # 19. Short <12-char commit SHA prefixes are rejected (SEC-010)
+    # 20. Short <12-char commit SHA prefixes are rejected (SEC-010)
     short_sha_body = peer_body.replace(head[:12], head[:7])
     ok, msg, _ = evaluate_audit_entries(
         head,
@@ -850,13 +1019,13 @@ def run_self_test() -> int:
     )
     assert not ok and "12-40 hex" in msg, msg
 
-    # 20. Cryptographic commit-reveal verification PASSES (even with inner code block quoting sealed-audit-end)
+    # 21. Cryptographic commit-reveal verification PASSES (even with inner code block quoting sealed-audit-end)
     nonce = "0123456789abcdef0123456789abcdef"
     sealed_report_with_code = _make_report(
         head,
         "antigravity",
         "author",
-        extra_sections="\n```markdown\n<!-- sealed-audit-end -->\npytest: 28 passed\n```\n",
+        extra_sections="\n```markdown\n<!-- sealed-audit-end -->\npytest: 32 passed\n```\n",
     )
     digest = compute_commitment_digest(nonce, sealed_report_with_code)
     handoff_comment = (
@@ -875,34 +1044,35 @@ def run_self_test() -> int:
         f"- **Audit-Commitment-Nonce:** `{nonce}`\n\n"
         f"<!-- sealed-audit-start -->\n{sealed_report_with_code.strip()}\n<!-- sealed-audit-end -->\n"
     )
+    valid_handoff_entry = {
+        "body": handoff_comment,
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:00:00Z",
+        "updated_at": "2026-12-09T10:00:00Z",
+    }
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
-            {
-                "body": handoff_comment,
-                "author_association": "OWNER",
-                "created_at": "2026-12-09T10:00:00Z",
-                "updated_at": "2026-12-09T10:00:00Z",
-            },
+            valid_handoff_entry,
             {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
             {"body": revealed_author_comment, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
         ],
     )
     assert ok and "[commitment verified]" in msg, msg
 
-    # 21. Tampering with revealed author audit after commitment FAILS
+    # 22. Tampering with revealed author audit after commitment FAILS
     tampered_reveal = revealed_author_comment.replace("None.", "Fixed after reading peer.")
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
-            {"body": handoff_comment, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            valid_handoff_entry,
             {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
             {"body": tampered_reveal, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
         ],
     )
     assert not ok and "commitment mismatch" in msg, msg
 
-    # 22. Header-only sealed stub with 5 required sections appended outside sealed markers FAILS
+    # 23. Header-only sealed stub with 5 required sections appended outside sealed markers FAILS
     header_stub = (
         "<!-- security-audit-report -->\n"
         "## Security Audit\n"
@@ -912,7 +1082,12 @@ def run_self_test() -> int:
         "- **Audit-Status:** `PASS`\n"
     )
     stub_digest = compute_commitment_digest(nonce, header_stub)
-    stub_handoff = handoff_comment.replace(digest, stub_digest)
+    stub_handoff = {
+        "body": handoff_comment.replace(digest, stub_digest),
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:00:00Z",
+        "updated_at": "2026-12-09T10:00:00Z",
+    }
     stub_reveal = (
         f"- **Audit-Commitment-Nonce:** `{nonce}`\n"
         f"<!-- sealed-audit-start -->\n{header_stub.strip()}\n<!-- sealed-audit-end -->\n"
@@ -925,14 +1100,14 @@ def run_self_test() -> int:
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
-            {"body": stub_handoff, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            stub_handoff,
             {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
             {"body": stub_reveal, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
         ],
     )
     assert not ok and "does not match full PASS audit report" in msg, msg
 
-    # 23. Commitment comment edited after creation FAILS
+    # 24. Commitment comment edited after creation FAILS
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
@@ -948,20 +1123,78 @@ def run_self_test() -> int:
     )
     assert not ok and "edited after creation" in msg, msg
 
-    # 24. Commitment posted AFTER peer audit FAILS
+    # 25. Editing a handoff comment to strip author_audit_commitment FAILS closed
+    stripped_handoff = handoff_comment.replace(f"author_audit_commitment: sha256:{digest}\n", "")
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {
+                "body": stripped_handoff,
+                "author_association": "OWNER",
+                "created_at": "2026-12-09T10:00:00Z",
+                "updated_at": "2026-12-09T10:06:00Z",
+            },
+            {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+            {"body": author_body, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
+        ],
+    )
+    assert not ok and "edited after creation" in msg, msg
+
+    # 26. PR review object cannot supply a commitment (lacks updated_at); missing updated_at on issue comment fails closed
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {
+                "body": handoff_comment,
+                "author_association": "OWNER",
+                "created_at": "2026-12-09T10:00:00Z",
+            },
+            {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+            {"body": revealed_author_comment, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
+        ],
+    )
+    assert not ok and "missing valid created_at/updated_at" in msg, msg
+
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            {
+                "body": handoff_comment,
+                "state": "COMMENTED",
+                "author_association": "OWNER",
+                "submitted_at": "2026-12-09T10:00:00Z",
+            },
+            {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+            {"body": revealed_author_comment, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
+        ],
+    )
+    # PR review handoff is ignored, so it does NOT claim [commitment verified]
+    assert ok and "[commitment verified]" not in msg, msg
+
+    # 27. Commitment posted AFTER peer audit FAILS
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
             {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
-            {"body": handoff_comment, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
+            {
+                "body": handoff_comment,
+                "author_association": "OWNER",
+                "created_at": "2026-12-09T10:05:00Z",
+                "updated_at": "2026-12-09T10:05:00Z",
+            },
             {"body": revealed_author_comment, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
         ],
     )
     assert not ok and "posted after peer audit" in msg, msg
 
-    # 25. Sealing a dummy string while placing real audit text outside sealed markers FAILS
+    # 28. Sealing a dummy string while placing real audit text outside sealed markers FAILS
     dummy_digest = compute_commitment_digest(nonce, "dummy text")
-    dummy_handoff = handoff_comment.replace(digest, dummy_digest)
+    dummy_handoff = {
+        "body": handoff_comment.replace(digest, dummy_digest),
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:00:00Z",
+        "updated_at": "2026-12-09T10:00:00Z",
+    }
     dummy_reveal = (
         f"{author_body}\n"
         f"- **Audit-Commitment-Nonce:** `{nonce}`\n"
@@ -970,16 +1203,21 @@ def run_self_test() -> int:
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
-            {"body": dummy_handoff, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            dummy_handoff,
             {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
             {"body": dummy_reveal, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
         ],
     )
     assert not ok and "does not match full PASS audit report" in msg, msg
 
-    # 26. Sealing a peer-role report while claiming author role outside sealed markers FAILS
+    # 29. Sealing a peer-role report while claiming author role outside sealed markers FAILS
     peer_digest = compute_commitment_digest(nonce, peer_body)
-    wrong_role_handoff = handoff_comment.replace(digest, peer_digest)
+    wrong_role_handoff = {
+        "body": handoff_comment.replace(digest, peer_digest),
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:00:00Z",
+        "updated_at": "2026-12-09T10:00:00Z",
+    }
     wrong_role_reveal = (
         f"{author_body}\n"
         f"- **Audit-Commitment-Nonce:** `{nonce}`\n"
@@ -988,21 +1226,21 @@ def run_self_test() -> int:
     ok, msg, _ = evaluate_audit_entries(
         head,
         [
-            {"body": wrong_role_handoff, "author_association": "OWNER", "created_at": "2026-12-09T10:00:00Z"},
+            wrong_role_handoff,
             {"body": peer_body, "author_association": "OWNER", "created_at": "2026-12-09T10:05:00Z"},
             {"body": wrong_role_reveal, "author_association": "OWNER", "created_at": "2026-12-09T10:10:00Z"},
         ],
     )
-    assert not ok and "does not match full PASS audit report" in msg, msg
+    assert not ok and ("Waiting for author" in msg or "conflicting" in msg or "does not match full PASS audit report" in msg), msg
 
-    # 27. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
+    # 30. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
     assert should_ignore_status_forbidden("pull_request", 403)
     assert not should_ignore_status_forbidden("issue_comment", 403)
     assert not should_ignore_status_forbidden("pull_request_review", 403)
     assert not should_ignore_status_forbidden("pull_request", 500)
     assert not should_ignore_status_forbidden("", 403)
 
-    print("PASS: check-pr-security-audit.py --self-test (27/27 cases).")
+    print("PASS: check-pr-security-audit.py --self-test (30/30 cases).")
     return 0
 
 
@@ -1039,8 +1277,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not repo or not token or not pr_number:
         print("ERROR: GITHUB_REPOSITORY, GITHUB_TOKEN, and PR_NUMBER are required.", file=sys.stderr)
         return 2
-    if not pr_number.isdigit():
-        print(f"ERROR: PR_NUMBER must be numeric (got '{pr_number}').", file=sys.stderr)
+    if not (pr_number.isascii() and pr_number.isdigit()):
+        print(f"ERROR: PR_NUMBER must be ASCII digits (got '{pr_number}').", file=sys.stderr)
         return 2
     parsed_api = urllib.parse.urlparse(api_url)
     if parsed_api.scheme != "https" or not parsed_api.netloc:
@@ -1049,12 +1287,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     pr = github_request("GET", f"{api_url}/repos/{repo}/pulls/{pr_number}", token)
     base_ref = (pr.get("base") or {}).get("ref", "")
-    head_sha = (pr.get("head") or {}).get("sha", "")
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
     pr_url = pr.get("html_url")
 
     if base_ref != target_branch:
         print(f"Skipping audit gate: PR #{pr_number} targets '{base_ref}' (not '{target_branch}').")
         return 0
+    if not FULL_HEX_SHA_RE.match(head_sha):
+        print(f"ERROR: Unexpected PR head SHA '{head_sha}'.", file=sys.stderr)
+        return 2
 
     comments = fetch_paginated(f"{api_url}/repos/{repo}/issues/{pr_number}/comments", token)
     reviews = fetch_paginated(f"{api_url}/repos/{repo}/pulls/{pr_number}/reviews", token)
