@@ -27,16 +27,16 @@
 #include "sshagent/OpenSSHKey.h"
 
 #include <QCryptographicHash>
-#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
-#include <QSysInfo>
+#include <QPointer>
 #include <QTimer>
 #include <QUuid>
 
 #include <libssh/libssh.h>
 #include <libssh/sftp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <fcntl.h>
 
@@ -63,8 +63,13 @@ namespace
     {
         sftp_close(file);
     }
+    void closeDir(sftp_dir_struct* dir)
+    {
+        sftp_closedir(dir);
+    }
     using KeyPtr = std::unique_ptr<ssh_key_struct, Deleter<ssh_key_struct, ssh_key_free>>;
     using FilePtr = std::unique_ptr<sftp_file_struct, Deleter<sftp_file_struct, closeFile>>;
+    using DirPtr = std::unique_ptr<sftp_dir_struct, Deleter<sftp_dir_struct, closeDir>>;
     using AttributesPtr =
         std::unique_ptr<sftp_attributes_struct, Deleter<sftp_attributes_struct, sftp_attributes_free>>;
     using StringPtr = std::unique_ptr<char, Deleter<char, ssh_string_free_char>>;
@@ -78,17 +83,25 @@ namespace
 #endif
     }
 
-    // Different for each computer, so that two of them never write to the same file. It stays the same on this
-    // computer, so that the next upload cleans up after an interrupted one.
-    QByteArray uploadPathFor(const QByteArray& path)
+    // Ends with a random part, so that two uploads never write to the same file
+    const QByteArray UploadSuffix = QByteArrayLiteral(".tmp");
+    constexpr int UploadIdLength = 12;
+
+    QByteArray newUploadPath(const QByteArray& path)
     {
-        QByteArray id = QSysInfo::machineUniqueId();
-        if (id.isEmpty()) {
-            id = QUuid::createUuid().toByteArray();
+        return path + '.' + QUuid::createUuid().toRfc4122().toHex().right(UploadIdLength) + UploadSuffix;
+    }
+
+    bool isUploadName(const QByteArray& name, const QByteArray& databaseName)
+    {
+        const auto start = databaseName + '.';
+        if (name.size() != start.size() + UploadIdLength + UploadSuffix.size() || !name.startsWith(start)
+            || !name.endsWith(UploadSuffix)) {
+            return false;
         }
-        const auto hash =
-            QCryptographicHash::hash("KeePassWM sync " + id + QDir::homePath().toUtf8(), QCryptographicHash::Sha256);
-        return path + '.' + hash.toHex().left(12) + ".tmp";
+        const auto id = name.mid(start.size(), UploadIdLength);
+        return std::all_of(
+            id.cbegin(), id.cend(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
     }
 } // namespace
 
@@ -202,6 +215,14 @@ bool SftpConnection::run(const std::function<bool(QString*)>& task, QString* err
 
 bool SftpConnection::open(QWidget* parent, const QSharedPointer<Database>& db, QString* error)
 {
+    // The user can close the window that asked for the connection, or a lock closes it. The question below belongs to
+    // the main window, because a window that is deleted would take an open question with it.
+    const QPointer<QWidget> asking(parent);
+    QPointer<QWidget> mainWindow(parent);
+    while (mainWindow && mainWindow->parentWidget()) {
+        mainWindow = mainWindow->parentWidget();
+    }
+
     // Take the key first. The database could be locked while the connection starts.
     KeyPtr key;
     {
@@ -290,13 +311,17 @@ bool SftpConnection::open(QWidget* parent, const QSharedPointer<Database>& db, Q
         return false;
     }
     if (knownHost != SSH_KNOWN_HOSTS_OK) {
+        if (parent && !asking) {
+            *error = tr("The connection was canceled.");
+            return false;
+        }
         const auto answer =
-            MessageBox::question(parent,
+            MessageBox::question(mainWindow,
                                  tr("Unknown server"),
                                  tr("This computer connects to %1 for the first time.\n\n"
                                     "Fingerprint of the server:\n%2\n\n"
                                     "Trust this server? Only continue if this is the fingerprint of your server.")
-                                     .arg(d->host, fingerprint),
+                                     .arg(d->host.toHtmlEscaped(), fingerprint),
                                  MessageBox::Yes | MessageBox::Cancel,
                                  MessageBox::Cancel);
         if (answer != MessageBox::Yes) {
@@ -460,6 +485,37 @@ bool SftpConnection::upload(const QString& localPath, const QByteArray& remotePa
     return true;
 }
 
+void SftpConnection::removeOldUploads(const QByteArray& uploadPath)
+{
+    // An interrupted sync leaves its upload behind. Another one could still be running, so only remove old files.
+    // The time of the new upload is the current time of the server.
+    constexpr uint32_t MinimumAge = 24 * 60 * 60;
+    const AttributesPtr upload(sftp_stat(d->sftp, uploadPath.constData()));
+    if (!upload || !(upload->flags & SSH_FILEXFER_ATTR_ACMODTIME)) {
+        return;
+    }
+    const auto nameStart = d->path.lastIndexOf('/') + 1;
+    const auto folder = d->path.left(nameStart);
+    const auto databaseName = d->path.mid(nameStart);
+    const DirPtr dir(sftp_opendir(d->sftp, folder.isEmpty() ? "." : folder.constData()));
+    if (!dir) {
+        return;
+    }
+    QList<QByteArray> oldUploads;
+    while (const auto file = AttributesPtr(sftp_readdir(d->sftp, dir.get()))) {
+        ++d->progress;
+        if (file->type == SSH_FILEXFER_TYPE_REGULAR && isUploadName(file->name, databaseName)
+            && (file->flags & SSH_FILEXFER_ATTR_ACMODTIME) && file->mtime < upload->mtime
+            && upload->mtime - file->mtime > MinimumAge) {
+            oldUploads << folder + file->name;
+        }
+    }
+    for (const auto& path : oldUploads) {
+        sftp_unlink(d->sftp, path.constData());
+        ++d->progress;
+    }
+}
+
 SftpConnection::ReplaceResult SftpConnection::replace(const QString& localPath,
                                                       const QByteArray& expectedSha256,
                                                       const QString& currentPath,
@@ -468,11 +524,14 @@ SftpConnection::ReplaceResult SftpConnection::replace(const QString& localPath,
     auto result = ReplaceResult::Failed;
     run(
         [&](QString* taskError) {
-            const auto uploadPath = uploadPathFor(d->path);
-            // Remove a leftover first. A connection that is still open on the server could otherwise write into the
-            // new file.
-            sftp_unlink(d->sftp, uploadPath.constData());
-            if (!upload(localPath, uploadPath, taskError) || !fetch(currentPath, taskError)) {
+            const auto uploadPath = newUploadPath(d->path);
+            bool uploaded = upload(localPath, uploadPath, taskError);
+            if (uploaded) {
+                removeOldUploads(uploadPath);
+                // Last, so that hardly any time passes between this check and the rename
+                uploaded = fetch(currentPath, taskError);
+            }
+            if (!uploaded) {
                 sftp_unlink(d->sftp, uploadPath.constData());
                 return false;
             }

@@ -152,7 +152,13 @@ void RemoteSettings::fromSftpConfig(const QString& data)
     for (const auto& item : QJsonDocument::fromJson(data.toUtf8()).array()) {
         const auto object = item.toObject();
         auto* params = new RemoteParams();
-        params->name = object["name"].toString();
+        // KeePassXC does not know these targets, so it can add a command target with the same name
+        const auto name = object["name"].toString();
+        params->name = name;
+        for (int i = 1; m_remoteParams.contains(params->name); ++i) {
+            params->name =
+                i == 1 ? QStringLiteral("%1 (SFTP)").arg(name) : QStringLiteral("%1 (SFTP %2)").arg(name).arg(i);
+        }
         params->useSftp = true;
         params->sftpHost = object["host"].toString();
         params->sftpPort = object["port"].toInt(22);

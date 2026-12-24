@@ -33,6 +33,15 @@
 #include <QFile>
 #include <QTemporaryDir>
 
+namespace
+{
+    // Errors can contain text from the server, which must not be shown as HTML
+    QString plainText(const QString& text)
+    {
+        return QStringLiteral("<span>%1</span>").arg(text.toHtmlEscaped().replace('\n', QStringLiteral("<br>")));
+    }
+} // namespace
+
 DatabaseSettingsWidgetRemote::DatabaseSettingsWidgetRemote(QWidget* parent)
     : DatabaseSettingsWidget(parent)
     , m_remoteSettings(new RemoteSettings(nullptr, this))
@@ -177,6 +186,12 @@ void DatabaseSettingsWidgetRemote::saveCurrentSettings()
         m_ui->messageWidget->showMessage(tr("Name cannot be empty."), MessageWidget::Warning);
         return;
     }
+    // Saving replaces the target with this name, so it has to be the selected one
+    const auto* selected = m_ui->settingsListWidget->currentItem();
+    if (m_remoteSettings->getRemoteParams(name) && (!selected || selected->text() != name)) {
+        m_ui->messageWidget->showMessage(tr("Another sync target already has this name."), MessageWidget::Warning);
+        return;
+    }
 
     if (useSftp()) {
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -300,7 +315,7 @@ void DatabaseSettingsWidgetRemote::testDownload()
 
     RemoteHandler::RemoteResult result = remoteHandler->download(params);
     if (!result.success) {
-        m_ui->messageWidget->showMessage(tr("Download failed with error: %1").arg(result.errorMessage),
+        m_ui->messageWidget->showMessage(plainText(tr("Download failed with error: %1").arg(result.errorMessage)),
                                          MessageWidget::Error);
         return;
     }
@@ -328,7 +343,8 @@ void DatabaseSettingsWidgetRemote::testSftp()
     QPointer<DatabaseSettingsWidgetRemote> self(this);
     QTemporaryDir tempDir;
     SftpConnection connection(*params);
-    const bool success = connection.open(this, m_db, &error)
+    const auto db = m_db;
+    const bool success = connection.open(this, db, &error)
                          && connection.download(tempDir.filePath(QStringLiteral("RemoteDatabase.kdbx")), &error);
     // The database may have been locked in the meantime, which closes this window
     if (!self) {
@@ -339,7 +355,7 @@ void DatabaseSettingsWidgetRemote::testSftp()
         m_ui->messageWidget->showMessage(tr("The connection works and the database was found."),
                                          MessageWidget::Positive);
     } else {
-        m_ui->messageWidget->showMessage(error, MessageWidget::Error);
+        m_ui->messageWidget->showMessage(plainText(error), MessageWidget::Error);
     }
 #endif
 }

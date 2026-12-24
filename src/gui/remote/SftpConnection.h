@@ -57,7 +57,7 @@ public:
     ~SftpConnection();
 
     /// Signs in with the key of the selected entry. Asks the user if this computer does not know the server yet,
-    /// and fails if the server has another identity than before.
+    /// and fails if the server has another identity than before. `parent` may be deleted in the meantime.
     bool open(QWidget* parent, const QSharedPointer<Database>& db, QString* error);
 
     bool download(const QString& localPath, QString* error);
@@ -76,6 +76,7 @@ private:
     bool run(const std::function<bool(QString*)>& task, QString* error);
     bool fetch(const QString& localPath, QString* error);
     bool upload(const QString& localPath, const QByteArray& remotePath, QString* error);
+    void removeOldUploads(const QByteArray& uploadPath);
     QString sftpError(const QString& action) const;
 
     std::unique_ptr<Private> d;

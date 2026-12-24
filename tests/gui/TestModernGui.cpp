@@ -139,8 +139,10 @@
 #include <QStyledItemDelegate>
 #include <QTabWidget>
 #include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextDocument>
 #include <QTextStream>
 #include <QTimer>
 #include <QToolButton>
@@ -404,6 +406,10 @@ private slots:
     void testSyncChecksServerIdentity();
     void testSyncExplainsSetupProblems();
     void testSyncTargetSettings();
+    void testSyncTargetNamesStayUnique();
+    void testClosingSettingsDuringConnectionTest_data();
+    void testClosingSettingsDuringConnectionTest();
+    void testServerTextIsNotShownAsHtml();
 
 private:
     bool startSshServer();
@@ -9179,7 +9185,25 @@ void TestModernGui::testInterruptedUploadKeepsServerCopy()
     result = sync();
     QVERIFY2(result.success, qPrintable(result.errorMessage));
     QCOMPARE(entryTitlesInFile(serverPath), QStringList({"On desktop", "On server"}));
-    QVERIFY(QDir(m_dir.path()).entryList(leftovers).isEmpty());
+    // The leftover could be an upload that is still running
+    const auto left = QDir(m_dir.path()).entryList(leftovers);
+    QCOMPARE(left.size(), 1);
+
+    // Later it is removed, but nothing else is
+    const QStringList otherFiles{QFileInfo(serverPath).fileName() + QStringLiteral(".backup.tmp"),
+                                 QStringLiteral("other.kdbx.0123456789ab.tmp")};
+    for (const auto& name : left + otherFiles) {
+        QFile file(m_dir.filePath(name));
+        QVERIFY(file.open(QIODevice::ReadWrite));
+        QVERIFY(file.setFileTime(QDateTime::currentDateTime().addDays(-2), QFileDevice::FileModificationTime));
+    }
+    db->rootGroup()->entries().first()->setNotes(QStringLiteral("Changed"));
+    result = sync();
+    QVERIFY2(result.success && result.uploaded, qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(m_dir.filePath(left.first())));
+    for (const auto& name : otherFiles) {
+        QVERIFY(QFile::exists(m_dir.filePath(name)));
+    }
 }
 
 void TestModernGui::testSyncFollowsSymbolicLinkOnServer()
@@ -9365,6 +9389,147 @@ void TestModernGui::testSyncTargetSettings()
         });
     QVERIFY2(result.success, qPrintable(result.errorMessage));
     QCOMPARE(entryTitlesInFile(serverPath), QStringList({"On desktop", "On server"}));
+}
+
+void TestModernGui::testSyncTargetNamesStayUnique()
+{
+    auto db = createSyncDatabase(m_dir.filePath(QStringLiteral("names.kdbx")), QStringLiteral("On desktop"));
+    QVERIFY(db);
+    const auto add = [&](const QString& name, bool useSftp) {
+        RemoteSettings settings(db);
+        auto* params = new RemoteParams;
+        params->name = name;
+        params->useSftp = useSftp;
+        params->sftpHost = QStringLiteral("example.test");
+        params->downloadCommand = QStringLiteral("download");
+        settings.addRemoteParams(params);
+        settings.saveSettings();
+        qDeleteAll(settings.getAllRemoteParams());
+    };
+    add(QStringLiteral("Direct"), true);
+    add(QStringLiteral("Commands"), false);
+
+    // The Classic interface does not list the direct target, but must not replace it either
+    DatabaseSettingsWidgetRemote page;
+    page.loadSettings(db);
+    auto* targets = page.findChild<QListWidget*>(QStringLiteral("settingsListWidget"));
+    auto* name = page.findChild<QLineEdit*>(QStringLiteral("nameLineEdit"));
+    auto* save = page.findChild<QPushButton*>(QStringLiteral("saveSettingsButton"));
+    QCOMPARE(targets->count(), 1);
+    name->setText(QStringLiteral("Direct"));
+    save->click();
+    QCOMPARE(targets->count(), 1);
+    QCOMPARE(page.findChild<QWidget*>(QStringLiteral("messageWidget"))->property("text").toString(),
+             QStringLiteral("Another sync target already has this name."));
+
+    // The selected target can still be changed
+    name->setText(QStringLiteral("Commands"));
+    page.findChild<QLineEdit*>(QStringLiteral("downloadCommand"))->setText(QStringLiteral("changed"));
+    save->click();
+    QVERIFY(page.saveSettings());
+
+    // KeePassXC can add a command target with the same name
+    auto commands = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    QVERIFY(commands.contains(QStringLiteral("changed")));
+    commands.replace(QStringLiteral("Commands"), QStringLiteral("Direct"));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, commands);
+    RemoteSettings settings(db);
+    QCOMPARE(settings.getAllRemoteParams().size(), 2);
+    QVERIFY(!settings.getRemoteParams(QStringLiteral("Direct"))->useSftp);
+    QVERIFY(settings.getRemoteParams(QStringLiteral("Direct (SFTP)"))->useSftp);
+    qDeleteAll(settings.getAllRemoteParams());
+}
+
+void TestModernGui::testClosingSettingsDuringConnectionTest_data()
+{
+    QTest::addColumn<bool>("lock");
+    QTest::addColumn<bool>("whileAsking");
+    QTest::newRow("closed while connecting") << false << false;
+    QTest::newRow("locked while connecting") << true << false;
+    QTest::newRow("locked during the question") << true << true;
+}
+
+void TestModernGui::testClosingSettingsDuringConnectionTest()
+{
+    QFETCH(bool, lock);
+    QFETCH(bool, whileAsking);
+    START_SSH_SERVER();
+    if (whileAsking) {
+        MessageBox::setNextAnswer(MessageBox::NoButton); // Show the real question
+    }
+    const auto knownHosts = m_dir.filePath(QStringLiteral("known-hosts"));
+    QFile::remove(knownHosts);
+
+    const auto path = m_dir.filePath(QStringLiteral("closed-settings.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, path, true);
+    QVERIFY(db->save());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* lockButton = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+    QTRY_VERIFY(lockButton->isEnabled());
+    m_window->findChild<QAction*>(QStringLiteral("actionDatabaseSettings"))->trigger();
+    QPointer<DatabaseSettingsWidgetRemote> page;
+    QTRY_VERIFY(page = m_window->findChild<DatabaseSettingsWidgetRemote*>());
+
+    bool asked = false;
+    QTimer timer;
+    connect(&timer, &QTimer::timeout, this, [&] {
+        if (whileAsking && !qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            return;
+        }
+        timer.stop();
+        asked = whileAsking;
+        if (lock) {
+            lockButton->click();
+        } else {
+            delete page->window();
+        }
+    });
+    timer.start(0);
+    page->findChild<QPushButton*>(QStringLiteral("testSftpButton"))->click();
+    MessageBox::setNextAnswer(MessageBox::NoButton);
+
+    QTRY_VERIFY(!page);
+    QCOMPARE(asked, whileAsking);
+    QVERIFY(!QFile::exists(knownHosts)); // Nobody trusted this server
+}
+
+void TestModernGui::testServerTextIsNotShownAsHtml()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    // This server ends the connection with a message of its own, before its identity is checked
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    connect(&server, &QTcpServer::newConnection, &server, [&server] {
+        const QByteArray text = "<a href='https://example.test'>Sign in</a>";
+        QByteArray payload;
+        QDataStream message(&payload, QIODevice::WriteOnly);
+        message << quint8(1) << quint32(11) << text << quint32(0);
+        const int padding = 8 - (payload.size() + 5) % 8 + 8;
+        QByteArray packet;
+        QDataStream header(&packet, QIODevice::WriteOnly);
+        header << quint32(payload.size() + 1 + padding) << quint8(padding);
+        server.nextPendingConnection()->write("SSH-2.0-test\r\n" + packet + payload + QByteArray(padding, '\0'));
+    });
+    m_sshPort = server.serverPort();
+    const auto resetPort = qScopeGuard([this] { m_sshPort = 0; });
+    QVERIFY(OpenSSHKeyGen::generateEd25519(m_sshKey));
+    const auto path = m_dir.filePath(QStringLiteral("server-text.kdbx"));
+    auto db = createSyncDatabase(path, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, path, true);
+
+    const std::unique_ptr<QDialog> dialog(ClassicBridge::createDatabaseSettingsDialog(m_window.get(), db, 2, 0, {}));
+    auto* page = dialog->findChild<DatabaseSettingsWidgetRemote*>();
+    page->findChild<QPushButton*>(QStringLiteral("testSftpButton"))->click();
+    const auto shown = page->findChild<QWidget*>(QStringLiteral("messageWidget"))->property("text").toString();
+    QVERIFY2(Qt::mightBeRichText(shown), qPrintable(shown));
+    QTextDocument document;
+    document.setHtml(shown);
+    QVERIFY2(document.toPlainText().contains(QStringLiteral("<a href='https://example.test'>")), qPrintable(shown));
+    QVERIFY2(!shown.contains(QStringLiteral("<a")), qPrintable(shown));
+#endif
 }
 
 #include "TestModernGui.moc"

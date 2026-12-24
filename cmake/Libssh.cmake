@@ -1,5 +1,6 @@
-# Provides the target ssh::ssh. Older versions cannot replace a file on an SFTP server in one step.
-find_package(libssh 0.11 CONFIG QUIET)
+# Provides the target ssh::ssh. Versions before 0.11 cannot replace a file on an SFTP server in one step, and versions
+# before 0.12.2 have known security holes.
+find_package(libssh 0.12.2 CONFIG QUIET)
 if(libssh_FOUND AND TARGET ssh::ssh)
     message(STATUS "Using system libssh: ${libssh_VERSION}")
     return()
