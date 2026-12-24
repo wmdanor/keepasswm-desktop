@@ -1072,7 +1072,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
                 this,
                 [this](QNetworkInformation::Reachability reachability) {
                     if (reachability >= QNetworkInformation::Reachability::Local) {
-                        scheduleAutoSync(AutoSyncSaveMs);
+                        scheduleAutoSyncAfterChange();
                     }
                 });
     }
@@ -1586,7 +1586,16 @@ void ModernWindow::rebuildSyncMenu()
             const auto pRec = m_syncRecord.profiles.value(profile);
             QString actionText;
             if (!m_lastSyncError.isEmpty() && m_lastSyncErrorProfile == profile) {
-                actionText = tr("%1  ·  Failed (Retry)").arg(profile);
+                switch (m_lastSyncProblem) {
+                case ClassicBridge::SyncProblem::ServerUnreachable:
+                    actionText = tr("%1  ·  Server not reachable (Retry)").arg(profile);
+                    break;
+                case ClassicBridge::SyncProblem::NeedsUser:
+                    actionText = tr("%1  ·  Action needed").arg(profile);
+                    break;
+                default:
+                    actionText = tr("%1  ·  Failed (Retry)").arg(profile);
+                }
             } else if (pRec.lastSyncEpochSec <= 0) {
                 actionText = tr("%1  ·  Never synced").arg(profile);
             } else {
@@ -2077,10 +2086,7 @@ void ModernWindow::connectDatabaseSignals(const QSharedPointer<Database>& db)
             if (!m_syncing) {
                 refreshCurrentDbFileHash();
                 updateSyncUi();
-                // Many saves must not become many refused attempts to sign in
-                const bool refused =
-                    !m_lastSyncError.isEmpty() && m_lastSyncProblem != ClassicBridge::SyncProblem::ServerUnreachable;
-                scheduleAutoSync(refused ? AutoSyncIntervalMs : AutoSyncSaveMs);
+                scheduleAutoSyncAfterChange();
             }
         });
         connect(m_connectedDatabase, &Database::databaseFileChanged, this, &ModernWindow::handleDatabaseFileChanged);
@@ -3313,7 +3319,8 @@ void ModernWindow::chooseDatabase()
 
 void ModernWindow::createNewDatabase()
 {
-    if (m_session.isBusy() || m_confirming || !confirmDiscardDraft() || !confirmChanges()) {
+    if (m_session.isBusy() || m_confirming || isSyncBlockingDatabaseChange() || !confirmDiscardDraft()
+        || !confirmChanges()) {
         return;
     }
     const auto db = ClassicBridge::runNewDatabaseWizard(this);
@@ -3324,7 +3331,8 @@ void ModernWindow::createNewDatabase()
 
 void ModernWindow::importDatabase()
 {
-    if (m_session.isBusy() || m_confirming || !confirmDiscardDraft() || !confirmChanges()) {
+    if (m_session.isBusy() || m_confirming || isSyncBlockingDatabaseChange() || !confirmDiscardDraft()
+        || !confirmChanges()) {
         return;
     }
     const auto db = ClassicBridge::runImportWizard(this);
@@ -3835,6 +3843,7 @@ void ModernWindow::lock()
     m_quickFilterTemplateId.clear();
     m_lastSyncError.clear();
     m_lastSyncErrorProfile.clear();
+    m_lastSyncProblem = ClassicBridge::SyncProblem::None;
     hideSyncBanner();
     m_autoSavePending = false;
     ++m_healthScanGeneration;
@@ -4075,6 +4084,10 @@ bool ModernWindow::save()
 bool ModernWindow::saveAs()
 {
     if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy()) {
+        return false;
+    }
+    // A sync belongs to the current file. Without one, the sync itself asks for it here.
+    if (!m_session.filePath().isEmpty() && isSyncBlockingDatabaseChange()) {
         return false;
     }
     auto path = QFileDialog::getSaveFileName(this, tr("Save database as"), m_path, tr("KeePass databases (*.kdbx)"));
@@ -4343,7 +4356,7 @@ void ModernWindow::triggerQuickSync()
     }
     updateSyncTargets();
     if (m_autoSync == AutoSync::Paused) {
-        // The settings page says what changed and is the place to allow it again
+        // The settings page shows the current settings and is the place to allow them again
         openDatabaseSettings(2, 0);
     } else if (!m_mainSyncTarget.isEmpty()) {
         syncWithRemote(m_mainSyncTarget);
@@ -4405,6 +4418,14 @@ void ModernWindow::scheduleAutoSync(int delayMs)
     }
 }
 
+void ModernWindow::scheduleAutoSyncAfterChange()
+{
+    // Many saves or network changes must not become many refused attempts to sign in
+    const bool refused =
+        !m_lastSyncError.isEmpty() && m_lastSyncProblem != ClassicBridge::SyncProblem::ServerUnreachable;
+    scheduleAutoSync(refused ? AutoSyncIntervalMs : AutoSyncSaveMs);
+}
+
 // True while a change of the database would get in the way of something the user is doing
 bool ModernWindow::isUserOccupied() const
 {
@@ -4439,7 +4460,10 @@ void ModernWindow::runAutoSync()
     const auto target = m_mainSyncTarget;
     const auto fileBefore = m_currentDbFileSha256;
     const auto db = m_session.legacyDatabase();
-    const auto isSessionValid = [this, db] { return m_session.isUnlocked() && m_session.legacyDatabase() == db; };
+    // Automatic sync was allowed for this file only
+    const auto isSessionValid = [this, db, path = m_session.filePath()] {
+        return m_session.isUnlocked() && m_session.legacyDatabase() == db && m_session.filePath() == path;
+    };
     bool sharingPaused = false;
     const auto resumeSharing = [&sharingPaused, db] {
         if (std::exchange(sharingPaused, false)) {

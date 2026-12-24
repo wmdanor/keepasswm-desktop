@@ -60,6 +60,8 @@ The computer and the phone share the database file, not an account. Put the file
 - If the target changes in any way, for example because another device edited it, automatic sync pauses until you check the target and turn it on again.
 - Automatic sync never asks you anything and doesn't interrupt your work. It waits while you edit an entry or have unsaved changes. When it needs you, for example to confirm a new server, the Sync button says so.
 - It works with custom commands too, and runs them without asking each time.
+- The settings of the target are checked for changes, but not the content of the SSH key entry.
+- If your database needs a touch of a hardware key, merging changes from the server can need one too.
 
 **Custom commands** are still there for everything else and run exactly as you wrote them. KeePassWM checks for changes right before the upload, but an interrupted upload can leave an incomplete file on the server.
 

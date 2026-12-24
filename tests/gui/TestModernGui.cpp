@@ -9757,6 +9757,25 @@ void TestModernGui::testMainSyncTarget()
     QTRY_VERIFY(menuOpened);
     QTRY_VERIFY(!menu->isVisible());
 
+    // The approved target is gone, for example because another device removed it. Saving ends the pause.
+    {
+        auto stale = RemoteSyncState::loadForDatabase(localPath);
+        stale.mainTarget = QStringLiteral("Gone");
+        stale.autoSyncApproval = QStringLiteral("approval");
+        RemoteSyncState::saveForDatabase(localPath, stale);
+        DatabaseSettingsWidgetRemote page;
+        page.enableAutoSync();
+        page.loadSettings(GuiFrontendHost::activeHost()->activeDatabase());
+        auto* mainTarget = page.findChild<QCheckBox*>(QStringLiteral("mainTargetCheckBox"));
+        QVERIFY(!mainTarget->isChecked());
+        page.findChild<QPushButton*>(QStringLiteral("saveSettingsButton"))->click();
+        QVERIFY(page.saveSettings());
+        QVERIFY(RemoteSyncState::loadForDatabase(localPath).autoSyncApproval.isEmpty());
+        // Without the other target, the last one is the main one
+        page.findChild<QPushButton*>(QStringLiteral("removeSettingsButton"))->click();
+        QVERIFY(mainTarget->isChecked());
+    }
+
     // 3. Choose one in the settings
     {
         const auto openDb = GuiFrontendHost::activeHost()->activeDatabase();
@@ -9805,6 +9824,19 @@ void TestModernGui::testAutomaticSync()
     }
     const auto cleanup = qScopeGuard([] { config()->remove(Config::GUI_RemoteSyncState); });
     config()->remove(Config::GUI_RemoteSyncState);
+
+    // Every sync has to remove its temporary files again
+    const auto tempPath = m_dir.filePath(QStringLiteral("auto-temp-%1").arg(direct));
+    QVERIFY(QDir().mkpath(tempPath));
+    const auto oldTempPath = qgetenv("TMPDIR");
+    qputenv("TMPDIR", QFile::encodeName(tempPath));
+    const auto restoreTempPath = qScopeGuard([&oldTempPath] {
+        if (oldTempPath.isNull()) {
+            qunsetenv("TMPDIR");
+        } else {
+            qputenv("TMPDIR", oldTempPath);
+        }
+    });
 
     const auto serverPath = m_dir.filePath(QStringLiteral("auto-server-%1.kdbx").arg(direct));
     const auto localPath = m_dir.filePath(QStringLiteral("auto-local-%1.kdbx").arg(direct));
@@ -9898,6 +9930,12 @@ void TestModernGui::testAutomaticSync()
     QCOMPARE(result.problem, ClassicBridge::SyncProblem::Postponed);
     QVERIFY(!openDb->isModified());
     QVERIFY(!openDb->rootGroup()->findEntryByPath(QStringLiteral("/Not yet")));
+
+    // A failed download leaves nothing behind either
+    QVERIFY(QFile::remove(serverPath));
+    result = sync();
+    QVERIFY(!result.success);
+    QCOMPARE(QDir(tempPath).entryList(QDir::Dirs | QDir::NoDotAndDotDot), QStringList());
 
     // 5. A lock stops it
     emit kpxcApp->lockRequested();
@@ -10068,6 +10106,10 @@ void TestModernGui::testAutomaticSyncNeverAsks()
     timer->start(0);
     QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("offline"), 10000);
     QCOMPARE(syncButton->text(), QStringLiteral("Server not reachable"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* targetAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Server"));
+    QVERIFY(targetAction->text().contains(QStringLiteral("Server not reachable")));
     QTRY_VERIFY(timer->isActive());
     QVERIFY(timer->remainingTime() <= 40000);
     timer->start(0);
@@ -10200,6 +10242,31 @@ void TestModernGui::testAutomaticSyncWaitsForUser()
     QTRY_COMPARE(banner->property("bannerState").toString(), QStringLiteral("success"));
     QVERIFY(!bannerBefore && bannerAfter);
     QCOMPARE(entryTitlesInFile(serverPath), QStringList({"During upload", "On desktop", "On server"}));
+
+    // The database cannot move to another file during a sync
+    bool saveAsAsked = false;
+    bool acted = false;
+    QTimer dialogWatch;
+    connect(&dialogWatch, &QTimer::timeout, this, [&] {
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+            saveAsAsked = true;
+            dialog->reject();
+        }
+    });
+    dialogWatch.start(10);
+    auto* saveAs = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabaseAs"));
+    QVERIFY(saveAs && saveAs->isEnabled());
+    duringNextCommand = [&] {
+        saveAs->trigger();
+        acted = true;
+    };
+    timer->start(0);
+    QTRY_VERIFY(acted);
+    QVERIFY(!saveAsAsked);
+    QTRY_VERIFY(state() != QLatin1String("syncing"));
+    saveAs->trigger();
+    QVERIFY(saveAsAsked);
+    dialogWatch.stop();
 
     // 5. Locked during the download: nothing is merged or uploaded
     QVERIFY(addEntryToFile(serverPath, QStringLiteral("Too late")));

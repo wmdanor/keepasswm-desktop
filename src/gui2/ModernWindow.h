@@ -197,6 +197,7 @@ private:
     QString displayedSyncTarget() const;
     QString remoteSyncNote() const;
     void scheduleAutoSync(int delayMs);
+    void scheduleAutoSyncAfterChange();
     void runAutoSync();
     bool isUserOccupied() const;
     void mergeFromDatabase();

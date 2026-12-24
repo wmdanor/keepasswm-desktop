@@ -216,7 +216,8 @@ void DatabaseSettingsWidgetRemote::initialize()
     if (showAutoSync && !m_autoSyncApproval.isEmpty() && !m_ui->autoSyncCheckBox->isChecked()) {
         m_ui->messageWidget->showMessage(
             tr("Automatic sync is paused, because the sync target changed since you allowed it on this computer. "
-               "Check the settings below. Then tick \"Sync automatically\" to allow them, or leave it off, and save."),
+               "Check the settings below. Then tick \"Sync automatically\" to allow them, or leave it off, and click "
+               "Save below."),
             MessageWidget::Warning,
             MessageWidget::DisableAutoHide);
     }
@@ -305,6 +306,9 @@ void DatabaseSettingsWidgetRemote::finishSaving(const QString& name)
         m_autoSyncApproval = m_ui->autoSyncCheckBox->isChecked()
                                  ? RemoteSyncState::approvalFor(*m_remoteSettings->getRemoteParams(name), m_db)
                                  : QString();
+    } else if (m_mainTarget.isEmpty()) {
+        // The approved target is gone
+        m_autoSyncApproval.clear();
     }
     updateSettingsList();
 
@@ -328,9 +332,10 @@ void DatabaseSettingsWidgetRemote::removeCurrentSettings()
     }
     m_remoteSettings->removeRemoteParams(selected->text());
     if (selected->text() == m_mainTarget) {
-        chooseMainTarget({});
+        m_mainTarget.clear();
         m_autoSyncApproval.clear();
     }
+    chooseMainTarget(m_mainTarget);
     updateSettingsList();
     if (m_ui->settingsListWidget->count() > 0) {
         m_ui->settingsListWidget->setCurrentRow(0);

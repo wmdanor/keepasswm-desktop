@@ -502,7 +502,7 @@ namespace ClassicBridge
         QStringList tempFiles;
         const auto tempCleanup = qScopeGuard([&tempFiles] {
             for (const auto& file : asConst(tempFiles)) {
-                QFile::remove(file);
+                RemoteHandler::removeDownload(file);
             }
         });
 
