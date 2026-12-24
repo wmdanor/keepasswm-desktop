@@ -18,7 +18,6 @@
 #include "ClassicBridge.h"
 
 #include "RemoteSyncState.h"
-#include "SftpSyncSession.h"
 
 #include "config-keepassx.h"
 #ifdef KPXC_FEATURE_BROWSER
@@ -43,6 +42,9 @@
 #include "gui/export/ExportDialog.h"
 #include "gui/remote/RemoteHandler.h"
 #include "gui/remote/RemoteSettings.h"
+#ifdef KPXC_FEATURE_SSHAGENT
+#include "gui/remote/SftpConnection.h"
+#endif
 #include "gui/reports/ReportsDialog.h"
 #include "gui/wizard/ImportWizard.h"
 #include "gui/wizard/NewDatabaseWizard.h"
@@ -245,6 +247,7 @@ namespace ClassicBridge
         layout->setContentsMargins(0, 0, 0, 0);
 
         auto* settings = new DatabaseSettingsDialog(dialog);
+        settings->enableSftpSync();
         settings->load(db);
         if (initialPage == 1) {
             settings->showDatabaseKeySettings(securityTab);
@@ -421,7 +424,13 @@ namespace ClassicBridge
             result.errorMessage = QObject::tr("Remote Sync profile '%1' was not found.").arg(profileName);
             return result;
         }
-        if (params->downloadCommand.isEmpty() && params->uploadCommand.isEmpty()) {
+#ifndef KPXC_FEATURE_SSHAGENT
+        if (params->useSftp) {
+            result.errorMessage = QObject::tr("This build cannot connect to an SFTP server.");
+            return result;
+        }
+#endif
+        if (!params->useSftp && params->downloadCommand.isEmpty() && params->uploadCommand.isEmpty()) {
             result.errorMessage = QObject::tr("Remote Sync did not contain any download or upload commands.");
             return result;
         }
@@ -433,7 +442,7 @@ namespace ClassicBridge
         };
         RemoteHandler remoteHandler(parent);
 
-        if (params->downloadCommand.isEmpty()) {
+        if (!params->useSftp && params->downloadCommand.isEmpty()) {
             if (db->filePath().isEmpty() || db->isModified()) {
                 QString saveError;
                 if (saveLocalDb && !saveLocalDb(&saveError)) {
@@ -460,18 +469,6 @@ namespace ClassicBridge
             return result;
         }
 
-        // Plain scp and sftp commands share one connection, which can replace the server file safely.
-        // Other commands run as they are.
-        QTemporaryDir sftpDir;
-        int sftpFileCount = 0;
-        const auto nextSftpFile = [&] {
-            return sftpDir.filePath(QStringLiteral("RemoteDatabase-%1.kdbx").arg(++sftpFileCount));
-        };
-        std::unique_ptr<SftpSyncSession> sftp;
-        if (const auto target = SftpSyncSession::targetFor(*params); target && sftpDir.isValid()) {
-            sftp = std::make_unique<SftpSyncSession>(*target);
-        }
-
         QStringList tempFiles;
         const auto tempCleanup = qScopeGuard([&tempFiles] {
             for (const auto& file : asConst(tempFiles)) {
@@ -484,12 +481,29 @@ namespace ClassicBridge
             return result;
         }
         QString remotePath;
-        if (sftp) {
-            remotePath = nextSftpFile();
-            if (!sftp->download(remotePath, params->downloadTimeoutMsec, &result.errorMessage)) {
+#ifdef KPXC_FEATURE_SSHAGENT
+        QTemporaryDir sftpDir;
+        int sftpFileCount = 0;
+        const auto nextSftpFile = [&] {
+            return sftpDir.filePath(QStringLiteral("RemoteDatabase-%1.kdbx").arg(++sftpFileCount));
+        };
+        std::unique_ptr<SftpConnection> sftp;
+        if (params->useSftp) {
+            if (!sftpDir.isValid()) {
+                result.errorMessage = QObject::tr("Unable to create a temporary folder for the download.");
                 return result;
             }
-        } else {
+            sftp = std::make_unique<SftpConnection>(*params);
+            if (!sftp->open(parent, db, &result.errorMessage) || sessionEnded()) {
+                return result;
+            }
+            remotePath = nextSftpFile();
+            if (!sftp->download(remotePath, &result.errorMessage)) {
+                return result;
+            }
+        } else
+#endif
+        {
             const auto dl = remoteHandler.download(params);
             if (!dl.success) {
                 result.errorMessage = dl.errorMessage;
@@ -545,7 +559,7 @@ namespace ClassicBridge
                     return result;
                 }
             }
-            if (!remoteChanged || params->uploadCommand.isEmpty()) {
+            if (!remoteChanged || (!params->useSftp && params->uploadCommand.isEmpty())) {
                 // The server already has everything, or this target only downloads
                 result.remoteChanged = remoteChanged;
                 result.success = true;
@@ -561,20 +575,19 @@ namespace ClassicBridge
             if (sessionEnded()) {
                 return result;
             }
-            if (sftp && sftp->isSymbolicLink(params->uploadTimeoutMsec)) {
-                sftp.reset();
-            }
-
             QString currentPath;
+#ifdef KPXC_FEATURE_SSHAGENT
             if (sftp) {
                 currentPath = nextSftpFile();
                 const auto replaced = sftp->replace(
-                    remotePath, downloadedSha256, currentPath, params->uploadTimeoutMsec, &result.errorMessage);
-                if (replaced == SftpSyncSession::ReplaceResult::Failed) {
+                    remotePath, QByteArray::fromHex(downloadedSha256.toLatin1()), currentPath, &result.errorMessage);
+                if (replaced == SftpConnection::ReplaceResult::Failed) {
                     return result;
                 }
-                result.uploaded = replaced == SftpSyncSession::ReplaceResult::Replaced;
-            } else {
+                result.uploaded = replaced == SftpConnection::ReplaceResult::Replaced;
+            } else
+#endif
+            {
                 // These commands cannot check and replace in one step, so check right before the upload
                 const auto current = remoteHandler.download(params);
                 if (!current.success) {

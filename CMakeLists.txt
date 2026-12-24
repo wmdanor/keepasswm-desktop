@@ -637,6 +637,11 @@ if(UNIX AND NOT APPLE)
     endif()
 endif()
 
+# Find libssh or build it, for syncing over SFTP
+if(KPXC_FEATURE_SSHAGENT)
+    include(cmake/Libssh.cmake)
+endif()
+
 # Find zxcvbn or use the bundled version
 find_library(ZXCVBN_LIBRARIES zxcvbn)
 find_path(ZXCVBN_INCLUDE_DIR zxcvbn.h PATH_SUFFIXES zxcvbn)

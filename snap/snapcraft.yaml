@@ -85,6 +85,7 @@ parts:
       - asciidoctor
       - libfreetype-dev
       - libkeyutils-dev
+      - libssl-dev
     stage-packages:
       - libbotan-2-19
       - libqrencode4

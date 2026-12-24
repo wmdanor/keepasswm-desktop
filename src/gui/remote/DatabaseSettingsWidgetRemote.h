@@ -25,6 +25,7 @@
 
 class Database;
 class RemoteSettings;
+struct RemoteParams;
 
 namespace Ui
 {
@@ -40,6 +41,8 @@ public:
     Q_DISABLE_COPY(DatabaseSettingsWidgetRemote);
     ~DatabaseSettingsWidgetRemote() override;
 
+    void enableSftp();
+
 public slots:
     void initialize() override;
     void uninitialize() override;
@@ -50,15 +53,22 @@ private slots:
     void removeCurrentSettings();
     void editCurrentSettings();
     void testDownload();
+    void testSftp();
+    void updateConnectionType();
 
 private:
     void updateSettingsList();
     QListWidgetItem* findItemByName(const QString& name);
     void clearFields();
+    void finishSaving(const QString& name);
+    bool useSftp() const;
+    RemoteParams* sftpParams() const;
+    void loadSftpFields(const RemoteParams& params);
 
     QScopedPointer<RemoteSettings> m_remoteSettings;
     const QScopedPointer<Ui::DatabaseSettingsWidgetRemote> m_ui;
     bool m_modified = false;
+    bool m_sftpEnabled = false;
 };
 
 #endif // KEEPASSX_DATABASESETTINGSWIDGETREMOTE_H

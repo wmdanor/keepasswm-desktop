@@ -21,6 +21,7 @@
 #include <QHash>
 #include <QObject>
 #include <QSharedPointer>
+#include <QUuid>
 
 class Database;
 
@@ -33,6 +34,14 @@ struct RemoteParams
     QString uploadCommand;
     QString uploadInput;
     int uploadTimeoutMsec;
+
+    // Connect directly instead of running the commands above
+    bool useSftp = false;
+    QString sftpHost;
+    int sftpPort = 22;
+    QString sftpUser;
+    QString sftpPath;
+    QUuid sftpKeyEntry;
 };
 Q_DECLARE_METATYPE(RemoteParams)
 
@@ -56,6 +65,8 @@ public:
 private:
     void fromConfig(const QString& data);
     QString toConfig() const;
+    void fromSftpConfig(const QString& data);
+    QString toSftpConfig() const;
 
     QHash<QString, RemoteParams*> m_remoteParams;
     QSharedPointer<Database> m_db;

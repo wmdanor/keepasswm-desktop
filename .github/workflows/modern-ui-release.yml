@@ -97,6 +97,7 @@ jobs:
             libpcsclite-dev \
             libusb-1.0-0-dev \
             libkeyutils-dev \
+            libssl-dev \
             libreadline-dev \
             qt6-base-dev \
             qt6-base-dev-tools \

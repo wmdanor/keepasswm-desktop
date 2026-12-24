@@ -63,7 +63,9 @@
 #include "gui2/PasswordGeneratorPanel.h"
 #include "gui2/QuickUnlockDialog.h"
 #include "gui2/RemoteSyncState.h"
-#include "gui2/SftpSyncSession.h"
+#ifdef KPXC_FEATURE_SSHAGENT
+#include "gui/remote/SftpConnection.h"
+#endif
 #include "gui2/TemplateEditorDialog.h"
 #include <QTabWidget>
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
@@ -136,6 +138,7 @@
 #include <QStandardPaths>
 #include <QStyledItemDelegate>
 #include <QTabWidget>
+#include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextStream>
@@ -147,7 +150,9 @@
 #include <memory>
 #include <typeinfo>
 #ifdef Q_OS_UNIX
+#include <pwd.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace
@@ -390,18 +395,19 @@ private slots:
     void testUnknownSortOrderFallsBackToTitle();
     void testAutoTypeQuickDialogKeepsLayoutWithoutMatches();
     void testAmpersandsInMenusAndButtons();
-    void testSyncTargetDetection_data();
-    void testSyncTargetDetection();
     void testSyncUploadsOnlyWhenNeeded_data();
     void testSyncUploadsOnlyWhenNeeded();
     void testSyncKeepsChangeMadeDuringSync_data();
     void testSyncKeepsChangeMadeDuringSync();
     void testInterruptedUploadKeepsServerCopy();
     void testSyncFollowsSymbolicLinkOnServer();
+    void testSyncChecksServerIdentity();
+    void testSyncExplainsSetupProblems();
+    void testSyncTargetSettings();
 
 private:
-    QString createFakeSsh();
-    RemoteParams syncCommands(const QString& serverPath, const QString& kind);
+    bool startSshServer();
+    void addSyncTarget(const QSharedPointer<Database>& db, const QString& serverPath, bool direct);
     QSharedPointer<Database> createSyncDatabase(const QString& path, const QString& entryTitle);
     bool addEntryToFile(const QString& path, const QString& entryTitle);
     QStringList entryTitlesInFile(const QString& path);
@@ -412,6 +418,11 @@ private:
     QTemporaryDir m_dir;
     QSharedPointer<CompositeKey> m_key;
     std::unique_ptr<ModernWindow> m_window;
+    std::unique_ptr<QProcess> m_sshServer;
+    int m_sshPort = 0;
+#ifdef KPXC_FEATURE_SSHAGENT
+    OpenSSHKey m_sshKey;
+#endif
 };
 
 int main(int argc, char* argv[])
@@ -8817,66 +8828,134 @@ void TestModernGui::testAmpersandsInMenusAndButtons()
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
 }
 
-#include "TestModernGui.moc"
+// CI has to run these tests
+#define START_SSH_SERVER()                                                                                             \
+    QFile::remove(m_dir.filePath(QStringLiteral("known-hosts")));                                                      \
+    if (!startSshServer()) {                                                                                           \
+        QVERIFY(!qEnvironmentVariableIsSet("CI"));                                                                     \
+        QSKIP("No SSH server on this computer");                                                                       \
+    }                                                                                                                  \
+    MessageBox::setNextAnswer(MessageBox::Yes)
 
-// Stands in for ssh: runs a real SFTP server on this computer instead of connecting to a host
-QString TestModernGui::createFakeSsh()
+// A real SSH server on this computer, which accepts the key from addSyncTarget()
+bool TestModernGui::startSshServer()
 {
-    QString server;
-    for (const auto& path : {QStringLiteral("/usr/lib/openssh/sftp-server"),
-                             QStringLiteral("/usr/libexec/openssh/sftp-server"),
-                             QStringLiteral("/usr/lib/ssh/sftp-server"),
-                             QStringLiteral("/usr/libexec/sftp-server")}) {
-        if (QFileInfo(path).isExecutable()) {
-            server = path;
+#if defined(KPXC_FEATURE_SSHAGENT) && defined(Q_OS_UNIX)
+    m_sshServer.reset();
+    const QString sshd = QStringLiteral("/usr/sbin/sshd");
+    if (!QFileInfo(sshd).isExecutable()) {
+        return false;
+    }
+    const auto write = [this](const QString& name, const QString& content, bool executable = false) {
+        QFile file(m_dir.filePath(name));
+        const bool success = file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(content.toUtf8()) > 0;
+        return success
+               && file.setPermissions(QFile::ReadOwner | QFile::WriteOwner
+                                      | (executable ? QFile::ExeOwner : QFile::Permissions()));
+    };
+    OpenSSHKey hostKey;
+    if (!OpenSSHKeyGen::generateEd25519(hostKey) || !write(QStringLiteral("ssh-host-key"), hostKey.privateKey())) {
+        return false;
+    }
+    if (m_sshPort == 0) {
+        QTcpServer freePort;
+        if (!OpenSSHKeyGen::generateEd25519(m_sshKey) || !freePort.listen(QHostAddress::LocalHost)) {
+            return false;
         }
+        m_sshPort = freePort.serverPort();
     }
-    if (server.isEmpty() || QStandardPaths::findExecutable(QStringLiteral("sftp")).isEmpty()) {
-        return {};
+    QFile::remove(m_dir.filePath(QStringLiteral("sftp-log")));
+    QFile::remove(m_dir.filePath(QStringLiteral("sftp-limit")));
+    // With a "sftp-limit" file, the connection breaks after that many bytes
+    if (!write(QStringLiteral("ssh-authorized-keys"), m_sshKey.publicKey() + QLatin1Char('\n'))
+        || !write(QStringLiteral("sftp-command"),
+                  QStringLiteral("#!/bin/sh\n"
+                                 "echo run >> \"%1/sftp-log\"\n"
+                                 "for server in /usr/lib/openssh /usr/libexec/openssh /usr/lib/ssh /usr/libexec; do\n"
+                                 "  [ -x \"$server/sftp-server\" ] && break\n"
+                                 "done\n"
+                                 "if [ -f \"%1/sftp-limit\" ]; then\n"
+                                 "  dd bs=4096 iflag=count_bytes count=\"$(cat \"%1/sftp-limit\")\" 2>/dev/null |"
+                                 " \"$server/sftp-server\"\n"
+                                 "  exit 255\n"
+                                 "fi\n"
+                                 "exec \"$server/sftp-server\"\n")
+                      .arg(m_dir.path()),
+                  true)
+        || !write(QStringLiteral("sshd-config"),
+                  QStringLiteral("Port %1\n"
+                                 "ListenAddress 127.0.0.1\n"
+                                 "HostKey %2/ssh-host-key\n"
+                                 "AuthorizedKeysFile %2/ssh-authorized-keys\n"
+                                 "PidFile none\n"
+                                 "StrictModes no\n"
+                                 "UsePAM no\n"
+                                 "PasswordAuthentication no\n"
+                                 "PermitRootLogin yes\n"
+                                 "Subsystem sftp internal-sftp\n"
+                                 "ForceCommand %2/sftp-command\n")
+                      .arg(m_sshPort)
+                      .arg(m_dir.path()))) {
+        return false;
     }
-    const auto scriptPath = m_dir.filePath(QStringLiteral("fake-ssh"));
-    QFile script(scriptPath);
-    if (!script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return {};
+    m_sshServer.reset(new QProcess);
+    m_sshServer->setProcessChannelMode(QProcess::MergedChannels);
+    m_sshServer->start(
+        sshd, {QStringLiteral("-D"), QStringLiteral("-e"), QStringLiteral("-f"), m_dir.filePath("sshd-config")});
+    QByteArray output;
+    while (!output.contains("Server listening")) {
+        if (!m_sshServer->waitForReadyRead(5000)) {
+            qWarning() << output << m_sshServer->errorString();
+            return false;
+        }
+        output += m_sshServer->readAll();
     }
-    // With a "limit" file, the connection breaks after that many bytes
-    script.write(QStringLiteral("#!/bin/sh\n"
-                                "echo run >> \"$0.log\"\n"
-                                "if [ -f \"$0.limit\" ]; then\n"
-                                "  dd bs=4096 iflag=count_bytes count=\"$(cat \"$0.limit\")\" 2>/dev/null | %1\n"
-                                "  exit 255\n"
-                                "fi\n"
-                                "exec %1\n")
-                     .arg(server)
-                     .toUtf8());
-    script.close();
-    script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-    QFile::remove(scriptPath + QStringLiteral(".log"));
-    QFile::remove(scriptPath + QStringLiteral(".limit"));
-    return scriptPath;
+    SftpConnection::setKnownHostsFile(m_dir.filePath(QStringLiteral("known-hosts")));
+    return true;
+#else
+    return false;
+#endif
 }
 
-RemoteParams TestModernGui::syncCommands(const QString& serverPath, const QString& kind)
+void TestModernGui::addSyncTarget(const QSharedPointer<Database>& db, const QString& serverPath, bool direct)
 {
     RemoteParams params;
     params.name = QStringLiteral("Server");
     params.downloadTimeoutMsec = 10000;
     params.uploadTimeoutMsec = 10000;
-    const auto fakeSsh = m_dir.filePath(QStringLiteral("fake-ssh"));
-    if (kind == QLatin1String("custom")) {
+    if (!direct) {
         params.downloadCommand = QStringLiteral("cp \"%1\" {TEMP_DATABASE}").arg(serverPath);
         params.uploadCommand = QStringLiteral("cp {TEMP_DATABASE} \"%1\"").arg(serverPath);
-    } else if (kind == QLatin1String("scp")) {
-        params.downloadCommand =
-            QStringLiteral("scp -S \"%1\" user@server:%2 {TEMP_DATABASE}").arg(fakeSsh, serverPath);
-        params.uploadCommand = QStringLiteral("scp -S \"%1\" {TEMP_DATABASE} user@server:%2").arg(fakeSsh, serverPath);
-    } else {
-        params.downloadCommand = QStringLiteral("sftp -S \"%1\" user@server").arg(fakeSsh);
-        params.downloadInput = QStringLiteral("get %1 {TEMP_DATABASE}\nexit").arg(serverPath);
-        params.uploadCommand = params.downloadCommand;
-        params.uploadInput = QStringLiteral("put {TEMP_DATABASE} %1\nexit").arg(serverPath);
     }
-    return params;
+#ifdef KPXC_FEATURE_SSHAGENT
+    else {
+        auto* group = new Group;
+        group->setUuid(QUuid::createUuid());
+        group->setName(QStringLiteral("SSH keys"));
+        group->setParent(db->rootGroup());
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Sync key"));
+        entry->attachments()->set(QStringLiteral("id_ed25519"), m_sshKey.privateKey().toUtf8());
+        KeeAgentSettings settings;
+        settings.setSelectedType(QStringLiteral("attachment"));
+        settings.setAttachmentName(QStringLiteral("id_ed25519"));
+        settings.setUseConfirmConstraintWhenAdding(true);
+        settings.toEntry(entry);
+        entry->setGroup(group);
+
+        params.useSftp = true;
+        params.sftpHost = QStringLiteral("127.0.0.1");
+        params.sftpPort = m_sshPort;
+        params.sftpUser = QString::fromLocal8Bit(::getpwuid(::getuid())->pw_name);
+        params.sftpPath = serverPath;
+        params.sftpKeyEntry = entry->uuid();
+    }
+#endif
+    RemoteSettings settings(db);
+    settings.addRemoteParams(new RemoteParams(params));
+    settings.saveSettings();
+    qDeleteAll(settings.getAllRemoteParams());
 }
 
 QSharedPointer<Database> TestModernGui::createSyncDatabase(const QString& path, const QString& entryTitle)
@@ -8923,97 +9002,22 @@ QStringList TestModernGui::entryTitlesInFile(const QString& path)
     return titles;
 }
 
-void TestModernGui::testSyncTargetDetection_data()
-{
-    QTest::addColumn<QString>("downloadCommand");
-    QTest::addColumn<QString>("downloadInput");
-    QTest::addColumn<QString>("uploadCommand");
-    QTest::addColumn<QString>("uploadInput");
-    QTest::addColumn<QStringList>("expected"); // program, options, host, path. Empty: runs as it is.
-
-    const QString none;
-    QTest::newRow("scp") << "scp user@host:dir/db.kdbx {TEMP_DATABASE}" << none
-                         << "scp {TEMP_DATABASE} user@host:dir/db.kdbx" << none
-                         << QStringList{"sftp", "user@host", "dir/db.kdbx"};
-    QTest::newRow("scp with options")
-        << "/usr/bin/scp -qP 2222 -i ~/.ssh/key -oIdentitiesOnly=yes host:/srv/db.kdbx {TEMP_DATABASE}" << none
-        << "/usr/bin/scp -q -P2222 -i ~/.ssh/key -o IdentitiesOnly=yes {TEMP_DATABASE} host:/srv/db.kdbx" << none
-        << QStringList{"/usr/bin/sftp",
-                       "-q",
-                       "-P",
-                       "2222",
-                       "-i",
-                       "~/.ssh/key",
-                       "-o",
-                       "IdentitiesOnly=yes",
-                       "host",
-                       "/srv/db.kdbx"};
-    QTest::newRow("home folder and IPv6")
-        << "scp user@[::1]:~/db.kdbx {TEMP_DATABASE}" << none << "scp {TEMP_DATABASE} user@[::1]:db.kdbx" << none
-        << QStringList{"sftp", "user@[::1]", "db.kdbx"};
-    QTest::newRow("sftp") << "sftp user@host" << "get db.kdbx {TEMP_DATABASE}\nexit" << "sftp -b - user@host"
-                          << "put {TEMP_DATABASE} \"db.kdbx\"\n"
-                          << QStringList{"sftp", "user@host", "db.kdbx"};
-
-    const QStringList asIs;
-    QTest::newRow("other program") << "rsync host:db.kdbx {TEMP_DATABASE}" << none
-                                   << "rsync {TEMP_DATABASE} host:db.kdbx" << none << asIs;
-    QTest::newRow("shell script") << "sh -c \"scp host:db.kdbx {TEMP_DATABASE}\"" << none
-                                  << "sh -c \"scp {TEMP_DATABASE} host:db.kdbx\"" << none << asIs;
-    QTest::newRow("different files") << "scp host:a.kdbx {TEMP_DATABASE}" << none << "scp {TEMP_DATABASE} host:b.kdbx"
-                                     << none << asIs;
-    QTest::newRow("different options") << "scp -P 1 host:a.kdbx {TEMP_DATABASE}" << none
-                                       << "scp -P 2 {TEMP_DATABASE} host:a.kdbx" << none << asIs;
-    QTest::newRow("unknown option") << "scp -O host:a.kdbx {TEMP_DATABASE}" << none
-                                    << "scp -O {TEMP_DATABASE} host:a.kdbx" << none << asIs;
-    QTest::newRow("folder") << "scp host:dir/ {TEMP_DATABASE}" << none << "scp {TEMP_DATABASE} host:dir/" << none
-                            << asIs;
-    QTest::newRow("wildcard") << "scp host:*.kdbx {TEMP_DATABASE}" << none << "scp {TEMP_DATABASE} host:*.kdbx" << none
-                              << asIs;
-    QTest::newRow("more sftp commands") << "sftp host" << "cd dir\nget a.kdbx {TEMP_DATABASE}" << "sftp host"
-                                        << "cd dir\nput {TEMP_DATABASE} a.kdbx" << asIs;
-    QTest::newRow("only upload") << none << none << "scp {TEMP_DATABASE} host:a.kdbx" << none << asIs;
-}
-
-void TestModernGui::testSyncTargetDetection()
-{
-    QFETCH(QString, downloadCommand);
-    QFETCH(QString, downloadInput);
-    QFETCH(QString, uploadCommand);
-    QFETCH(QString, uploadInput);
-    QFETCH(QStringList, expected);
-
-    RemoteParams params;
-    params.downloadCommand = downloadCommand;
-    params.downloadInput = downloadInput;
-    params.uploadCommand = uploadCommand;
-    params.uploadInput = uploadInput;
-    const auto target = SftpSyncSession::targetFor(params);
-    QStringList actual;
-    if (target) {
-        actual = QStringList{target->program} + target->options + QStringList{target->host, target->path};
-    }
-    QCOMPARE(actual, expected);
-}
-
 void TestModernGui::testSyncUploadsOnlyWhenNeeded_data()
 {
-    QTest::addColumn<QString>("kind");
-    QTest::newRow("scp") << "scp";
-    QTest::newRow("sftp") << "sftp";
-    QTest::newRow("custom command") << "custom";
+    QTest::addColumn<bool>("direct");
+    QTest::newRow("SFTP server") << true;
+    QTest::newRow("custom command") << false;
 }
 
 void TestModernGui::testSyncUploadsOnlyWhenNeeded()
 {
-    QFETCH(QString, kind);
-    const auto fakeSsh = createFakeSsh();
-    if (fakeSsh.isEmpty() && kind != QLatin1String("custom")) {
-        QSKIP("No SFTP server on this computer");
+    QFETCH(bool, direct);
+    if (direct) {
+        START_SSH_SERVER();
     }
 
-    const auto serverPath = m_dir.filePath(QStringLiteral("needed-server-%1.kdbx").arg(kind));
-    const auto localPath = m_dir.filePath(QStringLiteral("needed-local-%1.kdbx").arg(kind));
+    const auto serverPath = m_dir.filePath(QStringLiteral("needed-server-%1.kdbx").arg(direct));
+    const auto localPath = m_dir.filePath(QStringLiteral("needed-local-%1.kdbx").arg(direct));
     auto db = createSyncDatabase(serverPath, QStringLiteral("Shared"));
     QVERIFY(db);
     QVERIFY(QFile::copy(serverPath, localPath));
@@ -9021,10 +9025,7 @@ void TestModernGui::testSyncUploadsOnlyWhenNeeded()
     db = QSharedPointer<Database>::create();
     QVERIFY(db->open(localPath, m_key));
 
-    RemoteSettings settings(db);
-    settings.addRemoteParams(new RemoteParams(syncCommands(serverPath, kind)));
-    settings.saveSettings();
-    qDeleteAll(settings.getAllRemoteParams());
+    addSyncTarget(db, serverPath, direct);
     const auto sync = [&] {
         return ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* error) {
             return db->save(Database::Atomic, {}, error);
@@ -9070,9 +9071,9 @@ void TestModernGui::testSyncUploadsOnlyWhenNeeded()
     QVERIFY(result.uploaded);
     QCOMPARE(entryTitlesInFile(serverPath), QStringList({"From desktop, edited", "From phone", "Shared"}));
 
-    if (kind != QLatin1String("custom")) {
+    if (direct) {
         // One connection for each sync
-        QFile log(fakeSsh + QStringLiteral(".log"));
+        QFile log(m_dir.filePath(QStringLiteral("sftp-log")));
         QVERIFY(log.open(QIODevice::ReadOnly));
         QCOMPARE(log.readAll().count('\n'), 4);
         QVERIFY(QDir(m_dir.path()).entryList({QFileInfo(serverPath).fileName() + QStringLiteral(".*")}).isEmpty());
@@ -9086,20 +9087,17 @@ void TestModernGui::testSyncKeepsChangeMadeDuringSync_data()
 
 void TestModernGui::testSyncKeepsChangeMadeDuringSync()
 {
-    QFETCH(QString, kind);
-    if (createFakeSsh().isEmpty() && kind != QLatin1String("custom")) {
-        QSKIP("No SFTP server on this computer");
+    QFETCH(bool, direct);
+    if (direct) {
+        START_SSH_SERVER();
     }
 
-    const auto serverPath = m_dir.filePath(QStringLiteral("race-server-%1.kdbx").arg(kind));
-    const auto localPath = m_dir.filePath(QStringLiteral("race-local-%1.kdbx").arg(kind));
+    const auto serverPath = m_dir.filePath(QStringLiteral("race-server-%1.kdbx").arg(direct));
+    const auto localPath = m_dir.filePath(QStringLiteral("race-local-%1.kdbx").arg(direct));
     QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
     auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
     QVERIFY(db);
-    RemoteSettings settings(db);
-    settings.addRemoteParams(new RemoteParams(syncCommands(serverPath, kind)));
-    settings.saveSettings();
-    qDeleteAll(settings.getAllRemoteParams());
+    addSyncTarget(db, serverPath, direct);
 
     // The phone uploads after the desktop has downloaded and merged, just before it uploads
     int uploads = 0;
@@ -9146,10 +9144,7 @@ void TestModernGui::testSyncKeepsChangeMadeDuringSync()
 
 void TestModernGui::testInterruptedUploadKeepsServerCopy()
 {
-    const auto fakeSsh = createFakeSsh();
-    if (fakeSsh.isEmpty()) {
-        QSKIP("No SFTP server on this computer");
-    }
+    START_SSH_SERVER();
 
     const auto serverPath = m_dir.filePath(QStringLiteral("interrupted-server.kdbx"));
     const auto localPath = m_dir.filePath(QStringLiteral("interrupted-local.kdbx"));
@@ -9158,17 +9153,14 @@ void TestModernGui::testInterruptedUploadKeepsServerCopy()
     QVERIFY(db);
     db->rootGroup()->entries().first()->attachments()->set(QStringLiteral("large"),
                                                            randomGen()->randomArray(1024 * 1024));
-    RemoteSettings settings(db);
-    settings.addRemoteParams(new RemoteParams(syncCommands(serverPath, QStringLiteral("scp"))));
-    settings.saveSettings();
-    qDeleteAll(settings.getAllRemoteParams());
+    addSyncTarget(db, serverPath, true);
     const auto sync = [&] {
         return ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* error) {
             return db->save(Database::Atomic, {}, error);
         });
     };
 
-    QFile limit(fakeSsh + QStringLiteral(".limit"));
+    QFile limit(m_dir.filePath(QStringLiteral("sftp-limit")));
     QVERIFY(limit.open(QIODevice::WriteOnly));
     limit.write("400000");
     limit.close();
@@ -9192,9 +9184,7 @@ void TestModernGui::testInterruptedUploadKeepsServerCopy()
 
 void TestModernGui::testSyncFollowsSymbolicLinkOnServer()
 {
-    if (createFakeSsh().isEmpty() || QStandardPaths::findExecutable(QStringLiteral("scp")).isEmpty()) {
-        QSKIP("No SFTP server on this computer");
-    }
+    START_SSH_SERVER();
 
     const auto serverPath = m_dir.filePath(QStringLiteral("linked-server.kdbx"));
     const auto linkPath = m_dir.filePath(QStringLiteral("link.kdbx"));
@@ -9203,10 +9193,7 @@ void TestModernGui::testSyncFollowsSymbolicLinkOnServer()
     QVERIFY(QFile::link(serverPath, linkPath));
     auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
     QVERIFY(db);
-    RemoteSettings settings(db);
-    settings.addRemoteParams(new RemoteParams(syncCommands(linkPath, QStringLiteral("scp"))));
-    settings.saveSettings();
-    qDeleteAll(settings.getAllRemoteParams());
+    addSyncTarget(db, linkPath, true);
 
     const auto result =
         ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* error) {
@@ -9216,3 +9203,168 @@ void TestModernGui::testSyncFollowsSymbolicLinkOnServer()
     QVERIFY(QFileInfo(linkPath).isSymLink());
     QCOMPARE(entryTitlesInFile(serverPath), QStringList({"On desktop", "On server"}));
 }
+
+void TestModernGui::testSyncChecksServerIdentity()
+{
+    START_SSH_SERVER();
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("identity-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("identity-local.kdbx"));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, true);
+    const auto serverHash = RemoteSyncState::computeFileSha256(serverPath);
+    const auto sync = [&] {
+        return ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* error) {
+            return db->save(Database::Atomic, {}, error);
+        });
+    };
+
+    // 1. Not trusted: the key is not even offered to the server
+    auto result = sync();
+    QVERIFY(!result.success);
+    QVERIFY(!result.downloaded);
+    QVERIFY2(result.errorMessage.contains(QStringLiteral("not trusted")), qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("sftp-log"))));
+
+    // 2. Trusted, and remembered for the next time. Another question would block here.
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QVERIFY(RemoteSyncState::computeFileSha256(serverPath) != serverHash);
+    result = sync();
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+
+    // 3. Another server answers under the same name
+    QVERIFY(startSshServer());
+    result = sync();
+    QVERIFY(!result.success);
+    QVERIFY(!result.downloaded);
+    QVERIFY2(result.errorMessage.contains(QStringLiteral("has changed")), qPrintable(result.errorMessage));
+    QVERIFY(!QFile::exists(m_dir.filePath(QStringLiteral("sftp-log"))));
+}
+
+void TestModernGui::testSyncExplainsSetupProblems()
+{
+    START_SSH_SERVER();
+#ifdef KPXC_FEATURE_SSHAGENT
+    const auto serverPath = m_dir.filePath(QStringLiteral("problems-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("problems-local.kdbx"));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, true);
+    const auto syncError = [&] {
+        return ClassicBridge::syncWithRemote(
+                   m_window.get(), db, QStringLiteral("Server"), [&](QString*) { return true; })
+            .errorMessage;
+    };
+
+    auto error = syncError();
+    QVERIFY2(error.contains(serverPath) && error.contains(QStringLiteral("no such file")), qPrintable(error));
+
+    auto* entry = db->rootGroup()->findEntryByPath(QStringLiteral("SSH keys/Sync key"));
+    QVERIFY(entry);
+    OpenSSHKey otherKey;
+    QVERIFY(OpenSSHKeyGen::generateEd25519(otherKey));
+    entry->attachments()->set(QStringLiteral("id_ed25519"), otherKey.privateKey().toUtf8());
+    error = syncError();
+    QVERIFY2(error.contains(QStringLiteral("did not accept the SSH key")), qPrintable(error));
+
+    delete entry;
+    error = syncError();
+    QVERIFY2(error.contains(QStringLiteral("was not found")), qPrintable(error));
+
+    m_sshServer.reset();
+    addSyncTarget(db, serverPath, true);
+    error = syncError();
+    QVERIFY2(error.contains(QStringLiteral("Could not connect")), qPrintable(error));
+#endif
+}
+
+void TestModernGui::testSyncTargetSettings()
+{
+    START_SSH_SERVER();
+    const auto serverPath = m_dir.filePath(QStringLiteral("settings-server.kdbx"));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    auto db = createSyncDatabase(m_dir.filePath(QStringLiteral("settings-local.kdbx")), QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, true);
+    QUuid keyEntry;
+    {
+        // Only a custom command target, as made by an older version
+        RemoteSettings settings(db);
+        auto* params = settings.getRemoteParams(QStringLiteral("Server"));
+        QVERIFY(params);
+        keyEntry = params->sftpKeyEntry;
+        qDeleteAll(settings.getAllRemoteParams());
+    }
+    db->metadata()->customData()->remove(CustomData::SftpSyncSettings);
+    addSyncTarget(db, serverPath, false);
+    const auto commands = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    QVERIFY(!db->metadata()->customData()->contains(CustomData::SftpSyncSettings));
+
+    const auto openSettings = [&] {
+        return QPointer<QDialog>(ClassicBridge::createDatabaseSettingsDialog(m_window.get(), db, 2, 0, {}));
+    };
+    auto dialog = openSettings();
+    QVERIFY(dialog);
+    dialog->show();
+    auto* connection = dialog->findChild<QComboBox*>(QStringLiteral("connectionComboBox"));
+    auto* commandTabs = dialog->findChild<QWidget*>(QStringLiteral("commandTabWidget"));
+    auto* sftpFields = dialog->findChild<QWidget*>(QStringLiteral("sftpWidget"));
+    QVERIFY(connection && commandTabs && sftpFields);
+    QTRY_VERIFY(commandTabs->isVisible());
+    QVERIFY(!sftpFields->isVisible());
+
+    // Add a direct target next to it
+    connection->setCurrentIndex(0);
+    QVERIFY(sftpFields->isVisible());
+    QVERIFY(!commandTabs->isVisible());
+    dialog->findChild<QLineEdit*>(QStringLiteral("nameLineEdit"))->setText(QStringLiteral("Direct"));
+    dialog->findChild<QLineEdit*>(QStringLiteral("sftpHost"))->setText(QStringLiteral("127.0.0.1"));
+    dialog->findChild<QSpinBox*>(QStringLiteral("sftpPort"))->setValue(m_sshPort);
+    dialog->findChild<QLineEdit*>(QStringLiteral("sftpUser"))
+        ->setText(QString::fromLocal8Bit(::getpwuid(::getuid())->pw_name));
+    dialog->findChild<QLineEdit*>(QStringLiteral("sftpPath"))->setText(serverPath);
+    auto* save = dialog->findChild<QPushButton*>(QStringLiteral("saveSettingsButton"));
+    auto* targets = dialog->findChild<QListWidget*>(QStringLiteral("settingsListWidget"));
+    save->click();
+    QCOMPARE(targets->count(), 1); // No key selected yet
+    auto* keys = dialog->findChild<QComboBox*>(QStringLiteral("sftpKey"));
+    QCOMPARE(keys->count(), 2);
+    keys->setCurrentIndex(1);
+    QCOMPARE(keys->currentData().toUuid(), keyEntry);
+
+    auto* message =
+        dialog->findChild<DatabaseSettingsWidgetRemote*>()->findChild<QWidget*>(QStringLiteral("messageWidget"));
+    dialog->findChild<QPushButton*>(QStringLiteral("testSftpButton"))->click();
+    QTRY_COMPARE(message->property("text").toString(),
+                 QStringLiteral("The connection works and the database was found."));
+    save->click();
+    QCOMPARE(targets->count(), 2);
+    dialog->findChild<QDialogButtonBox*>(QStringLiteral("buttonBox"))->button(QDialogButtonBox::Ok)->click();
+    QTRY_VERIFY(!dialog);
+
+    // KeePassXC still reads its own list, without the new kind of target
+    QCOMPARE(db->metadata()->customData()->value(CustomData::RemoteProgramSettings), commands);
+    RemoteSettings settings(db);
+    QCOMPARE(settings.getAllRemoteParams().size(), 2);
+    const auto* direct = settings.getRemoteParams(QStringLiteral("Direct"));
+    QVERIFY(direct && direct->useSftp);
+    QCOMPARE(direct->sftpPort, m_sshPort);
+    QCOMPARE(direct->sftpPath, serverPath);
+    QCOMPARE(direct->sftpKeyEntry, keyEntry);
+    QVERIFY(!settings.getRemoteParams(QStringLiteral("Server"))->useSftp);
+    qDeleteAll(settings.getAllRemoteParams());
+
+    const auto result =
+        ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Direct"), [&](QString* error) {
+            return db->save(Database::Atomic, {}, error);
+        });
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QCOMPARE(entryTitlesInFile(serverPath), QStringList({"On desktop", "On server"}));
+}
+
+#include "TestModernGui.moc"

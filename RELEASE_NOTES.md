@@ -22,11 +22,12 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 - Pull request previews can be installed from **Updates & Previews**. They are signed with their own key, which cannot sign a stable release, and the app asks for confirmation every time because the code is unreviewed. In a preview, the **Stable** tab offers the way back.
 
 ### Remote sync
+- **New: direct SFTP connection.** Enter the server, user, path and an entry with an SSH key in **Database Settings > Remote Sync**. KeePassWM then connects by itself. The key is only used inside the app, so sync never asks for approval, and other programs still have to. The server is confirmed once on each computer, and sync stops if its identity changes. Existing targets keep running as custom commands. To switch, change **Connection** to **SFTP server**.
 - Syncing no longer overwrites a change that another device uploads at the same time. KeePassWM checks the file on the server again right before it replaces it, and merges again if it changed.
-- An interrupted upload leaves the old file on the server intact. The new one is uploaded next to it and then replaces it in one step, with the same permissions.
+- With a direct connection, an interrupted upload leaves the old file on the server intact. The new one is uploaded next to it and then replaces it in one step, with the same permissions.
 - Nothing is uploaded when the server already has everything.
-- A sync with plain `scp` or `sftp` commands uses one connection, so an SSH key that needs approval asks once instead of twice. Such commands now always run through `sftp` with the same options. Other commands run as before, with one more download before the upload.
-- This applies to the Modern interface. The Classic interface syncs like KeePassXC.
+- Custom commands run exactly as before, with one more download before the upload.
+- This applies to the Modern interface. The Classic interface syncs like KeePassXC and only offers custom commands.
 
 ### Modern interface
 - A new entry shows its details right after saving. Before, they could stay empty until another entry was selected, because the list was still loading when the automatic save started. Sorting, searching or selecting an entry during a save now also shows the right result.

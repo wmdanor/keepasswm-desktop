@@ -47,7 +47,12 @@ KeePassWM was called KeePassXC Modern until version `2.8.0-modern-gui.<N>`. Its 
 
 The computer and the phone share the database file, not an account. Put the file somewhere both can reach, such as your own server or a synced folder. Templates, favorites, custom field order, one-time codes and passkeys work in both apps.
 
-**Sync over SSH.** Plain `scp` and `sftp` commands in the remote sync settings replace the file on your server safely: an interrupted upload leaves the old file as it was, and if another device saved in the meantime, KeePassWM merges again before it uploads. This needs SFTP on the server, which OpenSSH has by default. Other commands run as you wrote them. KeePassWM still checks for changes right before the upload, but an interrupted upload can leave an incomplete file.
+**Sync over SFTP.** Under **Database Settings > Remote Sync**, enter your server, the user, the path of the database and the entry with your SSH key. KeePassWM connects by itself, without `ssh-agent` or `~/.ssh/config`. It asks you to confirm the server the first time and remembers it in `~/.ssh/known_hosts`. An interrupted upload leaves the old file on the server as it was. If another device saved in the meantime, KeePassWM merges again before it uploads.
+
+- The user on the server only needs SFTP, no shell, and has to be able to create, rename and delete files in the folder of the database.
+- If the server locks the user into a folder (`ChrootDirectory` in OpenSSH), write the path as seen from inside it. Put the database in a subfolder that belongs to the user, because OpenSSH requires that the locked folder itself does not.
+
+**Custom commands** are still there for everything else and run exactly as you wrote them. KeePassWM checks for changes right before the upload, but an interrupted upload can leave an incomplete file on the server.
 
 Keep older versions of the database on the server, for example with file system snapshots or a regular backup. Syncing merges changes from both sides, so it also copies a wrong edit or deletion. KeePassWM doesn't set this up for you.
 
@@ -55,7 +60,7 @@ For the browser extension, turn on **Enable browser integration** in the setting
 
 ## Build from source
 
-[INSTALL.md](INSTALL.md) lists the build requirements, which are the same as for KeePassXC. Then run:
+[INSTALL.md](INSTALL.md) lists the build requirements, which are the same as for KeePassXC, plus the OpenSSL headers (`libssl-dev`). The build downloads [libssh](https://www.libssh.org) if the system has none that is new enough. Then run:
 
 ```bash
 git clone https://github.com/wmdanor/keepasswm-desktop.git
@@ -72,6 +77,6 @@ Report problems with KeePassWM in [this repository](https://github.com/wmdanor/k
 
 ## Credits and license
 
-KeePassWM is built on the work of the [KeePassXC team](https://github.com/keepassxreboot/keepassxc) and, before it, KeePassX. If you find it useful, consider [supporting KeePassXC](https://keepassxc.org/donate/).
+KeePassWM is built on the work of the [KeePassXC team](https://github.com/keepassxreboot/keepassxc) and, before it, KeePassX. If you find it useful, consider [supporting KeePassXC](https://keepassxc.org/donate/). It syncs over SFTP with [libssh](https://www.libssh.org) (LGPL 2.1).
 
 The code is licensed under GPL-2 or GPL-3. [COPYING](COPYING) lists the licenses of third-party files.

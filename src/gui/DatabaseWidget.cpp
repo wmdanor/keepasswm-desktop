@@ -1300,7 +1300,10 @@ void DatabaseWidget::finishSync(const RemoteParams* params, RemoteHandler::Remot
 
 QList<RemoteParams*> DatabaseWidget::getRemoteParams() const
 {
-    return m_remoteSettings->getAllRemoteParams();
+    // Direct SFTP targets need the Modern interface
+    auto params = m_remoteSettings->getAllRemoteParams();
+    params.removeIf([](const auto* item) { return item->useSftp; });
+    return params;
 }
 
 void DatabaseWidget::switchToMainView(bool previousDialogAccepted)

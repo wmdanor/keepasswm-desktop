@@ -62,7 +62,7 @@ CMake configuration failed. Common missing dependencies:
   Ubuntu/Debian: sudo apt-get install build-essential cmake ninja-build ccache \
     libbotan-2-dev qt6-base-dev qt6-svg-dev qt6-tools-dev libminizip-dev \
     libqrencode-dev libxi-dev libxtst-dev libpcsclite-dev libusb-1.0-0-dev \
-    libkeyutils-dev libargon2-dev xvfb
+    libkeyutils-dev libssl-dev libargon2-dev xvfb
   Fedora:        sudo dnf install gcc-c++ cmake ninja-build ccache \
     botan2-devel qt6-qtbase-devel qt6-qtsvg-devel minizip-ng-compat-devel \
     qrencode-devel libXi-devel libXtst-devel pcsc-lite-devel libusb1-devel \

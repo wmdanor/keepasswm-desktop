@@ -71,6 +71,7 @@ void RemoteSettings::loadSettings()
 {
     if (m_db) {
         fromConfig(m_db->metadata()->customData()->value(CustomData::RemoteProgramSettings));
+        fromSftpConfig(m_db->metadata()->customData()->value(CustomData::SftpSyncSettings));
     }
 }
 
@@ -78,6 +79,11 @@ void RemoteSettings::saveSettings() const
 {
     if (m_db) {
         m_db->metadata()->customData()->set(CustomData::RemoteProgramSettings, toConfig());
+        // Stored separately, because KeePassXC only knows commands and would drop other targets when it saves its list
+        const auto sftpConfig = toSftpConfig();
+        if (!sftpConfig.isEmpty() || m_db->metadata()->customData()->contains(CustomData::SftpSyncSettings)) {
+            m_db->metadata()->customData()->set(CustomData::SftpSyncSettings, sftpConfig);
+        }
     }
 }
 
@@ -85,6 +91,9 @@ QString RemoteSettings::toConfig() const
 {
     QJsonArray config;
     for (const auto params : m_remoteParams.values()) {
+        if (params->useSftp) {
+            continue;
+        }
         QJsonObject object;
         object["name"] = params->name;
         object["downloadCommand"] = params->downloadCommand;
@@ -116,5 +125,40 @@ void RemoteSettings::fromConfig(const QString& data)
         params->uploadTimeoutMsec = itemMap.value("uploadTimeoutMsec", 10000).toInt();
 
         m_remoteParams.insert(params->name, params);
+    }
+}
+
+QString RemoteSettings::toSftpConfig() const
+{
+    QJsonArray config;
+    for (const auto params : m_remoteParams.values()) {
+        if (!params->useSftp) {
+            continue;
+        }
+        QJsonObject object;
+        object["name"] = params->name;
+        object["host"] = params->sftpHost;
+        object["port"] = params->sftpPort;
+        object["user"] = params->sftpUser;
+        object["path"] = params->sftpPath;
+        object["keyEntry"] = params->sftpKeyEntry.toString(QUuid::WithoutBraces);
+        config << object;
+    }
+    return config.isEmpty() ? QString() : QJsonDocument(config).toJson(QJsonDocument::Compact);
+}
+
+void RemoteSettings::fromSftpConfig(const QString& data)
+{
+    for (const auto& item : QJsonDocument::fromJson(data.toUtf8()).array()) {
+        const auto object = item.toObject();
+        auto* params = new RemoteParams();
+        params->name = object["name"].toString();
+        params->useSftp = true;
+        params->sftpHost = object["host"].toString();
+        params->sftpPort = object["port"].toInt(22);
+        params->sftpUser = object["user"].toString();
+        params->sftpPath = object["path"].toString();
+        params->sftpKeyEntry = QUuid::fromString(object["keyEntry"].toString());
+        addRemoteParams(params);
     }
 }
