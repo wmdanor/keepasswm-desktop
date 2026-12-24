@@ -140,12 +140,14 @@ Whenever pausing before `COMPLETED`:
 
 ## Publishing a Transparent PR Security Audit on GitHub (`modern-ui`)
 
-When auditing a Pull Request targeting `modern-ui`, post a public PR comment (or PR review) from an authorized maintainer account (`OWNER`, `MEMBER`, or `COLLABORATOR`) using this exact machine-verified structure checked by `scripts/dev/check-pr-security-audit.py`:
+When auditing a Pull Request targeting `modern-ui`, follow [`docs/CROSS_AGENT_WORKFLOW.md`](../../../docs/CROSS_AGENT_WORKFLOW.md) and post from an authorized maintainer account (`OWNER`, `MEMBER`, or `COLLABORATOR`) using this exact machine-verified structure checked by `scripts/dev/check-pr-security-audit.py` (author audits are sealed unpublished via `--seal` until the independent peer posts):
 
 ```markdown
 <!-- security-audit-report -->
 ## Security Audit
-- **Audited-Commit:** `<PR_HEAD_SHA>`
+- **Audited-Commit:** `<40-char-head-sha>`
+- **Audited-By:** `<antigravity|claude|codex|human>`
+- **Audit-Role:** `<peer|author>`
 - **Audit-Status:** `PASS`
 
 ### Scope & Threat Surface
@@ -161,5 +163,5 @@ When auditing a Pull Request targeting `modern-ui`, post a public PR comment (or
 - Exact commands and pass counts (`format.sh --check`, `security-hygiene.sh`, `test.sh all`).
 
 ### Findings
-- `None` (or resolved findings with commit references).
+- `None` (only High/Medium findings block; Low findings get a fix or short reply).
 ```
