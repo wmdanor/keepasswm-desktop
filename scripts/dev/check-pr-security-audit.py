@@ -118,24 +118,24 @@ SEALED_END_RE = re.compile(r"^[ ]{0,3}<!--\s*sealed-audit-end\s*-->[ \t]*$", re.
 REQUIRED_SECTION_RES: List[Tuple[str, re.Pattern[str]]] = [
     (
         "Scope / Threat Surface",
-        re.compile(r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\b(scope|threat[ \t]+surface|attack[ \t]+surface)\b", re.IGNORECASE | re.MULTILINE),
+        re.compile(r"^[ ]{0,3}#{2,4}[ \t][^\n]*\b(scope|threat[ \t]+surface|attack[ \t]+surface)\b", re.IGNORECASE | re.MULTILINE),
     ),
     (
         "Secrets / Memory / Clipboard",
-        re.compile(r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\b(secrets?|memory|clipboard|crypto)\b", re.IGNORECASE | re.MULTILINE),
+        re.compile(r"^[ ]{0,3}#{2,4}[ \t][^\n]*\b(secrets?|memory|clipboard|crypto)\b", re.IGNORECASE | re.MULTILINE),
     ),
     (
         "Input / Validation / UI Safety",
         re.compile(
-            r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\b(input|validation|injection|plain[ \t]*text|ui[ \t]+safety)\b",
+            r"^[ ]{0,3}#{2,4}[ \t][^\n]*\b(input|validation|injection|plain[ \t]*text|ui[ \t]+safety)\b",
             re.IGNORECASE | re.MULTILINE,
         ),
     ),
     (
         "Regression / Verification",
-        re.compile(r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\b(regression|tests?|verification)\b", re.IGNORECASE | re.MULTILINE),
+        re.compile(r"^[ ]{0,3}#{2,4}[ \t][^\n]*\b(regression|tests?|verification)\b", re.IGNORECASE | re.MULTILINE),
     ),
-    ("Findings", re.compile(r"^[ ]{0,3}#{2,4}[ \t]+[^\n]*\bfindings\b", re.IGNORECASE | re.MULTILINE)),
+    ("Findings", re.compile(r"^[ ]{0,3}#{2,4}[ \t][^\n]*\bfindings\b", re.IGNORECASE | re.MULTILINE)),
 ]
 
 # CommonMark-compliant fenced code block and paragraph-interrupting block delimiters.
@@ -190,24 +190,24 @@ def parse_iso_timestamp(ts: str) -> Optional[datetime]:
 
 
 GOVERNANCE_DOCS_LOWER = {p.lower() for p in GOVERNANCE_DOCS}
-AGENT_GOVERNANCE_NAMES = {"agents.md", "claude.md", "gemini.md"}
-AGENT_GOVERNANCE_DIRS = {".claude", ".agents", ".github"}
+AGENT_GOVERNANCE_NAMES = {
+    "agents.md",
+    "agents.override.md",
+    "claude.md",
+    "claude.local.md",
+    "gemini.md",
+}
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 TEST_DISALLOWED_FILE_NAMES = {
     "cmakelists.txt",
+    "cmakepresets.json",
+    "cmakeuserpresets.json",
     "makefile",
     "package.json",
     "package-lock.json",
-    "packages.config",
     "packages.lock.json",
     "tsconfig.json",
     "global.json",
-    "nuget.config",
-    "directory.build.props",
-    "directory.build.targets",
-    "directory.build.rsp",
-    "requirements.txt",
-    "constraints.txt",
     "pipfile",
     "pipfile.lock",
     "pyproject.toml",
@@ -277,11 +277,13 @@ def extract_changed_paths(
 def _is_disallowed_test_config_or_manifest(base: str) -> bool:
     if base in TEST_DISALLOWED_FILE_NAMES:
         return True
-    if base.startswith("tsconfig.") and base.endswith(".json"):
+    if ".config." in base or base.endswith(".config"):
         return True
-    if base.startswith(("requirements", "constraints")) and base.endswith(".txt"):
+    if base.startswith(("tsconfig.", "directory.build.")):
         return True
-    if base.endswith((".runtimeconfig.json", ".deps.json")):
+    if ("requirements" in base or "constraints" in base) and base.endswith(".txt"):
+        return True
+    if base.endswith((".runner.json", ".runtimeconfig.json", ".deps.json")):
         return True
     return False
 
@@ -300,7 +302,7 @@ def classify_pr_risk(changed_files: Optional[List[str]]) -> str:
         base = parts[-1]
         if lower in GOVERNANCE_DOCS_LOWER:
             return "full"
-        if base in AGENT_GOVERNANCE_NAMES or any(part in AGENT_GOVERNANCE_DIRS for part in parts[:-1]):
+        if base in AGENT_GOVERNANCE_NAMES or any(part.startswith(".") for part in parts):
             return "full"
         if norm in LIGHT_ROOT_DOCS:
             continue
@@ -490,6 +492,7 @@ def _scan_markdown_lines(
                     in_html_comment = False
                     keep_html_comment = False
                     html_buf = []
+                    para_last_tick_line = None
                     pos = end_idx + 3
             elif code_span_ticks > 0:
                 close_end = _find_exact_tick_run(raw_line, pos, code_span_ticks)
@@ -795,24 +798,28 @@ def _check_status_lines(sanitized_body: str) -> Tuple[Optional[str], Optional[st
 
 
 def _raw_has_hidden_blocking_verdict(head_sha: str, raw_body: str, sanitized_body: str) -> bool:
-    """Defense-in-depth: detect when markdown stripping hid a blocking non-PASS report for HEAD."""
+    """Defense-in-depth: detect blocking non-PASS verdicts for HEAD even with non-standard headings or stripped formatting."""
     norm_raw = _normalize_newlines(raw_body)
-    if not REPORT_MARKER_RE.search(norm_raw):
+    if not RAW_STATUS_LINE_RE.search(norm_raw):
         return False
     raw_verdict, raw_status_err = _check_status_lines(norm_raw)
     if raw_status_err is None and raw_verdict == "PASS":
         return False
-    raw_commit_kind, _ = _classify_commit_lines(head_sha, norm_raw)
+    raw_commit_kind, raw_commit_detail = _classify_commit_lines(head_sha, norm_raw)
     if raw_commit_kind == "stale":
         return False
     if raw_commit_kind == "malformed":
-        raw_commits = RAW_COMMIT_LINE_RE.findall(norm_raw)
-        # Do not block review prose that quotes a placeholder template such as `<HEAD>` or `<40-char-head-sha>`
-        if raw_commits and all("<" in val and ">" in val for val in raw_commits):
-            return False
+        if raw_commit_detail != "conflicting 'Audited-Commit' values":
+            if not REPORT_MARKER_RE.search(norm_raw):
+                return False
+            raw_commits = RAW_COMMIT_LINE_RE.findall(norm_raw)
+            # Do not block review prose that quotes a placeholder template such as `<HEAD>` or `<40-char-head-sha>`
+            if raw_commits and all("<" in val and ">" in val for val in raw_commits):
+                return False
     if REPORT_MARKER_RE.search(sanitized_body):
+        san_commit_kind, _ = _classify_commit_lines(head_sha, sanitized_body)
         san_verdict, san_err = _check_status_lines(sanitized_body)
-        if san_err is not None or san_verdict != "PASS":
+        if san_commit_kind != "stale" and (san_err is not None or san_verdict != "PASS"):
             return False
     return True
 
@@ -981,7 +988,7 @@ def evaluate_audit_entries(
         if _raw_has_hidden_blocking_verdict(head_sha, raw_body, sanitized_body):
             return (
                 False,
-                f"Blocking Security Audit verdict hidden by markdown formatting for {short_head}.",
+                f"Blocking Security Audit verdict detected (hidden or non-standard format; edit/delete comment) for {short_head}."[:140],
                 entry.get("html_url"),
             )
         if not REPORT_MARKER_RE.search(sanitized_body):
@@ -1852,8 +1859,16 @@ def run_self_test() -> int:
     ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, quoted_template_review])
     assert ok, msg
 
-    # 35. Any heading level `# Security Audit` / `### Security Audit` blocks FAIL (R2-2), while `## Security Audit results` is ignored prose (L4c)
-    for heading in ("# Security Audit", "### Security Audit"):
+    # 35. Decorated, alternate-level, setext, and bold FAIL headings block (H1/L5/R2-2/R3-4), while prose headings and heading-only fences do not (L4c/L7/R3-1)
+    for heading in (
+        "# Security Audit",
+        "### Security Audit",
+        "## Security Audit (Round 2)",
+        "## Security Audit: FAIL",
+        "## Security Audit Report",
+        "Security Audit\n---",
+        "**Security Audit**",
+    ):
         alt_fail = {
             "body": f"{heading}\n- **Audited-Commit:** `{head}`\n- **Audited-By:** `claude`\n- **Audit-Role:** `peer`\n- **Audit-Status:** `FAIL`\n",
             "author_association": "OWNER",
@@ -1861,16 +1876,21 @@ def run_self_test() -> int:
             "updated_at": "2026-12-09T10:15:00Z",
         }
         ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, alt_fail])
-        assert not ok and "FAIL" in msg, (heading, msg)
+        assert not ok, (heading, msg)
 
-    prose_summary = {
-        "body": "## Security Audit results\nBoth peer and author audits passed cleanly.\n",
-        "author_association": "OWNER",
-        "created_at": "2026-12-09T10:15:00Z",
-        "updated_at": "2026-12-09T10:15:00Z",
-    }
-    ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, prose_summary])
-    assert ok, msg
+    for harmless in (
+        "## Security Audit results\nBoth peer and author audits passed cleanly.\n",
+        "```markdown\n## Security Audit\n```\n",
+        "```markdown\n<!-- security-audit-report -->\n```\n",
+    ):
+        harmless_entry = {
+            "body": harmless,
+            "author_association": "OWNER",
+            "created_at": "2026-12-09T10:15:00Z",
+            "updated_at": "2026-12-09T10:15:00Z",
+        }
+        ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, harmless_entry])
+        assert ok, (harmless[:40], msg)
 
     # 36. Early author reveal with malformed 7-char SHA or missing Audit-Role still counts as early reveal (G4)
     early_short_sha = {
@@ -1916,19 +1936,33 @@ def run_self_test() -> int:
     assert not is_valid_repo_name("owner/..")
     assert not is_valid_repo_name("../..")
 
-    # 38. Nested agent instructions and test build/dependency/config files always classify as full (G3/L2/F1)
+    # 38. Nested agent instructions, dot-files/dot-folders, and test build/dependency/config files always classify as full (G3/H3/L2/L6/R3-3/F1)
     for full_path in (
         "docs/AGENTS.md",
         "docs/CLAUDE.md",
+        "docs/CLAUDE.local.md",
         "tests/CLAUDE.md",
+        "tests/AGENTS.override.md",
         "docs/sub/GEMINI.md",
         "tests/.claude/settings.json",
+        "tests/.mcp.json",
+        "tests/.eslintrc.json",
+        "tests/.vscode/tasks.json",
+        "docs/.cursor/rules/x.md",
         "docs/.agents/skill.md",
+        "src/Kp2aModern.Tests/CLAUDE.local.md",
         "src/Kp2aModern.Tests/nuget.config",
         "src/Kp2aModern.Tests/Directory.Build.rsp",
+        "tests/xunit.runner.json",
+        "tests/vitest.config.ts",
+        "tests/jest.config.js",
+        "tests/babel.config.js",
+        "tests/e2e/playwright.config.ts",
+        "tests/CMakePresets.json",
         "tests/package.json",
         "tests/tsconfig.e2e.json",
         "tests/e2e/requirements.txt",
+        "tests/dev-requirements.txt",
         "tests/requirements-dev.txt",
         "tests/constraints.txt",
         "src/Kp2aModern.Tests/packages.lock.json",
@@ -1956,7 +1990,7 @@ def run_self_test() -> int:
     quoted_fail_in_author = author_body + "\n```markdown\n- **Audit-Status:** `FAIL`\n```\n"
     assert validate_author_report_for_sealing(quoted_fail_in_author) is not None
 
-    # 40. Linear-time ReDoS & backtick-scan resistance against large untrusted and authorized comments (M1)
+    # 40. Linear-time ReDoS & backtick-scan resistance against large untrusted and authorized comments (M1/R3-2)
     import time
 
     redos_payload = (
@@ -1965,6 +1999,10 @@ def run_self_test() -> int:
         "Audited-Commit:" + (" " * 20000) + "x\n"
     )
     backtick_payload = "\n".join(f"{'`' * ((i % 20) + 1)} line {i}" for i in range(2000))
+    section_redos_peer = {
+        **peer_entry,
+        "body": peer_body.replace("### Findings", "### " + (" " * 20000) + "x"),
+    }
     t0 = time.monotonic()
     ok, msg, _ = evaluate_audit_entries(
         head,
@@ -1985,12 +2023,44 @@ def run_self_test() -> int:
         [
             {"body": redos_payload, "author_association": "NONE", "created_at": "2026-12-09T10:15:00Z"},
             {"body": backtick_payload, "author_association": "OWNER", "created_at": "2026-12-09T10:16:00Z"},
+            section_redos_peer,
         ],
     )
     elapsed_direct = time.monotonic() - t1
     assert not ok and elapsed_direct < 1.0, (ok, msg, elapsed_direct)
 
-    print("PASS: check-pr-security-audit.py --self-test (40/40 test groups).")
+    # 41. Visible stale FAIL in the same comment cannot mask a hidden FAIL for HEAD (H2)
+    stale_plus_hidden_head_fail = (
+        "## Security Audit\n"
+        "- **Audited-Commit:** `deadbeef0000`\n"
+        "- **Audited-By:** `claude`\n"
+        "- **Audit-Role:** `peer`\n"
+        "- **Audit-Status:** `FAIL`\n\n"
+        "```markdown\n"
+        "## Security Audit\n"
+        f"- **Audited-Commit:** `{head}`\n"
+        "- **Audited-By:** `claude`\n"
+        "- **Audit-Role:** `peer`\n"
+        "- **Audit-Status:** `FAIL`\n"
+        "```\n"
+    )
+    ok, msg, _ = evaluate_audit_entries(
+        head,
+        [
+            handoff_entry,
+            peer_entry,
+            reveal_entry,
+            {
+                "body": stale_plus_hidden_head_fail,
+                "author_association": "OWNER",
+                "created_at": "2026-12-09T10:15:00Z",
+                "updated_at": "2026-12-09T10:15:00Z",
+            },
+        ],
+    )
+    assert not ok and "edit/delete comment" in msg, msg
+
+    print("PASS: check-pr-security-audit.py --self-test (41/41 test groups).")
     return 0
 
 
