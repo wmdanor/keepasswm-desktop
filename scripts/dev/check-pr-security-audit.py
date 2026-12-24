@@ -55,7 +55,7 @@ LIGHT_TEST_PREFIXES = ("tests/", "src/Kp2aModern.Tests/", "src/Kp2aAutofillParse
 GOVERNANCE_DOCS = {"docs/CROSS_AGENT_WORKFLOW.md"}
 
 REPORT_MARKER_RE = re.compile(
-    r"(?:^[ ]{0,3}<!--\s*security-audit-report\s*-->[ \t]*$|^[ ]{0,3}##\s*Security Audit\b)",
+    r"(?:^[ ]{0,3}<!--\s*security-audit-report\s*-->[ \t]*$|^[ ]{0,3}#{1,6}[ \t]+Security Audit[ \t]*#*?[ \t]*$)",
     re.IGNORECASE | re.MULTILINE,
 )
 RAW_COMMIT_LINE_RE = re.compile(
@@ -84,6 +84,10 @@ ROLE_LINE_RE = re.compile(
     r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audit-Role\*{0,2}\s*:\s*\*{0,2}\s*`?(author|peer)`?\*{0,2}[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
+RAW_NONCE_LINE_RE = re.compile(
+    r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audit-Commitment-Nonce\*{0,2}\s*:(.*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
 NONCE_LINE_RE = re.compile(
     r"^[ ]{0,3}(?:[-*]\s*)?\*{0,2}Audit-Commitment-Nonce\*{0,2}\s*:\s*\*{0,2}\s*`?([0-9a-fA-F]{16,128})`?\*{0,2}[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
@@ -97,10 +101,12 @@ HANDOFF_BLOCK_RE = re.compile(r"<!--\s*agent-handoff:v1\s*\n(.*?)-->", re.IGNORE
 HANDOFF_RAW_SHA_RE = re.compile(r"^[ \t]*head_sha\s*:(.*)$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_SHA_RE = re.compile(r"^[ \t]*head_sha\s*:\s*`?([0-9a-fA-F]{12,40})`?[ \t]*$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_RAW_COMMITMENT_RE = re.compile(r"^[ \t]*author_audit_commitment\s*:(.*)$", re.IGNORECASE | re.MULTILINE)
+HANDOFF_NONE_COMMITMENT_RE = re.compile(r"^[ \t]*`?none`?[ \t]*$", re.IGNORECASE)
 HANDOFF_COMMITMENT_RE = re.compile(
     r"^[ \t]*author_audit_commitment\s*:\s*`?sha256:([0-9a-fA-F]{64})`?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
+HANDOFF_RAW_AUTHOR_RE = re.compile(r"^[ \t]*author\s*:(.*)$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_AUTHOR_RE = re.compile(
     r"^[ \t]*author\s*:\s*`?([a-z0-9][a-z0-9._-]{1,31})`?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
@@ -135,6 +141,10 @@ REQUIRED_SECTION_RES: List[Tuple[str, re.Pattern[str]]] = [
 # CommonMark-compliant fenced code block delimiters: backtick info strings cannot contain backticks.
 FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(?:(`{3,})[^`\n]*|(~{3,})[^\n]*)$")
 FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
+LIST_FENCE_OPEN_RE = re.compile(
+    r"^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?:(`{3,})[^`\n]*|(~{3,})[^\n]*)$"
+)
+LIST_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
 IGNORED_REVIEW_STATES = {"DISMISSED", "PENDING"}
 
 
@@ -176,9 +186,53 @@ def parse_iso_timestamp(ts: str) -> Optional[datetime]:
 
 
 GOVERNANCE_DOCS_LOWER = {p.lower() for p in GOVERNANCE_DOCS}
+AGENT_GOVERNANCE_NAMES = {"agents.md", "claude.md", "gemini.md"}
+AGENT_GOVERNANCE_DIRS = {".claude", ".agents", ".github"}
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
-TEST_BUILD_FILE_NAMES = {"cmakelists.txt", "makefile", "package.json", "package-lock.json"}
-TEST_BUILD_FILE_EXTS = (".csproj", ".targets", ".props", ".cmake", ".sln", ".sh", ".py", ".mjs", ".cjs")
+TEST_DISALLOWED_FILE_NAMES = {
+    "cmakelists.txt",
+    "makefile",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "global.json",
+    "nuget.config",
+    "directory.build.props",
+    "directory.build.targets",
+    "directory.build.rsp",
+}
+LIGHT_TEST_ALLOWED_EXTS = (
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".h",
+    ".hpp",
+    ".cs",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".json",
+    ".txt",
+    ".md",
+    ".kdb",
+    ".kdbx",
+    ".key",
+    ".keyx",
+    ".xml",
+    ".1pux",
+    ".wordlist",
+    ".csv",
+    ".html",
+)
+
+
+def is_valid_repo_name(repo: str) -> bool:
+    """Validate owner/repo format and reject dot-only path segments."""
+    if not REPO_NAME_RE.match(repo):
+        return False
+    owner, name = repo.split("/", 1)
+    return owner not in {".", ".."} and name not in {".", ".."}
 
 
 def extract_changed_paths(
@@ -217,15 +271,20 @@ def classify_pr_risk(changed_files: Optional[List[str]]) -> str:
         if not norm or norm.startswith("..") or "/../" in norm:
             return "full"
         lower = norm.lower()
+        parts = lower.split("/")
+        base = parts[-1]
         if lower in GOVERNANCE_DOCS_LOWER:
+            return "full"
+        if base in AGENT_GOVERNANCE_NAMES or any(part in AGENT_GOVERNANCE_DIRS for part in parts[:-1]):
             return "full"
         if norm in LIGHT_ROOT_DOCS:
             continue
         if norm.startswith("docs/") and lower.endswith(".md"):
             continue
         if any(norm.startswith(prefix) for prefix in LIGHT_TEST_PREFIXES):
-            base = posixpath.basename(lower)
-            if base in TEST_BUILD_FILE_NAMES or base.endswith(TEST_BUILD_FILE_EXTS):
+            if base in TEST_DISALLOWED_FILE_NAMES or (base.startswith("tsconfig.") and base.endswith(".json")):
+                return "full"
+            if not base.endswith(LIGHT_TEST_ALLOWED_EXTS):
                 return "full"
             continue
         return "full"
@@ -233,27 +292,28 @@ def classify_pr_risk(changed_files: Optional[List[str]]) -> str:
     return "light"
 
 
-def _match_fence_open(line: str) -> Optional[Tuple[str, int]]:
+def _match_fence_open(line: str) -> Optional[Tuple[str, int, bool]]:
     m = FENCE_OPEN_RE.match(line)
-    if not m:
-        return None
-    token = m.group(1) or m.group(2)
-    return token[0], len(token)
+    if m:
+        token = m.group(1) or m.group(2)
+        return token[0], len(token), False
+    lm = LIST_FENCE_OPEN_RE.match(line)
+    if lm:
+        token = lm.group(1) or lm.group(2)
+        return token[0], len(token), True
+    return None
 
 
-def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
-    m = FENCE_CLOSE_RE.match(line)
+def _is_fence_close(line: str, fence_char: str, fence_len: int, from_list: bool = False) -> bool:
+    pattern = LIST_FENCE_CLOSE_RE if from_list else FENCE_CLOSE_RE
+    m = pattern.match(line)
     return bool(m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len)
 
 
-def _find_inline_code_end(line: str, start: int) -> Optional[int]:
-    """Given `line[start] == '`'`, return index after matching closing backtick run on this line, or None."""
+def _find_exact_tick_run(line: str, start: int, tick_len: int) -> Optional[int]:
+    """Return index right after the first backtick run of exact length `tick_len` at/after `start`, or None."""
     n = len(line)
-    run_end = start
-    while run_end < n and line[run_end] == "`":
-        run_end += 1
-    tick_len = run_end - start
-    pos = run_end
+    pos = start
     while pos < n:
         idx = line.find("`", pos)
         if idx == -1:
@@ -267,6 +327,28 @@ def _find_inline_code_end(line: str, start: int) -> Optional[int]:
     return None
 
 
+def _find_inline_code_end(line: str, start: int) -> Optional[int]:
+    """Given `line[start] == '`'`, return index after matching closing backtick run on this line, or None."""
+    n = len(line)
+    run_end = start
+    while run_end < n and line[run_end] == "`":
+        run_end += 1
+    return _find_exact_tick_run(line, run_end, run_end - start)
+
+
+def _has_closing_ticks_in_paragraph(lines: List[str], line_idx: int, tick_len: int) -> bool:
+    """Return True if a closing backtick run of exact length `tick_len` appears before the paragraph ends."""
+    for next_idx in range(line_idx + 1, len(lines)):
+        nxt = lines[next_idx]
+        if nxt.strip() == "" or nxt.startswith("\t") or nxt.startswith("    "):
+            return False
+        if nxt.lstrip(" ").startswith(">") or _match_fence_open(nxt) is not None:
+            return False
+        if _find_exact_tick_run(nxt, 0, tick_len) is not None:
+            return True
+    return False
+
+
 def _scan_markdown_lines(
     body: str,
     *,
@@ -276,19 +358,23 @@ def _scan_markdown_lines(
     """Shared CommonMark-ordered single-pass scanner for fences, quotes, indented code, HTML comments, and sealed blocks.
 
     Returns `(cleaned_text, ended_in_unclosed_comment, sealed_payload)`.
-    Inline code spans (`...`) are skipped when searching for `<!--` so quoting a comment
-    opener inside backticks does not open an HTML comment.
+    Inline code spans (`...`, including multi-line paragraph spans) are skipped when
+    searching for `<!--` so quoting a comment opener inside backticks does not open
+    an HTML comment.
     """
     cleaned_lines: List[str] = []
     fence_char: Optional[str] = None
     fence_len = 0
+    fence_from_list = False
     in_html_comment = False
     keep_html_comment = False
     html_buf: List[str] = []
+    code_span_ticks = 0
 
     capturing_sealed = False
     inner_fence_char: Optional[str] = None
     inner_fence_len = 0
+    inner_fence_from_list = False
     sealed_lines: List[str] = []
     sealed_result: Optional[str] = None
 
@@ -299,7 +385,8 @@ def _scan_markdown_lines(
             return True
         return False
 
-    for raw_line in _split_lines_strict(body):
+    lines = _split_lines_strict(body)
+    for line_idx, raw_line in enumerate(lines):
         if extract_sealed and capturing_sealed:
             if inner_fence_char is None:
                 if SEALED_END_RE.match(raw_line):
@@ -308,33 +395,42 @@ def _scan_markdown_lines(
                     continue
                 inner_open = _match_fence_open(raw_line)
                 if inner_open is not None:
-                    inner_fence_char, inner_fence_len = inner_open
+                    inner_fence_char, inner_fence_len, inner_fence_from_list = inner_open
             else:
-                if _is_fence_close(raw_line, inner_fence_char, inner_fence_len):
+                if _is_fence_close(raw_line, inner_fence_char, inner_fence_len, inner_fence_from_list):
                     inner_fence_char = None
                     inner_fence_len = 0
+                    inner_fence_from_list = False
             sealed_lines.append(raw_line)
             continue
 
         if fence_char is not None:
-            if _is_fence_close(raw_line, fence_char, fence_len):
+            if _is_fence_close(raw_line, fence_char, fence_len, fence_from_list):
                 fence_char = None
                 fence_len = 0
+                fence_from_list = False
             continue
 
         if not in_html_comment:
+            if raw_line.strip() == "":
+                code_span_ticks = 0
             if raw_line.startswith("\t") or raw_line.startswith("    "):
+                code_span_ticks = 0
                 continue
             if raw_line.lstrip(" ").startswith(">"):
+                code_span_ticks = 0
                 continue
             opened = _match_fence_open(raw_line)
             if opened is not None:
-                fence_char, fence_len = opened
+                code_span_ticks = 0
+                fence_char, fence_len, fence_from_list = opened
                 continue
             if extract_sealed and sealed_result is None and SEALED_START_RE.match(raw_line):
+                code_span_ticks = 0
                 capturing_sealed = True
                 inner_fence_char = None
                 inner_fence_len = 0
+                inner_fence_from_list = False
                 sealed_lines = []
                 continue
 
@@ -357,19 +453,34 @@ def _scan_markdown_lines(
                     keep_html_comment = False
                     html_buf = []
                     pos = end_idx + 3
+            elif code_span_ticks > 0:
+                close_end = _find_exact_tick_run(raw_line, pos, code_span_ticks)
+                if close_end is not None:
+                    out_parts.append(raw_line[pos:close_end])
+                    code_span_ticks = 0
+                    pos = close_end
+                else:
+                    out_parts.append(raw_line[pos:])
+                    pos = line_len
             else:
                 next_comment = raw_line.find("<!--", pos)
                 next_tick = raw_line.find("`", pos)
                 if next_tick != -1 and (next_comment == -1 or next_tick < next_comment):
-                    code_end = _find_inline_code_end(raw_line, next_tick)
+                    run_end = next_tick
+                    while run_end < line_len and raw_line[run_end] == "`":
+                        run_end += 1
+                    tick_len = run_end - next_tick
+                    code_end = _find_exact_tick_run(raw_line, run_end, tick_len)
                     if code_end is not None:
                         out_parts.append(raw_line[pos:code_end])
                         pos = code_end
                         continue
+                    if _has_closing_ticks_in_paragraph(lines, line_idx, tick_len):
+                        code_span_ticks = tick_len
+                        out_parts.append(raw_line[pos:])
+                        pos = line_len
+                        continue
                     # Unmatched backtick(s): treat literally and advance past the run
-                    run_end = next_tick
-                    while run_end < line_len and raw_line[run_end] == "`":
-                        run_end += 1
                     out_parts.append(raw_line[pos:run_end])
                     pos = run_end
                     continue
@@ -377,6 +488,14 @@ def _scan_markdown_lines(
                 if next_comment == -1:
                     out_parts.append(raw_line[pos:])
                     pos = line_len
+                elif raw_line.startswith("<!-->", next_comment):
+                    # CommonMark empty comment `<!-->` closes immediately
+                    out_parts.append(raw_line[pos:next_comment])
+                    pos = next_comment + 5
+                elif raw_line.startswith("<!--->", next_comment):
+                    # CommonMark empty comment `<!--->` closes immediately
+                    out_parts.append(raw_line[pos:next_comment])
+                    pos = next_comment + 6
                 else:
                     out_parts.append(raw_line[pos:next_comment])
                     after_open = next_comment + 4
@@ -428,19 +547,48 @@ def _entry_updated_dt(item: Dict[str, Any]) -> Optional[datetime]:
     return parse_iso_timestamp(raw) if raw else None
 
 
+def _entry_numeric_id(item: Dict[str, Any]) -> int:
+    raw_id = item.get("id")
+    if isinstance(raw_id, int):
+        return raw_id
+    if isinstance(raw_id, str) and raw_id.isascii() and raw_id.isdigit():
+        return int(raw_id)
+    return 0
+
+
+def _entry_is_blocking_tiebreak(item: Dict[str, Any]) -> int:
+    """Return 1 if an entry carries a blocking verdict so same-second ties fail closed."""
+    review_state = str(item.get("state") or "").strip().upper()
+    if review_state == "CHANGES_REQUESTED":
+        return 1
+    sanitized, ended_unclosed = strip_non_authoritative_markdown_checked(item.get("body") or "")
+    if ended_unclosed:
+        return 1
+    if not REPORT_MARKER_RE.search(sanitized):
+        return 0
+    verdict, status_err = _check_status_lines(sanitized)
+    return 1 if (status_err is not None or verdict != "PASS") else 0
+
+
 def inspect_handoff_commitments(
     head_sha: str,
     entries: List[Dict[str, Any]],
-) -> Tuple[Optional[Tuple[str, str, str, Optional[str]]], Optional[Tuple[str, Optional[str]]]]:
+) -> Tuple[
+    Optional[Tuple[str, str, str, Optional[str]]],
+    Optional[str],
+    Optional[Tuple[str, Optional[str]]],
+]:
     """Inspect authorized issue-comment handoffs for `head_sha`.
 
-    Returns `(earliest_commitment, error)` where `earliest_commitment` is
-    `(sha256_hex, created_ts, updated_ts, declared_author_provider)`.
+    Returns `(earliest_commitment, declared_author, error)` where `earliest_commitment` is
+    `(sha256_hex, created_ts, updated_ts, commitment_declared_author)` and `declared_author`
+    is the validated `author:` provider declared by authorized HEAD handoffs.
     """
-    chronological = sorted(entries, key=_entry_created_dt)
+    chronological = sorted(entries, key=lambda e: (_entry_created_dt(e), _entry_numeric_id(e)))
     head_lower = head_sha.lower()
     short_head = head_sha[:7].lower()
     earliest_commitment: Optional[Tuple[str, str, str, Optional[str]]] = None
+    declared_author: Optional[str] = None
 
     for entry in chronological:
         if "state" in entry:
@@ -451,7 +599,7 @@ def inspect_handoff_commitments(
         sanitized = strip_non_authoritative_markdown(entry.get("body") or "", preserve_handoff=True)
         matched_head_handoff = False
         commitment_hex: Optional[str] = None
-        declared_author: Optional[str] = None
+        entry_author: Optional[str] = None
 
         for block in HANDOFF_BLOCK_RE.findall(sanitized):
             raw_shas = HANDOFF_RAW_SHA_RE.findall(block)
@@ -464,7 +612,7 @@ def inspect_handoff_commitments(
                 for raw_val in raw_shas:
                     tok = SHORT_HEX_TOKEN_RE.search(raw_val)
                     if tok and head_lower.startswith(tok.group(1).lower()):
-                        return None, (
+                        return None, None, (
                             f"Handoff comment for {short_head} has malformed or <12-char head_sha.",
                             entry.get("html_url"),
                         )
@@ -474,16 +622,48 @@ def inspect_handoff_commitments(
                 continue
 
             matched_head_handoff = True
-            if raw_commitments and len(valid_commitments) != len(raw_commitments):
-                return None, (
+            non_none_raw_commitments = [
+                raw_val for raw_val in raw_commitments if not HANDOFF_NONE_COMMITMENT_RE.match(raw_val)
+            ]
+            if non_none_raw_commitments and len(valid_commitments) != len(non_none_raw_commitments):
+                return None, None, (
                     f"Handoff comment for {short_head} has malformed author_audit_commitment (expected sha256:<64 hex>).",
                     entry.get("html_url"),
                 )
-            if valid_commitments and commitment_hex is None:
-                commitment_hex = valid_commitments[0]
-            author_m = HANDOFF_AUTHOR_RE.search(block)
-            if author_m and declared_author is None:
-                declared_author = author_m.group(1).lower()
+            unique_block_commitments = list(dict.fromkeys(valid_commitments))
+            if len(unique_block_commitments) > 1:
+                return None, None, (
+                    f"Handoff comment for {short_head} contains conflicting author_audit_commitment values.",
+                    entry.get("html_url"),
+                )
+            if unique_block_commitments:
+                if commitment_hex is not None and commitment_hex != unique_block_commitments[0]:
+                    return None, None, (
+                        f"Handoff comment for {short_head} contains conflicting author_audit_commitment values.",
+                        entry.get("html_url"),
+                    )
+                commitment_hex = unique_block_commitments[0]
+
+            raw_authors = HANDOFF_RAW_AUTHOR_RE.findall(block)
+            valid_authors = [a.lower() for a in HANDOFF_AUTHOR_RE.findall(block)]
+            if raw_authors:
+                if len(valid_authors) != len(raw_authors):
+                    return None, None, (
+                        f"Handoff comment for {short_head} has malformed 'author:' field.",
+                        entry.get("html_url"),
+                    )
+                for auth in valid_authors:
+                    if auth not in ALLOWED_PROVIDERS:
+                        return None, None, (
+                            f"Handoff comment for {short_head} has unknown author provider '{auth}'.",
+                            entry.get("html_url"),
+                        )
+                    if entry_author is not None and entry_author != auth:
+                        return None, None, (
+                            f"Handoff comment for {short_head} contains conflicting 'author:' values.",
+                            entry.get("html_url"),
+                        )
+                    entry_author = auth
 
         if not matched_head_handoff:
             continue
@@ -494,26 +674,34 @@ def inspect_handoff_commitments(
         updated_dt = parse_iso_timestamp(updated_ts)
 
         if created_dt is not None and updated_dt is not None and updated_dt > created_dt:
-            return None, (
+            return None, None, (
                 f"Handoff comment for {short_head} was edited after creation; push a new commit to re-audit a clean HEAD SHA.",
                 entry.get("html_url"),
             )
 
+        if entry_author is not None:
+            if declared_author is not None and declared_author != entry_author:
+                return None, None, (
+                    f"Conflicting handoff 'author:' providers ('{declared_author}' vs '{entry_author}') for {short_head}.",
+                    entry.get("html_url"),
+                )
+            declared_author = entry_author
+
         if commitment_hex is not None:
             if created_dt is None or updated_dt is None:
-                return None, (
+                return None, None, (
                     f"Author audit commitment comment for {short_head} is missing valid created_at/updated_at timestamps.",
                     entry.get("html_url"),
                 )
-            if declared_author is not None and declared_author not in ALLOWED_PROVIDERS:
-                return None, (
-                    f"Handoff comment for {short_head} has unknown author provider '{declared_author}'.",
+            if earliest_commitment is not None and earliest_commitment[0] != commitment_hex:
+                return None, None, (
+                    f"Conflicting author_audit_commitment values for {short_head}.",
                     entry.get("html_url"),
                 )
             if earliest_commitment is None:
-                earliest_commitment = (commitment_hex, created_ts, updated_ts, declared_author)
+                earliest_commitment = (commitment_hex, created_ts, updated_ts, entry_author)
 
-    return earliest_commitment, None
+    return earliest_commitment, declared_author, None
 
 
 def _unique_normalized_matches(pattern: re.Pattern[str], text: str, *, upper: bool = False) -> List[str]:
@@ -560,6 +748,29 @@ def _check_status_lines(sanitized_body: str) -> Tuple[Optional[str], Optional[st
     return "PASS", None
 
 
+def _raw_has_hidden_blocking_verdict(head_sha: str, raw_body: str, sanitized_body: str) -> bool:
+    """Defense-in-depth: detect when markdown stripping hid a blocking non-PASS report for HEAD."""
+    norm_raw = _normalize_newlines(raw_body)
+    if not REPORT_MARKER_RE.search(norm_raw):
+        return False
+    raw_verdict, raw_status_err = _check_status_lines(norm_raw)
+    if raw_status_err is None and raw_verdict == "PASS":
+        return False
+    raw_commit_kind, _ = _classify_commit_lines(head_sha, norm_raw)
+    if raw_commit_kind == "stale":
+        return False
+    if raw_commit_kind == "malformed":
+        raw_commits = RAW_COMMIT_LINE_RE.findall(norm_raw)
+        # Do not block review prose that quotes a placeholder template such as `<HEAD>` or `<40-char-head-sha>`
+        if raw_commits and all("<" in val and ">" in val for val in raw_commits):
+            return False
+    if REPORT_MARKER_RE.search(sanitized_body):
+        san_verdict, san_err = _check_status_lines(sanitized_body)
+        if san_err is not None or san_verdict != "PASS":
+            return False
+    return True
+
+
 def validate_single_report(
     head_sha: str,
     provider: str,
@@ -570,6 +781,7 @@ def validate_single_report(
     review_state: str,
     risk_tier: str,
     expected_commitment: Optional[Tuple[str, str, str, Optional[str]]],
+    declared_author: Optional[str],
     independent_peer_pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]],
     earliest_author_entry: Optional[Dict[str, Any]],
 ) -> Optional[str]:
@@ -599,16 +811,22 @@ def validate_single_report(
         joined = ", ".join(missing_sections)
         return f"Security Audit by '{provider}' missing required section(s): {joined}."[:138]
 
+    if role == "peer" and declared_author is not None and provider == declared_author:
+        return f"Peer audit by '{provider}' cannot self-approve PR authored by '{declared_author}' for {short_head}."
+
+    if role == "author" and declared_author is not None and provider != declared_author:
+        return f"Author audit provider '{provider}' does not match handoff author '{declared_author}' on {short_head}."
+
     if role == "author" and risk_tier == "full":
         if expected_commitment is None:
             if provider != "human":
                 return f"Missing pre-committed author_audit_commitment handoff for '{provider}' on {short_head}."
             return None
 
-        expected_hex, commit_created_ts, commit_updated_ts, declared_author = expected_commitment
+        expected_hex, commit_created_ts, commit_updated_ts, commit_declared_author = expected_commitment
 
-        if declared_author is not None and declared_author != provider:
-            return f"Author audit provider '{provider}' does not match handoff author '{declared_author}' on {short_head}."
+        if commit_declared_author is not None and commit_declared_author != provider:
+            return f"Author audit provider '{provider}' does not match handoff author '{commit_declared_author}' on {short_head}."
 
         commit_created_dt = parse_iso_timestamp(commit_created_ts)
         commit_updated_dt = parse_iso_timestamp(commit_updated_ts)
@@ -684,12 +902,16 @@ def evaluate_audit_entries(
     short_head = head_sha[:7].lower()
     risk_tier = classify_pr_risk(changed_files)
 
-    expected_commitment, handoff_error = inspect_handoff_commitments(head_sha, entries)
+    expected_commitment, declared_author, handoff_error = inspect_handoff_commitments(head_sha, entries)
     if handoff_error is not None:
         return False, handoff_error[0], handoff_error[1]
 
-    # Order strictly by creation time so editing a typo in an older PASS never supersedes a newer FAIL.
-    ordered = sorted(entries, key=_entry_created_dt, reverse=True)
+    # Order strictly by creation time (with same-second ties breaking fail-closed toward blocking entries, then id).
+    ordered = sorted(
+        entries,
+        key=lambda e: (_entry_created_dt(e), _entry_is_blocking_tiebreak(e), _entry_numeric_id(e)),
+        reverse=True,
+    )
 
     authorized_reports: List[Tuple[Dict[str, Any], str, bool, str]] = []
     unauthorized_found = False
@@ -698,10 +920,17 @@ def evaluate_audit_entries(
         review_state = str(entry.get("state") or "").strip().upper()
         if review_state in IGNORED_REVIEW_STATES:
             continue
-        sanitized_body, ended_unclosed = strip_non_authoritative_markdown_checked(entry.get("body") or "")
+        raw_body = entry.get("body") or ""
+        sanitized_body, ended_unclosed = strip_non_authoritative_markdown_checked(raw_body)
+        assoc = str(entry.get("author_association") or "NONE").upper()
+        if assoc in AUTHORIZED_ASSOCIATIONS and _raw_has_hidden_blocking_verdict(head_sha, raw_body, sanitized_body):
+            return (
+                False,
+                f"Blocking Security Audit verdict hidden by markdown formatting for {short_head}.",
+                entry.get("html_url"),
+            )
         if not REPORT_MARKER_RE.search(sanitized_body):
             continue
-        assoc = str(entry.get("author_association") or "NONE").upper()
         if assoc not in AUTHORIZED_ASSOCIATIONS:
             unauthorized_found = True
             continue
@@ -716,6 +945,13 @@ def evaluate_audit_entries(
     # Partition reports into current HEAD, malformed commit lines (fail-closed!), and clearly stale SHAs.
     current_head_reports: List[Tuple[Dict[str, Any], str, bool, str]] = []
     malformed_commit_reports: List[Tuple[Dict[str, Any], str, bool, str, str]] = []
+    earliest_author_by_provider: Dict[str, Dict[str, Any]] = {}
+    earliest_sealed_reveal_entry: Optional[Dict[str, Any]] = None
+
+    def _record_earliest_author(prov: str, item: Dict[str, Any]) -> None:
+        prev = earliest_author_by_provider.get(prov)
+        if prev is None or _entry_created_dt(item) < _entry_created_dt(prev):
+            earliest_author_by_provider[prov] = item
 
     for entry, sanitized_body, ended_unclosed, review_state in authorized_reports:
         kind, detail = _classify_commit_lines(head_sha, sanitized_body)
@@ -725,6 +961,19 @@ def evaluate_audit_entries(
             malformed_commit_reports.append(
                 (entry, sanitized_body, ended_unclosed, detail or "malformed commit", review_state)
             )
+        if kind != "stale":
+            # Any non-stale non-peer report (even with short SHA or missing Audit-Role) counts as an early author reveal.
+            entry_provs = _unique_normalized_matches(PROVIDER_LINE_RE, sanitized_body)
+            entry_roles = _unique_normalized_matches(ROLE_LINE_RE, sanitized_body)
+            if entry_roles != ["peer"]:
+                for prov in entry_provs:
+                    if prov in ALLOWED_PROVIDERS:
+                        _record_earliest_author(prov, entry)
+            if extract_sealed_payload(entry.get("body") or "") is not None:
+                if earliest_sealed_reveal_entry is None or _entry_created_dt(entry) < _entry_created_dt(
+                    earliest_sealed_reveal_entry
+                ):
+                    earliest_sealed_reveal_entry = entry
 
     # Fail closed if ANY malformed-commit report is blocking (non-PASS / unparseable status / CHANGES_REQUESTED / unclosed HTML comment)
     # OR is newer than the newest current-HEAD report.
@@ -738,7 +987,7 @@ def evaluate_audit_entries(
         if is_blocking or is_newer:
             return (
                 False,
-                f"Security Audit rejected ({detail}; requires valid 12-40 hex Audited-Commit) for {short_head}.",
+                f"Audit rejected ({detail}; requires 12-40 hex Audited-Commit; edit/delete invalid comment) for {short_head}."[:140],
                 entry.get("html_url"),
             )
 
@@ -752,11 +1001,10 @@ def evaluate_audit_entries(
             latest_url,
         )
 
-    # Keep newest report per allowlisted Audited-By provider for current HEAD, plus earliest author/peer entries per provider.
+    # Keep newest report per allowlisted Audited-By provider for current HEAD, plus earliest peer entries per provider.
     # Fail closed immediately on unknown provider, conflicting metadata, or any blocking/unparseable status.
     latest_by_provider: Dict[str, Tuple[str, Dict[str, Any], str, bool, str]] = {}
     earliest_peer_by_provider: Dict[str, Dict[str, Any]] = {}
-    earliest_author_by_provider: Dict[str, Dict[str, Any]] = {}
     metadata_error: Optional[Tuple[str, Optional[str]]] = None
 
     for entry, sanitized_body, ended_unclosed, review_state in current_head_reports:
@@ -810,9 +1058,7 @@ def evaluate_audit_entries(
             if prev is None or _entry_created_dt(entry) < _entry_created_dt(prev):
                 earliest_peer_by_provider[provider] = entry
         else:
-            prev = earliest_author_by_provider.get(provider)
-            if prev is None or _entry_created_dt(entry) < _entry_created_dt(prev):
-                earliest_author_by_provider[provider] = entry
+            _record_earliest_author(provider, entry)
         if provider not in latest_by_provider:
             latest_by_provider[provider] = (role, entry, sanitized_body, ended_unclosed, review_state)
 
@@ -832,6 +1078,12 @@ def evaluate_audit_entries(
             for peer_prov, (peer_role, peer_latest_entry, _, _, _) in latest_by_provider.items()
             if peer_role == "peer" and peer_prov != provider and peer_prov in earliest_peer_by_provider
         ]
+        earliest_author_entry = earliest_author_by_provider.get(provider)
+        if role == "author" and earliest_sealed_reveal_entry is not None:
+            if earliest_author_entry is None or _entry_created_dt(earliest_sealed_reveal_entry) < _entry_created_dt(
+                earliest_author_entry
+            ):
+                earliest_author_entry = earliest_sealed_reveal_entry
         err = validate_single_report(
             head_sha,
             provider,
@@ -842,8 +1094,9 @@ def evaluate_audit_entries(
             review_state,
             risk_tier,
             expected_commitment,
+            declared_author,
             independent_peer_pairs,
-            earliest_author_by_provider.get(provider),
+            earliest_author_entry,
         )
         if err is not None:
             return False, err, entry.get("html_url")
@@ -861,7 +1114,20 @@ def evaluate_audit_entries(
         )
 
     if risk_tier == "light":
-        peer_list = ",".join(sorted(passing_peers))
+        if declared_author is None:
+            return (
+                False,
+                f"Light-mode PR requires an authorized handoff declaring 'author:' for {short_head}.",
+                newest_url,
+            )
+        independent_peers = [p for p in passing_peers if p != declared_author]
+        if not independent_peers:
+            return (
+                False,
+                f"Light-mode peer review cannot self-approve PR authored by '{declared_author}' for {short_head}.",
+                newest_url,
+            )
+        peer_list = ",".join(sorted(independent_peers))
         return (
             True,
             f"Light docs/tests peer review PASS (peer: {peer_list}) for {short_head}."[:140],
@@ -984,6 +1250,8 @@ def validate_author_report_for_sealing(raw_report: str) -> Optional[str]:
     sanitized, ended_unclosed = strip_non_authoritative_markdown_checked(extracted)
     if ended_unclosed:
         return "Report contains an unclosed HTML comment outside inline code/fences."
+    if RAW_NONCE_LINE_RE.search(sanitized) or NONCE_LINE_RE.search(sanitized):
+        return "Report must not already contain an 'Audit-Commitment-Nonce' line before sealing."
     if not REPORT_MARKER_RE.search(sanitized):
         return "Report is missing '<!-- security-audit-report -->' or '## Security Audit'."
 
@@ -1132,6 +1400,19 @@ def run_self_test() -> int:
         "html_url": "https://example.invalid/comment/peer",
     }
     handoff_entry, reveal_entry, digest = _make_sealed_round(head, "antigravity", author_body)
+    light_handoff = {
+        "body": (
+            f"<!-- agent-handoff:v1\nid: pr1-r1-light\nfrom: antigravity\nto: claude\n"
+            f"author: antigravity\nhead_sha: {head}\nrisk: light\nround: 1\n"
+            f"status: waiting_for_peer\nauthor_audit_commitment: none\n-->\n"
+            "Ready for light peer review."
+        ),
+        "author_association": "OWNER",
+        "user": {"login": "wmdanor"},
+        "created_at": "2026-12-09T10:00:00Z",
+        "updated_at": "2026-12-09T10:00:00Z",
+        "html_url": "https://example.invalid/comment/light-handoff",
+    }
 
     # 1. Risk classification (light vs full)
     assert classify_pr_risk(["README.md", "docs/GUIDE.md"]) == "light"
@@ -1144,13 +1425,15 @@ def run_self_test() -> int:
     assert classify_pr_risk([]) == "full"
     assert classify_pr_risk(None) == "full"
 
-    # 2. Light PR (docs/tests only) passes with a single peer PASS audit
-    ok, msg, _ = evaluate_audit_entries(head, [peer_entry], changed_files=["README.md", "tests/unit.test.ts"])
+    # 2. Light PR (docs/tests only) passes with authorized handoff declaring author + independent peer PASS (also allows commitment: none)
+    ok, msg, _ = evaluate_audit_entries(
+        head, [light_handoff, peer_entry], changed_files=["README.md", "tests/unit.test.ts"]
+    )
     assert ok and "Light docs/tests peer review PASS" in msg, msg
 
     # 3. Light PR still blocks on FAIL
     fail_peer_entry = {**peer_entry, "body": _make_report(head, "claude", "peer", status="FAIL")}
-    ok, msg, _ = evaluate_audit_entries(head, [fail_peer_entry], changed_files=["README.md"])
+    ok, msg, _ = evaluate_audit_entries(head, [light_handoff, fail_peer_entry], changed_files=["README.md"])
     assert not ok and "FAIL" in msg, msg
 
     # 4. Missing audit comment
@@ -1217,7 +1500,7 @@ def run_self_test() -> int:
     # 14. Same provider posting both author and peer fails
     same_provider_peer = {**peer_entry, "body": _make_report(head, "antigravity", "peer")}
     ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, same_provider_peer, reveal_entry])
-    assert not ok and "Waiting for independent peer" in msg, msg
+    assert not ok and ("Waiting for independent peer" in msg or "cannot self-approve" in msg), msg
 
     # 15. Newer FAIL with malformed/short/missing/conflicting Audited-Commit STILL BLOCKS after prior PASS!
     bad_commit_fails = [
@@ -1235,7 +1518,7 @@ def run_self_test() -> int:
             "updated_at": "2026-12-09T10:15:00Z",
         }
         ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, newer_bad])
-        assert not ok and "Audited-Commit" in msg, (bad_fail[:80], msg)
+        assert not ok and "Audited-Commit" in msg and "edit/delete" in msg, (bad_fail[:80], msg)
 
     # 16. Newer FAIL with trailing text on Audit-Status & missing Audited-By/Audit-Role STILL BLOCKS!
     trailing_fail = (
@@ -1311,10 +1594,11 @@ def run_self_test() -> int:
     ok, msg, _ = evaluate_audit_entries(head, [u_handoff, peer_entry, u_reveal])
     assert ok and "[commitment verified]" in msg, msg
 
-    # 22. --seal rejects invalid reports (missing section, unclosed HTML comment, wrong role)
+    # 22. --seal rejects invalid reports (missing section, unclosed HTML comment, wrong role, pre-existing nonce line)
     assert validate_author_report_for_sealing(author_body.replace("### Findings\nNone.\n", "")) is not None
     assert validate_author_report_for_sealing(author_body + "\n<!-- unclosed comment\n") is not None
     assert validate_author_report_for_sealing(peer_body) is not None
+    assert validate_author_report_for_sealing("- **Audit-Commitment-Nonce:** `0123456789abcdef0123456789abcdef`\n" + author_body) is not None
 
     # 23. Fences, indented code, blockquotes, closed/unclosed HTML comments, and HTML+fence desyncs are ignored
     plain_peer = peer_body.replace("<!-- security-audit-report -->\n", "")
@@ -1465,7 +1749,133 @@ def run_self_test() -> int:
     assert not should_ignore_status_forbidden("pull_request", 500)
     assert not should_ignore_status_forbidden("", 403)
 
-    print("PASS: check-pr-security-audit.py --self-test (32/32 test groups).")
+    # 33. Light mode requires declared handoff author and rejects self-review; full mode enforces declared author on unsealed human reports (G1/L1/R2-3)
+    ok, msg, _ = evaluate_audit_entries(head, [peer_entry], changed_files=["README.md"])
+    assert not ok and "declaring 'author:'" in msg, msg
+
+    self_light_peer = {**peer_entry, "body": _make_report(head, "antigravity", "peer")}
+    ok, msg, _ = evaluate_audit_entries(head, [light_handoff, self_light_peer], changed_files=["src/Kp2aModern.Tests/A.cs"])
+    assert not ok and "cannot self-approve" in msg, msg
+
+    ok, msg, _ = evaluate_audit_entries(head, [light_handoff, peer_entry, human_author_entry])
+    assert not ok and "does not match handoff author" in msg, msg
+
+    # 34. List-item fences, double list fences, `<!-->`, and multi-line code spans cannot hide a FAIL; template `<HEAD>` quotes do not falsely block (G2/R2-1)
+    list_fence_fail = (
+        "1. ```sh\n"
+        "   run\n"
+        "   ```\n\n"
+        "## Security Audit\n"
+        f"- **Audited-Commit:** `{head}`\n"
+        "- **Audited-By:** `claude`\n"
+        "- **Audit-Role:** `peer`\n"
+        "- **Audit-Status:** `FAIL`\n"
+    )
+    double_list_fence_fail = list_fence_fail + "\n- ```sh\n  more\n  ```\n"
+    empty_html_comment_fail = f"Note <!--> done\n\n{plain_peer.replace('PASS', 'FAIL')}"
+    multiline_code_span_fail = f"Check `foo\n<!-- bar` baz\n\n{plain_peer.replace('PASS', 'FAIL')}"
+    for tricky_fail in (list_fence_fail, double_list_fence_fail, empty_html_comment_fail, multiline_code_span_fail):
+        tricky_entry = {
+            "body": tricky_fail,
+            "author_association": "OWNER",
+            "created_at": "2026-12-09T10:15:00Z",
+            "updated_at": "2026-12-09T10:15:00Z",
+        }
+        ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, tricky_entry])
+        assert not ok, (tricky_fail[:40], msg)
+
+    # Quoting a FAIL example with `<HEAD>` inside a review comment must NOT falsely block a clean PR
+    quoted_template_review = {
+        "body": "````markdown\n1. ```sh\n   run\n   ```\n\n## Security Audit\n- **Audited-Commit:** `<HEAD>`\n- **Audit-Status:** `FAIL`\n````\n",
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:15:00Z",
+        "updated_at": "2026-12-09T10:15:00Z",
+    }
+    ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, quoted_template_review])
+    assert ok, msg
+
+    # 35. Any heading level `# Security Audit` / `### Security Audit` blocks FAIL (R2-2), while `## Security Audit results` is ignored prose (L4c)
+    for heading in ("# Security Audit", "### Security Audit"):
+        alt_fail = {
+            "body": f"{heading}\n- **Audited-Commit:** `{head}`\n- **Audited-By:** `claude`\n- **Audit-Role:** `peer`\n- **Audit-Status:** `FAIL`\n",
+            "author_association": "OWNER",
+            "created_at": "2026-12-09T10:15:00Z",
+            "updated_at": "2026-12-09T10:15:00Z",
+        }
+        ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, alt_fail])
+        assert not ok and "FAIL" in msg, (heading, msg)
+
+    prose_summary = {
+        "body": "## Security Audit results\nBoth peer and author audits passed cleanly.\n",
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:15:00Z",
+        "updated_at": "2026-12-09T10:15:00Z",
+    }
+    ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, reveal_entry, prose_summary])
+    assert ok, msg
+
+    # 36. Early author reveal with malformed 7-char SHA or missing Audit-Role still counts as early reveal (G4)
+    early_short_sha = {
+        "body": _make_report(head[:7], "antigravity", "author"),
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:03:00Z",
+        "updated_at": "2026-12-09T10:03:00Z",
+    }
+    ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, early_short_sha, peer_entry, reveal_entry])
+    assert not ok and "revealed before peer audit" in msg, msg
+
+    early_no_role = {
+        "body": author_body.replace("- **Audit-Role:** `author`\n", ""),
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:03:00Z",
+        "updated_at": "2026-12-09T10:03:00Z",
+    }
+    ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, early_no_role, peer_entry, reveal_entry])
+    assert not ok and "revealed before peer audit" in msg, msg
+
+    # 37. Same-second PASS/FAIL tie fails closed (L4d), conflicting handoff commitments fail closed, and dot-only repo names are rejected
+    same_sec_fail = {
+        "body": _make_report(head, "claude", "peer", status="FAIL"),
+        "author_association": "OWNER",
+        "created_at": "2026-12-09T10:05:00Z",
+        "updated_at": "2026-12-09T10:05:00Z",
+    }
+    ok, msg, _ = evaluate_audit_entries(head, [handoff_entry, peer_entry, same_sec_fail, reveal_entry])
+    assert not ok and "FAIL" in msg, msg
+
+    dup_com_h = {
+        **handoff_entry,
+        "body": handoff_entry["body"].replace(
+            f"author_audit_commitment: sha256:{digest}",
+            f"author_audit_commitment: sha256:{digest}\nauthor_audit_commitment: sha256:{'a' * 64}",
+        ),
+    }
+    ok, msg, _ = evaluate_audit_entries(head, [dup_com_h, peer_entry, reveal_entry])
+    assert not ok and "conflicting author_audit_commitment" in msg, msg
+
+    assert is_valid_repo_name("wmdanor/keepasswm-desktop")
+    assert not is_valid_repo_name("./repo")
+    assert not is_valid_repo_name("owner/..")
+    assert not is_valid_repo_name("../..")
+
+    # 38. Nested agent instructions and test build/config files always classify as full (G3/L2)
+    for full_path in (
+        "docs/AGENTS.md",
+        "docs/CLAUDE.md",
+        "tests/CLAUDE.md",
+        "docs/sub/GEMINI.md",
+        "tests/.claude/settings.json",
+        "docs/.agents/skill.md",
+        "src/Kp2aModern.Tests/nuget.config",
+        "src/Kp2aModern.Tests/Directory.Build.rsp",
+        "tests/package.json",
+        "tests/tsconfig.e2e.json",
+        "tests/helper.py",
+        "tests/run.sh",
+    ):
+        assert classify_pr_risk([full_path]) == "full", full_path
+
+    print("PASS: check-pr-security-audit.py --self-test (38/38 test groups).")
     return 0
 
 
@@ -1502,7 +1912,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not repo or not token or not pr_number:
         print("ERROR: GITHUB_REPOSITORY, GITHUB_TOKEN, and PR_NUMBER are required.", file=sys.stderr)
         return 2
-    if not REPO_NAME_RE.match(repo):
+    if not is_valid_repo_name(repo):
         print(f"ERROR: GITHUB_REPOSITORY must be owner/repo format (got '{repo}').", file=sys.stderr)
         return 2
     if not (pr_number.isascii() and pr_number.isdigit()):
