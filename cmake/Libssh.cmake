@@ -55,6 +55,10 @@ set_target_properties(
                INTERFACE_INCLUDE_DIRECTORIES "${LIBSSH_PREFIX}/include"
                INTERFACE_COMPILE_DEFINITIONS LIBSSH_STATIC
                INTERFACE_LINK_LIBRARIES "OpenSSL::Crypto;ZLIB::ZLIB;Threads::Threads")
+if(UNIX AND NOT APPLE)
+    # Other libraries can load the older libssh of the system. They must not find these functions instead.
+    set_property(TARGET ssh::ssh APPEND PROPERTY INTERFACE_LINK_OPTIONS "LINKER:--exclude-libs,libssh.a")
+endif()
 if(WIN32)
     set_property(TARGET ssh::ssh APPEND PROPERTY INTERFACE_LINK_LIBRARIES Ws2_32 Iphlpapi)
 endif()
