@@ -23,7 +23,7 @@
 ```markdown
 <!-- security-audit-report -->
 ## Security Audit
-- **Audited-Commit:** `<FULL_OR_SHORT_HEAD_SHA>`
+- **Audited-Commit:** `<40-char-head-sha>`
 - **Audited-By:** `<antigravity|claude|codex|human>`
 - **Audit-Role:** `<peer|author>`
 - **Audit-Status:** `PASS`

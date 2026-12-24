@@ -72,8 +72,8 @@ Run all checks in order before finalizing release notes or creating the tag:
 2. **Update `RELEASE_NOTES.md` via PR into `modern-ui`** *(never touch `CHANGELOG.md`)*:
    - Branch `git checkout -b chore/release-<new-tag> origin/modern-ui`.
    - Prepend a new dated section `## <new-tag> (YYYY-MM-DD)` above the previous release section including upstream base SHA, `### Highlights`, `### Verification`, and `### Known Limitations`.
-   - Open a PR into `modern-ui`, wait for green CI (`Format & Static Security Hygiene`, `Build & Regression Tests`), post the transparent PR Security Audit comment for `HEAD`, verify `security-audit/transparent-review` passes, and merge into `modern-ui`.
-3. **Create Annotated Tag at Verified `origin/modern-ui` Tip:**
+   - Open a PR into `modern-ui`, wait for green CI (`Format & Static Security Hygiene`, `Build & Regression Tests`), complete the cross-agent review & dual-provider security audit (`docs/CROSS_AGENT_WORKFLOW.md`), and hand off to the maintainer (`action-required:human`) for final sign-off and merge into `modern-ui` (agents never merge PRs).
+3. **Create Annotated Tag at Verified `origin/modern-ui` Tip (only after maintainer merges the PR and requests tagging):**
    ```bash
    git checkout modern-ui && git pull --ff-only origin modern-ui
    git tag -a <new-tag> -m "KeePassWM <new-tag>"
@@ -85,7 +85,7 @@ Run all checks in order before finalizing release notes or creating the tag:
    ```
    Confirm working tree is completely clean.
 5. **Pushing Tag:**
-   - Push the tag (`git push origin <new-tag>`) only if the user requested publishing/pushing the release; otherwise report the ready local tag and exact push command.
+   - Agents never cut or push releases without explicit maintainer sign-off; report the verified `modern-ui` commit SHA and exact tag/push commands for the maintainer.
 
 ---
 
