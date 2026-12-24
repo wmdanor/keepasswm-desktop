@@ -128,11 +128,12 @@ void DatabaseSettingsDialog::showRemoteSettings()
 }
 
 /**
- * Offer direct SFTP sync targets, which only the Modern interface can sync.
+ * Offer direct SFTP sync targets and automatic sync, which only the Modern interface has.
  */
 void DatabaseSettingsDialog::enableSftpSync()
 {
     m_remoteWidget->enableSftp();
+    m_remoteWidget->enableAutoSync();
 }
 
 void DatabaseSettingsDialog::save()

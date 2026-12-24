@@ -59,11 +59,18 @@ public:
 
     /// Signs in with the key of the selected entry. Asks the user if this computer does not know the server yet,
     /// and fails if the server has another identity than before. `parent` may be deleted in the meantime.
-    /// Stops before the question and before the key is used if `isSessionValid` returns false.
+    /// Stops before the question and before the key is used if `isSessionValid` returns false, and ends the
+    /// connection if that happens later. Without `mayAsk`, an unknown server is an error.
     bool open(QWidget* parent,
               const QSharedPointer<Database>& db,
               QString* error,
-              const std::function<bool()>& isSessionValid = {});
+              const std::function<bool()>& isSessionValid = {},
+              bool mayAsk = true);
+
+    /// Why the last step failed: the server could not be reached or stopped answering
+    bool isServerUnreachable() const;
+    /// Why open() failed: the user has to confirm the server first
+    bool needsConfirmation() const;
 
     bool download(const QString& localPath, QString* error);
 

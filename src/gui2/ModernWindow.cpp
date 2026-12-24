@@ -30,7 +30,6 @@
 #endif
 #include "PasswordGeneratorPanel.h"
 #include "QuickUnlockDialog.h"
-#include "RemoteSyncState.h"
 #include "TemplateEditorDialog.h"
 #include "autotype/AutoType.h"
 #ifdef KPXC_FEATURE_BROWSER
@@ -109,6 +108,7 @@
 #include <QMetaEnum>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QNetworkInformation>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -155,6 +155,14 @@ namespace
     constexpr int SessionBusyRetryMs = 50;
     constexpr int AutoSaveListPollMs = 10;
     constexpr int AutoSaveListWaitMs = 500;
+    // Automatic sync: after unlocking, after a save, while waiting for the user to finish something, and otherwise
+    constexpr int AutoSyncUnlockMs = 1000;
+    constexpr int AutoSyncSaveMs = 3000;
+    constexpr int AutoSyncWaitMs = 5000;
+    constexpr int AutoSyncIntervalMs = 5 * 60 * 1000;
+    // An unreachable server is tried again sooner at first. Other errors are not, because servers block an address
+    // that fails to sign in too often.
+    constexpr int AutoSyncRetryMs = 30 * 1000;
     constexpr const char* EntryUuidMimeType = "application/x-keepassxc-entry-uuid";
 
     void repolishWidget(QWidget* widget)
@@ -892,10 +900,22 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_syncButton = new QPushButton(tr("Sync"), m_body);
     m_syncButton->setObjectName(QStringLiteral("syncButton"));
     m_syncButton->setProperty("role", QStringLiteral("subtleAction"));
-    m_syncButton->setProperty("hasMenu", true);
     m_syncButton->setProperty("syncState", QStringLiteral("none"));
+    m_syncMenuButton = new QPushButton(m_body);
+    m_syncMenuButton->setObjectName(QStringLiteral("syncMenuButton"));
+    m_syncMenuButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_syncMenuButton->setProperty("hasMenu", true);
+    m_syncMenuButton->setProperty("syncState", QStringLiteral("none"));
+    m_syncMenuButton->setFixedWidth(24);
+    m_syncMenuButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    m_syncMenuButton->setToolTip(tr("Sync status, other targets and setup"));
+    m_syncMenuButton->setAccessibleName(tr("Sync status, other targets and setup"));
     buildSyncMenu();
-    m_syncButton->setMenu(m_syncMenu);
+    m_syncMenuButton->setMenu(m_syncMenu);
+    auto* syncButtons = new QHBoxLayout;
+    syncButtons->setSpacing(0);
+    syncButtons->addWidget(m_syncButton);
+    syncButtons->addWidget(m_syncMenuButton);
 
     m_generatorButton = new QPushButton(tr("Generator…"), m_body);
     m_generatorButton->setObjectName(QStringLiteral("generatorButton"));
@@ -921,7 +941,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_lockButton->setProperty("role", QStringLiteral("subtleAction"));
 
     toolbar->addWidget(m_vaultMenuButton);
-    toolbar->addWidget(m_syncButton);
+    toolbar->addLayout(syncButtons);
     toolbar->addWidget(m_generatorButton);
     toolbar->addWidget(m_themeMenuButton);
     toolbar->addWidget(m_settingsButton);
@@ -1039,6 +1059,23 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 
     m_syncAgeTimer.setInterval(30000);
     connect(&m_syncAgeTimer, &QTimer::timeout, this, &ModernWindow::updateSyncUi);
+
+    m_autoSyncTimer.setObjectName(QStringLiteral("autoSyncTimer"));
+    m_autoSyncTimer.setParent(this);
+    m_autoSyncTimer.setSingleShot(true);
+    connect(&m_autoSyncTimer, &QTimer::timeout, this, &ModernWindow::runAutoSync);
+    connect(m_syncButton, &QPushButton::clicked, this, &ModernWindow::triggerQuickSync);
+    // Not every system reports this. Then the next attempt finds the server.
+    if (QNetworkInformation::loadBackendByFeatures(QNetworkInformation::Feature::Reachability)) {
+        connect(QNetworkInformation::instance(),
+                &QNetworkInformation::reachabilityChanged,
+                this,
+                [this](QNetworkInformation::Reachability reachability) {
+                    if (reachability >= QNetworkInformation::Reachability::Local) {
+                        scheduleAutoSync(AutoSyncSaveMs);
+                    }
+                });
+    }
 
     m_syncBannerTimer.setSingleShot(true);
     connect(&m_syncBannerTimer, &QTimer::timeout, this, &ModernWindow::hideSyncBanner);
@@ -1400,7 +1437,7 @@ void ModernWindow::buildVaultMenu()
 
 void ModernWindow::buildSyncMenu()
 {
-    m_syncMenu = new QMenu(m_syncButton);
+    m_syncMenu = new QMenu(m_syncMenuButton);
     m_syncMenu->setObjectName(QStringLiteral("syncMenu"));
     connect(m_syncMenu, &QMenu::aboutToShow, this, &ModernWindow::rebuildSyncMenu);
 }
@@ -1412,29 +1449,14 @@ void ModernWindow::rebuildSyncMenu()
         return;
     }
 
-    m_remoteSyncProfiles = ClassicBridge::remoteSyncProfileNames(m_session.legacyDatabase());
+    updateSyncTargets();
     if (!m_lastAppliedStylesheet.isEmpty() && m_syncMenu->styleSheet() != m_lastAppliedStylesheet) {
         m_syncMenu->setStyleSheet(m_lastAppliedStylesheet);
     }
 
     const qint64 nowSec = Clock::currentDateTimeUtc().toSecsSinceEpoch();
 
-    QString primaryProfile;
-    if (!m_syncRecord.lastProfile.isEmpty() && m_remoteSyncProfiles.contains(m_syncRecord.lastProfile)) {
-        primaryProfile = m_syncRecord.lastProfile;
-    } else if (!m_remoteSyncProfiles.isEmpty()) {
-        qint64 newestTs = 0;
-        for (const auto& name : asConst(m_remoteSyncProfiles)) {
-            const qint64 ts = m_syncRecord.profiles.value(name).lastSyncEpochSec;
-            if (ts > newestTs) {
-                newestTs = ts;
-                primaryProfile = name;
-            }
-        }
-        if (primaryProfile.isEmpty()) {
-            primaryProfile = m_remoteSyncProfiles.first();
-        }
-    }
+    const QString primaryProfile = displayedSyncTarget();
 
     if (!m_remoteSyncProfiles.isEmpty() || !m_lastSyncError.isEmpty()) {
         const QString displayProfile =
@@ -1458,9 +1480,22 @@ void ModernWindow::rebuildSyncMenu()
                                         RemoteSyncState::formatAbsoluteTime(displayRec.lastSyncEpochSec, nowSec));
             }
             detailLine = m_activeSyncStage.isEmpty() ? tr("Running remote sync…") : m_activeSyncStage;
+        } else if (m_autoSync == AutoSync::Paused) {
+            stateProp = QStringLiteral("pending");
+            stateTitle = tr("Automatic sync is paused");
+            detailLine = tr("The sync target changed since you allowed it. Click the Sync button to check it.");
+            if (displayRec.lastSyncEpochSec > 0) {
+                lastSyncLine = tr("Last synced: %1 (%2)")
+                                   .arg(RemoteSyncState::formatRelativeTime(displayRec.lastSyncEpochSec, nowSec),
+                                        RemoteSyncState::formatAbsoluteTime(displayRec.lastSyncEpochSec, nowSec));
+            }
         } else if (!m_lastSyncError.isEmpty()) {
-            stateProp = QStringLiteral("error");
-            stateTitle = tr("Sync failed");
+            const bool failed = m_lastSyncProblem == ClassicBridge::SyncProblem::None;
+            stateProp = failed ? QStringLiteral("error") : QStringLiteral("pending");
+            stateTitle = failed ? tr("Sync failed")
+                         : m_lastSyncProblem == ClassicBridge::SyncProblem::ServerUnreachable
+                             ? tr("Server not reachable")
+                             : tr("Action needed");
             if (displayRec.lastSyncEpochSec > 0) {
                 lastSyncLine = tr("Last synced: %1 (%2)")
                                    .arg(RemoteSyncState::formatRelativeTime(displayRec.lastSyncEpochSec, nowSec),
@@ -1469,7 +1504,7 @@ void ModernWindow::rebuildSyncMenu()
                 lastSyncLine = tr("Last synced: Never succeeded (from this device)");
             }
             detailLine = firstLineSummary(m_lastSyncError);
-            detailIsError = true;
+            detailIsError = failed;
         } else if (displayRec.lastSyncEpochSec > 0) {
             const QString rel = RemoteSyncState::formatRelativeTime(displayRec.lastSyncEpochSec, nowSec);
             const QString abs = RemoteSyncState::formatAbsoluteTime(displayRec.lastSyncEpochSec, nowSec);
@@ -1532,7 +1567,7 @@ void ModernWindow::rebuildSyncMenu()
         }
         cardLayout->addWidget(detailLabel);
 
-        auto* noteLabel = new QLabel(tr("Remote updates are checked when you sync."), card);
+        auto* noteLabel = new QLabel(remoteSyncNote(), card);
         noteLabel->setObjectName(QStringLiteral("syncCardRemoteNote"));
         noteLabel->setTextFormat(Qt::PlainText);
         noteLabel->setWordWrap(true);
@@ -2042,6 +2077,7 @@ void ModernWindow::connectDatabaseSignals(const QSharedPointer<Database>& db)
             if (!m_syncing) {
                 refreshCurrentDbFileHash();
                 updateSyncUi();
+                scheduleAutoSync(AutoSyncSaveMs);
             }
         });
         connect(m_connectedDatabase, &Database::databaseFileChanged, this, &ModernWindow::handleDatabaseFileChanged);
@@ -2067,6 +2103,11 @@ void ModernWindow::scheduleExternalMutationRefresh()
 
 void ModernWindow::handleExternalDatabaseMutation()
 {
+    if (m_autoSyncing && m_session.isUnlocked()) {
+        // The user did not start this sync, so it must not swallow the change
+        m_externalMutationTimer.start();
+        return;
+    }
     if (!m_session.isUnlocked() || m_session.isBusy() || m_editor || m_confirming || m_syncing) {
         return;
     }
@@ -2140,6 +2181,11 @@ void ModernWindow::performBrowserOpenEntry(const QUuid& entryUuid)
 
 void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
 {
+    if (m_autoSyncing && m_session.isUnlocked()) {
+        // Handled when the automatic sync is done
+        m_pendingReload = true;
+        return;
+    }
     if (!m_session.isUnlocked() || m_session.isBusy() || m_reloading || m_syncing || m_confirming) {
         return;
     }
@@ -3776,6 +3822,8 @@ void ModernWindow::lock()
     m_externalMutationTimer.stop();
     m_searchDebounceTimer.stop();
     m_syncAgeTimer.stop();
+    m_autoSyncTimer.stop();
+    m_queuedSyncProfile.clear();
     m_rootPopCandidate = nullptr;
     m_activeTemplateId.clear();
     m_foldersExpanded = false;
@@ -4123,6 +4171,12 @@ bool ModernWindow::confirmDiscardDraft()
 void ModernWindow::syncWithRemote(const QString& profileName)
 {
     const QString targetProfile = profileName;
+    if (m_autoSyncing && m_session.isUnlocked()) {
+        m_queuedSyncProfile = targetProfile;
+        showSyncBanner(
+            QStringLiteral("syncing"), tr("Syncing '%1'…").arg(targetProfile), tr("Preparing…"), true, false);
+        return;
+    }
     if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_syncing) {
         return;
     }
@@ -4147,6 +4201,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
         });
 
         m_syncButton->setEnabled(false);
+        m_syncMenuButton->setEnabled(false);
         m_saveButton->setEnabled(false);
         m_newGroupButton->setEnabled(false);
         m_newEntryButton->setEnabled(false);
@@ -4202,6 +4257,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     if (m_session.isUnlocked()) {
         const bool editable = m_session.canEdit() && !m_session.isBusy();
         m_syncButton->setEnabled(editable);
+        m_syncMenuButton->setEnabled(editable);
         m_newGroupButton->setEnabled(editable);
         m_newEntryButton->setEnabled(editable);
         m_newTemplateButton->setEnabled(editable);
@@ -4213,25 +4269,13 @@ void ModernWindow::syncWithRemote(const QString& profileName)
         refreshCurrentDbFileHash(false);
     }
 
+    m_lastSyncProblem = result.problem;
+    m_unreachableCount = 0;
     if (result.success) {
-        m_remoteSyncProfiles = ClassicBridge::remoteSyncProfileNames(m_session.legacyDatabase());
-        const qint64 nowSec = Clock::currentDateTimeUtc().toSecsSinceEpoch();
-        m_syncRecord.lastProfile = targetProfile;
-        RemoteSyncState::ProfileRecord profRec;
-        profRec.lastSyncEpochSec = nowSec;
-        profRec.syncedFileSha256 = m_currentDbFileSha256;
-        profRec.lastOutcome = RemoteSyncState::outcomeCode(
-            result.localChanged,
-            result.downloaded ? result.remoteChanged : (result.remoteChanged || result.uploaded),
-            result.uploaded);
-        m_syncRecord.profiles.insert(targetProfile, profRec);
-        RemoteSyncState::saveForDatabase(m_session.filePath(), m_syncRecord);
-
-        if (!m_remoteSyncProfiles.isEmpty() && !m_syncAgeTimer.isActive()) {
-            m_syncAgeTimer.start();
-        }
-
-        const QString outcomeText = RemoteSyncState::formatOutcomeText(profRec.lastOutcome);
+        recordSync(targetProfile, result);
+        const auto record = m_syncRecord.profiles.value(targetProfile);
+        const qint64 nowSec = record.lastSyncEpochSec;
+        const QString outcomeText = RemoteSyncState::formatOutcomeText(record.lastOutcome);
         const QString absTime = RemoteSyncState::formatAbsoluteTime(nowSec, nowSec);
         const QString detail = outcomeText.isEmpty() ? absTime : QStringLiteral("%1 · %2").arg(outcomeText, absTime);
         showSyncBanner(
@@ -4257,29 +4301,237 @@ void ModernWindow::syncWithRemote(const QString& profileName)
                        20000);
     }
 
-    if (m_session.isUnlocked()) {
-        updateSaveAction();
-    } else {
-        updateSyncUi();
+    // Another target may have been synced, or the sync may have brought other settings for the main one
+    updateSyncTargets();
+    scheduleAutoSync(AutoSyncIntervalMs);
+    updateSaveAction();
+}
+
+void ModernWindow::recordSync(const QString& profileName, const ClassicBridge::RemoteSyncResult& result)
+{
+    m_syncRecord.lastProfile = profileName;
+    RemoteSyncState::ProfileRecord record;
+    record.lastSyncEpochSec = Clock::currentDateTimeUtc().toSecsSinceEpoch();
+    record.syncedFileSha256 = result.localSha256;
+    record.serverFileSha256 = result.serverSha256;
+    record.lastOutcome = RemoteSyncState::outcomeCode(result.localChanged,
+                                                      result.downloaded ? result.remoteChanged
+                                                                        : (result.remoteChanged || result.uploaded),
+                                                      result.uploaded);
+    m_syncRecord.profiles.insert(profileName, record);
+    RemoteSyncState::saveForDatabase(m_session.filePath(), m_syncRecord);
+    if (!m_syncAgeTimer.isActive()) {
+        m_syncAgeTimer.start();
     }
 }
 
 void ModernWindow::triggerQuickSync()
 {
-    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_syncing) {
+    if (!m_session.isUnlocked() || !m_session.canEdit()) {
         return;
     }
-    m_remoteSyncProfiles = ClassicBridge::remoteSyncProfileNames(m_session.legacyDatabase());
-    if (m_remoteSyncProfiles.size() == 1) {
-        syncWithRemote(m_remoteSyncProfiles.first());
-    } else if (m_syncButton && m_syncButton->isEnabled()) {
-        m_syncButton->showMenu();
+    if (!m_autoSyncing && (m_session.isBusy() || m_syncing)) {
+        return;
+    }
+    updateSyncTargets();
+    if (m_autoSync == AutoSync::Paused) {
+        // The settings page says what changed and is the place to allow it again
+        openDatabaseSettings(2, 0);
+    } else if (!m_mainSyncTarget.isEmpty()) {
+        syncWithRemote(m_mainSyncTarget);
+    } else if (m_syncMenuButton->isEnabled()) {
+        m_syncMenuButton->showMenu();
+    }
+}
+
+void ModernWindow::updateSyncTargets()
+{
+    const auto db = m_session.legacyDatabase();
+    m_remoteSyncProfiles = ClassicBridge::remoteSyncProfileNames(db);
+    m_mainSyncTarget = RemoteSyncState::mainTarget(m_syncRecord, m_remoteSyncProfiles);
+    if (m_syncRecord.autoSyncApproval.isEmpty() || m_remoteSyncProfiles.isEmpty()) {
+        m_autoSync = AutoSync::Off;
+    } else if (m_syncRecord.autoSyncApproval == ClassicBridge::remoteSyncApproval(db, m_mainSyncTarget)) {
+        m_autoSync = AutoSync::On;
+    } else {
+        m_autoSync = AutoSync::Paused;
+    }
+}
+
+QString ModernWindow::displayedSyncTarget() const
+{
+    if (!m_mainSyncTarget.isEmpty()) {
+        return m_mainSyncTarget;
+    }
+    if (m_remoteSyncProfiles.isEmpty() || m_remoteSyncProfiles.contains(m_syncRecord.lastProfile)) {
+        return m_remoteSyncProfiles.isEmpty() ? QString() : m_syncRecord.lastProfile;
+    }
+    return *std::max_element(
+        m_remoteSyncProfiles.cbegin(), m_remoteSyncProfiles.cend(), [this](const QString& a, const QString& b) {
+            return m_syncRecord.profiles.value(a).lastSyncEpochSec < m_syncRecord.profiles.value(b).lastSyncEpochSec;
+        });
+}
+
+QString ModernWindow::remoteSyncNote() const
+{
+    return m_autoSync == AutoSync::On ? tr("Syncs automatically while unlocked.")
+                                      : tr("Remote updates are checked when you sync.");
+}
+
+// Starts the next automatic sync after this time, or earlier if one is already due earlier
+void ModernWindow::scheduleAutoSync(int delayMs)
+{
+    if (m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+        m_autoSyncTimer.stop();
+    } else if (!m_autoSyncTimer.isActive() || m_autoSyncTimer.remainingTime() > delayMs) {
+        m_autoSyncTimer.start(delayMs);
+    }
+}
+
+// True while a change of the database would get in the way of something the user is doing
+bool ModernWindow::isUserOccupied() const
+{
+    if (m_editor || m_confirming || m_reloading || m_pendingReload || m_session.hasChanges()
+        || QApplication::activeModalWidget() || QApplication::activePopupWidget()) {
+        return true;
+    }
+    // Dialogs can hold pointers to entries, or settings that they write back later
+    const auto windows = QApplication::topLevelWidgets();
+    return std::any_of(windows.cbegin(), windows.cend(), [this](const QWidget* window) {
+        return window->isVisible() && qobject_cast<const QDialog*>(window) && window != m_generatorDialog
+               && window != m_appSettingsDialog && window != m_aboutDialog && window != m_updateCheckDialog;
+    });
+}
+
+// A sync that nobody asked for right now: it changes nothing but the Sync button, unless the server has something new
+void ModernWindow::runAutoSync()
+{
+    if (!m_session.isUnlocked()) {
+        return;
+    }
+    if (m_session.isBusy() || m_syncing || !m_session.canEdit() || m_session.filePath().isEmpty() || isUserOccupied()) {
+        m_autoSyncTimer.start(AutoSyncWaitMs);
+        return;
+    }
+    updateSyncTargets();
+    if (m_autoSync != AutoSync::On) {
+        updateSyncUi();
+        return;
+    }
+
+    const auto target = m_mainSyncTarget;
+    const auto db = m_session.legacyDatabase();
+    const auto isSessionValid = [this, db] { return m_session.isUnlocked() && m_session.legacyDatabase() == db; };
+    bool sharingPaused = false;
+    const auto resumeSharing = [&sharingPaused, db] {
+        if (std::exchange(sharingPaused, false)) {
+            KeeShare::instance()->setSharingEnabled(db, true);
+        }
+    };
+    const auto selectedEntryTime = [this] {
+        const auto* entry = m_session.legacyEntry(m_currentEntryId);
+        return entry ? entry->timeInfo().lastModificationTime() : QDateTime();
+    };
+    QDateTime entryTimeBefore;
+
+    const auto lastSync = m_syncRecord.profiles.value(target);
+    ClassicBridge::AutomaticSync automatic;
+    automatic.localSha256 = lastSync.syncedFileSha256;
+    automatic.serverSha256 = lastSync.serverFileSha256;
+    automatic.mayMerge = [&] {
+        if (!isSessionValid() || m_session.isBusy() || isUserOccupied()) {
+            return false;
+        }
+        // Only now, so that a save by the user during the download is still shared
+        sharingPaused = KeeShare::instance()->setSharingEnabled(db, false);
+        entryTimeBefore = selectedEntryTime();
+        return true;
+    };
+
+    ClassicBridge::RemoteSyncResult result;
+    {
+        QScopedValueRollback<bool> syncGuard(m_syncing, true);
+        QScopedValueRollback<bool> autoGuard(m_autoSyncing, true);
+        m_activeSyncProfile = target;
+        m_activeSyncStage = tr("Syncing…");
+        updateSyncUi();
+        result = ClassicBridge::syncWithRemote(
+            this,
+            db,
+            target,
+            [&](QString* error) {
+                // There were no unsaved changes before the merge
+                const bool merged = m_session.hasChanges();
+                const bool saved = m_session.save(error);
+                resumeSharing();
+                if (merged && isSessionValid()) {
+                    // Now, because the user can start editing during the upload
+                    m_customIconCache.clear();
+                    m_resolvedIconCache.clear();
+                    m_session.invalidateSnapshot();
+                    refreshGroups(m_currentGroupId);
+                    updateEntries(m_currentEntryId, selectedEntryTime() != entryTimeBefore);
+                    updateSaveAction();
+                }
+                return saved;
+            },
+            {},
+            isSessionValid,
+            automatic);
+        resumeSharing();
+        m_activeSyncProfile.clear();
+        m_activeSyncStage.clear();
+    }
+
+    const auto queued = std::exchange(m_queuedSyncProfile, {});
+    if (!isSessionValid()) {
+        // Another session has its own schedule, but it could not start a sync until now
+        updateSyncUi();
+        if (!queued.isEmpty()) {
+            hideSyncBanner();
+            syncWithRemote(queued);
+        }
+        return;
+    }
+
+    refreshCurrentDbFileHash(false);
+    int nextMs = AutoSyncIntervalMs;
+    if (result.problem == ClassicBridge::SyncProblem::Postponed) {
+        nextMs = AutoSyncWaitMs;
+    } else {
+        m_lastSyncError = result.success ? QString() : result.errorMessage;
+        m_lastSyncErrorProfile = result.success ? QString() : target;
+        m_lastSyncProblem = result.problem;
+        if (result.success) {
+            recordSync(target, result);
+            if (m_session.hasChanges() || m_currentDbFileSha256 != result.localSha256) {
+                nextMs = AutoSyncSaveMs;
+            }
+        }
+        if (result.problem == ClassicBridge::SyncProblem::ServerUnreachable) {
+            nextMs = std::min(AutoSyncRetryMs << std::min(m_unreachableCount++, 8), AutoSyncIntervalMs);
+        } else {
+            m_unreachableCount = 0;
+        }
+    }
+    updateSyncTargets();
+    scheduleAutoSync(nextMs);
+    updateSaveAction();
+
+    if (m_pendingReload && !m_editor) {
+        m_pendingReload = false;
+        const bool triggeredBySave = std::exchange(m_pendingReloadTriggeredBySave, false);
+        QTimer::singleShot(0, this, [this, triggeredBySave] { handleDatabaseFileChanged(triggeredBySave); });
+    }
+    if (!queued.isEmpty()) {
+        hideSyncBanner();
+        syncWithRemote(queued);
     }
 }
 
 void ModernWindow::mergeFromDatabase()
 {
-    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_syncing) {
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || isSyncBlockingDatabaseChange()) {
         return;
     }
     if (!confirmDiscardDraft()) {
@@ -4292,6 +4544,7 @@ void ModernWindow::mergeFromDatabase()
     {
         QScopedValueRollback<bool> syncGuard(m_syncing, true);
         m_syncButton->setEnabled(false);
+        m_syncMenuButton->setEnabled(false);
         m_saveButton->setEnabled(false);
         m_newGroupButton->setEnabled(false);
         m_newEntryButton->setEnabled(false);
@@ -4311,6 +4564,7 @@ void ModernWindow::mergeFromDatabase()
     if (m_session.isUnlocked()) {
         const bool editable = m_session.canEdit() && !m_session.isBusy();
         m_syncButton->setEnabled(editable);
+        m_syncMenuButton->setEnabled(editable);
         m_newGroupButton->setEnabled(editable);
         m_newEntryButton->setEnabled(editable);
         m_newTemplateButton->setEnabled(editable);
@@ -4341,12 +4595,16 @@ void ModernWindow::refreshRemoteSyncContext()
         m_syncRecord = {};
         m_currentDbFileSha256.clear();
         m_syncAgeTimer.stop();
+        m_autoSyncTimer.stop();
+        updateSyncTargets();
         updateSyncUi();
         return;
     }
 
-    m_remoteSyncProfiles = ClassicBridge::remoteSyncProfileNames(m_session.legacyDatabase());
     m_syncRecord = RemoteSyncState::loadForDatabase(m_session.filePath());
+    updateSyncTargets();
+    m_unreachableCount = 0;
+    scheduleAutoSync(AutoSyncUnlockMs);
     refreshCurrentDbFileHash();
     if (!m_remoteSyncProfiles.isEmpty()) {
         if (!m_syncAgeTimer.isActive()) {
@@ -4390,23 +4648,7 @@ void ModernWindow::updateSyncUi()
         return;
     }
 
-    QString primaryProfile;
-    if (!m_syncRecord.lastProfile.isEmpty() && m_remoteSyncProfiles.contains(m_syncRecord.lastProfile)) {
-        primaryProfile = m_syncRecord.lastProfile;
-    } else if (!m_remoteSyncProfiles.isEmpty()) {
-        qint64 newestTs = 0;
-        for (const auto& name : asConst(m_remoteSyncProfiles)) {
-            const qint64 ts = m_syncRecord.profiles.value(name).lastSyncEpochSec;
-            if (ts > newestTs) {
-                newestTs = ts;
-                primaryProfile = name;
-            }
-        }
-        if (primaryProfile.isEmpty()) {
-            primaryProfile = m_remoteSyncProfiles.first();
-        }
-    }
-
+    const QString primaryProfile = displayedSyncTarget();
     const qint64 nowSec = Clock::currentDateTimeUtc().toSecsSinceEpoch();
     const auto primaryRec = m_syncRecord.profiles.value(primaryProfile);
 
@@ -4423,9 +4665,26 @@ void ModernWindow::updateSyncUi()
         tooltip = tr("Unlock a database to use Remote Sync (Ctrl+Shift+S)");
     } else if (m_remoteSyncProfiles.isEmpty() && m_lastSyncError.isEmpty()) {
         tooltip = tr("Set up Remote Sync or merge from another database (Ctrl+Shift+S)");
+    } else if (m_autoSync == AutoSync::Paused) {
+        stateStr = QStringLiteral("attention");
+        buttonText = tr("Action needed");
+        tooltip = QStringLiteral("%1\n%2").arg(
+            tr("Automatic sync is paused, because the sync target changed since you allowed it."),
+            tr("Click to check its settings and allow it again."));
     } else if (!m_lastSyncError.isEmpty()) {
-        stateStr = QStringLiteral("error");
-        buttonText = tr("Sync failed");
+        switch (m_lastSyncProblem) {
+        case ClassicBridge::SyncProblem::ServerUnreachable:
+            stateStr = QStringLiteral("offline");
+            buttonText = tr("Server not reachable");
+            break;
+        case ClassicBridge::SyncProblem::NeedsUser:
+            stateStr = QStringLiteral("attention");
+            buttonText = tr("Action needed");
+            break;
+        default:
+            stateStr = QStringLiteral("error");
+            buttonText = tr("Sync failed");
+        }
         const QString prof = m_lastSyncErrorProfile.isEmpty() ? primaryProfile : m_lastSyncErrorProfile;
         const auto errRec = prof.isEmpty() ? primaryRec : m_syncRecord.profiles.value(prof);
         QStringList lines;
@@ -4444,7 +4703,7 @@ void ModernWindow::updateSyncUi()
         tooltip = QStringLiteral("%1\n%2\n%3\n%4")
                       .arg(tr("Remote Sync profile: %1").arg(primaryProfile),
                            tr("Not synced yet from this device"),
-                           tr("Remote updates are checked when you sync."),
+                           remoteSyncNote(),
                            tr("Shortcut: Ctrl+Shift+S"));
     } else {
         const QString rel = RemoteSyncState::formatRelativeTime(primaryRec.lastSyncEpochSec, nowSec);
@@ -4461,7 +4720,7 @@ void ModernWindow::updateSyncUi()
                           .arg(tr("Remote Sync profile: %1").arg(primaryProfile),
                                pendingDetail,
                                tr("Last synced: %1 (%2)").arg(rel, abs),
-                               tr("Remote updates are checked when you sync."),
+                               remoteSyncNote(),
                                tr("Shortcut: Ctrl+Shift+S"));
         } else {
             stateStr = QStringLiteral("synced");
@@ -4472,7 +4731,7 @@ void ModernWindow::updateSyncUi()
             lines << tr("Local status: Synced%1")
                          .arg(outcome.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(outcome));
             lines << tr("Last synced: %1 (%2)").arg(rel, abs);
-            lines << tr("Remote updates are checked when you sync.");
+            lines << remoteSyncNote();
             lines << tr("Shortcut: Ctrl+Shift+S");
             tooltip = lines.join(QLatin1Char('\n'));
         }
@@ -4485,9 +4744,11 @@ void ModernWindow::updateSyncUi()
     if (m_syncButton->toolTip() != safeTooltip) {
         m_syncButton->setToolTip(safeTooltip);
     }
-    if (m_syncButton->property("syncState").toString() != stateStr) {
-        m_syncButton->setProperty("syncState", stateStr);
-        repolishWidget(m_syncButton);
+    for (auto* button : {m_syncButton, m_syncMenuButton}) {
+        if (button->property("syncState").toString() != stateStr) {
+            button->setProperty("syncState", stateStr);
+            repolishWidget(button);
+        }
     }
     if (m_syncBanner && m_syncBanner->isVisible()) {
         repositionSyncBanner();
@@ -5533,6 +5794,7 @@ void ModernWindow::updateSession(bool unlocked)
     m_lockButton->setEnabled(unlocked);
     const bool canEdit = unlocked && m_session.canEdit() && !m_session.isBusy();
     m_syncButton->setEnabled(canEdit && !m_syncing);
+    m_syncMenuButton->setEnabled(canEdit && !m_syncing);
     m_newGroupButton->setEnabled(canEdit);
     m_newEntryButton->setEnabled(canEdit);
     m_newTemplateButton->setEnabled(canEdit);

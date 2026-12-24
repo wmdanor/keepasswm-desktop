@@ -51,6 +51,8 @@ namespace
 {
     // How long the server may stay silent
     constexpr int TimeoutSeconds = 15;
+    // How long one step, such as a download, may take. A server that sends very slowly could hold a sync forever.
+    constexpr int MaxStepSeconds = 10 * 60;
     constexpr int BufferSize = 128 * 1024;
     // Far more than any real database or folder needs, so that a server cannot send data without an end
     constexpr quint64 MaxDatabaseSize = 1024 * 1024 * 1024;
@@ -121,8 +123,11 @@ struct SftpConnection::Private
     sftp_session sftp = nullptr;
     // Changes with every answer from the server
     std::atomic<int> progress{0};
+    std::function<bool()> isSessionValid;
     bool connected = false;
     bool timedOut = false;
+    bool unreachable = false;
+    bool needsConfirmation = false;
 };
 
 QString SftpConnection::s_knownHostsFile;
@@ -198,10 +203,25 @@ bool SftpConnection::run(const std::function<bool(QString*)>& task, QString* err
     // libssh waits without a limit once it is connected, so end the connection if the server stops answering
     QTimer timer;
     QElapsedTimer silence;
+    QElapsedTimer total;
     int lastProgress = d->progress;
+    bool locked = false;
+    // A dialog that the user opens meanwhile can keep this function waiting after the task is done
+    std::atomic<bool> finished{false};
     silence.start();
+    total.start();
     QObject::connect(&timer, &QTimer::timeout, &timer, [&] {
-        if (d->progress != lastProgress) {
+        if (finished) {
+            timer.stop();
+        } else if (d->isSessionValid && !d->isSessionValid()) {
+            locked = true;
+            timer.stop();
+            shutDownSocket(ssh_get_fd(d->session));
+        } else if (total.hasExpired(MaxStepSeconds * 1000)) {
+            d->timedOut = true;
+            timer.stop();
+            shutDownSocket(ssh_get_fd(d->session));
+        } else if (d->progress != lastProgress) {
             lastProgress = d->progress;
             silence.restart();
         } else if (silence.hasExpired(TimeoutSeconds * 1000)) {
@@ -213,18 +233,39 @@ bool SftpConnection::run(const std::function<bool(QString*)>& task, QString* err
         timer.start(1000);
     }
 
-    const bool success = AsyncTask::runAndWaitForFuture([&] { return task(error); });
-    if (!success && d->timedOut) {
+    const bool success = AsyncTask::runAndWaitForFuture([&] {
+        const bool result = task(error);
+        finished = true;
+        return result;
+    });
+    if (!success && locked) {
+        *error = tr("The connection was canceled.");
+    } else if (!success && d->timedOut) {
+        d->unreachable = true;
         *error = tr("The server %1 stopped answering.").arg(d->host);
+    } else if (!success && d->sftp && !ssh_is_connected(d->session)) {
+        d->unreachable = true;
     }
     return success;
+}
+
+bool SftpConnection::isServerUnreachable() const
+{
+    return d->unreachable;
+}
+
+bool SftpConnection::needsConfirmation() const
+{
+    return d->needsConfirmation;
 }
 
 bool SftpConnection::open(QWidget* parent,
                           const QSharedPointer<Database>& db,
                           QString* error,
-                          const std::function<bool()>& isSessionValid)
+                          const std::function<bool()>& isSessionValid,
+                          bool mayAsk)
 {
+    d->isSessionValid = isSessionValid;
     // The user can close the window that asked for the connection, or a lock closes it. The question below belongs to
     // the main window, because a window that is deleted would take an open question with it.
     const QPointer<QWidget> asking(parent);
@@ -297,6 +338,7 @@ bool SftpConnection::open(QWidget* parent,
         [&](QString* taskError) {
             ssh_key rawServerKey = nullptr;
             if (ssh_connect(d->session) != SSH_OK || ssh_get_server_publickey(d->session, &rawServerKey) != SSH_OK) {
+                d->unreachable = true;
                 *taskError =
                     tr("Could not connect to %1: %2").arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
                 return false;
@@ -331,6 +373,12 @@ bool SftpConnection::open(QWidget* parent,
     }
     if (knownHost != SSH_KNOWN_HOSTS_OK) {
         if (canceled()) {
+            return false;
+        }
+        if (!mayAsk) {
+            d->needsConfirmation = true;
+            *error =
+                tr("This computer does not know the server %1 yet. Sync once yourself to confirm it.").arg(d->host);
             return false;
         }
         const auto answer =

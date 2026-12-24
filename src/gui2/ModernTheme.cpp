@@ -1095,52 +1095,85 @@ namespace ModernTheme
                                            c.primaryText.name());
 
         const auto syncCss = QStringLiteral(R"(
-            QPushButton#syncButton[syncState="synced"] {
+            QPushButton#syncButton[syncState="synced"],
+            QPushButton#syncMenuButton[syncState="synced"] {
                 background: %11;
                 color: %8;
                 border: 1px solid %13;
                 font-weight: 600;
             }
-            QPushButton#syncButton[syncState="synced"]:hover {
+            QPushButton#syncButton[syncState="synced"]:hover,
+            QPushButton#syncMenuButton[syncState="synced"]:hover {
                 background: %12;
                 border: 1px solid %8;
             }
-            QPushButton#syncButton[syncState="pending"] {
+            QPushButton#syncButton[syncState="pending"],
+            QPushButton#syncButton[syncState="attention"],
+            QPushButton#syncMenuButton[syncState="pending"],
+            QPushButton#syncMenuButton[syncState="attention"] {
                 background: %14;
                 color: %9;
                 border: 1px solid %16;
                 font-weight: 600;
             }
-            QPushButton#syncButton[syncState="pending"]:hover {
+            QPushButton#syncButton[syncState="pending"]:hover,
+            QPushButton#syncButton[syncState="attention"]:hover,
+            QPushButton#syncMenuButton[syncState="pending"]:hover,
+            QPushButton#syncMenuButton[syncState="attention"]:hover {
                 background: %15;
                 border: 1px solid %9;
             }
-            QPushButton#syncButton[syncState="never"] {
+            QPushButton#syncButton[syncState="never"],
+            QPushButton#syncButton[syncState="offline"],
+            QPushButton#syncMenuButton[syncState="never"],
+            QPushButton#syncMenuButton[syncState="offline"] {
                 background: %6;
                 color: %4;
                 border: 1px solid %2;
             }
-            QPushButton#syncButton[syncState="never"]:hover {
+            QPushButton#syncButton[syncState="never"]:hover,
+            QPushButton#syncButton[syncState="offline"]:hover,
+            QPushButton#syncMenuButton[syncState="never"]:hover,
+            QPushButton#syncMenuButton[syncState="offline"]:hover {
                 background: %20;
                 color: %3;
                 border: 1px solid %7;
             }
             QPushButton#syncButton[syncState="syncing"],
-            QPushButton#syncButton[syncState="syncing"]:disabled {
+            QPushButton#syncMenuButton[syncState="syncing"],
+            QPushButton#syncButton[syncState="syncing"]:disabled,
+            QPushButton#syncMenuButton[syncState="syncing"]:disabled {
                 background: %17;
                 color: %3;
                 border: 1px solid %7;
                 font-weight: 600;
             }
-            QPushButton#syncButton[syncState="error"] {
+            QPushButton#syncButton[syncState="error"],
+            QPushButton#syncMenuButton[syncState="error"] {
                 background: %18;
                 color: %10;
                 border: 1px solid %10;
                 font-weight: 600;
             }
-            QPushButton#syncButton[syncState="error"]:hover {
+            QPushButton#syncButton[syncState="error"]:hover,
+            QPushButton#syncMenuButton[syncState="error"]:hover {
                 background: %19;
                 border: 1px solid %10;
+            }
+            QPushButton#syncButton {
+                border-top-right-radius: 0px;
+                border-bottom-right-radius: 0px;
+            }
+            QPushButton#syncMenuButton {
+                border-top-left-radius: 0px;
+                border-bottom-left-radius: 0px;
+                padding-left: 0px;
+                padding-right: 0px;
+            }
+            QPushButton#syncMenuButton[syncState],
+            QPushButton#syncMenuButton[syncState]:hover,
+            QPushButton#syncMenuButton[syncState]:disabled {
+                border-left: none;
             }
             QFrame#syncStatusBanner {
                 background: %1;

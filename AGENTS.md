@@ -140,7 +140,7 @@ Canonical skill definitions live in [`.agents/skills/`](.agents/skills/) (and ar
 - **`src/gui2/`**:
   - `ModernFrontend.{h,cpp}`, `ModernWindow.{h,cpp}`, `ModernTheme.{h,cpp}`: Modern 3-pane Qt Widgets shell, theme stylesheet builder, floating bottom-right sync toast, global lock/idle/screen-lock hooks.
   - `EntryEditorWidget.{h,cpp}`, `CustomFieldsEditor.{h,cpp}`, `TemplateEditorDialog.{h,cpp}`: In-pane entry editor and standalone Template Editor / Manager (`_etm_*`).
-  - `AutoTypeQuickDialog.{h,cpp}`, `IconPickerDialog.{h,cpp}`, `PasswordGeneratorPanel.{h,cpp}`, `RemoteSyncState.{h,cpp}`, `ClassicBridge.{h,cpp}`: 1Password-style quick Auto-Type picker with TTL state cleared on lock, icon/favicon picker, inline/standalone password & passphrase generator, persistent sync tracking (`Config::GUI_RemoteSyncState`), and Classic settings/reports/import/export bridges.
+  - `AutoTypeQuickDialog.{h,cpp}`, `IconPickerDialog.{h,cpp}`, `PasswordGeneratorPanel.{h,cpp}`, `ClassicBridge.{h,cpp}`: 1Password-style quick Auto-Type picker with TTL state cleared on lock, icon/favicon picker, inline/standalone password & passphrase generator, persistent sync tracking and the per-computer approval of automatic sync (`src/gui/remote/RemoteSyncState.{h,cpp}`, `Config::GUI_RemoteSyncState`), and Classic settings/reports/import/export bridges.
 - **CI, Security Gate & Tests**:
   - `.github/workflows/modern-ui-ci.yml`, `.github/workflows/security-audit-gate.yml`
   - `scripts/dev/security-hygiene.sh`, `scripts/dev/check-pr-security-audit.py`

@@ -25,6 +25,7 @@
 #include <QStringList>
 
 #include <functional>
+#include <optional>
 
 class Database;
 class Entry;
@@ -36,6 +37,17 @@ class QWidget;
 
 namespace ClassicBridge
 {
+    enum class SyncProblem
+    {
+        /// Nothing special: either no error, or one that errorMessage explains
+        None,
+        ServerUnreachable,
+        /// Only a sync started by the user can continue, because it has to ask something
+        NeedsUser,
+        /// A merge would have disturbed the user, so nothing was changed. Try again later.
+        Postponed
+    };
+
     struct RemoteSyncResult
     {
         bool success = false;
@@ -45,6 +57,20 @@ namespace ClassicBridge
         bool downloaded = false;
         bool uploaded = false;
         QString errorMessage;
+        SyncProblem problem = SyncProblem::None;
+        /// The files that this sync left on both sides. Empty if unknown.
+        QString localSha256;
+        QString serverSha256;
+    };
+
+    /// Set for a sync that the user did not start. It never asks anything.
+    struct AutomaticSync
+    {
+        /// Returns whether the database can be changed right now without disturbing the user
+        std::function<bool()> mayMerge;
+        /// Files of the last sync. If both are still the same, there is nothing to merge.
+        QString localSha256;
+        QString serverSha256;
     };
 
     QDialog* createApplicationSettingsDialog(QWidget* parent,
@@ -68,13 +94,16 @@ namespace ClassicBridge
     QSharedPointer<Database> runImportWizard(QWidget* parent);
 
     QStringList remoteSyncProfileNames(const QSharedPointer<Database>& db);
+    /// RemoteSyncState::approvalFor() of the target with this name, or empty if there is none
+    QString remoteSyncApproval(const QSharedPointer<Database>& db, const QString& profileName);
     QSharedPointer<Database> promptUnlockDatabase(QWidget* parent, const QString& filePath, const QString& title = {});
     RemoteSyncResult syncWithRemote(QWidget* parent,
                                     const QSharedPointer<Database>& db,
                                     const QString& profileName,
                                     std::function<bool(QString*)> saveLocalDb,
                                     std::function<void(const QString&)> onProgress = {},
-                                    std::function<bool()> isSessionValid = {});
+                                    std::function<bool()> isSessionValid = {},
+                                    const std::optional<AutomaticSync>& automatic = {});
     bool mergeDatabaseFromFile(QWidget* parent,
                                const QSharedPointer<Database>& db,
                                const QString& filePath,
