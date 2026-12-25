@@ -590,6 +590,7 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
         r.insert(
             QStringLiteral("assets"),
             QJsonArray{
+                makeAsset(tag, app + QStringLiteral(".zsync"), 200000, QStringLiteral("github-actions[bot]")),
                 makeAsset(tag, app, 50000000, QStringLiteral("github-actions[bot]"), QStringLiteral("sha256:") + sha4),
                 makeAsset(tag, app + QStringLiteral(".manifest.json"), 512, QStringLiteral("github-actions[bot]")),
                 makeAsset(tag, app + QStringLiteral(".manifest.json.sig"), 90, QStringLiteral("github-actions[bot]"))});
@@ -693,6 +694,8 @@ void TestModernUpdater::testReleasesJsonParsingAndState()
     QCOMPARE(catalog->previewReleases.at(0).buildNumber, 42);
     QVERIFY(catalog->previewReleases.at(0).hasSigningAssets);
     QVERIFY(catalog->stableReleases.at(0).hasSigningAssets);
+    // The .zsync file is for AppImage managers. The app must still pick the signed AppImage.
+    QCOMPARE(catalog->stableReleases.at(0).appImageAsset.name, QStringLiteral("KeePassWM-2.8.0-wm.4-x86_64.AppImage"));
     QCOMPARE(catalog->previewReleases.at(0).installState,
              ModernReleaseUpdateHelper::ReleaseInstallState::SwitchChannel);
 

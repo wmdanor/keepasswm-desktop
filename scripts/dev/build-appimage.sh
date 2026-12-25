@@ -6,6 +6,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BUILD_DIR="$REPO_ROOT/build"
 OUTPUT=""
 CACHE_DIR="/tmp/kpxc-appimage-cache"
+UPDATE_INFO=""
 SKIP_GUI_SMOKE=0
 
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
@@ -27,17 +28,25 @@ while [[ $# -gt 0 ]]; do
         CACHE_DIR="$2"
         shift 2
         ;;
+    --update-info)
+        UPDATE_INFO="$2"
+        shift 2
+        ;;
     --skip-gui-smoke)
         SKIP_GUI_SMOKE=1
         shift
         ;;
     -h | --help)
         cat <<'EOF'
-Usage: ./scripts/dev/build-appimage.sh [--build-dir <dir>] [--output <path>] [--cache-dir <dir>] [--skip-gui-smoke]
+Usage: ./scripts/dev/build-appimage.sh [--build-dir <dir>] [--output <path>] [--cache-dir <dir>] [--update-info <string>] [--skip-gui-smoke]
 
 Packages a built KeePassWM tree into a self-contained single-file x86_64
 Type-2 AppImage with isolated io.github.wmdanor.KeePassWM desktop metadata,
 Qt6 Wayland + XCB plugins, and pinned SHA-256-verified appimagetool/runtime.
+
+--update-info embeds AppImage update information, which tells AppImage managers
+where to find new versions, and writes the <output>.zsync file they need. Use it
+only for stable releases. Without it, AppImage managers do not update the file.
 EOF
         exit 0
         ;;
@@ -53,6 +62,7 @@ if [[ -z "$OUTPUT" ]]; then
 fi
 OUTPUT="$(realpath -m "$OUTPUT")"
 BUILD_DIR="$(realpath "$BUILD_DIR")"
+CACHE_DIR="$(realpath -m "$CACHE_DIR")"
 
 for tool in cmake patchelf curl sha256sum python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -386,8 +396,17 @@ fi
 echo "OK [launcher]: settings from before the rename are copied once."
 
 mkdir -p "$(dirname "$OUTPUT")"
-rm -f "$OUTPUT"
-APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$APPIMAGETOOL" --no-appstream --runtime-file "$RUNTIME" "$APPDIR" "$OUTPUT"
+rm -f "$OUTPUT" "$OUTPUT.zsync"
+update_info_args=()
+if [[ -n "$UPDATE_INFO" ]]; then
+    update_info_args+=(--updateinformation "$UPDATE_INFO")
+fi
+# appimagetool writes the .zsync file to the current directory.
+(
+    cd "$(dirname "$OUTPUT")"
+    APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$APPIMAGETOOL" --no-appstream --runtime-file "$RUNTIME" \
+        "${update_info_args[@]}" "$APPDIR" "$OUTPUT"
+)
 chmod 0755 "$OUTPUT"
 
 # Verify ELF + AppImage Type-2 magic bytes.
@@ -398,6 +417,57 @@ with open(sys.argv[1], "rb") as fh:
 assert len(hdr) >= 11 and hdr[:4] == b"\x7fELF" and hdr[8:11] == b"AI\x02", f"Invalid AppImage header: {hdr!r}"
 print("OK [header]: ELF + AppImage Type-2 magic verified.")
 PY
+
+# AppImage managers read the embedded update information and then the .zsync file, so both must describe this build.
+embedded_update_info="$("$OUTPUT" --appimage-updateinformation)"
+if [[ "$embedded_update_info" != "$UPDATE_INFO" ]]; then
+    echo "ERROR: embedded update information is '$embedded_update_info' instead of '$UPDATE_INFO'." >&2
+    exit 1
+fi
+if [[ -z "$UPDATE_INFO" ]]; then
+    if [[ -e "$OUTPUT.zsync" ]]; then
+        echo "ERROR: a .zsync file was written for a build without update information." >&2
+        exit 1
+    fi
+    echo "OK [update info]: none embedded, so AppImage managers leave this build alone."
+else
+    python3 - "$OUTPUT" "$UPDATE_INFO" <<'PY'
+import fnmatch
+import hashlib
+import os
+import sys
+
+appimage, update_info = sys.argv[1:]
+name = os.path.basename(appimage)
+zsync_path = appimage + ".zsync"
+with open(zsync_path, "rb") as fh:
+    raw = fh.read()
+if b"\n\n" not in raw:
+    sys.exit(f"ERROR: {zsync_path} is missing the .zsync header terminator")
+header = {}
+for line in raw.split(b"\n\n", 1)[0].decode("utf-8").splitlines():
+    if ": " not in line:
+        sys.exit(f"ERROR: malformed .zsync header line in {zsync_path}: {line!r}")
+    key, value = line.split(": ", 1)
+    header[key] = value
+with open(appimage, "rb") as fh:
+    sha1 = hashlib.file_digest(fh, "sha1").hexdigest()
+
+expected = {"Filename": name, "URL": name, "Length": str(os.path.getsize(appimage)), "SHA-1": sha1}
+wrong = {key: header.get(key) for key, value in expected.items() if header.get(key) != value}
+if wrong:
+    sys.exit(f"ERROR: the .zsync file does not describe {name}: {wrong}")
+parts = update_info.split("|")
+if len(parts) < 2 or any(not p for p in parts):
+    sys.exit(f"ERROR: malformed update information string: {update_info!r}")
+if parts[0] == "gh-releases-zsync" and len(parts) != 5:
+    sys.exit(f"ERROR: gh-releases-zsync requires 5 pipe-delimited fields: {update_info!r}")
+pattern = parts[-1]
+if not fnmatch.fnmatchcase(name + ".zsync", pattern):
+    sys.exit(f"ERROR: {name}.zsync does not match the update information pattern {pattern}")
+print(f"OK [update info]: {update_info}")
+PY
+fi
 
 echo "Smoke testing CLI via APPIMAGE_EXTRACT_AND_RUN=1..."
 APPIMAGE_EXTRACT_AND_RUN=1 "$OUTPUT" cli --version

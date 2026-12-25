@@ -33,6 +33,8 @@ The command-line tools are inside the AppImage: add `cli` to run `keepassxc-cli`
 
 Open the database menu → **Updates & Previews…** and install the newest stable version. You can also let KeePassWM check on every start. The **Previews** tab has test builds of open pull requests. They are unreviewed code, so KeePassWM asks before it installs one. Try them only with a copy of your database. To go back, install the latest version from the **Stable** tab.
 
+Stable AppImages also carry the standard [AppImage update information](https://docs.appimage.org/packaging-guide/optional/updates.html), so tools such as AppImageUpdate, Gear Lever and AppImageLauncher can update them. These tools do **not** check the Ed25519 release signature — they trust whatever is published on the GitHub releases page — so use the built-in updater if you want the signature check. Pull request previews carry no update information.
+
 ### Moving from KeePassXC Modern
 
 KeePassWM was called KeePassXC Modern until version `2.8.0-modern-gui.<N>`. Its first start copies your settings from `~/.config/keepassxc-modern`. If you use the built-in SSH agent, also change the socket name as described in the [release notes](RELEASE_NOTES.md#renamed-to-keepasswm).
