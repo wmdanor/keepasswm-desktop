@@ -65,6 +65,7 @@
 #include <QDialog>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QPointer>
 #include <QSaveFile>
 #include <QScopeGuard>
@@ -202,17 +203,61 @@ namespace
         return false;
     }
 
+    void collectRemoteNewerEntries(const Group* localRoot, const Group* remoteRoot, QSet<QUuid>& out)
+    {
+        if (!localRoot || !remoteRoot) {
+            return;
+        }
+        QHash<QUuid, qint64> localModTimes;
+        const auto localEntries = localRoot->entriesRecursive(false);
+        localModTimes.reserve(localEntries.size());
+        for (const auto* entry : localEntries) {
+            if (entry && !entry->uuid().isNull()) {
+                localModTimes.insert(entry->uuid(), entry->timeInfo().lastModificationTime().toSecsSinceEpoch());
+            }
+        }
+        const auto remoteEntries = remoteRoot->entriesRecursive(false);
+        for (const auto* remoteEntry : remoteEntries) {
+            if (!remoteEntry || remoteEntry->uuid().isNull()) {
+                continue;
+            }
+            const auto it = localModTimes.constFind(remoteEntry->uuid());
+            if (it != localModTimes.constEnd()
+                && it.value() < remoteEntry->timeInfo().lastModificationTime().toSecsSinceEpoch()) {
+                out.insert(remoteEntry->uuid());
+            }
+        }
+    }
+
     // Extracts only entry titles and group names from Merger::ChangeList.
     // Metadata changes (including database custom data values in details()) are strictly skipped.
     void collectSafeSyncChanges(const Merger::ChangeList& mergeChanges,
                                 ClassicBridge::SyncChange::Direction direction,
                                 const QSet<QUuid>& groupUuids,
                                 const QSet<QUuid>& recycleBinUuids,
+                                const QSet<QUuid>& remoteNewerEntries,
                                 const Database* currentDb,
                                 QList<ClassicBridge::SyncChange>& out)
     {
         using Action = ClassicBridge::SyncChange::Action;
         using Direction = ClassicBridge::SyncChange::Direction;
+
+        // Merger::merge() adds items missing from the target before mergeDeletions() removes them again.
+        // Skip UUIDs that were both added and deleted in the same pass so server deletions are not echoed as "both".
+        QSet<QUuid> addedInPass;
+        QSet<QUuid> deletedInPass;
+        for (const auto& change : mergeChanges) {
+            const QUuid uuid = change.uuid();
+            if (uuid.isNull()) {
+                continue;
+            }
+            if (change.type() == Merger::Change::Type::Added) {
+                addedInPass.insert(uuid);
+            } else if (change.type() == Merger::Change::Type::Deleted) {
+                deletedInPass.insert(uuid);
+            }
+        }
+        const QSet<QUuid> transientUuids = addedInPass & deletedInPass;
 
         for (const auto& change : mergeChanges) {
             Action action = Action::Changed;
@@ -237,6 +282,15 @@ namespace
             }
 
             const QUuid uuid = change.uuid();
+            if (!uuid.isNull() && transientUuids.contains(uuid)) {
+                continue;
+            }
+            // When the server entry is strictly newer, localToRemote's Modified event only archives the older local
+            // snapshot in history; keep the display direction as "received" rather than "both".
+            if (direction == Direction::Pushed && change.type() == Merger::Change::Type::Modified && !uuid.isNull()
+                && remoteNewerEntries.contains(uuid)) {
+                continue;
+            }
             const bool isGroup = change.title().isEmpty() && !uuid.isNull() && groupUuids.contains(uuid);
             if (isGroup && recycleBinUuids.contains(uuid)) {
                 continue;
@@ -790,6 +844,10 @@ namespace ClassicBridge
             if (const auto* bin = remoteDb->metadata()->recycleBin(); bin && !bin->uuid().isNull()) {
                 recycleBinUuids.insert(bin->uuid());
             }
+            QSet<QUuid> remoteNewerEntries;
+            if (canUpload) {
+                collectRemoteNewerEntries(db->rootGroup(), remoteDb->rootGroup(), remoteNewerEntries);
+            }
 
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
@@ -799,7 +857,7 @@ namespace ClassicBridge
             const bool localChanged = !localChanges.isEmpty();
             result.localChanged |= localChanged;
             collectSafeSyncChanges(
-                localChanges, SyncChange::Direction::Pulled, groupUuids, recycleBinUuids, db.data(), pulledChanges);
+                localChanges, SyncChange::Direction::Pulled, groupUuids, recycleBinUuids, {}, db.data(), pulledChanges);
             result.changes = pulledChanges;
 
             QString saveError;
@@ -873,6 +931,7 @@ namespace ClassicBridge
                                        SyncChange::Direction::Pushed,
                                        groupUuids,
                                        recycleBinUuids,
+                                       remoteNewerEntries,
                                        db.data(),
                                        result.changes);
                 result.serverSha256 = RemoteSyncState::computeFileSha256(remotePath);
