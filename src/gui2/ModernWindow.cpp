@@ -191,25 +191,38 @@ namespace
     QString sanitizeSyncChangeLabel(const QString& text)
     {
         QString cleaned;
-        cleaned.reserve(std::min<qsizetype>(text.size(), MaxSyncChangeLabelChars + 1));
+        cleaned.reserve(std::min<qsizetype>(text.size(), MaxSyncChangeLabelChars + 2));
         bool lastWasSpace = true;
-        for (const QChar ch : text) {
-            if (ch.isSpace() || ch.category() == QChar::Other_Control || ch == QChar::LineSeparator
-                || ch == QChar::ParagraphSeparator) {
+        int codePoints = 0;
+        const auto codePointList = text.toUcs4();
+        for (const auto rawCp : codePointList) {
+            const char32_t cp = static_cast<char32_t>(rawCp);
+            const auto cat = QChar::category(cp);
+            if (cat == QChar::Other_Format || cat == QChar::Other_Surrogate) {
+                continue;
+            }
+            if (QChar::isSpace(cp) || cat == QChar::Other_Control || cp == static_cast<char32_t>(QChar::LineSeparator)
+                || cp == static_cast<char32_t>(QChar::ParagraphSeparator)) {
                 if (!lastWasSpace) {
                     cleaned.append(QLatin1Char(' '));
                     lastWasSpace = true;
+                    ++codePoints;
                 }
-            } else {
-                cleaned.append(ch);
-                lastWasSpace = false;
+                continue;
             }
-            if (cleaned.size() > MaxSyncChangeLabelChars) {
-                cleaned.truncate(MaxSyncChangeLabelChars);
+            if (codePoints >= MaxSyncChangeLabelChars) {
                 cleaned = cleaned.trimmed();
                 cleaned.append(QChar(0x2026));
                 return cleaned;
             }
+            if (QChar::requiresSurrogates(cp)) {
+                cleaned.append(QChar::highSurrogate(cp));
+                cleaned.append(QChar::lowSurrogate(cp));
+            } else {
+                cleaned.append(QChar(static_cast<ushort>(cp)));
+            }
+            lastWasSpace = false;
+            ++codePoints;
         }
         return cleaned.trimmed();
     }
@@ -1602,16 +1615,16 @@ void ModernWindow::rebuildSyncMenu()
         noteLabel->setWordWrap(true);
         cardLayout->addWidget(noteLabel);
 
-        const auto changes = m_lastSyncChanges.value(displayProfile);
-        if (!changes.isEmpty() && displayRec.lastSyncEpochSec > 0
+        const auto lastChanges = m_lastSyncChanges.value(displayProfile);
+        if (!lastChanges.items.isEmpty() && displayRec.lastSyncEpochSec > 0
             && evaluated.status != RemoteSyncState::TargetStatus::Syncing) {
             int addedCount = 0;
             int changedCount = 0;
             int deletedCount = 0;
             QStringList lines;
-            lines.reserve(std::min<qsizetype>(changes.size(), MaxDisplayedSyncChanges) + 1);
-            for (int i = 0; i < changes.size(); ++i) {
-                const auto& item = changes.at(i);
+            lines.reserve(std::min<qsizetype>(lastChanges.items.size(), MaxDisplayedSyncChanges) + 1);
+            for (int i = 0; i < lastChanges.items.size(); ++i) {
+                const auto& item = lastChanges.items.at(i);
                 switch (item.action) {
                 case ClassicBridge::SyncChange::Action::Added:
                     ++addedCount;
@@ -1625,24 +1638,39 @@ void ModernWindow::rebuildSyncMenu()
                 }
                 if (i < MaxDisplayedSyncChanges) {
                     QString itemLabel = sanitizeSyncChangeLabel(item.label);
+                    if (itemLabel.isEmpty()) {
+                        itemLabel = item.isGroup ? tr("(Untitled group)") : tr("(Untitled entry)");
+                    }
                     if (item.isGroup) {
                         itemLabel = tr("Group: %1").arg(itemLabel);
                     }
+                    QString directionText;
+                    switch (item.direction) {
+                    case ClassicBridge::SyncChange::Direction::Pulled:
+                        directionText = tr("received");
+                        break;
+                    case ClassicBridge::SyncChange::Direction::Pushed:
+                        directionText = tr("sent");
+                        break;
+                    case ClassicBridge::SyncChange::Direction::Both:
+                        directionText = tr("both");
+                        break;
+                    }
                     switch (item.action) {
                     case ClassicBridge::SyncChange::Action::Added:
-                        lines << tr("Added: %1").arg(itemLabel);
+                        lines << tr("Added (%1): %2").arg(directionText, itemLabel);
                         break;
                     case ClassicBridge::SyncChange::Action::Changed:
-                        lines << tr("Changed: %1").arg(itemLabel);
+                        lines << tr("Changed (%1): %2").arg(directionText, itemLabel);
                         break;
                     case ClassicBridge::SyncChange::Action::Deleted:
-                        lines << tr("Deleted: %1").arg(itemLabel);
+                        lines << tr("Deleted (%1): %2").arg(directionText, itemLabel);
                         break;
                     }
                 }
             }
-            if (changes.size() > MaxDisplayedSyncChanges) {
-                lines << tr("… and %1 more").arg(changes.size() - MaxDisplayedSyncChanges);
+            if (lastChanges.items.size() > MaxDisplayedSyncChanges) {
+                lines << tr("… and %1 more").arg(lastChanges.items.size() - MaxDisplayedSyncChanges);
             }
 
             QStringList countParts;
@@ -1661,7 +1689,11 @@ void ModernWindow::rebuildSyncMenu()
             divider->setFrameShape(QFrame::NoFrame);
             cardLayout->addWidget(divider);
 
-            const QString headerText = tr("Last sync changes · %1").arg(countParts.join(QStringLiteral(", ")));
+            const QString changesRel = RemoteSyncState::formatRelativeTime(lastChanges.epochSec, nowSec);
+            const QString headerText =
+                changesRel.isEmpty()
+                    ? tr("Last sync changes · %1").arg(countParts.join(QStringLiteral(", ")))
+                    : tr("Last sync changes (%1) · %2").arg(changesRel, countParts.join(QStringLiteral(", ")));
             auto* changesHeader = new QLabel(headerText, card);
             changesHeader->setObjectName(QStringLiteral("syncCardChangesHeader"));
             changesHeader->setTextFormat(Qt::PlainText);
@@ -4476,9 +4508,7 @@ void ModernWindow::recordSync(const QString& profileName,
         m_observedServerSha256.remove(profileName);
     }
     if (!result.changes.isEmpty()) {
-        m_lastSyncChanges.insert(profileName, result.changes);
-    } else {
-        m_lastSyncChanges.remove(profileName);
+        m_lastSyncChanges.insert(profileName, {record.lastSyncEpochSec, result.changes});
     }
 
     if (!m_syncAgeTimer.isActive()) {

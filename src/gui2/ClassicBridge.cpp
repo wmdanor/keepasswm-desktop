@@ -191,11 +191,22 @@ namespace
         return trimmed;
     }
 
+    bool isInRecycleBin(const Group* group, const QSet<QUuid>& recycleBinUuids)
+    {
+        for (const auto* current = group; current; current = current->parentGroup()) {
+            if (current->isRecycled() || (!current->uuid().isNull() && recycleBinUuids.contains(current->uuid()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Extracts only entry titles and group names from Merger::ChangeList.
     // Metadata changes (including database custom data values in details()) are strictly skipped.
     void collectSafeSyncChanges(const Merger::ChangeList& mergeChanges,
                                 ClassicBridge::SyncChange::Direction direction,
                                 const QSet<QUuid>& groupUuids,
+                                const QSet<QUuid>& recycleBinUuids,
                                 const Database* currentDb,
                                 QList<ClassicBridge::SyncChange>& out)
     {
@@ -204,12 +215,16 @@ namespace
 
         for (const auto& change : mergeChanges) {
             Action action = Action::Changed;
+            bool isMoved = false;
             switch (change.type()) {
             case Merger::Change::Type::Added:
                 action = Action::Added;
                 break;
-            case Merger::Change::Type::Modified:
             case Merger::Change::Type::Moved:
+                isMoved = true;
+                action = Action::Changed;
+                break;
+            case Merger::Change::Type::Modified:
                 action = Action::Changed;
                 break;
             case Merger::Change::Type::Deleted:
@@ -222,18 +237,34 @@ namespace
 
             const QUuid uuid = change.uuid();
             const bool isGroup = change.title().isEmpty() && !uuid.isNull() && groupUuids.contains(uuid);
+            if (isGroup && recycleBinUuids.contains(uuid)) {
+                continue;
+            }
 
             QString label;
+            const Group* root = currentDb ? currentDb->rootGroup() : nullptr;
             if (isGroup) {
-                label = groupLeafName(change.group());
+                const Group* group = (action != Action::Deleted && root) ? root->findGroupByUuid(uuid) : nullptr;
+                if (group) {
+                    if (isMoved && isInRecycleBin(group, recycleBinUuids)) {
+                        action = Action::Deleted;
+                    }
+                    label = group->name();
+                }
+                if (label.isEmpty()) {
+                    label = groupLeafName(change.group());
+                }
                 if (label.isEmpty()) {
                     label = QObject::tr("(Untitled group)");
                 }
             } else {
-                if (action != Action::Deleted && currentDb && currentDb->rootGroup() && !uuid.isNull()) {
-                    if (const auto* entry = currentDb->rootGroup()->findEntryByUuid(uuid)) {
-                        label = entry->title();
+                const Entry* entry =
+                    (action != Action::Deleted && root && !uuid.isNull()) ? root->findEntryByUuid(uuid) : nullptr;
+                if (entry) {
+                    if (isMoved && (entry->isRecycled() || isInRecycleBin(entry->group(), recycleBinUuids))) {
+                        action = Action::Deleted;
                     }
+                    label = entry->title();
                 }
                 if (label.isEmpty()) {
                     label = change.title();
@@ -254,7 +285,7 @@ namespace
                     }
                     if (action == Action::Deleted) {
                         existing->action = Action::Deleted;
-                    } else if (existing->action != Action::Added) {
+                    } else if (existing->action != Action::Added && existing->action != Action::Deleted) {
                         existing->action = action;
                     }
                     if (!label.isEmpty()) {
@@ -700,6 +731,8 @@ namespace ClassicBridge
 
         // Another device can change the server copy at any time. Then merge again with the newer copy.
         constexpr int MaxAttempts = 5;
+        const bool canUpload = params->useSftp || !params->uploadCommand.isEmpty();
+        QList<ClassicBridge::SyncChange> pulledChanges;
         auto remoteKey = db->key();
         for (int attempt = 0; attempt < MaxAttempts; ++attempt) {
             if (sessionEnded()) {
@@ -749,6 +782,13 @@ namespace ClassicBridge
             QSet<QUuid> groupUuids;
             collectGroupUuids(db->rootGroup(), groupUuids);
             collectGroupUuids(remoteDb->rootGroup(), groupUuids);
+            QSet<QUuid> recycleBinUuids;
+            if (const auto* bin = db->metadata()->recycleBin(); bin && !bin->uuid().isNull()) {
+                recycleBinUuids.insert(bin->uuid());
+            }
+            if (const auto* bin = remoteDb->metadata()->recycleBin(); bin && !bin->uuid().isNull()) {
+                recycleBinUuids.insert(bin->uuid());
+            }
 
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
@@ -757,8 +797,9 @@ namespace ClassicBridge
             const bool remoteChanged = !remoteChanges.isEmpty();
             const bool localChanged = !localChanges.isEmpty();
             result.localChanged |= localChanged;
-            collectSafeSyncChanges(remoteChanges, SyncChange::Direction::Pushed, groupUuids, db.data(), result.changes);
-            collectSafeSyncChanges(localChanges, SyncChange::Direction::Pulled, groupUuids, db.data(), result.changes);
+            collectSafeSyncChanges(
+                localChanges, SyncChange::Direction::Pulled, groupUuids, recycleBinUuids, db.data(), pulledChanges);
+            result.changes = pulledChanges;
 
             QString saveError;
             if (localChanged || remoteChanged || db->isModified()) {
@@ -775,10 +816,10 @@ namespace ClassicBridge
                     return result;
                 }
             }
-            if (!remoteChanged || (!params->useSftp && params->uploadCommand.isEmpty())) {
+            if (!remoteChanged || !canUpload) {
                 // The server already has everything, or this target only downloads
                 result.serverSha256 = downloadedSha256;
-                result.remoteChanged = remoteChanged;
+                result.remoteChanged = false;
                 result.success = true;
                 return result;
             }
@@ -827,6 +868,12 @@ namespace ClassicBridge
                 }
             }
             if (result.uploaded) {
+                collectSafeSyncChanges(remoteChanges,
+                                       SyncChange::Direction::Pushed,
+                                       groupUuids,
+                                       recycleBinUuids,
+                                       db.data(),
+                                       result.changes);
                 result.serverSha256 = RemoteSyncState::computeFileSha256(remotePath);
                 result.remoteChanged = true;
                 result.success = true;

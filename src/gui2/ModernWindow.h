@@ -460,8 +460,13 @@ private:
     QString m_currentDbFileSha256;
     /// In-memory only (cleared on lock/close/switch): latest server hash observed per target during this session
     QMap<QString, QString> m_observedServerSha256;
-    /// In-memory only (cleared on lock/close/switch): safe plain-text summary of what the last sync changed
-    QMap<QString, QList<ClassicBridge::SyncChange>> m_lastSyncChanges;
+    struct LastSyncChanges
+    {
+        qint64 epochSec = 0;
+        QList<ClassicBridge::SyncChange> items;
+    };
+    /// In-memory only (cleared on lock/close/switch): safe plain-text summary of the last sync that changed items
+    QMap<QString, LastSyncChanges> m_lastSyncChanges;
     QString m_activeSyncProfile;
     QString m_activeSyncStage;
     QString m_lastSyncError;
