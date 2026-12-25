@@ -25,6 +25,7 @@
 #include "core/Database.h"
 #include "core/Group.h"
 #include "core/Merger.h"
+#include "core/Metadata.h"
 #include "format/CsvExporter.h"
 #include "gui/AboutDialog.h"
 #include "gui/ApplicationSettingsWidget.h"

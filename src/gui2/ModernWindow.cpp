@@ -215,12 +215,7 @@ namespace
                 cleaned.append(QChar(0x2026));
                 return cleaned;
             }
-            if (QChar::requiresSurrogates(cp)) {
-                cleaned.append(QChar::highSurrogate(cp));
-                cleaned.append(QChar::lowSurrogate(cp));
-            } else {
-                cleaned.append(QChar(static_cast<ushort>(cp)));
-            }
+            cleaned.append(QString::fromUcs4(&cp, 1));
             lastWasSpace = false;
             ++codePoints;
         }
