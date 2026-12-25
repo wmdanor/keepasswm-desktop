@@ -224,6 +224,100 @@ namespace RemoteSyncState
         return QString::fromLatin1(QCryptographicHash::hash(json, QCryptographicHash::Sha256).toHex());
     }
 
+    TargetStatusResult evaluateTargetStatus(const TargetStatusInput& input)
+    {
+        TargetStatusResult result;
+        const bool hasBaseline = input.record.lastSyncEpochSec > 0;
+        result.localChanged =
+            hasBaseline
+            && (input.hasUnsavedChanges || input.currentLocalSha256.isEmpty() || input.record.syncedFileSha256.isEmpty()
+                || input.currentLocalSha256 != input.record.syncedFileSha256);
+        result.serverChanged = hasBaseline && input.canCheckServer && !input.observedServerSha256.isEmpty()
+                               && !input.record.serverFileSha256.isEmpty()
+                               && input.observedServerSha256 != input.record.serverFileSha256;
+
+        if (input.isSyncing) {
+            result.status = TargetStatus::Syncing;
+        } else if (input.needsApproval) {
+            result.status = TargetStatus::NeedsApproval;
+        } else if (input.hasError) {
+            if (input.serverUnreachable) {
+                result.status = TargetStatus::ServerUnreachable;
+            } else if (input.serverFileMissing) {
+                result.status = TargetStatus::ServerFileMissing;
+            } else if (input.needsUser) {
+                result.status = TargetStatus::NeedsUser;
+            } else {
+                result.status = TargetStatus::Error;
+            }
+        } else if (!hasBaseline) {
+            result.status = TargetStatus::NeverSynced;
+        } else if (result.serverChanged && result.localChanged) {
+            result.status = TargetStatus::BothChanged;
+        } else if (result.serverChanged) {
+            result.status = TargetStatus::ServerChanged;
+        } else if (result.localChanged) {
+            result.status = TargetStatus::LocalChanged;
+        } else {
+            result.status = TargetStatus::Synced;
+        }
+        return result;
+    }
+
+    QString statusStateProperty(TargetStatus status)
+    {
+        switch (status) {
+        case TargetStatus::Syncing:
+            return QStringLiteral("syncing");
+        case TargetStatus::Synced:
+            return QStringLiteral("synced");
+        case TargetStatus::LocalChanged:
+        case TargetStatus::ServerChanged:
+        case TargetStatus::BothChanged:
+            return QStringLiteral("pending");
+        case TargetStatus::NeedsApproval:
+        case TargetStatus::NeedsUser:
+            return QStringLiteral("attention");
+        case TargetStatus::ServerUnreachable:
+            return QStringLiteral("offline");
+        case TargetStatus::ServerFileMissing:
+        case TargetStatus::Error:
+            return QStringLiteral("error");
+        case TargetStatus::NeverSynced:
+            return QStringLiteral("never");
+        }
+        return QStringLiteral("never");
+    }
+
+    QString statusTitle(TargetStatus status)
+    {
+        switch (status) {
+        case TargetStatus::Syncing:
+            return syncTr("Sync in progress…");
+        case TargetStatus::Synced:
+            return syncTr("Synced");
+        case TargetStatus::LocalChanged:
+            return syncTr("Changes here to upload");
+        case TargetStatus::ServerChanged:
+            return syncTr("Newer version on the server");
+        case TargetStatus::BothChanged:
+            return syncTr("Changes on both sides, will be merged");
+        case TargetStatus::ServerUnreachable:
+            return syncTr("Server not reachable");
+        case TargetStatus::ServerFileMissing:
+            return syncTr("Server file missing");
+        case TargetStatus::NeedsApproval:
+            return syncTr("Needs approval");
+        case TargetStatus::NeedsUser:
+            return syncTr("Action needed");
+        case TargetStatus::Error:
+            return syncTr("Sync failed");
+        case TargetStatus::NeverSynced:
+            return syncTr("Not synced yet");
+        }
+        return syncTr("Not synced yet");
+    }
+
     QString outcomeCode(bool localChanged, bool remoteChanged, bool uploaded)
     {
         Q_UNUSED(uploaded);

@@ -129,6 +129,7 @@ struct SftpConnection::Private
     bool connected = false;
     bool timedOut = false;
     bool unreachable = false;
+    bool fileMissing = false;
     bool needsConfirmation = false;
 };
 
@@ -266,6 +267,11 @@ bool SftpConnection::run(const std::function<bool(QString*)>& task, QString* err
 bool SftpConnection::isServerUnreachable() const
 {
     return d->unreachable;
+}
+
+bool SftpConnection::isFileMissing() const
+{
+    return d->fileMissing;
 }
 
 bool SftpConnection::needsConfirmation() const
@@ -483,9 +489,13 @@ QString SftpConnection::sftpError(const QString& action) const
 
 bool SftpConnection::fetch(const QString& localPath, QString* error)
 {
+    d->fileMissing = false;
     const auto action = tr("Could not download %1 from %2.").arg(QString::fromUtf8(d->path), d->host);
     const FilePtr remoteFile(sftp_open(d->sftp, d->path.constData(), O_RDONLY, 0));
     if (!remoteFile) {
+        if (sftp_get_error(d->sftp) == SSH_FX_NO_SUCH_FILE) {
+            d->fileMissing = true;
+        }
         *error = sftpError(action);
         return false;
     }
