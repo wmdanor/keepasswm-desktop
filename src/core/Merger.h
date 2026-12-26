@@ -75,6 +75,7 @@ public:
     using ChangeList = QList<Change>;
 
     ChangeList merge(bool dryRun = false);
+    static QByteArray entryContentDigest(const Entry* entry);
 
 private:
     struct MergeContext
@@ -90,7 +91,13 @@ private:
     ChangeList mergeGroup(const MergeContext& context);
     ChangeList mergeDeletions(const MergeContext& context);
     ChangeList mergeMetadata(const MergeContext& context);
-    bool mergeHistory(const Entry* sourceEntry, Entry* targetEntry, Group::MergeMode mergeMethod, const int maxItems);
+    bool mergeHistory(const Entry* sourceEntry,
+                      Entry* targetEntry,
+                      Group::MergeMode mergeMethod,
+                      int maxItems,
+                      int maxSize,
+                      const QByteArray& precomputedTargetDigest = {},
+                      const QByteArray& precomputedSourceDigest = {});
     void moveEntry(Entry* entry, Group* targetGroup);
     void moveGroup(Group* group, Group* targetGroup);
     // remove an entry without a trace in the deletedObjects - needed for elimination of cloned entries

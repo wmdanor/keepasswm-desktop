@@ -448,7 +448,7 @@ void KdbxXmlReader::parseCustomDataItem(CustomData* customData)
     }
 
     if (keySet && valueSet) {
-        customData->set(key, item);
+        customData->setLoadedItem(key, std::move(item));
         return;
     }
 

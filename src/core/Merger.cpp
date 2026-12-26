@@ -20,6 +20,323 @@
 #include "core/Global.h"
 #include "core/Metadata.h"
 #include "core/Tools.h"
+#include "core/Totp.h"
+
+#include <botan/mem_ops.h>
+
+#include <QCryptographicHash>
+#include <QHash>
+#include <QPair>
+#include <QSet>
+#include <QtEndian>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+namespace
+{
+    int compareBytesUnsigned(const QByteArray& a, const QByteArray& b)
+    {
+        const int minLen = qMin(a.size(), b.size());
+        if (minLen > 0) {
+            const int cmp = std::memcmp(a.constData(), b.constData(), static_cast<size_t>(minLen));
+            if (cmp != 0) {
+                return cmp < 0 ? -1 : 1;
+            }
+        }
+        if (a.size() == b.size()) {
+            return 0;
+        }
+        return a.size() < b.size() ? -1 : 1;
+    }
+
+    QByteArray normalizeNewlinesUtf8(const QString& text)
+    {
+        QByteArray utf8 = text.toUtf8();
+        if (!utf8.contains('\r')) {
+            return utf8;
+        }
+        QByteArray normalized;
+        normalized.reserve(utf8.size());
+        int i = 0;
+        while (i < utf8.size()) {
+            const char ch = utf8.at(i);
+            if (ch == '\r') {
+                if (i + 1 < utf8.size() && utf8.at(i + 1) == '\n') {
+                    ++i;
+                }
+                normalized.append('\n');
+            } else {
+                normalized.append(ch);
+            }
+            ++i;
+        }
+        if (!utf8.isEmpty()) {
+            Botan::secure_scrub_memory(utf8.data(), static_cast<size_t>(utf8.size()));
+        }
+        return normalized;
+    }
+
+    QString trimAsciiWhitespace(const QString& text)
+    {
+        auto isAsciiSpace = [](QChar ch) {
+            const ushort u = ch.unicode();
+            return u == ' ' || u == '\t' || u == '\r' || u == '\n' || u == '\v' || u == '\f';
+        };
+        int start = 0;
+        int end = text.size();
+        while (start < end && isAsciiSpace(text.at(start))) {
+            ++start;
+        }
+        while (end > start && isAsciiSpace(text.at(end - 1))) {
+            --end;
+        }
+        return text.mid(start, end - start);
+    }
+
+    QString normalizedLowerHexRgbOrEmpty(const QString& color)
+    {
+        const QString trimmed = trimAsciiWhitespace(color);
+        if (trimmed.size() != 7 || trimmed.at(0) != QLatin1Char('#')) {
+            return {};
+        }
+        for (int i = 1; i < 7; ++i) {
+            const ushort u = trimmed.at(i).unicode();
+            const bool isHex = (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F');
+            if (!isHex) {
+                return {};
+            }
+        }
+        return trimmed.toLower();
+    }
+
+    QDateTime findDistinctBackupTime(const QDateTime& baseSec,
+                                     const QSet<qint64>& occupiedSeconds,
+                                     const QDateTime& forbiddenSec,
+                                     bool allowExactSecond)
+    {
+        const QDateTime normalizedBase = Clock::serialized(baseSec);
+        if (!normalizedBase.isValid()) {
+            return normalizedBase;
+        }
+        qint64 candidateSec = normalizedBase.toSecsSinceEpoch();
+        if (!allowExactSecond && candidateSec > std::numeric_limits<qint64>::min() + 1) {
+            --candidateSec;
+        }
+        const bool hasForbidden = forbiddenSec.isValid();
+        const qint64 forbiddenEpoch = hasForbidden ? Clock::serialized(forbiddenSec).toSecsSinceEpoch() : 0;
+        while ((occupiedSeconds.contains(candidateSec) || (hasForbidden && candidateSec == forbiddenEpoch))
+               && candidateSec > std::numeric_limits<qint64>::min() + 1) {
+            --candidateSec;
+        }
+        return QDateTime::fromSecsSinceEpoch(candidateSec, Qt::UTC);
+    }
+
+    void setEntryModificationTime(Entry* entry, const QDateTime& modTimeUtc)
+    {
+        const bool oldUpdate = entry->canUpdateTimeinfo();
+        const bool oldBlocked = entry->blockSignals(true);
+        entry->setUpdateTimeinfo(false);
+        TimeInfo ti = entry->timeInfo();
+        ti.setLastModificationTime(modTimeUtc);
+        entry->setTimeInfo(ti);
+        entry->blockSignals(oldBlocked);
+        entry->setUpdateTimeinfo(oldUpdate);
+    }
+} // namespace
+
+// Shared cross-platform canonical content digest (kpwm-entry-digest-v1).
+// Matches KeePassWM Android (PwEntryMergeUtil.ComputeContentDigest) byte-for-byte so both platforms
+// always pick the identical same-second winner and deduplicate/compare entry & history revisions
+// independently of volatile metadata. Intentionally omits string isProtected and excludeFromReports
+// (QualityCheck) to match the v1 format on Android.
+QByteArray Merger::entryContentDigest(const Entry* entry)
+{
+    if (!entry) {
+        return {};
+    }
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+
+    constexpr char DomainSeparator[] = "kpwm-entry-digest-v1";
+    hash.addData(DomainSeparator, sizeof(DomainSeparator));
+
+    auto addU8 = [&hash](quint8 value) {
+        const char byte = static_cast<char>(value);
+        hash.addData(&byte, 1);
+    };
+    auto addU32 = [&hash](quint32 value) {
+        const quint32 be = qToBigEndian(value);
+        hash.addData(reinterpret_cast<const char*>(&be), sizeof(be));
+    };
+    auto addI64 = [&hash](qint64 value) {
+        const qint64 be = qToBigEndian(value);
+        hash.addData(reinterpret_cast<const char*>(&be), sizeof(be));
+    };
+    auto addBytes = [&hash, &addU32](const QByteArray& bytes) {
+        addU32(static_cast<quint32>(bytes.size()));
+        if (!bytes.isEmpty()) {
+            hash.addData(bytes);
+        }
+    };
+    auto addStr = [&addBytes](const QString& text, bool scrub = false) {
+        QByteArray utf8 = normalizeNewlinesUtf8(text);
+        addBytes(utf8);
+        if (scrub && !utf8.isEmpty()) {
+            Botan::secure_scrub_memory(utf8.data(), static_cast<size_t>(utf8.size()));
+        }
+    };
+
+    // 1. UUID (16 raw RFC 4122 bytes)
+    hash.addData(entry->uuid().toRfc4122());
+
+    // 2. Strings (ensuring all 5 standard keys are present, sorted by raw UTF-8 key bytes)
+    struct KeyedString
+    {
+        QByteArray keyUtf8;
+        QString value;
+        bool scrub = false;
+    };
+    QList<KeyedString> stringFields;
+    QSet<QString> seenStringKeys;
+    if (const auto* attributes = entry->attributes()) {
+        for (const QString& key : attributes->keys()) {
+            seenStringKeys.insert(key);
+            const bool scrub = attributes->isProtected(key) || key == EntryAttributes::PasswordKey;
+            stringFields.append({key.toUtf8(), attributes->value(key), scrub});
+        }
+    }
+    for (const QString& stdKey : EntryAttributes::DefaultAttributes) {
+        if (!seenStringKeys.contains(stdKey)) {
+            stringFields.append({stdKey.toUtf8(), QString(), stdKey == EntryAttributes::PasswordKey});
+        }
+    }
+    std::sort(stringFields.begin(), stringFields.end(), [](const KeyedString& a, const KeyedString& b) {
+        return compareBytesUnsigned(a.keyUtf8, b.keyUtf8) < 0;
+    });
+    addU32(static_cast<quint32>(stringFields.size()));
+    for (const KeyedString& item : asConst(stringFields)) {
+        addBytes(item.keyUtf8);
+        addStr(item.value, item.scrub);
+    }
+
+    // 3. Binaries (attachments, sorted by raw UTF-8 name bytes)
+    struct KeyedBinary
+    {
+        QByteArray nameUtf8;
+        QString key;
+    };
+    QList<KeyedBinary> binaryFields;
+    if (const auto* attachments = entry->attachments()) {
+        for (const QString& key : attachments->keys()) {
+            binaryFields.append({key.toUtf8(), key});
+        }
+        std::sort(binaryFields.begin(), binaryFields.end(), [](const KeyedBinary& a, const KeyedBinary& b) {
+            return compareBytesUnsigned(a.nameUtf8, b.nameUtf8) < 0;
+        });
+        addU32(static_cast<quint32>(binaryFields.size()));
+        for (const KeyedBinary& item : asConst(binaryFields)) {
+            addBytes(item.nameUtf8);
+            const QByteArray rawData = attachments->value(item.key);
+            addBytes(rawData);
+        }
+    } else {
+        addU32(0);
+    }
+
+    // 4. Tags (ASCII-trimmed, non-empty, deduplicated, sorted by raw UTF-8 bytes)
+    QList<QByteArray> normalizedTags;
+    for (const QString& tag : entry->tagList()) {
+        const QString trimmed = trimAsciiWhitespace(tag);
+        if (!trimmed.isEmpty()) {
+            normalizedTags.append(normalizeNewlinesUtf8(trimmed));
+        }
+    }
+    std::sort(normalizedTags.begin(), normalizedTags.end(), [](const QByteArray& a, const QByteArray& b) {
+        return compareBytesUnsigned(a, b) < 0;
+    });
+    normalizedTags.erase(std::unique(normalizedTags.begin(), normalizedTags.end()), normalizedTags.end());
+    addU32(static_cast<quint32>(normalizedTags.size()));
+    for (const QByteArray& tagUtf8 : asConst(normalizedTags)) {
+        addBytes(tagUtf8);
+    }
+
+    // 5. OverrideUrl
+    addStr(entry->overrideUrl());
+
+    // 6. Expiry
+    const TimeInfo& ti = entry->timeInfo();
+    const bool expires = ti.expires();
+    const qint64 expirySec = (expires && ti.expiryTime().isValid()) ? ti.expiryTime().toUTC().toSecsSinceEpoch() : 0;
+    addU8(expires ? 1u : 0u);
+    addI64(expirySec);
+
+    // 7. Icon (effectiveIconId = 0 when customIconUuid is non-null, plus 16 raw UUID bytes)
+    const QUuid customIconUuid = entry->iconUuid();
+    const quint32 effectiveIconId = customIconUuid.isNull() ? static_cast<quint32>(qMax(0, entry->iconNumber())) : 0u;
+    addU32(effectiveIconId);
+    hash.addData(customIconUuid.toRfc4122());
+
+    // 8. Colors (lowercase #rrggbb or empty)
+    addStr(normalizedLowerHexRgbOrEmpty(entry->foregroundColor()));
+    addStr(normalizedLowerHexRgbOrEmpty(entry->backgroundColor()));
+
+    // 9. AutoType
+    addU8(entry->autoTypeEnabled() ? 1u : 0u);
+    addU32(static_cast<quint32>(qMax(0, entry->autoTypeObfuscation())));
+    addStr(entry->defaultAutoTypeSequence());
+    QList<QPair<QByteArray, QByteArray>> associations;
+    if (const auto* autoTypeAssociations = entry->autoTypeAssociations()) {
+        const auto all = autoTypeAssociations->getAll();
+        associations.reserve(all.size());
+        for (const auto& assoc : all) {
+            associations.append({normalizeNewlinesUtf8(assoc.window), normalizeNewlinesUtf8(assoc.sequence)});
+        }
+    }
+    std::sort(associations.begin(),
+              associations.end(),
+              [](const QPair<QByteArray, QByteArray>& a, const QPair<QByteArray, QByteArray>& b) {
+                  const int winCmp = compareBytesUnsigned(a.first, b.first);
+                  if (winCmp != 0) {
+                      return winCmp < 0;
+                  }
+                  return compareBytesUnsigned(a.second, b.second) < 0;
+              });
+    addU32(static_cast<quint32>(associations.size()));
+    for (const auto& assoc : asConst(associations)) {
+        addBytes(assoc.first);
+        addBytes(assoc.second);
+    }
+
+    // 10. CustomData (excluding volatile auto-generated keys _LAST_MODIFIED and KPXC_RANDOM_SLUG)
+    struct KeyedCustomData
+    {
+        QByteArray keyUtf8;
+        QString key;
+    };
+    QList<KeyedCustomData> customDataFields;
+    if (const auto* customData = entry->customData()) {
+        for (const QString& key : customData->keys()) {
+            if (customData->isAutoGenerated(key)) {
+                continue;
+            }
+            customDataFields.append({key.toUtf8(), key});
+        }
+        std::sort(
+            customDataFields.begin(), customDataFields.end(), [](const KeyedCustomData& a, const KeyedCustomData& b) {
+                return compareBytesUnsigned(a.keyUtf8, b.keyUtf8) < 0;
+            });
+        addU32(static_cast<quint32>(customDataFields.size()));
+        for (const KeyedCustomData& item : asConst(customDataFields)) {
+            addBytes(item.keyUtf8);
+            addStr(customData->value(item.key), customData->isProtected(item.key));
+        }
+    } else {
+        addU32(0);
+    }
+
+    return hash.result();
+}
 
 Merger::Change::Change(Type type, QString details)
     : m_type{type}
@@ -444,12 +761,23 @@ Merger::ChangeList Merger::resolveEntryConflict_MergeHistories(const MergeContex
     Q_UNUSED(context);
 
     ChangeList changes;
-    const int comparison = compare(targetEntry->timeInfo().lastModificationTime(),
-                                   sourceEntry->timeInfo().lastModificationTime(),
-                                   CompareItemIgnoreMilliseconds);
+    int comparison = compare(targetEntry->timeInfo().lastModificationTime(),
+                             sourceEntry->timeInfo().lastModificationTime(),
+                             CompareItemIgnoreMilliseconds);
+    // KDBX4 stores timestamps at 1-second resolution; break same-second content ties deterministically
+    // by unsigned comparison of canonical SHA-256 digests (higher digest wins) so Desktop and Android
+    // converge to the exact same winner and preserve the loser in history.
+    QByteArray targetDigest;
+    QByteArray sourceDigest;
+    if (comparison == 0) {
+        targetDigest = entryContentDigest(targetEntry);
+        sourceDigest = entryContentDigest(sourceEntry);
+        comparison = compareBytesUnsigned(targetDigest, sourceDigest);
+    }
     auto differences = targetEntry->calculateDifference(sourceEntry);
     differences += "History";
     const int maxItems = targetEntry->database()->metadata()->historyMaxItems();
+    const int maxSize = targetEntry->database()->metadata()->historyMaxSize();
     if (comparison < 0) {
         Group* currentGroup = targetEntry->group();
         Entry* clonedEntry = sourceEntry->clone(Entry::CloneIncludeHistory);
@@ -460,15 +788,26 @@ Merger::ChangeList Merger::resolveEntryConflict_MergeHistories(const MergeContex
         changes << Change(Change::Type::Modified,
                           *targetEntry,
                           tr("%1 (Add local modifications to new entry)").arg(differences.join(", ")));
-        mergeHistory(targetEntry, clonedEntry, mergeMethod, maxItems);
-        eraseEntry(targetEntry);
-        moveEntry(clonedEntry, currentGroup);
+        mergeHistory(targetEntry, clonedEntry, mergeMethod, maxItems, maxSize, sourceDigest, targetDigest);
+        if (m_dryRun) {
+            delete clonedEntry;
+        } else {
+            eraseEntry(targetEntry);
+            moveEntry(clonedEntry, currentGroup);
+            const bool oldBlocked = clonedEntry->blockSignals(true);
+            const bool oldUpdate = clonedEntry->canUpdateTimeinfo();
+            clonedEntry->setUpdateTimeinfo(false);
+            clonedEntry->truncateHistory();
+            clonedEntry->blockSignals(oldBlocked);
+            clonedEntry->setUpdateTimeinfo(oldUpdate);
+        }
     } else {
         qDebug("Merge %s/%s with local on top/under %s",
                qPrintable(targetEntry->title()),
                qPrintable(sourceEntry->title()),
                qPrintable(targetEntry->group()->name()));
-        const bool changed = mergeHistory(sourceEntry, targetEntry, mergeMethod, maxItems);
+        const bool changed =
+            mergeHistory(sourceEntry, targetEntry, mergeMethod, maxItems, maxSize, targetDigest, sourceDigest);
         if (changed) {
             changes << Change(Change::Type::Modified,
                               *targetEntry,
@@ -494,93 +833,245 @@ Merger::resolveEntryConflict(const MergeContext& context, const Entry* sourceEnt
 bool Merger::mergeHistory(const Entry* sourceEntry,
                           Entry* targetEntry,
                           Group::MergeMode mergeMethod,
-                          const int maxItems)
+                          int maxItems,
+                          int maxSize,
+                          const QByteArray& precomputedTargetDigest,
+                          const QByteArray& precomputedSourceDigest)
 {
     Q_UNUSED(mergeMethod);
     const auto targetHistoryItems = targetEntry->historyItems();
     const auto sourceHistoryItems = sourceEntry->historyItems();
-    const int comparison = compare(sourceEntry->timeInfo().lastModificationTime(),
-                                   targetEntry->timeInfo().lastModificationTime(),
-                                   CompareItemIgnoreMilliseconds);
-    const bool preferLocal = comparison < 0;
-    const bool preferRemote = comparison > 0;
-
-    QMap<QDateTime, Entry*> merged;
-    for (Entry* historyItem : targetHistoryItems) {
-        const QDateTime modificationTime = Clock::serialized(historyItem->timeInfo().lastModificationTime());
-        if (merged.contains(modificationTime)
-            && !merged[modificationTime]->equals(historyItem, CompareItemIgnoreMilliseconds)) {
-            qWarning("Inconsistent history entry of %s[%s] at %s contains conflicting changes - conflict resolution "
-                     "may lose data!",
-                     qPrintable(sourceEntry->title()),
-                     qPrintable(sourceEntry->uuidToHex()),
-                     qPrintable(modificationTime.toString("yyyy-MM-dd HH-mm-ss-zzz")));
-        }
-        merged[modificationTime] = historyItem->clone(Entry::CloneNoFlags);
-    }
-    for (Entry* historyItem : sourceHistoryItems) {
-        // Items with same modification-time changes will be regarded as same (like KeePass2)
-        const QDateTime modificationTime = Clock::serialized(historyItem->timeInfo().lastModificationTime());
-        if (merged.contains(modificationTime)
-            && !merged[modificationTime]->equals(historyItem, CompareItemIgnoreMilliseconds)) {
-            qWarning("History entry of %s[%s] at %s contains conflicting changes - conflict resolution may lose data!",
-                     qPrintable(sourceEntry->title()),
-                     qPrintable(sourceEntry->uuidToHex()),
-                     qPrintable(modificationTime.toString("yyyy-MM-dd HH-mm-ss-zzz")));
-        }
-        if (preferRemote && merged.contains(modificationTime)) {
-            // forcefully apply the remote history item
-            delete merged.take(modificationTime);
-        }
-        if (!merged.contains(modificationTime)) {
-            merged[modificationTime] = historyItem->clone(Entry::CloneNoFlags);
-        }
-    }
-
     const QDateTime targetModificationTime = Clock::serialized(targetEntry->timeInfo().lastModificationTime());
     const QDateTime sourceModificationTime = Clock::serialized(sourceEntry->timeInfo().lastModificationTime());
-    if (targetModificationTime == sourceModificationTime
-        && !targetEntry->equals(sourceEntry,
-                                CompareItemIgnoreMilliseconds | CompareItemIgnoreHistory | CompareItemIgnoreLocation)) {
-        qWarning("Entry of %s[%s] contains conflicting changes - conflict resolution may lose data!",
-                 qPrintable(sourceEntry->title()),
-                 qPrintable(sourceEntry->uuidToHex()));
+    const QByteArray targetDigest =
+        precomputedTargetDigest.isEmpty() ? entryContentDigest(targetEntry) : precomputedTargetDigest;
+    const QByteArray sourceDigest =
+        precomputedSourceDigest.isEmpty() ? entryContentDigest(sourceEntry) : precomputedSourceDigest;
+
+    struct HistoryCandidate
+    {
+        QDateTime modSec;
+        QByteArray digest;
+        Entry* entry = nullptr;
+    };
+
+    // Phase 1: Deduplicate existing history items by canonical content digest across both entries
+    // (matching Android's MergeEntryHistory so both platforms converge without ping-pong).
+    // Prefer timestamps strictly distinct from targetModificationTime over colliding same-second
+    // backups (self-healing already-affected DBs), and otherwise keep the newer whole-second timestamp.
+    QHash<QByteArray, HistoryCandidate> byDigest;
+    auto preferCandidateTime = [&targetModificationTime](const QDateTime& candidateSec, const QDateTime& existingSec) {
+        const bool candAtTarget = targetModificationTime.isValid() && candidateSec == targetModificationTime;
+        const bool existAtTarget = targetModificationTime.isValid() && existingSec == targetModificationTime;
+        if (existAtTarget && !candAtTarget) {
+            return true;
+        }
+        if (candAtTarget && !existAtTarget) {
+            return false;
+        }
+        return candidateSec > existingSec;
+    };
+    auto addExistingHistoryItem = [&byDigest, &preferCandidateTime](const Entry* item, const QByteArray& digest) {
+        const QDateTime modSec = Clock::serialized(item->timeInfo().lastModificationTime());
+        auto it = byDigest.find(digest);
+        if (it == byDigest.end()) {
+            byDigest.insert(digest, {modSec, digest, item->clone(Entry::CloneNoFlags)});
+            return;
+        }
+        if (preferCandidateTime(modSec, it->modSec)) {
+            delete it->entry;
+            it->modSec = modSec;
+            it->entry = item->clone(Entry::CloneNoFlags);
+        }
+    };
+
+    QList<QByteArray> targetHistoryDigests;
+    targetHistoryDigests.reserve(targetHistoryItems.count());
+    for (Entry* historyItem : targetHistoryItems) {
+        const QByteArray digest = entryContentDigest(historyItem);
+        targetHistoryDigests.append(digest);
+        addExistingHistoryItem(historyItem, digest);
     }
+    for (Entry* historyItem : sourceHistoryItems) {
+        addExistingHistoryItem(historyItem, entryContentDigest(historyItem));
+    }
+
+    // Phase 2: Resolve any same-second timestamp collisions among distinct-digest history items
+    // (and any history item sitting at targetModificationTime) deterministically in descending
+    // timestamp order: keep the highest-digest item at S (when S != targetModificationTime)
+    // and shift colliding items to findDistinctBackupTime(S).
+    QMap<QDateTime, QList<HistoryCandidate>> byTime;
+    QSet<qint64> occupiedSeconds;
+    for (auto it = byDigest.begin(); it != byDigest.end(); ++it) {
+        byTime[it->modSec].append(it.value());
+        if (it->modSec.isValid()) {
+            occupiedSeconds.insert(it->modSec.toSecsSinceEpoch());
+        }
+    }
+
+    QMap<QDateTime, HistoryCandidate> mergedByTime;
+    QHash<QByteArray, QDateTime> digestToTime;
+    auto insertMerged = [&mergedByTime, &digestToTime](const HistoryCandidate& cand) {
+        auto existing = mergedByTime.find(cand.modSec);
+        if (existing != mergedByTime.end()) {
+            if (digestToTime.value(existing->digest) == cand.modSec) {
+                digestToTime.remove(existing->digest);
+            }
+            delete existing->entry;
+            existing.value() = cand;
+        } else {
+            mergedByTime.insert(cand.modSec, cand);
+        }
+        digestToTime.insert(cand.digest, cand.modSec);
+    };
+
+    const QList<QDateTime> distinctTimes = byTime.keys();
+    for (int tIdx = distinctTimes.size() - 1; tIdx >= 0; --tIdx) {
+        const QDateTime& sec = distinctTimes.at(tIdx);
+        QList<HistoryCandidate> bucket = byTime.value(sec);
+        std::sort(bucket.begin(), bucket.end(), [](const HistoryCandidate& a, const HistoryCandidate& b) {
+            return compareBytesUnsigned(a.digest, b.digest) > 0;
+        });
+
+        const bool collidesWithTarget = targetModificationTime.isValid() && sec == targetModificationTime;
+        for (int i = 0; i < bucket.size(); ++i) {
+            HistoryCandidate cand = bucket.at(i);
+            if (i == 0 && !collidesWithTarget) {
+                insertMerged(cand);
+            } else {
+                const QDateTime shifted =
+                    findDistinctBackupTime(sec, occupiedSeconds, targetModificationTime, /*allowExactSecond=*/false);
+                if (shifted != cand.modSec) {
+                    setEntryModificationTime(cand.entry, shifted);
+                    cand.modSec = shifted;
+                }
+                if (cand.modSec.isValid()) {
+                    occupiedSeconds.insert(cand.modSec.toSecsSinceEpoch());
+                }
+                insertMerged(cand);
+            }
+        }
+    }
+
+    // Phase 3: Back up the losing / older entry. If its content digest already exists as an older
+    // history revision, move that revision forward to the backup time so truncation never drops
+    // the losing edit (e.g., when a user reverted to an earlier password with a full history).
+    auto backupCurrentEntry = [&](const Entry* entry,
+                                  const QDateTime& entryModSec,
+                                  const QByteArray& digest,
+                                  const QDateTime& forbiddenSec,
+                                  bool allowExactSecond) {
+        auto timeIt = digestToTime.constFind(digest);
+        if (timeIt != digestToTime.constEnd()) {
+            auto existingIt = mergedByTime.find(timeIt.value());
+            if (existingIt != mergedByTime.end()) {
+                // Temporarily free the existing slot so a revision already at its ideal backup
+                // timestamp (e.g., T - 1s on a repeated same-second merge) stays put instead of drifting.
+                const QDateTime existingTime = existingIt->modSec;
+                const bool hadExistingEpoch = existingTime.isValid();
+                const qint64 existingEpoch = hadExistingEpoch ? existingTime.toSecsSinceEpoch() : 0;
+                if (hadExistingEpoch) {
+                    occupiedSeconds.remove(existingEpoch);
+                }
+                const QDateTime idealTime =
+                    findDistinctBackupTime(entryModSec, occupiedSeconds, forbiddenSec, allowExactSecond);
+                if (existingTime.isValid() && (!idealTime.isValid() || existingTime >= idealTime)
+                    && (!forbiddenSec.isValid() || existingTime != forbiddenSec)) {
+                    if (hadExistingEpoch) {
+                        occupiedSeconds.insert(existingEpoch);
+                    }
+                    return;
+                }
+                HistoryCandidate moved = existingIt.value();
+                mergedByTime.erase(existingIt);
+                digestToTime.remove(digest);
+                if (idealTime != moved.modSec) {
+                    setEntryModificationTime(moved.entry, idealTime);
+                    moved.modSec = idealTime;
+                }
+                if (moved.modSec.isValid()) {
+                    occupiedSeconds.insert(moved.modSec.toSecsSinceEpoch());
+                }
+                insertMerged(moved);
+                return;
+            }
+        }
+        const QDateTime backupTime =
+            findDistinctBackupTime(entryModSec, occupiedSeconds, forbiddenSec, allowExactSecond);
+        Entry* copy = entry->clone(Entry::CloneNoFlags);
+        if (backupTime != entryModSec) {
+            setEntryModificationTime(copy, backupTime);
+        }
+        if (backupTime.isValid()) {
+            occupiedSeconds.insert(backupTime.toSecsSinceEpoch());
+        }
+        insertMerged({backupTime, digest, copy});
+    };
 
     if (targetModificationTime < sourceModificationTime) {
-        if (preferLocal && merged.contains(targetModificationTime)) {
-            // forcefully apply the local history item
-            delete merged.take(targetModificationTime);
-        }
-        if (!merged.contains(targetModificationTime)) {
-            merged[targetModificationTime] = targetEntry->clone(Entry::CloneNoFlags);
-        }
+        backupCurrentEntry(targetEntry, targetModificationTime, targetDigest, sourceModificationTime, true);
     } else if (targetModificationTime > sourceModificationTime) {
-        if (preferRemote && !merged.contains(sourceModificationTime)) {
-            // forcefully apply the remote history item
-            delete merged.take(sourceModificationTime);
-        }
-        if (!merged.contains(sourceModificationTime)) {
-            merged[sourceModificationTime] = sourceEntry->clone(Entry::CloneNoFlags);
-        }
+        backupCurrentEntry(sourceEntry, sourceModificationTime, sourceDigest, targetModificationTime, true);
+    } else if (targetDigest != sourceDigest) {
+        // Same serialized UTC second with differing content: targetEntry is the surviving winner;
+        // preserve the losing sourceEntry revision at findDistinctBackupTime(T) (T - 1s or earlier).
+        backupCurrentEntry(sourceEntry, targetModificationTime, sourceDigest, targetModificationTime, false);
     }
 
+    const QList<HistoryCandidate> updatedCandidates = mergedByTime.values();
+    auto cleanupCandidates = [&updatedCandidates]() {
+        for (const HistoryCandidate& cand : updatedCandidates) {
+            delete cand.entry;
+        }
+    };
+
     bool changed = false;
-    const auto updatedHistoryItems = merged.values();
-    for (int i = 0; i < maxItems; ++i) {
-        const Entry* oldEntry = targetHistoryItems.value(targetHistoryItems.count() - i);
-        const Entry* newEntry = updatedHistoryItems.value(updatedHistoryItems.count() - i);
-        if (!oldEntry && !newEntry) {
-            continue;
+    if (maxItems != 0) {
+        auto keptStartIndex = [maxItems, maxSize](const auto& items, auto getEntry) -> int {
+            const int count = items.count();
+            if (maxItems == 0) {
+                return count;
+            }
+            const int minStart = (maxItems > -1 && count > maxItems) ? (count - maxItems) : 0;
+            if (maxSize <= -1) {
+                return minStart;
+            }
+            // Mirror Entry::truncateHistory(): keep the newest suffix fitting within historyMaxSize.
+            qint64 totalSize = 0;
+            for (int idx = count - 1; idx >= minStart; --idx) {
+                const Entry* item = getEntry(items.at(idx));
+                const int itemSize = item ? item->size() : 0;
+                if (totalSize <= maxSize) {
+                    totalSize += itemSize;
+                }
+                if (totalSize > maxSize) {
+                    return idx + 1;
+                }
+            }
+            return minStart;
+        };
+        const int oldStart = keptStartIndex(targetHistoryItems, [](const Entry* e) { return e; });
+        const int newStart = keptStartIndex(updatedCandidates, [](const HistoryCandidate& c) { return c.entry; });
+        const int oldKept = targetHistoryItems.count() - oldStart;
+        const int newKept = updatedCandidates.count() - newStart;
+        if (oldKept != newKept) {
+            changed = true;
+        } else {
+            for (int i = 0; i < oldKept; ++i) {
+                const int oldIdx = oldStart + i;
+                const Entry* oldEntry = targetHistoryItems.at(oldIdx);
+                const HistoryCandidate& newItem = updatedCandidates.at(newStart + i);
+                if (!oldEntry || !newItem.entry
+                    || Clock::serialized(oldEntry->timeInfo().lastModificationTime()) != newItem.modSec
+                    || targetHistoryDigests.at(oldIdx) != newItem.digest) {
+                    changed = true;
+                    break;
+                }
+            }
         }
-        if (oldEntry && newEntry && oldEntry->equals(newEntry, CompareItemIgnoreMilliseconds)) {
-            continue;
-        }
-        changed = true;
-        break;
     }
     if (!changed) {
-        qDeleteAll(updatedHistoryItems);
+        cleanupCandidates();
         return false;
     }
     if (!m_dryRun) {
@@ -591,15 +1082,17 @@ bool Merger::mergeHistory(const Entry* sourceEntry,
         bool updateTimeInfo = targetEntry->canUpdateTimeinfo();
         targetEntry->setUpdateTimeinfo(false);
         targetEntry->removeHistoryItems(targetHistoryItems);
-        for (Entry* historyItem : merged) {
-            Q_ASSERT(!historyItem->parent());
-            targetEntry->addHistoryItem(historyItem);
+        for (const HistoryCandidate& cand : updatedCandidates) {
+            Q_ASSERT(!cand.entry->parent());
+            targetEntry->addHistoryItem(cand.entry);
         }
         targetEntry->truncateHistory();
         targetEntry->blockSignals(blockedSignals);
         targetEntry->setUpdateTimeinfo(updateTimeInfo);
         Q_ASSERT(timeInfo == targetEntry->timeInfo());
         Q_UNUSED(timeInfo);
+    } else {
+        cleanupCandidates();
     }
     return true;
 }
@@ -616,14 +1109,15 @@ Merger::ChangeList Merger::mergeDeletions(const MergeContext& context)
     const auto targetDeletions = context.m_targetDb->deletedObjects();
     const auto sourceDeletions = context.m_sourceDb->deletedObjects();
 
-    QList<DeletedObject> deletions;
     QMap<QUuid, DeletedObject> mergedDeletions;
     QList<Entry*> entries;
     QList<Group*> groups;
+    QList<QUuid> remainingUuids;
 
     for (const auto& object : (targetDeletions + sourceDeletions)) {
-        if (!mergedDeletions.contains(object.uuid)) {
-            mergedDeletions[object.uuid] = object;
+        auto it = mergedDeletions.find(object.uuid);
+        if (it == mergedDeletions.end()) {
+            mergedDeletions.insert(object.uuid, object);
             auto* entry = context.m_targetRootGroup->findEntryByUuid(object.uuid);
             if (entry) {
                 entries << entry;
@@ -634,22 +1128,28 @@ Merger::ChangeList Merger::mergeDeletions(const MergeContext& context)
                 groups << group;
                 continue;
             }
-            deletions << object;
+            remainingUuids << object.uuid;
             continue;
         }
-        if (mergedDeletions[object.uuid].deletionTime > object.deletionTime) {
-            mergedDeletions[object.uuid] = object;
+        // Keep the latest deletion timestamp (matching KeePass 2.x / KeePassLib PwDatabase.MergeInDeletionInfo)
+        if (compare(object.deletionTime, it->deletionTime, CompareItemIgnoreMilliseconds) > 0) {
+            it.value() = object;
         }
+    }
+
+    QMap<QUuid, DeletedObject> finalDeletionsMap;
+    for (const QUuid& uuid : asConst(remainingUuids)) {
+        finalDeletionsMap.insert(uuid, mergedDeletions.value(uuid));
     }
 
     while (!entries.isEmpty()) {
         auto* entry = entries.takeFirst();
         const auto& object = mergedDeletions[entry->uuid()];
-        if (entry->timeInfo().lastModificationTime() > object.deletionTime) {
+        if (compare(entry->timeInfo().lastModificationTime(), object.deletionTime, CompareItemIgnoreMilliseconds) > 0) {
             // keep deleted entry since it was changed after deletion date
             continue;
         }
-        deletions << object;
+        finalDeletionsMap.insert(object.uuid, object);
         if (entry->group()) {
             changes << Change(Change::Type::Deleted, *entry, tr("Explicit deletion"));
         } else {
@@ -668,7 +1168,7 @@ Merger::ChangeList Merger::mergeDeletions(const MergeContext& context)
             continue;
         }
         const auto& object = mergedDeletions[group->uuid()];
-        if (group->timeInfo().lastModificationTime() > object.deletionTime) {
+        if (compare(group->timeInfo().lastModificationTime(), object.deletionTime, CompareItemIgnoreMilliseconds) > 0) {
             // keep deleted group since it was changed after deletion date
             continue;
         }
@@ -676,7 +1176,7 @@ Merger::ChangeList Merger::mergeDeletions(const MergeContext& context)
             // keep deleted group since it contains undeleted content
             continue;
         }
-        deletions << object;
+        finalDeletionsMap.insert(object.uuid, object);
         if (group->parentGroup()) {
             changes << Change(Change::Type::Deleted, *group, tr("Explicit deletion"));
         } else {
@@ -686,8 +1186,23 @@ Merger::ChangeList Merger::mergeDeletions(const MergeContext& context)
             eraseGroup(group);
         }
     }
-    // Put every deletion to the earliest date of deletion
-    if (deletions != context.m_targetDb->deletedObjects()) {
+
+    // Compare DeletedObjects as an order-independent UUID -> whole-second map so differing list order
+    // between KeePassWM Desktop and Android never triggers spurious uploads or ping-pong merges.
+    auto toDeletionSecMap = [](const QList<DeletedObject>& list) {
+        QMap<QUuid, QDateTime> map;
+        for (const auto& obj : list) {
+            const QDateTime sec = Clock::serialized(obj.deletionTime);
+            auto it = map.find(obj.uuid);
+            if (it == map.end() || sec > it.value()) {
+                map.insert(obj.uuid, sec);
+            }
+        }
+        return map;
+    };
+
+    const QList<DeletedObject> deletions = finalDeletionsMap.values();
+    if (toDeletionSecMap(deletions) != toDeletionSecMap(targetDeletions)) {
         changes << Change(Change::Type::Metadata, tr("Changed deleted objects"));
         if (!m_dryRun) {
             context.m_targetDb->setDeletedObjects(deletions);
@@ -732,8 +1247,9 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
 
         // Check missing keys from source. Remove those from target
         for (const auto& key : targetCustomDataKeys) {
-            // Do not remove protected custom data
-            if (!sourceMetadata->customData()->contains(key) && !sourceMetadata->customData()->isProtected(key)) {
+            // Do not remove protected or auto-generated custom data
+            if (!sourceMetadata->customData()->contains(key) && !sourceMetadata->customData()->isProtected(key)
+                && !targetMetadata->customData()->isAutoGenerated(key)) {
                 auto value = targetMetadata->customData()->value(key);
                 changes << Change(Change::Type::Metadata, tr("Removed custom data %1 [%2]").arg(key, value));
                 if (!m_dryRun) {

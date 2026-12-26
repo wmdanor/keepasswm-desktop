@@ -56,6 +56,11 @@ private slots:
     void testDeletedGroup();
     void testDeletedRevertedEntry();
     void testDeletedRevertedGroup();
+    void testSpecCanonicalDigestGoldenVectorAndVolatileCustomData();
+    void testSpecSameSecondConvergenceAndHistoryBackups();
+    void testSpecAlreadyDeadlockedVaultSelfHealsWithoutManualIntervention();
+    void testSpecMergeHistoryMaxItemsAndDeletedObjectsConvergence();
+    void testSpecHistoryRevertAndMaxSizeAndIsoLastModified();
 
 private:
     Database* createTestDatabase();

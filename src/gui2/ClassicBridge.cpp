@@ -27,6 +27,7 @@
 #include "core/Group.h"
 #include "core/Merger.h"
 #include "core/Metadata.h"
+#include "crypto/Random.h"
 #include "format/CsvExporter.h"
 #include "gui/AboutDialog.h"
 #include "gui/ApplicationSettingsWidget.h"
@@ -63,7 +64,9 @@
 
 #include <botan/mem_ops.h>
 
+#include <QCoreApplication>
 #include <QDialog>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -957,8 +960,28 @@ namespace ClassicBridge
                 return result;
             }
             remotePath = currentPath;
+            if (attempt + 1 < MaxAttempts) {
+                // Randomize retry spacing so two devices uploading simultaneously do not collide in lockstep.
+                const int backoffMs = static_cast<int>(randomGen()->randomUIntRange(150, 601));
+                QEventLoop loop;
+                if (auto* app = QCoreApplication::instance()) {
+                    QObject::connect(app, &QCoreApplication::aboutToQuit, &loop, &QEventLoop::quit);
+                }
+                QTimer::singleShot(backoffMs, &loop, &QEventLoop::quit);
+                loop.exec();
+                if (sessionEnded()) {
+                    return result;
+                }
+            }
         }
 
+        if (!remotePath.isEmpty()) {
+            const QString latestServerSha256 = RemoteSyncState::computeFileSha256(remotePath);
+            if (!latestServerSha256.isEmpty()) {
+                result.serverSha256 = latestServerSha256;
+            }
+        }
+        result.problem = SyncProblem::ConcurrentChange;
         result.errorMessage = QObject::tr("The database on the server kept changing during the sync. "
                                           "Your changes are saved on this computer. Sync again to upload them.");
         return result;

@@ -1511,6 +1511,7 @@ void ModernWindow::rebuildSyncMenu()
         } else if (evaluated.status == RemoteSyncState::TargetStatus::Error
                    || evaluated.status == RemoteSyncState::TargetStatus::ServerUnreachable
                    || evaluated.status == RemoteSyncState::TargetStatus::ServerFileMissing
+                   || evaluated.status == RemoteSyncState::TargetStatus::ConcurrentChange
                    || evaluated.status == RemoteSyncState::TargetStatus::NeedsUser) {
             lastSyncLine = tr("Last synced: Never succeeded (from this device)");
         } else {
@@ -1528,6 +1529,7 @@ void ModernWindow::rebuildSyncMenu()
                             "Sync button to review it.");
             break;
         case RemoteSyncState::TargetStatus::ServerUnreachable:
+        case RemoteSyncState::TargetStatus::ConcurrentChange:
         case RemoteSyncState::TargetStatus::NeedsUser:
             detailLine = firstLineSummary(m_lastSyncError);
             break;
@@ -1725,6 +1727,9 @@ void ModernWindow::rebuildSyncMenu()
                 break;
             case RemoteSyncState::TargetStatus::ServerFileMissing:
                 actionText = tr("%1  ·  Server file missing (Retry)").arg(profile);
+                break;
+            case RemoteSyncState::TargetStatus::ConcurrentChange:
+                actionText = tr("%1  ·  Server busy (Retry)").arg(profile);
                 break;
             case RemoteSyncState::TargetStatus::NeedsUser:
                 actionText = tr("%1  ·  Action needed").arg(profile);
@@ -4475,7 +4480,8 @@ void ModernWindow::syncWithRemote(const QString& profileName)
 
     // Another target may have been synced, or the sync may have brought other settings for the main one
     updateSyncTargets();
-    scheduleAutoSync(AutoSyncIntervalMs);
+    scheduleAutoSync(result.problem == ClassicBridge::SyncProblem::ConcurrentChange ? AutoSyncWaitMs
+                                                                                    : AutoSyncIntervalMs);
     updateSaveAction();
 }
 
@@ -4639,6 +4645,7 @@ RemoteSyncState::TargetStatusResult ModernWindow::evaluateSyncStatus(const QStri
     if (errorMatches) {
         input.serverUnreachable = m_lastSyncProblem == ClassicBridge::SyncProblem::ServerUnreachable;
         input.serverFileMissing = m_lastSyncProblem == ClassicBridge::SyncProblem::ServerFileMissing;
+        input.concurrentChange = m_lastSyncProblem == ClassicBridge::SyncProblem::ConcurrentChange;
         input.needsUser = m_lastSyncProblem == ClassicBridge::SyncProblem::NeedsUser;
     }
     return RemoteSyncState::evaluateTargetStatus(input);
@@ -4686,8 +4693,9 @@ void ModernWindow::scheduleAutoSync(int delayMs)
 void ModernWindow::scheduleAutoSyncAfterChange()
 {
     // Many saves or network changes must not become many refused attempts to sign in
-    const bool refused =
-        !m_lastSyncError.isEmpty() && m_lastSyncProblem != ClassicBridge::SyncProblem::ServerUnreachable;
+    const bool refused = !m_lastSyncError.isEmpty()
+                         && m_lastSyncProblem != ClassicBridge::SyncProblem::ServerUnreachable
+                         && m_lastSyncProblem != ClassicBridge::SyncProblem::ConcurrentChange;
     scheduleAutoSync(refused ? AutoSyncIntervalMs : AutoSyncSaveMs);
 }
 
@@ -4838,6 +4846,9 @@ void ModernWindow::runAutoSync()
         }
         if (result.problem == ClassicBridge::SyncProblem::ServerUnreachable) {
             nextMs = std::min(AutoSyncRetryMs << std::min(m_unreachableCount++, 8), AutoSyncIntervalMs);
+        } else if (result.problem == ClassicBridge::SyncProblem::ConcurrentChange) {
+            m_unreachableCount = 0;
+            nextMs = AutoSyncWaitMs;
         } else {
             m_unreachableCount = 0;
         }
@@ -5010,12 +5021,15 @@ void ModernWindow::updateSyncUi()
             break;
         case RemoteSyncState::TargetStatus::ServerUnreachable:
         case RemoteSyncState::TargetStatus::ServerFileMissing:
+        case RemoteSyncState::TargetStatus::ConcurrentChange:
         case RemoteSyncState::TargetStatus::NeedsUser:
         case RemoteSyncState::TargetStatus::Error:
             if (evaluated.status == RemoteSyncState::TargetStatus::ServerUnreachable) {
                 buttonText = tr("Server not reachable");
             } else if (evaluated.status == RemoteSyncState::TargetStatus::ServerFileMissing) {
                 buttonText = tr("Server file missing");
+            } else if (evaluated.status == RemoteSyncState::TargetStatus::ConcurrentChange) {
+                buttonText = tr("Sync pending");
             } else if (evaluated.status == RemoteSyncState::TargetStatus::NeedsUser) {
                 buttonText = tr("Action needed");
             } else {

@@ -38,6 +38,7 @@ namespace RemoteSyncState
         BothChanged,
         ServerUnreachable,
         ServerFileMissing,
+        ConcurrentChange,
         NeedsApproval,
         NeedsUser,
         Error,
@@ -67,6 +68,7 @@ namespace RemoteSyncState
         bool hasError = false;
         bool serverUnreachable = false;
         bool serverFileMissing = false;
+        bool concurrentChange = false;
         bool needsUser = false;
     };
 

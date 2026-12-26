@@ -18,12 +18,20 @@
 #include "TestMerge.h"
 #include "mock/MockClock.h"
 
+#include "core/CustomData.h"
 #include "core/Merger.h"
 #include "core/Metadata.h"
 #include "crypto/Crypto.h"
+#include "format/KeePass2Reader.h"
+#include "format/KeePass2Writer.h"
+#include "keys/CompositeKey.h"
+#include "keys/PasswordKey.h"
 
+#include <QBuffer>
 #include <QSignalSpy>
 #include <QTest>
+
+#include <cstring>
 
 QTEST_GUILESS_MAIN(TestMerge)
 
@@ -1451,6 +1459,815 @@ void TestMerge::testMergeModified()
     Merger merger(dbSource.data(), dbDestination.data());
     merger.merge();
     QTRY_VERIFY(!modifiedSignalSpy.empty());
+}
+
+void TestMerge::testSpecCanonicalDigestGoldenVectorAndVolatileCustomData()
+{
+    // Specification: kpwm-entry-digest-v1 must produce the exact cross-platform SHA-256 hex digest
+    // shared byte-for-byte with KeePassWM Android, ignore volatile/non-content metadata, and
+    // preserve CustomData verbatim across KDBX save/load without stamping wall-clock _LAST_MODIFIED.
+    const QByteArray expectedGoldenHex =
+        QByteArrayLiteral("bd688e9cec8de21e2e7ff2466ee3ce920afe50dd936202ff815c45f3ee024246");
+
+    auto makeGoldenEntry = []() {
+        auto* entry = new Entry();
+        entry->setUpdateTimeinfo(false);
+        entry->setUuid(QUuid(QStringLiteral("{00112233-4455-6677-8899-aabbccddeeff}")));
+        entry->setTitle(QStringLiteral("Alpha"));
+        entry->setUsername(QStringLiteral("alice@example.test"));
+        entry->setPassword(QStringLiteral("pw\r\nline2"));
+        entry->setUrl(QStringLiteral("https://example.test"));
+        entry->setNotes(QString());
+        entry->attributes()->set(QStringLiteral("zKey"), QStringLiteral("val1"), false);
+        entry->attachments()->set(QStringLiteral("note.txt"), QByteArrayLiteral("hello"));
+        entry->setTags(QStringLiteral("work,sync"));
+        entry->setOverrideUrl(QString());
+        TimeInfo ti = entry->timeInfo();
+        ti.setExpires(false);
+        ti.setExpiryTime(QDateTime(QDate(2030, 1, 1), QTime(0, 0, 0), Qt::UTC));
+        entry->setTimeInfo(ti);
+        entry->setIcon(0);
+        entry->setForegroundColor(QStringLiteral("#AABBCC"));
+        entry->setBackgroundColor(QString());
+        entry->setAutoTypeEnabled(true);
+        entry->setAutoTypeObfuscation(0);
+        entry->setDefaultAutoTypeSequence(QString());
+        entry->autoTypeAssociations()->add(
+            {QStringLiteral("Login*"), QStringLiteral("{USERNAME}{TAB}{PASSWORD}{ENTER}")});
+        entry->customData()->setLoadedItem(CustomData::LastModified, {QStringLiteral("2026-12-26T00:00:00Z"), {}});
+        entry->customData()->setLoadedItem(CustomData::RandomSlug, {QStringLiteral("abc"), {}});
+        entry->customData()->setLoadedItem(QStringLiteral("kp2a_order"), {QStringLiteral("a,b"), {}});
+        return entry;
+    };
+
+    QScopedPointer<Entry> golden(makeGoldenEntry());
+    const QByteArray goldenDigest = Merger::entryContentDigest(golden.data());
+    QCOMPARE(goldenDigest.toHex(), expectedGoldenHex);
+
+    // Mutating volatile / non-content fields must NOT change the canonical digest.
+    QScopedPointer<Entry> variant(makeGoldenEntry());
+    variant->setPassword(QStringLiteral("pw\nline2")); // LF == CRLF
+    variant->attributes()->set(QStringLiteral("zKey"), QStringLiteral("val1"), true); // protection flag ignored
+    variant->setTags(QStringLiteral("sync; work ; ")); // tag order & ASCII whitespace ignored
+    variant->setForegroundColor(QStringLiteral("#aabbcc")); // hex case ignored
+    TimeInfo vti = variant->timeInfo();
+    vti.setLastAccessTime(m_clock->advanceSecond(120));
+    vti.setUsageCount(42);
+    vti.setLastModificationTime(m_clock->advanceSecond(10));
+    vti.setLocationChanged(m_clock->advanceSecond(10));
+    vti.setExpires(false);
+    vti.setExpiryTime(QDateTime(QDate(2099, 12, 31), QTime(23, 59, 59), Qt::UTC)); // ignored when expires == false
+    variant->setTimeInfo(vti);
+    variant->customData()->setLoadedItem(CustomData::LastModified, {QStringLiteral("2099-01-01T00:00:00Z"), {}});
+    variant->customData()->setLoadedItem(CustomData::RandomSlug, {QStringLiteral("completely-different-slug"), {}});
+    QCOMPARE(Merger::entryContentDigest(variant.data()).toHex(), expectedGoldenHex);
+
+    // When a non-null CustomIconUuid is set, effectiveIconId is 0 so fallback iconNumber does not perturb digest.
+    const QUuid customIconUuid(QStringLiteral("{11223344-5566-7788-99aa-bbccddeeff00}"));
+    variant->setIcon(customIconUuid);
+    const QByteArray customIconDigest = Merger::entryContentDigest(variant.data());
+    QVERIFY(customIconDigest != goldenDigest);
+
+    // KDBX save & reload at a later wall-clock time must preserve CustomData verbatim:
+    // - Never overwrite an existing _LAST_MODIFIED with Clock::currentDateTimeUtc()
+    // - Never synthesize _LAST_MODIFIED when the KDBX file did not contain one
+    // - Preserve the exact canonical digest across save/load
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("spec-pass")));
+
+    Database db;
+    QVERIFY(db.setKey(key, false, true));
+    const QString originalMetaLastMod = QStringLiteral("2026-12-20T10:00:00Z");
+    db.metadata()->customData()->setLoadedItem(CustomData::LastModified, {originalMetaLastMod, {}});
+    db.metadata()->customData()->setLoadedItem(QStringLiteral("kp2a_meta"), {QStringLiteral("v1"), {}});
+
+    Entry* savedGolden = makeGoldenEntry();
+    savedGolden->setGroup(db.rootGroup());
+
+    // Second entry with Android-style CustomData (no _LAST_MODIFIED key at all)
+    auto* androidEntry = new Entry();
+    androidEntry->setUpdateTimeinfo(false);
+    androidEntry->setUuid(QUuid::createUuid());
+    androidEntry->setTitle(QStringLiteral("Android Only CustomData"));
+    androidEntry->customData()->setLoadedItem(QStringLiteral("kp2a_order"), {QStringLiteral("x,y"), {}});
+    androidEntry->setGroup(db.rootGroup());
+    const QUuid androidUuid = androidEntry->uuid();
+
+    QBuffer buffer;
+    QVERIFY(buffer.open(QIODevice::ReadWrite));
+    KeePass2Writer writer;
+    QVERIFY(writer.writeDatabase(&buffer, &db));
+
+    // Advance wall clock by 1 hour before reloading!
+    m_clock->advanceHour(1);
+
+    buffer.seek(0);
+    Database reloaded;
+    KeePass2Reader reader;
+    QVERIFY(reader.readDatabase(&buffer, key, &reloaded));
+
+    QCOMPARE(reloaded.metadata()->customData()->value(CustomData::LastModified), originalMetaLastMod);
+    QCOMPARE(reloaded.metadata()->customData()->value(QStringLiteral("kp2a_meta")), QStringLiteral("v1"));
+
+    const Entry* reloadedGolden = reloaded.rootGroup()->findEntryByUuid(savedGolden->uuid());
+    QVERIFY(reloadedGolden != nullptr);
+    QCOMPARE(reloadedGolden->customData()->value(CustomData::LastModified), QStringLiteral("2026-12-26T00:00:00Z"));
+    QCOMPARE(Merger::entryContentDigest(reloadedGolden).toHex(), expectedGoldenHex);
+
+    const Entry* reloadedAndroid = reloaded.rootGroup()->findEntryByUuid(androidUuid);
+    QVERIFY(reloadedAndroid != nullptr);
+    QVERIFY(!reloadedAndroid->customData()->contains(CustomData::LastModified));
+    QCOMPARE(reloadedAndroid->customData()->value(QStringLiteral("kp2a_order")), QStringLiteral("x,y"));
+}
+
+void TestMerge::testSpecSameSecondConvergenceAndHistoryBackups()
+{
+    // Specification: Same-second concurrent edits must pick the identical winner (higher unsigned
+    // kpwm-entry-digest-v1 SHA-256) in both merge directions (A->B and B->A), place the loser at
+    // findDistinctBackupTime(T) = T - 1s (matching Android), and reach a zero-change fixed point.
+    QScopedPointer<Database> baseDb(createTestDatabase());
+    const QUuid entryUuid = baseDb->rootGroup()->findEntryByPath("entry1")->uuid();
+
+    QScopedPointer<Database> dbA1(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    QScopedPointer<Database> dbB1(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    QScopedPointer<Database> dbA2(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    QScopedPointer<Database> dbB2(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+
+    const QDateTime conflictTime = Clock::serialized(m_clock->advanceSecond(10));
+
+    auto applyEdit = [&](Database* db, const QString& password, const QString& notes) {
+        Entry* entry = db->rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(entry != nullptr);
+        entry->beginUpdate();
+        entry->setPassword(password);
+        entry->setNotes(notes);
+        entry->endUpdate();
+        QCOMPARE(Clock::serialized(entry->timeInfo().lastModificationTime()), conflictTime);
+    };
+
+    applyEdit(dbA1.data(), QStringLiteral("alpha-pass"), QStringLiteral("alpha-notes"));
+    applyEdit(dbA2.data(), QStringLiteral("alpha-pass"), QStringLiteral("alpha-notes"));
+    applyEdit(dbB1.data(), QStringLiteral("beta-pass"), QStringLiteral("beta-notes"));
+    applyEdit(dbB2.data(), QStringLiteral("beta-pass"), QStringLiteral("beta-notes"));
+
+    const QByteArray alphaDigest = Merger::entryContentDigest(dbA1->rootGroup()->findEntryByUuid(entryUuid));
+    const QByteArray betaDigest = Merger::entryContentDigest(dbB1->rootGroup()->findEntryByUuid(entryUuid));
+    const bool alphaShouldWin =
+        std::memcmp(alphaDigest.constData(), betaDigest.constData(), static_cast<size_t>(alphaDigest.size())) > 0;
+    const QString expectedWinnerPassword = alphaShouldWin ? QStringLiteral("alpha-pass") : QStringLiteral("beta-pass");
+    const QString expectedLoserPassword = alphaShouldWin ? QStringLiteral("beta-pass") : QStringLiteral("alpha-pass");
+
+    // Direction 1: A -> B
+    Merger mergeAToB(dbA1.data(), dbB1.data());
+    QVERIFY(!mergeAToB.merge().isEmpty());
+
+    // Direction 2: B -> A
+    Merger mergeBToA(dbB2.data(), dbA2.data());
+    QVERIFY(!mergeBToA.merge().isEmpty());
+
+    const Entry* merged1 = dbB1->rootGroup()->findEntryByUuid(entryUuid);
+    const Entry* merged2 = dbA2->rootGroup()->findEntryByUuid(entryUuid);
+    QVERIFY(merged1 && merged2);
+
+    QCOMPARE(merged1->password(), expectedWinnerPassword);
+    QCOMPARE(merged2->password(), expectedWinnerPassword);
+    QCOMPARE(Clock::serialized(merged1->timeInfo().lastModificationTime()), conflictTime);
+    QCOMPARE(Clock::serialized(merged2->timeInfo().lastModificationTime()), conflictTime);
+
+    // History contains initial backup + pre-edit backup + losing same-second edit at T - 1s = 3 items
+    QCOMPARE(merged1->historyItems().count(), 3);
+    QCOMPARE(merged2->historyItems().count(), 3);
+    for (int i = 0; i < 3; ++i) {
+        QCOMPARE(Clock::serialized(merged1->historyItems().at(i)->timeInfo().lastModificationTime()),
+                 Clock::serialized(merged2->historyItems().at(i)->timeInfo().lastModificationTime()));
+        QCOMPARE(Merger::entryContentDigest(merged1->historyItems().at(i)),
+                 Merger::entryContentDigest(merged2->historyItems().at(i)));
+    }
+
+    const Entry* loserBackup = merged1->historyItems().last();
+    QCOMPARE(loserBackup->password(), expectedLoserPassword);
+    QCOMPARE(Clock::serialized(loserBackup->timeInfo().lastModificationTime()), conflictTime.addSecs(-1));
+
+    // Repeated alternating merges must produce ZERO further changes (strict fixed point).
+    for (int round = 0; round < 3; ++round) {
+        Merger m1(dbA2.data(), dbB1.data());
+        QVERIFY(m1.merge().isEmpty());
+        Merger m2(dbB1.data(), dbA2.data());
+        QVERIFY(m2.merge().isEmpty());
+    }
+
+    // A third concurrent edit at the exact same second T must occupy T - 2s (not collide with T - 1s or T)
+    QScopedPointer<Database> dbC(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    applyEdit(dbC.data(), QStringLiteral("gamma-pass"), QStringLiteral("gamma-notes"));
+    Merger mergeCToB1(dbC.data(), dbB1.data());
+    QVERIFY(!mergeCToB1.merge().isEmpty());
+    const Entry* mergedWithThird = dbB1->rootGroup()->findEntryByUuid(entryUuid);
+    QVERIFY(mergedWithThird != nullptr);
+    QCOMPARE(mergedWithThird->historyItems().count(), 4);
+    QSet<qint64> historySeconds;
+    for (const Entry* hist : mergedWithThird->historyItems()) {
+        const qint64 sec = Clock::serialized(hist->timeInfo().lastModificationTime()).toSecsSinceEpoch();
+        QVERIFY(sec != conflictTime.toSecsSinceEpoch());
+        QVERIFY(!historySeconds.contains(sec));
+        historySeconds.insert(sec);
+    }
+
+    // Statistics & volatile CustomData differences at the same second must NOT trigger a conflict
+    QScopedPointer<Database> dbStatsCopy(
+        createTestDatabaseStructureClone(dbA2.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    for (Group* clonedGroup : dbStatsCopy->rootGroup()->groupsRecursive(true)) {
+        if (const Group* origGroup = dbA2->rootGroup()->findGroupByUuid(clonedGroup->uuid())) {
+            clonedGroup->setTimeInfo(origGroup->timeInfo());
+        }
+    }
+    Entry* statsEntry = dbStatsCopy->rootGroup()->findEntryByUuid(entryUuid);
+    QVERIFY(statsEntry != nullptr);
+    TimeInfo statsTi = statsEntry->timeInfo();
+    statsTi.setLastAccessTime(m_clock->advanceSecond(30));
+    statsTi.setUsageCount(statsTi.usageCount() + 5);
+    statsEntry->setTimeInfo(statsTi);
+    statsEntry->customData()->setLoadedItem(CustomData::LastModified, {QStringLiteral("2099-01-01T00:00:00Z"), {}});
+    statsEntry->customData()->setLoadedItem(CustomData::RandomSlug, {QStringLiteral("volatile-slug"), {}});
+    Merger statsMerge(dbStatsCopy.data(), dbA2.data());
+    QVERIFY(statsMerge.merge().isEmpty());
+    QCOMPARE(dbA2->rootGroup()->findEntryByUuid(entryUuid)->historyItems().count(), 3);
+}
+
+void TestMerge::testSpecAlreadyDeadlockedVaultSelfHealsWithoutManualIntervention()
+{
+    // Specification: Apps must automatically recover from an already-deadlocked vault state
+    // (split-brain D@T vs P@T, stale/differing _LAST_MODIFIED, pre-existing D@(T-1s) backup,
+    // duplicate same-second history items, and reordered DeletedObjects) to a single fixed point
+    // with all history preserved, zero duplicates, and zero changes on follow-up syncs.
+    QScopedPointer<Database> desktopDb(createTestDatabase());
+    desktopDb->rootGroup()->setMergeMode(Group::Synchronize);
+    const QUuid splitUuid = desktopDb->rootGroup()->findEntryByPath("entry1")->uuid();
+    const QUuid dupHistUuid = desktopDb->rootGroup()->findEntryByPath("entry2")->uuid();
+
+    // Shared metadata CustomData with a real payload key
+    desktopDb->metadata()->customData()->setLoadedItem(CustomData::LastModified,
+                                                       {QStringLiteral("2026-12-20T10:00:00Z"), {}});
+    desktopDb->metadata()->customData()->setLoadedItem(QStringLiteral("kp2a_meta"), {QStringLiteral("shared"), {}});
+
+    QScopedPointer<Database> phoneDb(
+        createTestDatabaseStructureClone(desktopDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    phoneDb->rootGroup()->setMergeMode(Group::Synchronize);
+    // Simulate stale/different _LAST_MODIFIED on metadata & entries
+    phoneDb->metadata()->customData()->setLoadedItem(CustomData::LastModified,
+                                                     {QStringLiteral("2026-12-25T10:00:00Z"), {}});
+    phoneDb->metadata()->customData()->setLoadedItem(QStringLiteral("kp2a_meta"), {QStringLiteral("shared"), {}});
+
+    const QDateTime conflictTime = Clock::serialized(m_clock->advanceSecond(60));
+
+    // 1. Build split-brain D@T (Desktop) vs P@T (Phone) with a pre-existing shifted backup D@(T-1s) on Phone.
+    //    Ensure P has strictly higher digest than D so P wins and D@(T-1s) is already the losing revision!
+    Entry* desktopSplit = desktopDb->rootGroup()->findEntryByUuid(splitUuid);
+    Entry* phoneSplit = phoneDb->rootGroup()->findEntryByUuid(splitUuid);
+    QVERIFY(desktopSplit && phoneSplit);
+
+    desktopSplit->beginUpdate();
+    desktopSplit->setPassword(QStringLiteral("desktop-pass-D"));
+    desktopSplit->endUpdate();
+    desktopSplit->customData()->setLoadedItem(QStringLiteral("kp2a_order"), {QStringLiteral("a,b"), {}});
+    desktopSplit->customData()->setLoadedItem(CustomData::LastModified, {QStringLiteral("2026-12-25T11:00:00Z"), {}});
+
+    phoneSplit->beginUpdate();
+    phoneSplit->setPassword(QStringLiteral("phone-pass-P"));
+    phoneSplit->endUpdate();
+    phoneSplit->customData()->setLoadedItem(QStringLiteral("kp2a_order"), {QStringLiteral("a,b"), {}});
+    phoneSplit->customData()->setLoadedItem(CustomData::LastModified, {QStringLiteral("2026-12-25T12:00:00Z"), {}});
+
+    // Pick whichever password has the lower digest as the pre-existing T-1s backup on the winner side
+    const QByteArray dDigest = Merger::entryContentDigest(desktopSplit);
+    const QByteArray pDigest = Merger::entryContentDigest(phoneSplit);
+    const bool pWins = std::memcmp(pDigest.constData(), dDigest.constData(), static_cast<size_t>(pDigest.size())) > 0;
+    Entry* winnerEntry = pWins ? phoneSplit : desktopSplit;
+    Entry* loserEntry = pWins ? desktopSplit : phoneSplit;
+    const QString expectedWinnerPwd = winnerEntry->password();
+    const QString expectedLoserPwd = loserEntry->password();
+    const QByteArray expectedLoserDigest = Merger::entryContentDigest(loserEntry);
+
+    // Pre-seed loser@(T-1s) in winner's history (simulating Android's already-created T-1s backup)
+    Entry* preExistingShiftedBackup = loserEntry->clone(Entry::CloneNoFlags);
+    preExistingShiftedBackup->setUpdateTimeinfo(false);
+    TimeInfo shiftedTi = preExistingShiftedBackup->timeInfo();
+    shiftedTi.setLastModificationTime(conflictTime.addSecs(-1));
+    preExistingShiftedBackup->setTimeInfo(shiftedTi);
+    winnerEntry->addHistoryItem(preExistingShiftedBackup);
+
+    // Also pre-seed a colliding same-second backup loser@T in loser's own history (simulating old buggy Desktop)
+    Entry* preExistingSameSecBackup = loserEntry->clone(Entry::CloneNoFlags);
+    preExistingSameSecBackup->setUpdateTimeinfo(false);
+    TimeInfo sameSecTi = preExistingSameSecBackup->timeInfo();
+    sameSecTi.setLastModificationTime(conflictTime);
+    preExistingSameSecBackup->setTimeInfo(sameSecTi);
+    loserEntry->addHistoryItem(preExistingSameSecBackup);
+
+    // 2. Build colliding same-second distinct-content history items on entry2 (H1@S and H2@S)
+    const QDateTime histCollisionSec = conflictTime.addSecs(-30);
+    Entry* desktopDup = desktopDb->rootGroup()->findEntryByUuid(dupHistUuid);
+    Entry* phoneDup = phoneDb->rootGroup()->findEntryByUuid(dupHistUuid);
+    QVERIFY(desktopDup && phoneDup);
+
+    auto makeHistItem = [&](const Entry* base, const QString& pwd, const QDateTime& modSec) {
+        Entry* h = base->clone(Entry::CloneNoFlags);
+        h->setUpdateTimeinfo(false);
+        h->setPassword(pwd);
+        TimeInfo ti = h->timeInfo();
+        ti.setLastModificationTime(modSec);
+        h->setTimeInfo(ti);
+        return h;
+    };
+    desktopDup->addHistoryItem(makeHistItem(desktopDup, QStringLiteral("hist-alpha"), histCollisionSec));
+    phoneDup->addHistoryItem(makeHistItem(phoneDup, QStringLiteral("hist-beta"), histCollisionSec));
+
+    // 3. Reordered DeletedObjects with differing timestamps for a shared deleted UUID
+    const QUuid delUuid1 = QUuid::createUuid();
+    const QUuid delUuid2 = QUuid::createUuid();
+    const QDateTime delTimeEarlier = conflictTime.addSecs(-100);
+    const QDateTime delTimeLater = conflictTime.addSecs(-50);
+    desktopDb->setDeletedObjects({{delUuid1, delTimeEarlier}, {delUuid2, delTimeEarlier}});
+    phoneDb->setDeletedObjects({{delUuid2, delTimeLater}, {delUuid1, delTimeEarlier}});
+
+    // Run bidirectional sync (localToRemote + remoteToLocal) as ClassicBridge::syncWithRemote does
+    Merger localToRemote(desktopDb.data(), phoneDb.data());
+    QVERIFY(!localToRemote.merge().isEmpty());
+    Merger remoteToLocal(phoneDb.data(), desktopDb.data());
+    QVERIFY(!remoteToLocal.merge().isEmpty());
+
+    // Verify self-healed split-brain entry: winner converged, loser appears EXACTLY ONCE at T - 1s
+    const Entry* finalDesktopSplit = desktopDb->rootGroup()->findEntryByUuid(splitUuid);
+    const Entry* finalPhoneSplit = phoneDb->rootGroup()->findEntryByUuid(splitUuid);
+    QVERIFY(finalDesktopSplit && finalPhoneSplit);
+    QCOMPARE(finalDesktopSplit->password(), expectedWinnerPwd);
+    QCOMPARE(finalPhoneSplit->password(), expectedWinnerPwd);
+
+    int desktopLoserCount = 0;
+    int phoneLoserCount = 0;
+    for (const Entry* h : finalDesktopSplit->historyItems()) {
+        if (Merger::entryContentDigest(h) == expectedLoserDigest) {
+            ++desktopLoserCount;
+            QCOMPARE(h->password(), expectedLoserPwd);
+            QCOMPARE(Clock::serialized(h->timeInfo().lastModificationTime()), conflictTime.addSecs(-1));
+        }
+    }
+    for (const Entry* h : finalPhoneSplit->historyItems()) {
+        if (Merger::entryContentDigest(h) == expectedLoserDigest) {
+            ++phoneLoserCount;
+            QCOMPARE(h->password(), expectedLoserPwd);
+            QCOMPARE(Clock::serialized(h->timeInfo().lastModificationTime()), conflictTime.addSecs(-1));
+        }
+    }
+    QCOMPARE(desktopLoserCount, 1);
+    QCOMPARE(phoneLoserCount, 1);
+    QCOMPARE(finalDesktopSplit->historyItems().count(), finalPhoneSplit->historyItems().count());
+
+    // Verify colliding same-second distinct history items were BOTH preserved (at S and S - 1s)
+    const Entry* finalDesktopDup = desktopDb->rootGroup()->findEntryByUuid(dupHistUuid);
+    const Entry* finalPhoneDup = phoneDb->rootGroup()->findEntryByUuid(dupHistUuid);
+    QVERIFY(finalDesktopDup && finalPhoneDup);
+    auto collectPasswords = [](const Entry* e) {
+        QSet<QString> pwds;
+        for (const Entry* h : e->historyItems()) {
+            pwds.insert(h->password());
+        }
+        return pwds;
+    };
+    QVERIFY(collectPasswords(finalDesktopDup).contains(QStringLiteral("hist-alpha")));
+    QVERIFY(collectPasswords(finalDesktopDup).contains(QStringLiteral("hist-beta")));
+    QCOMPARE(collectPasswords(finalDesktopDup), collectPasswords(finalPhoneDup));
+
+    // Verify DeletedObjects converged to latest timestamp (delTimeLater) for delUuid2
+    auto findDelTime = [](const Database* db, const QUuid& uuid) {
+        for (const auto& d : db->deletedObjects()) {
+            if (d.uuid == uuid) {
+                return Clock::serialized(d.deletionTime);
+            }
+        }
+        return QDateTime();
+    };
+    QCOMPARE(findDelTime(desktopDb.data(), delUuid2), delTimeLater);
+    QCOMPARE(findDelTime(phoneDb.data(), delUuid2), delTimeLater);
+
+    // Save & reload both databases after advancing the clock (simulating follow-up syncs)
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("heal-pass")));
+    QVERIFY(desktopDb->setKey(key, false, true));
+    QVERIFY(phoneDb->setKey(key, false, true));
+
+    auto roundTrip = [&](Database* src, Database* dst) {
+        QBuffer buf;
+        QVERIFY(buf.open(QIODevice::ReadWrite));
+        KeePass2Writer w;
+        QVERIFY(w.writeDatabase(&buf, src));
+        buf.seek(0);
+        KeePass2Reader r;
+        QVERIFY(r.readDatabase(&buf, key, dst));
+    };
+
+    m_clock->advanceMinute(5);
+    Database reloadedDesktop;
+    Database reloadedPhone;
+    roundTrip(desktopDb.data(), &reloadedDesktop);
+    m_clock->advanceSecond(15);
+    roundTrip(phoneDb.data(), &reloadedPhone);
+
+    // Follow-up syncs in both directions must produce ZERO changes (strict fixed point, zero uploads!)
+    Merger followUp1(&reloadedDesktop, &reloadedPhone);
+    QVERIFY(followUp1.merge().isEmpty());
+    Merger followUp2(&reloadedPhone, &reloadedDesktop);
+    QVERIFY(followUp2.merge().isEmpty());
+}
+
+void TestMerge::testSpecMergeHistoryMaxItemsAndDeletedObjectsConvergence()
+{
+    auto makeBasePair = [this](int maxItems, QScopedPointer<Database>& targetDb, QScopedPointer<Database>& sourceDb) {
+        targetDb.reset(createTestDatabase());
+        targetDb->metadata()->setHistoryMaxItems(maxItems);
+        sourceDb.reset(
+            createTestDatabaseStructureClone(targetDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        sourceDb->metadata()->setHistoryMaxItems(maxItems);
+        return targetDb->rootGroup()->findEntryByPath("entry1")->uuid();
+    };
+
+    // 1. historyMaxItems == -1 (unlimited): older source edit must be archived and reported as changed
+    {
+        QScopedPointer<Database> targetDb;
+        QScopedPointer<Database> sourceDb;
+        const QUuid uuid = makeBasePair(-1, targetDb, sourceDb);
+
+        m_clock->advanceSecond(30);
+        Entry* sourceEntry = sourceDb->rootGroup()->findEntryByUuid(uuid);
+        sourceEntry->beginUpdate();
+        sourceEntry->setPassword(QStringLiteral("older-desktop-edit"));
+        sourceEntry->endUpdate();
+
+        m_clock->advanceSecond(30);
+        Entry* targetEntry = targetDb->rootGroup()->findEntryByUuid(uuid);
+        targetEntry->beginUpdate();
+        targetEntry->setPassword(QStringLiteral("newer-server-edit"));
+        targetEntry->endUpdate();
+
+        QCOMPARE(targetEntry->historyItems().count(), 2);
+        Merger merger(sourceDb.data(), targetDb.data());
+        QVERIFY(!merger.merge().isEmpty());
+        QCOMPARE(targetEntry->password(), QStringLiteral("newer-server-edit"));
+        QCOMPARE(targetEntry->historyItems().count(), 3);
+        QCOMPARE(targetEntry->historyItems().last()->password(), QStringLiteral("older-desktop-edit"));
+
+        Merger secondMerge(sourceDb.data(), targetDb.data());
+        QVERIFY(secondMerge.merge().isEmpty());
+    }
+
+    // 2. historyMaxItems == 1: older source edit replaces the single retained history slot and reports changed
+    {
+        QScopedPointer<Database> targetDb;
+        QScopedPointer<Database> sourceDb;
+        const QUuid uuid = makeBasePair(1, targetDb, sourceDb);
+
+        m_clock->advanceSecond(30);
+        Entry* sourceEntry = sourceDb->rootGroup()->findEntryByUuid(uuid);
+        sourceEntry->beginUpdate();
+        sourceEntry->setPassword(QStringLiteral("older-desktop-edit"));
+        sourceEntry->endUpdate();
+
+        m_clock->advanceSecond(30);
+        Entry* targetEntry = targetDb->rootGroup()->findEntryByUuid(uuid);
+        targetEntry->beginUpdate();
+        targetEntry->setPassword(QStringLiteral("newer-server-edit"));
+        targetEntry->endUpdate();
+
+        QCOMPARE(targetEntry->historyItems().count(), 1);
+        Merger merger(sourceDb.data(), targetDb.data());
+        QVERIFY(!merger.merge().isEmpty());
+        QCOMPARE(targetEntry->password(), QStringLiteral("newer-server-edit"));
+        QCOMPARE(targetEntry->historyItems().count(), 1);
+        QCOMPARE(targetEntry->historyItems().at(0)->password(), QStringLiteral("older-desktop-edit"));
+
+        Merger secondMerge(sourceDb.data(), targetDb.data());
+        QVERIFY(secondMerge.merge().isEmpty());
+    }
+
+    // 3. historyMaxItems == 10: verify off-by-one fix at the 10th (oldest retained) history item
+    {
+        QScopedPointer<Database> targetDb;
+        QScopedPointer<Database> sourceDb;
+        const QUuid uuid = makeBasePair(10, targetDb, sourceDb);
+
+        Entry* sourceEntry = sourceDb->rootGroup()->findEntryByUuid(uuid);
+        Entry* targetEntry = targetDb->rootGroup()->findEntryByUuid(uuid);
+        sourceEntry->removeHistoryItems(sourceEntry->historyItems());
+        targetEntry->removeHistoryItems(targetEntry->historyItems());
+
+        m_clock->advanceSecond(5);
+        sourceEntry->beginUpdate();
+        sourceEntry->setNotes(QStringLiteral("source-extra-oldest"));
+        sourceEntry->endUpdate();
+        for (int i = 1; i <= 9; ++i) {
+            m_clock->advanceSecond(5);
+            const QString note = QStringLiteral("common-%1").arg(i);
+            sourceEntry->beginUpdate();
+            sourceEntry->setNotes(note);
+            sourceEntry->endUpdate();
+            targetEntry->beginUpdate();
+            targetEntry->setNotes(note);
+            targetEntry->endUpdate();
+        }
+        QCOMPARE(targetEntry->historyItems().count(), 9);
+        QCOMPARE(sourceEntry->historyItems().count(), 10);
+
+        Merger merger(sourceDb.data(), targetDb.data());
+        QVERIFY(!merger.merge().isEmpty());
+        QCOMPARE(targetEntry->historyItems().count(), 10);
+        QCOMPARE(targetEntry->historyItems().at(0)->notes(), QStringLiteral(""));
+        QCOMPARE(targetEntry->historyItems().at(1)->notes(), QStringLiteral("source-extra-oldest"));
+
+        Merger secondMerge(sourceDb.data(), targetDb.data());
+        QVERIFY(secondMerge.merge().isEmpty());
+    }
+
+    // 4. historyMaxItems == 0: history disabled, older source edit does not mark target modified
+    {
+        QScopedPointer<Database> targetDb;
+        QScopedPointer<Database> sourceDb;
+        const QUuid uuid = makeBasePair(0, targetDb, sourceDb);
+
+        m_clock->advanceSecond(30);
+        Entry* sourceEntry = sourceDb->rootGroup()->findEntryByUuid(uuid);
+        sourceEntry->beginUpdate();
+        sourceEntry->setPassword(QStringLiteral("older-desktop-edit"));
+        sourceEntry->endUpdate();
+
+        m_clock->advanceSecond(30);
+        Entry* targetEntry = targetDb->rootGroup()->findEntryByUuid(uuid);
+        targetEntry->beginUpdate();
+        targetEntry->setPassword(QStringLiteral("newer-server-edit"));
+        targetEntry->endUpdate();
+
+        QCOMPARE(targetEntry->historyItems().count(), 0);
+        Merger merger(sourceDb.data(), targetDb.data());
+        QVERIFY(merger.merge().isEmpty());
+        QCOMPARE(targetEntry->historyItems().count(), 0);
+    }
+
+    // 5. DeletedObjects convergence: order-independent equality + latest deletion timestamp wins
+    {
+        QScopedPointer<Database> dbA(createTestDatabase());
+        QScopedPointer<Database> dbB(
+            createTestDatabaseStructureClone(dbA.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        dbA->rootGroup()->setMergeMode(Group::Synchronize);
+        dbB->rootGroup()->setMergeMode(Group::Synchronize);
+
+        const QUuid u1 = QUuid::createUuid();
+        const QUuid u2 = QUuid::createUuid();
+        const QDateTime t1 = Clock::serialized(m_clock->advanceSecond(10));
+        const QDateTime t2 = Clock::serialized(m_clock->advanceSecond(20));
+
+        // Same set in reversed order must NOT report any changes
+        dbA->setDeletedObjects({{u1, t1}, {u2, t2}});
+        dbB->setDeletedObjects({{u2, t2}, {u1, t1}});
+        Merger sameOrderless(dbB.data(), dbA.data());
+        QVERIFY(sameOrderless.merge().isEmpty());
+
+        // Differing deletion timestamps for same UUID: latest timestamp (t2) must win in BOTH directions
+        dbA->setDeletedObjects({{u1, t1}});
+        dbB->setDeletedObjects({{u1, t2}});
+
+        Merger bIntoA(dbB.data(), dbA.data());
+        QVERIFY(!bIntoA.merge().isEmpty());
+        QCOMPARE(dbA->deletedObjects().size(), 1);
+        QCOMPARE(Clock::serialized(dbA->deletedObjects().first().deletionTime), t2);
+
+        // Merging older db (or re-merging) must NOT revert t2 back to t1 (no ping-pong with Android!)
+        dbA->setDeletedObjects({{u1, t2}});
+        dbB->setDeletedObjects({{u1, t1}});
+        Merger olderIntoNewer(dbB.data(), dbA.data());
+        QVERIFY(olderIntoNewer.merge().isEmpty());
+        QCOMPARE(Clock::serialized(dbA->deletedObjects().first().deletionTime), t2);
+    }
+}
+
+void TestMerge::testSpecHistoryRevertAndMaxSizeAndIsoLastModified()
+{
+    // 1. Public static entryContentDigest must handle nullptr safely.
+    QVERIFY(Merger::entryContentDigest(nullptr).isEmpty());
+
+    // 2. Reverting to an earlier password when history is full (historyMaxItems == 10) must NOT
+    //    silently drop the losing edit in either merge direction, and follow-up merges must be no-ops.
+    auto makeHistoryEntry = [](const Entry* base, const QString& pwd, const QDateTime& modSec) {
+        Entry* h = base->clone(Entry::CloneNoFlags);
+        h->setUpdateTimeinfo(false);
+        h->setPassword(pwd);
+        TimeInfo ti = h->timeInfo();
+        ti.setLastModificationTime(modSec);
+        h->setTimeInfo(ti);
+        return h;
+    };
+    auto setEntryState = [](Entry* entry, const QString& pwd, const QDateTime& modSec) {
+        entry->setUpdateTimeinfo(false);
+        entry->setPassword(pwd);
+        TimeInfo ti = entry->timeInfo();
+        ti.setLastModificationTime(modSec);
+        entry->setTimeInfo(ti);
+    };
+    const QDateTime epoch = QDateTime(QDate(2026, 1, 1), QTime(0, 0, 0), Qt::UTC);
+    auto buildRevertPair = [&](QScopedPointer<Database>& desktopDb, QScopedPointer<Database>& phoneDb, QUuid& uuid) {
+        desktopDb.reset(createTestDatabase());
+        desktopDb->metadata()->setHistoryMaxItems(10);
+        phoneDb.reset(
+            createTestDatabaseStructureClone(desktopDb.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        phoneDb->metadata()->setHistoryMaxItems(10);
+
+        Entry* desktopEntry = desktopDb->rootGroup()->findEntryByPath("entry1");
+        Entry* phoneEntry = phoneDb->rootGroup()->findEntryByPath("entry1");
+        uuid = desktopEntry->uuid();
+        desktopEntry->removeHistoryItems(desktopEntry->historyItems());
+        phoneEntry->removeHistoryItems(phoneEntry->historyItems());
+
+        desktopEntry->addHistoryItem(makeHistoryEntry(desktopEntry, QStringLiteral("OLD"), epoch.addSecs(1)));
+        for (int i = 2; i <= 10; ++i) {
+            const QString pwd = QStringLiteral("v%1").arg(i);
+            const QDateTime ts = epoch.addSecs(i);
+            desktopEntry->addHistoryItem(makeHistoryEntry(desktopEntry, pwd, ts));
+            phoneEntry->addHistoryItem(makeHistoryEntry(phoneEntry, pwd, ts));
+        }
+        phoneEntry->addHistoryItem(makeHistoryEntry(phoneEntry, QStringLiteral("v11"), epoch.addSecs(150)));
+        setEntryState(desktopEntry, QStringLiteral("OLD"), epoch.addSecs(100));
+        setEntryState(phoneEntry, QStringLiteral("NEW"), epoch.addSecs(200));
+    };
+    auto verifyRevertResult = [&](const Entry* merged) {
+        QVERIFY(merged != nullptr);
+        QCOMPARE(merged->password(), QStringLiteral("NEW"));
+        QCOMPARE(merged->historyItems().count(), 10);
+        QCOMPARE(merged->historyItems().first()->password(), QStringLiteral("v3"));
+        QCOMPARE(merged->historyItems().at(8)->password(), QStringLiteral("OLD"));
+        QCOMPARE(Clock::serialized(merged->historyItems().at(8)->timeInfo().lastModificationTime()),
+                 epoch.addSecs(100));
+        QCOMPARE(merged->historyItems().last()->password(), QStringLiteral("v11"));
+    };
+
+    {
+        QScopedPointer<Database> desktopDb;
+        QScopedPointer<Database> phoneDb;
+        QUuid uuid;
+        buildRevertPair(desktopDb, phoneDb, uuid);
+
+        // comparison > 0: desktop (OLD@100) merged into phone (NEW@200)
+        Merger intoPhone(desktopDb.data(), phoneDb.data());
+        QVERIFY(!intoPhone.merge().isEmpty());
+        verifyRevertResult(phoneDb->rootGroup()->findEntryByUuid(uuid));
+
+        Merger repeatIntoPhone(desktopDb.data(), phoneDb.data());
+        QVERIFY(repeatIntoPhone.merge().isEmpty());
+    }
+    {
+        QScopedPointer<Database> desktopDb;
+        QScopedPointer<Database> phoneDb;
+        QUuid uuid;
+        buildRevertPair(desktopDb, phoneDb, uuid);
+
+        // comparison < 0: phone (NEW@200) merged into desktop (OLD@100)
+        Merger intoDesktop(phoneDb.data(), desktopDb.data());
+        QVERIFY(!intoDesktop.merge().isEmpty());
+        verifyRevertResult(desktopDb->rootGroup()->findEntryByUuid(uuid));
+
+        Merger repeatIntoDesktop(phoneDb.data(), desktopDb.data());
+        QVERIFY(repeatIntoDesktop.merge().isEmpty());
+    }
+
+    // 3. Repeated same-second conflict merge when loser@(T-1s) already exists must NOT drift to T-2s.
+    {
+        QScopedPointer<Database> baseDb(createTestDatabase());
+        const QUuid uuid = baseDb->rootGroup()->findEntryByPath("entry1")->uuid();
+        QScopedPointer<Database> dbA(
+            createTestDatabaseStructureClone(baseDb.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        QScopedPointer<Database> dbB(
+            createTestDatabaseStructureClone(baseDb.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        Entry* entryA = dbA->rootGroup()->findEntryByUuid(uuid);
+        Entry* entryB = dbB->rootGroup()->findEntryByUuid(uuid);
+        entryA->removeHistoryItems(entryA->historyItems());
+        entryB->removeHistoryItems(entryB->historyItems());
+
+        const QDateTime tieSec = epoch.addSecs(100);
+        setEntryState(entryA, QStringLiteral("same-sec-A"), tieSec);
+        setEntryState(entryB, QStringLiteral("same-sec-B"), tieSec);
+        const QByteArray digestA = Merger::entryContentDigest(entryA);
+        const QByteArray digestB = Merger::entryContentDigest(entryB);
+        const bool aWins =
+            std::memcmp(digestA.constData(), digestB.constData(), static_cast<size_t>(digestA.size())) > 0;
+        Entry* winner = aWins ? entryA : entryB;
+        Entry* loser = aWins ? entryB : entryA;
+        Database* winnerDb = aWins ? dbA.data() : dbB.data();
+        Database* loserDb = aWins ? dbB.data() : dbA.data();
+        const QString loserPwd = loser->password();
+        winner->addHistoryItem(makeHistoryEntry(loser, loserPwd, tieSec.addSecs(-1)));
+
+        Merger firstMerge(loserDb, winnerDb);
+        QVERIFY(firstMerge.merge().isEmpty());
+        QCOMPARE(winner->historyItems().count(), 1);
+        QCOMPARE(winner->historyItems().first()->password(), loserPwd);
+        QCOMPARE(Clock::serialized(winner->historyItems().first()->timeInfo().lastModificationTime()),
+                 tieSec.addSecs(-1));
+    }
+
+    // 4. historyMaxSize must be honored when detecting history changes and truncating the clone path
+    //    so vaults trimmed by size reach a zero-change fixed point without repeated uploads.
+    {
+        constexpr int maxSizeBytes = 6000;
+        const QByteArray payload(1500, 'x');
+        auto makeSizedHist = [&](const Entry* base, const QString& pwd, const QDateTime& modSec) {
+            Entry* h = makeHistoryEntry(base, pwd, modSec);
+            h->attachments()->set(QStringLiteral("blob.bin"), payload);
+            return h;
+        };
+
+        QScopedPointer<Database> dbA(createTestDatabase());
+        dbA->metadata()->setHistoryMaxItems(10);
+        dbA->metadata()->setHistoryMaxSize(maxSizeBytes);
+        QScopedPointer<Database> dbB(
+            createTestDatabaseStructureClone(dbA.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        dbB->metadata()->setHistoryMaxItems(10);
+        dbB->metadata()->setHistoryMaxSize(maxSizeBytes);
+
+        Entry* entryA = dbA->rootGroup()->findEntryByPath("entry1");
+        Entry* entryB = dbB->rootGroup()->findEntryByPath("entry1");
+        const QUuid uuid = entryA->uuid();
+        entryA->removeHistoryItems(entryA->historyItems());
+        entryB->removeHistoryItems(entryB->historyItems());
+
+        entryB->addHistoryItem(makeSizedHist(entryB, QStringLiteral("h1"), epoch.addSecs(10)));
+        entryB->addHistoryItem(makeSizedHist(entryB, QStringLiteral("h2"), epoch.addSecs(20)));
+        entryB->addHistoryItem(makeSizedHist(entryB, QStringLiteral("h3"), epoch.addSecs(30)));
+        entryB->addHistoryItem(makeSizedHist(entryB, QStringLiteral("h4"), epoch.addSecs(40)));
+        entryB->truncateHistory();
+        setEntryState(entryB, QStringLiteral("OLD"), epoch.addSecs(100));
+        entryB->attachments()->set(QStringLiteral("blob.bin"), payload);
+
+        entryA->addHistoryItem(makeSizedHist(entryA, QStringLiteral("h3"), epoch.addSecs(30)));
+        entryA->addHistoryItem(makeSizedHist(entryA, QStringLiteral("h4"), epoch.addSecs(40)));
+        entryA->addHistoryItem(makeSizedHist(entryA, QStringLiteral("h5"), epoch.addSecs(150)));
+        entryA->truncateHistory();
+        setEntryState(entryA, QStringLiteral("NEW"), epoch.addSecs(200));
+        entryA->attachments()->set(QStringLiteral("blob.bin"), payload);
+
+        const int expectedKept = entryA->historyItems().count();
+        QVERIFY(expectedKept < 4);
+
+        // comparison > 0: merge dbB into dbA, then verify repeating does NOT report spurious changes.
+        Merger intoA(dbB.data(), dbA.data());
+        QVERIFY(!intoA.merge().isEmpty());
+        QCOMPARE(entryA->historyItems().count(), expectedKept);
+        Merger repeatIntoA(dbB.data(), dbA.data());
+        QVERIFY(repeatIntoA.merge().isEmpty());
+
+        // comparison < 0: clone path must also truncate by historyMaxSize after moveEntry().
+        Merger intoB(dbA.data(), dbB.data());
+        QVERIFY(!intoB.merge().isEmpty());
+        const Entry* updatedB = dbB->rootGroup()->findEntryByUuid(uuid);
+        QVERIFY(updatedB != nullptr);
+        QCOMPARE(updatedB->historyItems().count(), expectedKept);
+
+        Merger convergeAB(dbB.data(), dbA.data());
+        QVERIFY(convergeAB.merge().isEmpty());
+        Merger convergeBA(dbA.data(), dbB.data());
+        QVERIFY(convergeBA.merge().isEmpty());
+    }
+
+    // 5. CustomData::lastModified() parses ISO-8601 _LAST_MODIFIED and falls back to item times when invalid.
+    {
+        QScopedPointer<Database> targetDb(createTestDatabase());
+        QScopedPointer<Database> sourceDb(createTestDatabase());
+        targetDb->metadata()->customData()->setLoadedItem(CustomData::LastModified,
+                                                          {QStringLiteral("2026-01-01T00:00:00Z"), {}});
+        targetDb->metadata()->customData()->setLoadedItem(QStringLiteral("sync_key"), {QStringLiteral("old"), {}});
+        sourceDb->metadata()->customData()->setLoadedItem(CustomData::LastModified,
+                                                          {QStringLiteral("2026-02-01T00:00:00Z"), {}});
+        sourceDb->metadata()->customData()->setLoadedItem(QStringLiteral("sync_key"), {QStringLiteral("new"), {}});
+
+        Merger isoMerge(sourceDb.data(), targetDb.data());
+        QVERIFY(!isoMerge.merge().isEmpty());
+        QCOMPARE(targetDb->metadata()->customData()->value(QStringLiteral("sync_key")), QStringLiteral("new"));
+
+        // Corrupt _LAST_MODIFIED falls back to item modification timestamps.
+        QScopedPointer<Database> corruptTarget(createTestDatabase());
+        QScopedPointer<Database> newerSource(createTestDatabase());
+        corruptTarget->metadata()->customData()->setLoadedItem(CustomData::LastModified,
+                                                               {QStringLiteral("not-a-timestamp"), {}});
+        corruptTarget->metadata()->customData()->setLoadedItem(
+            QStringLiteral("sync_key"), {QStringLiteral("old"), QDateTime(QDate(2026, 1, 1), QTime(0, 0, 0), Qt::UTC)});
+        newerSource->metadata()->customData()->setLoadedItem(CustomData::LastModified,
+                                                             {QStringLiteral("2026-02-01T00:00:00Z"), {}});
+        newerSource->metadata()->customData()->setLoadedItem(QStringLiteral("sync_key"), {QStringLiteral("new"), {}});
+
+        Merger fallbackMerge(newerSource.data(), corruptTarget.data());
+        QVERIFY(!fallbackMerge.merge().isEmpty());
+        QCOMPARE(corruptTarget->metadata()->customData()->value(QStringLiteral("sync_key")), QStringLiteral("new"));
+    }
 }
 
 Database* TestMerge::createTestDatabase()

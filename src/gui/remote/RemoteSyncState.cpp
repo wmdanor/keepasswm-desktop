@@ -245,6 +245,8 @@ namespace RemoteSyncState
                 result.status = TargetStatus::ServerUnreachable;
             } else if (input.serverFileMissing) {
                 result.status = TargetStatus::ServerFileMissing;
+            } else if (input.concurrentChange) {
+                result.status = TargetStatus::ConcurrentChange;
             } else if (input.needsUser) {
                 result.status = TargetStatus::NeedsUser;
             } else {
@@ -274,6 +276,7 @@ namespace RemoteSyncState
         case TargetStatus::LocalChanged:
         case TargetStatus::ServerChanged:
         case TargetStatus::BothChanged:
+        case TargetStatus::ConcurrentChange:
             return QStringLiteral("pending");
         case TargetStatus::NeedsApproval:
         case TargetStatus::NeedsUser:
@@ -306,6 +309,8 @@ namespace RemoteSyncState
             return syncTr("Server not reachable");
         case TargetStatus::ServerFileMissing:
             return syncTr("Server file missing");
+        case TargetStatus::ConcurrentChange:
+            return syncTr("Server busy");
         case TargetStatus::NeedsApproval:
             return syncTr("Needs approval");
         case TargetStatus::NeedsUser:

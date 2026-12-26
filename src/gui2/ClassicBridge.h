@@ -46,6 +46,8 @@ namespace ClassicBridge
         ServerUnreachable,
         /// The configured database file does not exist on the server
         ServerFileMissing,
+        /// Another device changed the server file repeatedly during sync; retry shortly.
+        ConcurrentChange,
         /// Only a sync started by the user can continue, because it has to ask something
         NeedsUser,
         /// A merge would have disturbed the user, so nothing was changed. Try again later.
