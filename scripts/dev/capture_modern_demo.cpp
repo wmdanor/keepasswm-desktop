@@ -1000,15 +1000,12 @@ int main(int argc, char* argv[])
 
                 RemoteHandler::setRemoteProcessFunc(
                     [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
-                QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
-                if (auto* act = menu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Nextcloud"))) {
-                    act->trigger();
-                    pumpUi(120);
-                    rec.snap(&window, outDir + QStringLiteral("/modern_15_sync_toast_light.png"));
-                    if (auto* dismissBtn = window.findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"))) {
-                        dismissBtn->click();
-                        pumpUi(60);
-                    }
+                syncBtn->click();
+                pumpUi(120);
+                rec.snap(&window, outDir + QStringLiteral("/modern_15_sync_toast_light.png"));
+                if (auto* dismissBtn = window.findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"))) {
+                    dismissBtn->click();
+                    pumpUi(60);
                 }
                 RemoteHandler::setRemoteProcessFunc(
                     [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
@@ -1120,8 +1117,8 @@ int main(int argc, char* argv[])
         // 7. Standalone Generator dialog
         window.openDatabase(vaultPath, QStringLiteral("disposable"));
         pumpUi(80);
-        if (auto* genBtn = window.findChild<QPushButton*>(QStringLiteral("generatorButton"))) {
-            genBtn->click();
+        if (auto* genAct = window.findChild<QAction*>(QStringLiteral("actionPasswordGenerator"))) {
+            genAct->trigger();
         }
         pumpUi(150);
         if (auto* dlg = window.findChild<QDialog*>()) {
@@ -1249,8 +1246,8 @@ int main(int argc, char* argv[])
         // Compact 960x640 editor overflow is tracked in https://github.com/wmdanor/keepasswm-desktop/issues/60.
         maybeAudit(&window, QStringLiteral("dark/in_pane_edit/1180x740"), true);
 
-        if (auto* settingsBtn = window.findChild<QPushButton*>(QStringLiteral("settingsButton"))) {
-            settingsBtn->click();
+        if (auto* appSettingsAct = window.findChild<QAction*>(QStringLiteral("actionApplicationSettings"))) {
+            appSettingsAct->trigger();
             pumpUi(200);
             auto* dlg = window.findChild<QDialog*>(QStringLiteral("classicAppSettingsDialog"));
             if (!dlg) {
@@ -1275,20 +1272,25 @@ int main(int argc, char* argv[])
             }
         }
 
-        if (auto* themeBtn = window.findChild<QPushButton*>(QStringLiteral("themeButton"))) {
-            if (auto* menu = themeBtn->menu()) {
-                menu->popup(themeBtn->mapToGlobal(QPoint(0, themeBtn->height())));
-                pumpUi(150);
-                QPixmap shot = window.grab();
-                const QPixmap menuShot = menu->grab();
-                QPainter painter(&shot);
-                painter.drawPixmap(themeBtn->mapTo(&window, QPoint(0, themeBtn->height())), menuShot);
-                painter.end();
-                shot.save(outDir + QStringLiteral("/modern_10_theme_menu_dark.png"));
-                menu->close();
-                pumpUi(60);
+        const auto snapTopMenu = [&](const QString& buttonName, const QString& outPath) {
+            if (auto* btn = window.findChild<QPushButton*>(buttonName)) {
+                if (auto* menu = btn->menu()) {
+                    menu->popup(btn->mapToGlobal(QPoint(0, btn->height())));
+                    pumpUi(150);
+                    QPixmap shot = window.grab();
+                    const QPixmap menuShot = menu->grab();
+                    QPainter painter(&shot);
+                    painter.drawPixmap(btn->mapTo(&window, QPoint(0, btn->height())), menuShot);
+                    painter.end();
+                    shot.save(outPath);
+                    menu->close();
+                    pumpUi(60);
+                }
             }
-        }
+        };
+        snapTopMenu(QStringLiteral("settingsButton"), outDir + QStringLiteral("/modern_10_theme_menu_dark.png"));
+        snapTopMenu(QStringLiteral("vaultMenuButton"), outDir + QStringLiteral("/modern_10b_vault_menu_dark.png"));
+        snapTopMenu(QStringLiteral("toolsMenuButton"), outDir + QStringLiteral("/modern_10c_tools_menu_dark.png"));
 
         if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
             QTimer discardTimer;
@@ -1337,17 +1339,12 @@ int main(int argc, char* argv[])
         RemoteHandler::setRemoteProcessFunc(
             [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
         if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
-            if (auto* menu = window.findChild<QMenu*>(QStringLiteral("syncMenu"))) {
-                QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
-                if (auto* act = menu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Nextcloud"))) {
-                    act->trigger();
-                    pumpUi(120);
-                    rec.snap(&window, outDir + QStringLiteral("/modern_14_sync_error_dark.png"));
-                    if (auto* dismissBtn = window.findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"))) {
-                        dismissBtn->click();
-                        pumpUi(60);
-                    }
-                }
+            syncBtn->click();
+            pumpUi(120);
+            rec.snap(&window, outDir + QStringLiteral("/modern_14_sync_error_dark.png"));
+            if (auto* dismissBtn = window.findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"))) {
+                dismissBtn->click();
+                pumpUi(60);
             }
         }
         RemoteHandler::setRemoteProcessFunc(

@@ -945,8 +945,8 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_syncMenuButton->setProperty("syncState", QStringLiteral("none"));
     m_syncMenuButton->setFixedWidth(24);
     m_syncMenuButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
-    m_syncMenuButton->setToolTip(tr("Sync status, other targets and setup"));
-    m_syncMenuButton->setAccessibleName(tr("Sync status, other targets and setup"));
+    m_syncMenuButton->setToolTip(tr("Sync status, targets and settings"));
+    m_syncMenuButton->setAccessibleName(tr("Sync status, targets and settings"));
     buildSyncMenu();
     m_syncMenuButton->setMenu(m_syncMenu);
     auto* syncButtons = new QHBoxLayout;
@@ -954,20 +954,19 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     syncButtons->addWidget(m_syncButton);
     syncButtons->addWidget(m_syncMenuButton);
 
-    m_generatorButton = new QPushButton(tr("Generator…"), m_body);
-    m_generatorButton->setObjectName(QStringLiteral("generatorButton"));
-    m_generatorButton->setProperty("role", QStringLiteral("subtleAction"));
-
-    m_themeMenuButton = new QPushButton(tr("Theme"), m_body);
-    m_themeMenuButton->setObjectName(QStringLiteral("themeButton"));
-    m_themeMenuButton->setProperty("role", QStringLiteral("subtleAction"));
-    m_themeMenuButton->setProperty("hasMenu", true);
-    buildThemeMenu();
-    m_themeMenuButton->setMenu(m_themeMenu);
+    m_toolsMenuButton = new QPushButton(tr("Tools"), m_body);
+    m_toolsMenuButton->setObjectName(QStringLiteral("toolsMenuButton"));
+    m_toolsMenuButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_toolsMenuButton->setProperty("hasMenu", true);
+    buildToolsMenu();
+    m_toolsMenuButton->setMenu(m_toolsMenu);
 
     m_settingsButton = new QPushButton(tr("Settings"), m_body);
     m_settingsButton->setObjectName(QStringLiteral("settingsButton"));
     m_settingsButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_settingsButton->setProperty("hasMenu", true);
+    buildSettingsMenu();
+    m_settingsButton->setMenu(m_settingsMenu);
 
     m_saveButton = new QPushButton(tr("Save"), m_body);
     m_saveButton->setObjectName(QStringLiteral("saveButton"));
@@ -979,8 +978,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 
     toolbar->addWidget(m_vaultMenuButton);
     toolbar->addLayout(syncButtons);
-    toolbar->addWidget(m_generatorButton);
-    toolbar->addWidget(m_themeMenuButton);
+    toolbar->addWidget(m_toolsMenuButton);
     toolbar->addWidget(m_settingsButton);
     toolbar->addWidget(m_saveButton);
     toolbar->addWidget(m_lockButton);
@@ -1134,8 +1132,6 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         updateSyncUi();
     });
 
-    connect(m_generatorButton, &QPushButton::clicked, this, &ModernWindow::openGeneratorDialog);
-    connect(m_settingsButton, &QPushButton::clicked, this, &ModernWindow::openApplicationSettings);
     connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma), this),
             &QShortcut::activated,
             this,
@@ -1257,6 +1253,9 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         statusBar()->showMessage(message, 6000);
     });
     connect(sshAgent(), &SSHAgent::enabledChanged, this, [this](bool enabled) {
+        if (m_clearSshAgentSeparator) {
+            m_clearSshAgentSeparator->setVisible(enabled);
+        }
         if (m_clearSshAgentAction) {
             m_clearSshAgentAction->setVisible(enabled);
             m_clearSshAgentAction->setEnabled(enabled);
@@ -1410,53 +1409,39 @@ void ModernWindow::buildVaultMenu()
     m_vaultMenu = new QMenu(m_vaultMenuButton);
     m_vaultMenu->setObjectName(QStringLiteral("vaultMenu"));
 
-    m_openAction = m_vaultMenu->addAction(tr("Open database…"), this, &ModernWindow::chooseDatabase);
+    m_openAction = m_vaultMenu->addAction(tr("Open Vault…"), this, &ModernWindow::chooseDatabase);
     m_openAction->setObjectName(QStringLiteral("actionOpenDatabase"));
-    m_recentMenu = m_vaultMenu->addMenu(tr("Recent Databases"));
+    m_recentMenu = m_vaultMenu->addMenu(tr("Recent Vaults"));
     m_recentMenu->setObjectName(QStringLiteral("recentDatabasesMenu"));
     connect(m_recentMenu, &QMenu::aboutToShow, this, &ModernWindow::rebuildRecentDatabasesMenu);
-    m_newDatabaseAction = m_vaultMenu->addAction(tr("New database…"), this, &ModernWindow::createNewDatabase);
+    m_newDatabaseAction = m_vaultMenu->addAction(tr("New Vault…"), this, &ModernWindow::createNewDatabase);
     m_newDatabaseAction->setObjectName(QStringLiteral("actionNewDatabase"));
-    m_importAction = m_vaultMenu->addAction(tr("Import…"), this, &ModernWindow::importDatabase);
+
+    m_vaultMenu->addSeparator();
+    m_saveAsAction = m_vaultMenu->addAction(tr("Save Vault As…"), this, &ModernWindow::saveAs);
+    m_saveAsAction->setObjectName(QStringLiteral("actionSaveDatabaseAs"));
+    m_saveBackupAction = m_vaultMenu->addAction(tr("Save Backup Copy…"), this, &ModernWindow::saveBackup);
+    m_saveBackupAction->setObjectName(QStringLiteral("actionSaveBackup"));
+
+    m_importMenu = m_vaultMenu->addMenu(tr("Import"));
+    m_importMenu->setObjectName(QStringLiteral("importMenu"));
+    m_importAction = m_importMenu->addAction(tr("From File…"), this, &ModernWindow::importDatabase);
     m_importAction->setObjectName(QStringLiteral("actionImportDatabase"));
 #ifdef KPXC_FEATURE_BROWSER
-    m_importPasskeyAction = m_vaultMenu->addAction(tr("Import Passkey…"), this, [this] { importPasskeyInteractive(); });
+    m_importPasskeyAction = m_importMenu->addAction(tr("Passkey…"), this, [this] { importPasskeyInteractive(); });
     m_importPasskeyAction->setObjectName(QStringLiteral("actionImportPasskey"));
 #endif
-
-    m_vaultMenu->addSeparator();
-    m_saveAsAction = m_vaultMenu->addAction(tr("Save database as…"), this, &ModernWindow::saveAs);
-    m_saveAsAction->setObjectName(QStringLiteral("actionSaveDatabaseAs"));
-    m_saveBackupAction = m_vaultMenu->addAction(tr("Save Database Backup…"), this, &ModernWindow::saveBackup);
-    m_saveBackupAction->setObjectName(QStringLiteral("actionSaveBackup"));
-    m_dbSettingsAction = m_vaultMenu->addAction(tr("Database Settings…"), this, [this] { openDatabaseSettings(0, 0); });
-    m_dbSettingsAction->setObjectName(QStringLiteral("actionDatabaseSettings"));
-    m_changeKeyAction = m_vaultMenu->addAction(tr("Change Master Key…"), this, [this] { openDatabaseSettings(1, 0); });
-    m_changeKeyAction->setObjectName(QStringLiteral("actionChangeMasterKey"));
-    m_reportsAction = m_vaultMenu->addAction(tr("Database Reports…"), this, &ModernWindow::openDatabaseReports);
-    m_reportsAction->setObjectName(QStringLiteral("actionDatabaseReports"));
-    m_manageTemplatesAction = m_vaultMenu->addAction(tr("Templates…"), this, &ModernWindow::openTemplateManager);
-    m_manageTemplatesAction->setObjectName(QStringLiteral("actionVaultManageTemplates"));
-    m_quickAutoTypeAction = m_vaultMenu->addAction(tr("Quick Auto-Type…"), this, [this] { performGlobalAutoType({}); });
-    m_quickAutoTypeAction->setObjectName(QStringLiteral("actionQuickAutoType"));
-    m_quickAutoTypeAction->setVisible(autoType()->isAvailable());
+    m_mergeAction = m_importMenu->addAction(tr("Merge from Database…"), this, &ModernWindow::mergeFromDatabase);
+    m_mergeAction->setObjectName(QStringLiteral("actionMergeDatabase"));
 
     m_exportMenu = m_vaultMenu->addMenu(tr("Export"));
-    auto* exportCsvAction = m_exportMenu->addAction(tr("CSV file…"), this, &ModernWindow::exportCsv);
+    m_exportMenu->setObjectName(QStringLiteral("exportMenu"));
+    auto* exportCsvAction = m_exportMenu->addAction(tr("CSV File…"), this, &ModernWindow::exportCsv);
     exportCsvAction->setObjectName(QStringLiteral("actionExportCsv"));
-    auto* exportHtmlAction = m_exportMenu->addAction(tr("HTML file…"), this, &ModernWindow::exportHtml);
+    auto* exportHtmlAction = m_exportMenu->addAction(tr("HTML File…"), this, &ModernWindow::exportHtml);
     exportHtmlAction->setObjectName(QStringLiteral("actionExportHtml"));
-    auto* exportXmlAction = m_exportMenu->addAction(tr("XML file…"), this, &ModernWindow::exportXml);
+    auto* exportXmlAction = m_exportMenu->addAction(tr("XML File…"), this, &ModernWindow::exportXml);
     exportXmlAction->setObjectName(QStringLiteral("actionExportXml"));
-
-#ifdef KPXC_FEATURE_SSHAGENT
-    m_vaultMenu->addSeparator();
-    m_clearSshAgentAction = m_vaultMenu->addAction(
-        icons()->icon(QStringLiteral("utilities-terminal")), tr("Clear SSH Agent"), this, &ModernWindow::clearSshAgent);
-    m_clearSshAgentAction->setObjectName(QStringLiteral("actionClearSSHAgent"));
-    m_clearSshAgentAction->setVisible(sshAgent()->isEnabled());
-    m_clearSshAgentAction->setEnabled(sshAgent()->isEnabled());
-#endif
 
     m_vaultMenu->addSeparator();
 #ifdef KPXC_FEATURE_UPDATES
@@ -1465,9 +1450,7 @@ void ModernWindow::buildVaultMenu()
 #endif
     m_aboutAction = m_vaultMenu->addAction(tr("About KeePassWM…"), this, &ModernWindow::openAboutDialog);
     m_aboutAction->setObjectName(QStringLiteral("actionAbout"));
-    m_vaultMenu->addSeparator();
-    m_quitAction = m_vaultMenu->addAction(
-        icons()->icon(QStringLiteral("application-exit")), tr("Quit"), this, &ModernWindow::quitApplication);
+    m_quitAction = m_vaultMenu->addAction(tr("Quit"), this, &ModernWindow::quitApplication);
     m_quitAction->setObjectName(QStringLiteral("actionQuit"));
     m_quitAction->setShortcut(QKeySequence::Quit);
     m_quitAction->setShortcutContext(Qt::WindowShortcut);
@@ -1539,7 +1522,8 @@ void ModernWindow::rebuildSyncMenu()
             detailIsError = true;
             break;
         case RemoteSyncState::TargetStatus::NeverSynced:
-            detailLine = tr("Choose a profile below to sync.");
+            detailLine = m_remoteSyncProfiles.size() > 1 ? tr("Choose a target below to sync.")
+                                                         : tr("Click the Sync button to run the first sync.");
             break;
         case RemoteSyncState::TargetStatus::Synced: {
             if (!canCheckServer) {
@@ -1710,7 +1694,7 @@ void ModernWindow::rebuildSyncMenu()
         m_syncMenu->addSeparator();
     }
 
-    if (!m_remoteSyncProfiles.isEmpty()) {
+    if (m_remoteSyncProfiles.size() > 1) {
         auto* header = m_syncMenu->addAction(tr("Remote Sync"));
         header->setEnabled(false);
         for (const auto& profile : asConst(m_remoteSyncProfiles)) {
@@ -1762,17 +1746,10 @@ void ModernWindow::rebuildSyncMenu()
         m_syncMenu->addSeparator();
     }
 
-    auto* setupAction =
-        m_syncMenu->addAction(icons()->icon(QStringLiteral("configure")), tr("Setup Remote Sync…"), this, [this] {
-            openDatabaseSettings(2, 0);
-        });
+    const QString settingsText = m_remoteSyncProfiles.isEmpty() ? tr("Set Up Remote Sync…") : tr("Sync Settings…");
+    auto* setupAction = m_syncMenu->addAction(
+        icons()->icon(QStringLiteral("configure")), settingsText, this, [this] { openDatabaseSettings(2, 0); });
     setupAction->setObjectName(QStringLiteral("actionSetupRemoteSync"));
-
-    auto* mergeAction = m_syncMenu->addAction(icons()->icon(QStringLiteral("database-merge")),
-                                              tr("Merge from database…"),
-                                              this,
-                                              &ModernWindow::mergeFromDatabase);
-    mergeAction->setObjectName(QStringLiteral("actionMergeDatabase"));
 }
 
 void ModernWindow::buildNewTemplateMenu()
@@ -1842,36 +1819,58 @@ void ModernWindow::rebuildNewTemplateMenu()
     connect(manageTemplatesAction, &QAction::triggered, this, &ModernWindow::openTemplateManager);
 }
 
-void ModernWindow::buildThemeMenu()
+void ModernWindow::buildToolsMenu()
 {
-    m_themeMenu = new QMenu(m_themeMenuButton);
+    m_toolsMenu = new QMenu(m_toolsMenuButton);
+    m_toolsMenu->setObjectName(QStringLiteral("toolsMenu"));
+
+    m_generatorAction = m_toolsMenu->addAction(tr("Password Generator…"), this, &ModernWindow::openGeneratorDialog);
+    m_generatorAction->setObjectName(QStringLiteral("actionPasswordGenerator"));
+
+    m_manageTemplatesAction = m_toolsMenu->addAction(tr("Templates…"), this, &ModernWindow::openTemplateManager);
+    m_manageTemplatesAction->setObjectName(QStringLiteral("actionVaultManageTemplates"));
+
+    m_reportsAction = m_toolsMenu->addAction(tr("Database Reports…"), this, &ModernWindow::openDatabaseReports);
+    m_reportsAction->setObjectName(QStringLiteral("actionDatabaseReports"));
+
+    m_quickAutoTypeAction = m_toolsMenu->addAction(tr("Quick Auto-Type…"), this, [this] { performGlobalAutoType({}); });
+    m_quickAutoTypeAction->setObjectName(QStringLiteral("actionQuickAutoType"));
+    m_quickAutoTypeAction->setVisible(autoType()->isAvailable());
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    m_clearSshAgentSeparator = m_toolsMenu->addSeparator();
+    m_clearSshAgentSeparator->setVisible(sshAgent()->isEnabled());
+    m_clearSshAgentAction = m_toolsMenu->addAction(tr("Clear SSH Agent"), this, &ModernWindow::clearSshAgent);
+    m_clearSshAgentAction->setObjectName(QStringLiteral("actionClearSSHAgent"));
+    m_clearSshAgentAction->setVisible(sshAgent()->isEnabled());
+    m_clearSshAgentAction->setEnabled(sshAgent()->isEnabled());
+#endif
+}
+
+void ModernWindow::buildSettingsMenu()
+{
+    m_settingsMenu = new QMenu(m_settingsButton);
+    m_settingsMenu->setObjectName(QStringLiteral("settingsMenu"));
+
+    m_appSettingsAction =
+        m_settingsMenu->addAction(tr("Application Settings…"), this, &ModernWindow::openApplicationSettings);
+    m_appSettingsAction->setObjectName(QStringLiteral("actionApplicationSettings"));
+
+    m_dbSettingsAction = m_settingsMenu->addAction(tr("Vault Settings…"), this, [this] { openDatabaseSettings(0, 0); });
+    m_dbSettingsAction->setObjectName(QStringLiteral("actionDatabaseSettings"));
+
+    m_changeKeyAction =
+        m_settingsMenu->addAction(tr("Change Master Key…"), this, [this] { openDatabaseSettings(1, 0); });
+    m_changeKeyAction->setObjectName(QStringLiteral("actionChangeMasterKey"));
+
+    m_remoteSyncSettingsAction =
+        m_settingsMenu->addAction(tr("Remote Sync…"), this, [this] { openDatabaseSettings(2, 0); });
+    m_remoteSyncSettingsAction->setObjectName(QStringLiteral("actionRemoteSyncSettings"));
+
+    m_settingsMenu->addSeparator();
+
+    m_themeMenu = m_settingsMenu->addMenu(tr("Theme"));
     m_themeMenu->setObjectName(QStringLiteral("themeMenu"));
-
-    auto* interfaceHeader = m_themeMenu->addAction(tr("Interface"));
-    interfaceHeader->setEnabled(false);
-
-    m_interfaceActions = new QActionGroup(m_themeMenu);
-    m_interfaceActions->setExclusive(true);
-    const auto activeInterface = kpxcApp ? kpxcApp->activeGuiInterface() : QStringLiteral("modern");
-    const auto frontends = GuiFrontendRegistry::frontends();
-    for (const auto& frontend : frontends) {
-        const auto title = frontend.id == activeInterface ? frontend.displayName
-                                                          : tr("%1 (requires restart)").arg(frontend.displayName);
-        auto* action = m_themeMenu->addAction(title);
-        action->setObjectName(QStringLiteral("actionInterface_%1").arg(frontend.id));
-        action->setCheckable(true);
-        action->setData(frontend.id);
-        if (config()->isManaged(Config::GUI_Interface)) {
-            action->setEnabled(false);
-        }
-        m_interfaceActions->addAction(action);
-        connect(action, &QAction::triggered, this, [this, id = frontend.id] { switchInterface(id); });
-    }
-
-    m_themeMenu->addSeparator();
-
-    auto* themeHeader = m_themeMenu->addAction(tr("Color Theme"));
-    themeHeader->setEnabled(false);
 
     m_themeActions = new QActionGroup(m_themeMenu);
     m_themeActions->setExclusive(true);
@@ -1891,24 +1890,44 @@ void ModernWindow::buildThemeMenu()
     addThemeChoice(tr("Dark"), QStringLiteral("dark"), QStringLiteral("actionThemeDark"));
     addThemeChoice(tr("Classic (Platform-native)"), QStringLiteral("classic"), QStringLiteral("actionThemeClassic"));
 
-    m_themeMenu->addSeparator();
+    m_interfaceMenu = m_settingsMenu->addMenu(tr("Interface"));
+    m_interfaceMenu->setObjectName(QStringLiteral("interfaceMenu"));
+    m_interfaceMenu->menuAction()->setVisible(GuiFrontendRegistry::hasMultipleFrontends());
 
-    auto* viewHeader = m_themeMenu->addAction(tr("View"));
-    viewHeader->setEnabled(false);
+    m_interfaceActions = new QActionGroup(m_interfaceMenu);
+    m_interfaceActions->setExclusive(true);
+    const auto activeInterface = kpxcApp ? kpxcApp->activeGuiInterface() : QStringLiteral("modern");
+    const auto frontends = GuiFrontendRegistry::frontends();
+    for (const auto& frontend : frontends) {
+        const auto title = frontend.id == activeInterface ? frontend.displayName
+                                                          : tr("%1 (requires restart)").arg(frontend.displayName);
+        auto* action = m_interfaceMenu->addAction(title);
+        action->setObjectName(QStringLiteral("actionInterface_%1").arg(frontend.id));
+        action->setCheckable(true);
+        action->setData(frontend.id);
+        if (config()->isManaged(Config::GUI_Interface)) {
+            action->setEnabled(false);
+        }
+        m_interfaceActions->addAction(action);
+        connect(action, &QAction::triggered, this, [this, id = frontend.id] { switchInterface(id); });
+    }
 
-    m_alwaysOnTopAction = m_themeMenu->addAction(tr("Always on Top"));
+    m_viewMenu = m_settingsMenu->addMenu(tr("View"));
+    m_viewMenu->setObjectName(QStringLiteral("viewMenu"));
+
+    m_alwaysOnTopAction = m_viewMenu->addAction(tr("Always on Top"));
     m_alwaysOnTopAction->setObjectName(QStringLiteral("actionAlwaysOnTop"));
     m_alwaysOnTopAction->setCheckable(true);
     connect(m_alwaysOnTopAction, &QAction::toggled, this, &ModernWindow::setAlwaysOnTop);
 
-    m_allowScreenCaptureAction = m_themeMenu->addAction(tr("Allow Screen Capture"));
+    m_allowScreenCaptureAction = m_viewMenu->addAction(tr("Allow Screen Capture"));
     m_allowScreenCaptureAction->setObjectName(QStringLiteral("actionAllowScreenCapture"));
     m_allowScreenCaptureAction->setCheckable(true);
     m_allowScreenCaptureAction->setChecked(m_allowScreenCapture);
     m_allowScreenCaptureAction->setVisible(osUtils->canPreventScreenCapture());
     connect(m_allowScreenCaptureAction, &QAction::toggled, this, &ModernWindow::setAllowScreenCapture);
 
-    m_compactModeAction = m_themeMenu->addAction(tr("Compact Mode"));
+    m_compactModeAction = m_viewMenu->addAction(tr("Compact Mode"));
     m_compactModeAction->setObjectName(QStringLiteral("actionCompactMode"));
     m_compactModeAction->setCheckable(true);
     connect(m_compactModeAction, &QAction::toggled, this, &ModernWindow::setCompactMode);
@@ -2722,11 +2741,8 @@ void ModernWindow::updateActionIcons()
     if (m_syncButton) {
         m_syncButton->setIcon(icons()->icon(QStringLiteral("remote-sync")));
     }
-    if (m_generatorButton) {
-        m_generatorButton->setIcon(icons()->icon(QStringLiteral("password-generator")));
-    }
-    if (m_themeMenuButton) {
-        m_themeMenuButton->setIcon(icons()->icon(QStringLiteral("preferences-desktop-icons")));
+    if (m_toolsMenuButton) {
+        m_toolsMenuButton->setIcon(icons()->icon(QStringLiteral("hammer-wrench")));
     }
     if (m_settingsButton) {
         m_settingsButton->setIcon(icons()->icon(QStringLiteral("configure")));
@@ -2749,22 +2765,65 @@ void ModernWindow::updateActionIcons()
     if (m_openAction) {
         m_openAction->setIcon(icons()->icon(QStringLiteral("document-open")));
     }
+    if (m_recentMenu) {
+        m_recentMenu->setIcon(icons()->icon(QStringLiteral("document-open-recent")));
+    }
     if (m_newDatabaseAction) {
         m_newDatabaseAction->setIcon(icons()->icon(QStringLiteral("document-new")));
+    }
+    if (m_saveAsAction) {
+        m_saveAsAction->setIcon(icons()->icon(QStringLiteral("document-save-as")));
+    }
+    if (m_saveBackupAction) {
+        m_saveBackupAction->setIcon(icons()->icon(QStringLiteral("document-save-copy")));
+    }
+    if (m_importMenu) {
+        m_importMenu->setIcon(icons()->icon(QStringLiteral("document-import")));
     }
     if (m_importAction) {
         m_importAction->setIcon(icons()->icon(QStringLiteral("document-import")));
     }
 #ifdef KPXC_FEATURE_BROWSER
     if (m_importPasskeyAction) {
-        m_importPasskeyAction->setIcon(icons()->icon(QStringLiteral("document-import")));
+        m_importPasskeyAction->setIcon(icons()->icon(QStringLiteral("passkey")));
     }
 #endif
-    if (m_saveAsAction) {
-        m_saveAsAction->setIcon(icons()->icon(QStringLiteral("document-save")));
+    if (m_mergeAction) {
+        m_mergeAction->setIcon(icons()->icon(QStringLiteral("database-merge")));
     }
-    if (m_saveBackupAction) {
-        m_saveBackupAction->setIcon(icons()->icon(QStringLiteral("document-save")));
+    if (m_exportMenu) {
+        m_exportMenu->setIcon(icons()->icon(QStringLiteral("document-export")));
+    }
+#ifdef KPXC_FEATURE_UPDATES
+    if (m_checkUpdatesAction) {
+        m_checkUpdatesAction->setIcon(icons()->icon(QStringLiteral("system-software-update")));
+    }
+#endif
+    if (m_aboutAction) {
+        m_aboutAction->setIcon(icons()->icon(QStringLiteral("help-about")));
+    }
+    if (m_quitAction) {
+        m_quitAction->setIcon(icons()->icon(QStringLiteral("application-exit")));
+    }
+    if (m_generatorAction) {
+        m_generatorAction->setIcon(icons()->icon(QStringLiteral("password-generator")));
+    }
+    if (m_manageTemplatesAction) {
+        m_manageTemplatesAction->setIcon(icons()->icon(QStringLiteral("entry-edit")));
+    }
+    if (m_reportsAction) {
+        m_reportsAction->setIcon(icons()->icon(QStringLiteral("reports")));
+    }
+    if (m_quickAutoTypeAction) {
+        m_quickAutoTypeAction->setIcon(icons()->icon(QStringLiteral("auto-type")));
+    }
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (m_clearSshAgentAction) {
+        m_clearSshAgentAction->setIcon(icons()->icon(QStringLiteral("utilities-terminal")));
+    }
+#endif
+    if (m_appSettingsAction) {
+        m_appSettingsAction->setIcon(icons()->icon(QStringLiteral("configure")));
     }
     if (m_dbSettingsAction) {
         m_dbSettingsAction->setIcon(icons()->icon(QStringLiteral("database-settings")));
@@ -2772,20 +2831,8 @@ void ModernWindow::updateActionIcons()
     if (m_changeKeyAction) {
         m_changeKeyAction->setIcon(icons()->icon(QStringLiteral("database-change-key")));
     }
-    if (m_reportsAction) {
-        m_reportsAction->setIcon(icons()->icon(QStringLiteral("reports")));
-    }
-    if (m_manageTemplatesAction) {
-        m_manageTemplatesAction->setIcon(icons()->icon(QStringLiteral("entry-edit")));
-    }
-    if (m_quickAutoTypeAction) {
-        m_quickAutoTypeAction->setIcon(icons()->icon(QStringLiteral("auto-type")));
-    }
-    if (m_exportMenu) {
-        m_exportMenu->setIcon(icons()->icon(QStringLiteral("document-export")));
-    }
-    if (m_aboutAction) {
-        m_aboutAction->setIcon(icons()->icon(QStringLiteral("help-about")));
+    if (m_remoteSyncSettingsAction) {
+        m_remoteSyncSettingsAction->setIcon(icons()->icon(QStringLiteral("remote-sync")));
     }
 }
 
@@ -3563,7 +3610,7 @@ void ModernWindow::rebuildRecentDatabasesMenu()
         }
     }
     if (existing.isEmpty()) {
-        auto* emptyAction = m_recentMenu->addAction(tr("No recent databases"));
+        auto* emptyAction = m_recentMenu->addAction(tr("No Recent Vaults"));
         emptyAction->setEnabled(false);
         return;
     }
@@ -4995,7 +5042,7 @@ void ModernWindow::updateSyncUi()
     if (!m_syncing && !m_session.isUnlocked()) {
         tooltip = tr("Unlock a database to use Remote Sync (Ctrl+Shift+S)");
     } else if (!m_syncing && m_remoteSyncProfiles.isEmpty() && m_lastSyncError.isEmpty()) {
-        tooltip = tr("Set up Remote Sync or merge from another database (Ctrl+Shift+S)");
+        tooltip = tr("Set up Remote Sync (Ctrl+Shift+S)");
     } else {
         const QString profile = activeDisplaySyncTarget();
         const auto rec = m_syncRecord.profiles.value(profile);
@@ -6162,11 +6209,17 @@ void ModernWindow::updateSession(bool unlocked)
         m_importPasskeyAction->setEnabled(unlocked && m_session.canEdit() && !m_session.isBusy());
     }
 #endif
+    if (m_mergeAction) {
+        m_mergeAction->setEnabled(unlocked && m_session.canEdit() && !m_session.isBusy());
+    }
     if (m_dbSettingsAction) {
         m_dbSettingsAction->setEnabled(unlocked && m_session.canEdit());
     }
     if (m_changeKeyAction) {
         m_changeKeyAction->setEnabled(unlocked && m_session.canEdit());
+    }
+    if (m_remoteSyncSettingsAction) {
+        m_remoteSyncSettingsAction->setEnabled(unlocked && m_session.canEdit());
     }
     if (m_reportsAction) {
         m_reportsAction->setEnabled(unlocked);

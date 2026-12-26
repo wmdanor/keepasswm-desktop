@@ -113,7 +113,8 @@ private:
     void rebuildSyncMenu();
     void buildNewTemplateMenu();
     void rebuildNewTemplateMenu();
-    void buildThemeMenu();
+    void buildToolsMenu();
+    void buildSettingsMenu();
     void applyThemeStyles();
     void applySettingsChanges();
     void registerGlobalAutoTypeShortcut();
@@ -417,6 +418,7 @@ private:
     QPointer<QMenu> m_trayMenu;
     QPointer<QAction> m_trayLockAction;
     QPointer<QAction> m_quitAction;
+    QPointer<QAction> m_clearSshAgentSeparator;
     QPointer<QAction> m_clearSshAgentAction;
 #ifdef KPXC_FEATURE_BROWSER
     QPointer<QAction> m_importPasskeyAction;
@@ -451,6 +453,7 @@ private:
     QPushButton* m_vaultMenuButton = nullptr;
     QMenu* m_vaultMenu = nullptr;
     QMenu* m_recentMenu = nullptr;
+    QMenu* m_importMenu = nullptr;
     QMenu* m_exportMenu = nullptr;
     QStringList m_remoteSyncProfiles;
     QMap<QString, bool> m_remoteSyncCanDownload;
@@ -517,8 +520,12 @@ private:
     QPushButton* m_updateBannerDismissButton = nullptr;
     QString m_pendingUpdateBannerTag;
 #endif
-    QPushButton* m_themeMenuButton = nullptr;
+    QPushButton* m_toolsMenuButton = nullptr;
+    QMenu* m_toolsMenu = nullptr;
+    QMenu* m_settingsMenu = nullptr;
     QMenu* m_themeMenu = nullptr;
+    QMenu* m_interfaceMenu = nullptr;
+    QMenu* m_viewMenu = nullptr;
     QActionGroup* m_interfaceActions = nullptr;
     QActionGroup* m_themeActions = nullptr;
     QAction* m_alwaysOnTopAction = nullptr;
@@ -527,15 +534,18 @@ private:
     QAction* m_openAction = nullptr;
     QAction* m_newDatabaseAction = nullptr;
     QAction* m_importAction = nullptr;
+    QAction* m_mergeAction = nullptr;
     QAction* m_saveAsAction = nullptr;
     QAction* m_saveBackupAction = nullptr;
+    QAction* m_generatorAction = nullptr;
+    QAction* m_appSettingsAction = nullptr;
     QAction* m_dbSettingsAction = nullptr;
     QAction* m_changeKeyAction = nullptr;
+    QAction* m_remoteSyncSettingsAction = nullptr;
     QAction* m_reportsAction = nullptr;
     QAction* m_quickAutoTypeAction = nullptr;
     QAction* m_checkUpdatesAction = nullptr;
     QAction* m_aboutAction = nullptr;
-    QPushButton* m_generatorButton = nullptr;
     QPushButton* m_settingsButton = nullptr;
     QPushButton* m_openButton = nullptr;
     QPushButton* m_newDatabaseButton = nullptr;
