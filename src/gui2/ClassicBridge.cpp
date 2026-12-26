@@ -21,6 +21,7 @@
 #ifdef KPXC_FEATURE_BROWSER
 #include "gui/passkeys/PasskeyImporter.h"
 #endif
+#include "core/Compare.h"
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Group.h"
@@ -203,17 +204,20 @@ namespace
         return false;
     }
 
-    void collectRemoteNewerEntries(const Group* localRoot, const Group* remoteRoot, QSet<QUuid>& out)
+    void collectEntryNewerSides(const Group* localRoot,
+                                const Group* remoteRoot,
+                                QSet<QUuid>& localNewerOut,
+                                QSet<QUuid>& remoteNewerOut)
     {
         if (!localRoot || !remoteRoot) {
             return;
         }
-        QHash<QUuid, qint64> localModTimes;
+        QHash<QUuid, QDateTime> localModTimes;
         const auto localEntries = localRoot->entriesRecursive(false);
         localModTimes.reserve(localEntries.size());
         for (const auto* entry : localEntries) {
             if (entry && !entry->uuid().isNull()) {
-                localModTimes.insert(entry->uuid(), entry->timeInfo().lastModificationTime().toSecsSinceEpoch());
+                localModTimes.insert(entry->uuid(), entry->timeInfo().lastModificationTime());
             }
         }
         const auto remoteEntries = remoteRoot->entriesRecursive(false);
@@ -222,9 +226,15 @@ namespace
                 continue;
             }
             const auto it = localModTimes.constFind(remoteEntry->uuid());
-            if (it != localModTimes.constEnd()
-                && it.value() < remoteEntry->timeInfo().lastModificationTime().toSecsSinceEpoch()) {
-                out.insert(remoteEntry->uuid());
+            if (it == localModTimes.constEnd()) {
+                continue;
+            }
+            const int cmp =
+                compare(it.value(), remoteEntry->timeInfo().lastModificationTime(), CompareItemIgnoreMilliseconds);
+            if (cmp < 0) {
+                remoteNewerOut.insert(remoteEntry->uuid());
+            } else if (cmp > 0) {
+                localNewerOut.insert(remoteEntry->uuid());
             }
         }
     }
@@ -235,7 +245,7 @@ namespace
                                 ClassicBridge::SyncChange::Direction direction,
                                 const QSet<QUuid>& groupUuids,
                                 const QSet<QUuid>& recycleBinUuids,
-                                const QSet<QUuid>& remoteNewerEntries,
+                                const QSet<QUuid>& suppressModifiedEntries,
                                 const Database* currentDb,
                                 QList<ClassicBridge::SyncChange>& out)
     {
@@ -285,10 +295,10 @@ namespace
             if (!uuid.isNull() && transientUuids.contains(uuid)) {
                 continue;
             }
-            // When the server entry is strictly newer, localToRemote's Modified event only archives the older local
-            // snapshot in history; keep the display direction as "received" rather than "both".
-            if (direction == Direction::Pushed && change.type() == Merger::Change::Type::Modified && !uuid.isNull()
-                && remoteNewerEntries.contains(uuid)) {
+            // Skip history-backfill Modified events emitted in the losing direction when one side is strictly newer,
+            // so edits and recycles report "received" or "sent" rather than "both".
+            if (change.type() == Merger::Change::Type::Modified && !uuid.isNull()
+                && suppressModifiedEntries.contains(uuid)) {
                 continue;
             }
             const bool isGroup = change.title().isEmpty() && !uuid.isNull() && groupUuids.contains(uuid);
@@ -844,20 +854,27 @@ namespace ClassicBridge
             if (const auto* bin = remoteDb->metadata()->recycleBin(); bin && !bin->uuid().isNull()) {
                 recycleBinUuids.insert(bin->uuid());
             }
+            QSet<QUuid> localNewerEntries;
             QSet<QUuid> remoteNewerEntries;
-            if (canUpload) {
-                collectRemoteNewerEntries(db->rootGroup(), remoteDb->rootGroup(), remoteNewerEntries);
-            }
+            collectEntryNewerSides(db->rootGroup(), remoteDb->rootGroup(), localNewerEntries, remoteNewerEntries);
 
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
+            if (db->rootGroup()->mergeMode() == Group::Synchronize) {
+                localToRemote.setForcedMergeMode(Group::Synchronize);
+            }
             const auto remoteChanges = localToRemote.merge();
             const auto localChanges = remoteToLocal.merge();
             const bool remoteChanged = !remoteChanges.isEmpty();
             const bool localChanged = !localChanges.isEmpty();
             result.localChanged |= localChanged;
-            collectSafeSyncChanges(
-                localChanges, SyncChange::Direction::Pulled, groupUuids, recycleBinUuids, {}, db.data(), pulledChanges);
+            collectSafeSyncChanges(localChanges,
+                                   SyncChange::Direction::Pulled,
+                                   groupUuids,
+                                   recycleBinUuids,
+                                   localNewerEntries,
+                                   db.data(),
+                                   pulledChanges);
             result.changes = pulledChanges;
 
             QString saveError;
