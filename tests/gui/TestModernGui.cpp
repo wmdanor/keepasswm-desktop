@@ -425,6 +425,14 @@ private slots:
     void testClosingSettingsDuringConnectionTest_data();
     void testClosingSettingsDuringConnectionTest();
     void testServerTextIsNotShownAsHtml();
+    void testSyncDetailedStatusEvaluation();
+    void testSyncDetailedStatusStates();
+    void testSyncServerFileMissing();
+    void testSyncChangeListPrivacyAndSafety();
+    void testSyncChangeListRecycledIsDeleted();
+    void testSyncChangeListPersistsAcrossNoOpAutoSync();
+    void testSyncChangeListDownloadOnlyTarget();
+    void testSyncChangeListSanitizesFormatAndSurrogates();
 
 private:
     bool startSshServer();
@@ -4300,11 +4308,15 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QVERIFY(syncButton->text().contains(QStringLiteral("Local pending")));
 
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* cardStateLocal = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
     auto* cardDetail = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardDetail"));
+    auto* cardNote = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardRemoteNote"));
     cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
-    QVERIFY(cardDetail && cloudAction);
+    QVERIFY(cardStateLocal && cardDetail && cardNote && cloudAction);
+    QCOMPARE(cardStateLocal->text(), QStringLiteral("Changes here to upload"));
     QVERIFY(cardDetail->text().contains(QStringLiteral("Saved local changes")));
-    QVERIFY(cloudAction->text().contains(QStringLiteral("Local pending (5m ago)")));
+    QVERIFY(cardNote->text().contains(QStringLiteral("as of the last check")));
+    QVERIFY(cloudAction->text().contains(QStringLiteral("Changes here to upload (5m ago)")));
 
     // 6. Lock and reopen database -> persisted last sync & Local pending survive lock/reopen
     lockWindow();
@@ -10453,6 +10465,941 @@ void TestModernGui::testSharingResumesAfterSync()
     QVERIFY(addEntryToFile(sharePath, QStringLiteral("Shared meanwhile")));
     QVERIFY(KeeShare::instance()->setSharingEnabled(db, true));
     QTRY_COMPARE(group->entries().size(), 2);
+}
+
+void TestModernGui::testSyncDetailedStatusEvaluation()
+{
+    using namespace RemoteSyncState;
+
+    const QString localV1 = QStringLiteral("aaaa");
+    const QString localV2 = QStringLiteral("bbbb");
+    const QString serverV1 = QStringLiteral("1111");
+    const QString serverV2 = QStringLiteral("2222");
+
+    ProfileRecord syncedRec;
+    syncedRec.lastSyncEpochSec = 1700000000;
+    syncedRec.syncedFileSha256 = localV1;
+    syncedRec.serverFileSha256 = serverV1;
+
+    // 1. All 4 states from 3 hashes
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV1;
+        input.observedServerSha256 = serverV1;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::Synced);
+        QVERIFY(!r.localChanged && !r.serverChanged);
+        QCOMPARE(statusTitle(r.status), QStringLiteral("Synced"));
+        QCOMPARE(statusStateProperty(r.status), QStringLiteral("synced"));
+    }
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV2;
+        input.observedServerSha256 = serverV1;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::LocalChanged);
+        QVERIFY(r.localChanged && !r.serverChanged);
+        QCOMPARE(statusTitle(r.status), QStringLiteral("Changes here to upload"));
+        QCOMPARE(statusStateProperty(r.status), QStringLiteral("pending"));
+    }
+    {
+        // Unsaved in-memory edits count as locally changed even when on-disk hash still matches
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV1;
+        input.observedServerSha256 = serverV1;
+        input.hasUnsavedChanges = true;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::LocalChanged);
+        QVERIFY(r.localChanged && !r.serverChanged);
+    }
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV1;
+        input.observedServerSha256 = serverV2;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::ServerChanged);
+        QVERIFY(!r.localChanged && r.serverChanged);
+        QCOMPARE(statusTitle(r.status), QStringLiteral("Newer version on the server"));
+        QCOMPARE(statusStateProperty(r.status), QStringLiteral("pending"));
+    }
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV2;
+        input.observedServerSha256 = serverV2;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::BothChanged);
+        QVERIFY(r.localChanged && r.serverChanged);
+        QCOMPARE(statusTitle(r.status), QStringLiteral("Changes on both sides, will be merged"));
+        QCOMPARE(statusStateProperty(r.status), QStringLiteral("pending"));
+    }
+    {
+        // Server changed + unsaved local edit -> BothChanged
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV1;
+        input.observedServerSha256 = serverV2;
+        input.hasUnsavedChanges = true;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::BothChanged);
+        QVERIFY(r.localChanged && r.serverChanged);
+    }
+
+    // 2. Upload-only targets never report a server change
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV1;
+        input.observedServerSha256 = serverV2;
+        input.canCheckServer = false;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::Synced);
+        QVERIFY(!r.serverChanged);
+    }
+
+    // 3. Problem and action states
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV1;
+        input.hasError = true;
+        input.serverUnreachable = true;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::ServerUnreachable);
+        QCOMPARE(statusTitle(r.status), QStringLiteral("Server not reachable"));
+        QCOMPARE(statusStateProperty(r.status), QStringLiteral("offline"));
+    }
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV1;
+        input.hasError = true;
+        input.serverFileMissing = true;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::ServerFileMissing);
+        QCOMPARE(statusTitle(r.status), QStringLiteral("Server file missing"));
+        QCOMPARE(statusStateProperty(r.status), QStringLiteral("error"));
+    }
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV1;
+        input.needsApproval = true;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::NeedsApproval);
+        QCOMPARE(statusTitle(r.status), QStringLiteral("Needs approval"));
+        QCOMPARE(statusStateProperty(r.status), QStringLiteral("attention"));
+    }
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
+        input.currentLocalSha256 = localV1;
+        input.hasError = true;
+        input.needsUser = true;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::NeedsUser);
+        QCOMPARE(statusTitle(r.status), QStringLiteral("Action needed"));
+        QCOMPARE(statusStateProperty(r.status), QStringLiteral("attention"));
+    }
+}
+
+void TestModernGui::testSyncDetailedStatusStates()
+{
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("status-states-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("status-states-local.kdbx"));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("Initial")));
+    auto db = createSyncDatabase(localPath, QStringLiteral("Initial"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, false);
+    auto commands = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    commands.replace(QStringLiteral("cp \\\""), QStringLiteral("download \\\""));
+    commands.replace(QStringLiteral("cp {"), QStringLiteral("upload {"));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, commands);
+    QVERIFY(db->save());
+
+    std::atomic<int> commandsStarted{0};
+    QSemaphore gate;
+    int commandsHandled = 0;
+    std::function<void()> duringNextCommand;
+    QTimer commandWatch;
+    connect(&commandWatch, &QTimer::timeout, this, [&] {
+        if (commandsStarted > commandsHandled) {
+            ++commandsHandled;
+            if (const auto action = std::exchange(duringNextCommand, {})) {
+                action();
+            }
+            gate.release();
+        }
+    });
+    commandWatch.start(5);
+    RemoteHandler::setRemoteProcessFunc([&, serverPath](QObject* parent) {
+        ++commandsStarted;
+        gate.tryAcquire(1, 10000);
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, serverPath, serverPath));
+    });
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(syncButton && syncMenu && timer && pages && entries);
+
+    const auto openSyncMenuCard = [&]() {
+        QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+        auto* title = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
+        auto* detail = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardDetail"));
+        auto* note = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardRemoteNote"));
+        auto* row = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Server"));
+        return std::tuple{title, detail, note, row};
+    };
+
+    // 1. Manual sync with auto-sync OFF -> Synced + "as of the last check", no extra background calls
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    const int callsAfterManualSync = commandsStarted.load();
+    QTest::qWait(150);
+    QCOMPARE(commandsStarted.load(), callsAfterManualSync);
+    {
+        auto [title, detail, note, row] = openSyncMenuCard();
+        QVERIFY(title && detail && note && row);
+        QCOMPARE(title->text(), QStringLiteral("Synced"));
+        QVERIFY(note->text().contains(QStringLiteral("as of the last check")));
+        QVERIFY(note->text().contains(QStringLiteral("Automatic sync is off")));
+    }
+
+    // 2. Unsaved local change -> Changes here to upload
+    auto openDb = GuiFrontendHost::activeHost()->activeDatabase();
+    QVERIFY(openDb);
+    {
+        auto* e = new Entry;
+        e->setUuid(QUuid::createUuid());
+        e->setTitle(QStringLiteral("Unsaved Local"));
+        e->setGroup(openDb->rootGroup());
+    }
+    QVERIFY(openDb->isModified());
+    QMetaObject::invokeMethod(m_window.get(), "updateSyncUi", Qt::DirectConnection);
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
+    {
+        auto [title, detail, note, row] = openSyncMenuCard();
+        QVERIFY(title && detail && row);
+        QCOMPARE(title->text(), QStringLiteral("Changes here to upload"));
+        QVERIFY(detail->text().contains(QStringLiteral("Unsaved local changes")));
+        QVERIFY(row->text().contains(QStringLiteral("Changes here to upload")));
+    }
+
+    // Sync to return to clean Synced baseline (saves + uploads)
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    // 3. Enable automatic sync, modify server, and trigger postponed sync -> Newer version on the server
+    allowAutomaticSync(localPath);
+    lockWindow();
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY(entries->count() >= 1);
+    timer->stop();
+
+    QVERIFY(addEntryToFile(serverPath, QStringLiteral("Server Newer Entry")));
+
+    // First verify ClassicBridge::syncWithRemote directly returns serverSha256 on Postponed
+    {
+        const auto rec = RemoteSyncState::loadForDatabase(localPath).profiles.value(QStringLiteral("Server"));
+        ClassicBridge::AutomaticSync automatic;
+        automatic.localSha256 = rec.syncedFileSha256;
+        automatic.serverSha256 = rec.serverFileSha256;
+        automatic.mayMerge = [] { return false; };
+        const auto res = ClassicBridge::syncWithRemote(
+            m_window.get(),
+            GuiFrontendHost::activeHost()->activeDatabase(),
+            QStringLiteral("Server"),
+            [](QString*) { return false; },
+            {},
+            {},
+            automatic);
+        QVERIFY(!res.success);
+        QCOMPARE(res.problem, ClassicBridge::SyncProblem::Postponed);
+        QCOMPARE(res.serverSha256, RemoteSyncState::computeFileSha256(serverPath));
+    }
+
+    // Now exercise live automatic sync postponed by opening the editor during download
+    const auto openEditor = [&] {
+        entries->setCurrentRow(0);
+        QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton")));
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        QVERIFY(m_window->findChild<EntryEditorWidget*>());
+    };
+    const auto closeEditor = [&] {
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        if (editor) {
+            editor->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+            QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+        }
+    };
+
+    const int beforePostponed = commandsStarted.load();
+    duringNextCommand = [&] { openEditor(); };
+    timer->start(0);
+    QTRY_COMPARE(commandsStarted.load(), beforePostponed + 1);
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("Server newer")));
+    {
+        auto [title, detail, note, row] = openSyncMenuCard();
+        QVERIFY(title && detail && row);
+        QCOMPARE(title->text(), QStringLiteral("Newer version on the server"));
+        QVERIFY(row->text().contains(QStringLiteral("Newer version on the server")));
+    }
+
+    // 4. While server is newer, make an unsaved local change -> Changes on both sides, will be merged
+    openDb = GuiFrontendHost::activeHost()->activeDatabase();
+    {
+        auto* e = new Entry;
+        e->setUuid(QUuid::createUuid());
+        e->setTitle(QStringLiteral("Both Sides Local"));
+        e->setGroup(openDb->rootGroup());
+    }
+    QVERIFY(openDb->isModified());
+    QMetaObject::invokeMethod(m_window.get(), "updateSyncUi", Qt::DirectConnection);
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("Merge needed")));
+    {
+        auto [title, detail, note, row] = openSyncMenuCard();
+        QVERIFY(title && detail && row);
+        QCOMPARE(title->text(), QStringLiteral("Changes on both sides, will be merged"));
+        QVERIFY(detail->text().contains(QStringLiteral("Unsaved local changes")));
+        QVERIFY(row->text().contains(QStringLiteral("Changes on both sides")));
+    }
+
+    // Save locally via UI -> still Changes on both sides, will be merged (with saved detail)
+    auto* saveButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(saveButton);
+    saveButton->setEnabled(true);
+    saveButton->click();
+    QTRY_VERIFY(!openDb->isModified());
+    {
+        auto [title, detail, note, row] = openSyncMenuCard();
+        QVERIFY(title && detail && row);
+        QCOMPARE(title->text(), QStringLiteral("Changes on both sides, will be merged"));
+        QVERIFY(detail->text().contains(QStringLiteral("Saved local changes")));
+    }
+
+    // Close editor and run sync -> merges both sides and returns to Synced
+    closeEditor();
+    timer->stop();
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QVERIFY(entryTitlesInFile(serverPath).contains(QStringLiteral("Server Newer Entry")));
+    QVERIFY(entryTitlesInFile(serverPath).contains(QStringLiteral("Both Sides Local")));
+
+    // 5. Needs approval state in button, status card, and target row
+    openDb = GuiFrontendHost::activeHost()->activeDatabase();
+    auto modifiedCommands = openDb->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    modifiedCommands.replace(QStringLiteral("download "), QStringLiteral("download-changed "));
+    openDb->metadata()->customData()->set(CustomData::RemoteProgramSettings, modifiedCommands);
+    QVERIFY(openDb->save());
+    lockWindow();
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("attention"));
+    QCOMPARE(syncButton->text(), QStringLiteral("Needs approval"));
+    {
+        auto [title, detail, note, row] = openSyncMenuCard();
+        QVERIFY(title && row);
+        QCOMPARE(title->text(), QStringLiteral("Needs approval"));
+        QVERIFY(row->text().contains(QStringLiteral("Needs approval")));
+    }
+
+    // 6. Upload-only target (custom command without download) shows NO server state
+    lockWindow();
+    const auto uploadOnlyPath = m_dir.filePath(QStringLiteral("upload-only-local.kdbx"));
+    const auto uploadDestPath = m_dir.filePath(QStringLiteral("upload-only-dest.kdbx"));
+    auto uploadDb = createSyncDatabase(uploadOnlyPath, QStringLiteral("Upload Entry"));
+    QVERIFY(uploadDb);
+    {
+        RemoteSettings remoteSettings(uploadDb);
+        auto* params = new RemoteParams;
+        params->name = QStringLiteral("UploadOnly");
+        params->uploadCommand = QStringLiteral("upload {DB_PATH}");
+        params->uploadTimeoutMsec = 5000;
+        remoteSettings.addRemoteParams(params);
+        remoteSettings.saveSettings();
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
+    QVERIFY(uploadDb->save());
+    RemoteHandler::setRemoteProcessFunc([uploadDestPath](QObject* parent) {
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, QString(), uploadDestPath));
+    });
+
+    m_window->openDatabase(uploadOnlyPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    const auto uploadRec =
+        RemoteSyncState::loadForDatabase(uploadOnlyPath).profiles.value(QStringLiteral("UploadOnly"));
+    QVERIFY(uploadRec.serverFileSha256.isEmpty());
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* uploadTitle = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
+    auto* uploadDetail = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardDetail"));
+    auto* uploadNote = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardRemoteNote"));
+    QVERIFY(uploadTitle && uploadDetail && uploadNote);
+    QCOMPARE(uploadTitle->text(), QStringLiteral("Synced"));
+    QVERIFY(!uploadDetail->text().contains(QStringLiteral("server"), Qt::CaseInsensitive));
+    QVERIFY(!uploadNote->text().contains(QStringLiteral("server"), Qt::CaseInsensitive));
+    QVERIFY(uploadNote->text().contains(QStringLiteral("only uploads")));
+}
+
+void TestModernGui::testSyncServerFileMissing()
+{
+    START_SSH_SERVER();
+    const auto cleanup = qScopeGuard([] { config()->remove(Config::GUI_RemoteSyncState); });
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("missing-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("missing-local.kdbx"));
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("On server")));
+    auto db = createSyncDatabase(localPath, QStringLiteral("On desktop"));
+    QVERIFY(db);
+    addSyncTarget(db, serverPath, true);
+    QVERIFY(db->save());
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && syncMenu && pages);
+
+    // First sync confirms host and establishes synced state
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("synced"), 10000);
+
+    // Remove the file on the server -> SftpConnection detects SSH_FX_NO_SUCH_FILE -> ServerFileMissing
+    QVERIFY(QFile::remove(serverPath));
+    const auto directResult = ClassicBridge::syncWithRemote(m_window.get(),
+                                                            GuiFrontendHost::activeHost()->activeDatabase(),
+                                                            QStringLiteral("Server"),
+                                                            [](QString*) { return false; });
+    QVERIFY(!directResult.success);
+    QCOMPARE(directResult.problem, ClassicBridge::SyncProblem::ServerFileMissing);
+
+    syncButton->click();
+    QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("error"), 10000);
+    QCOMPARE(syncButton->text(), QStringLiteral("Server file missing"));
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* cardTitle = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
+    auto* targetRow = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Server"));
+    QVERIFY(cardTitle && targetRow);
+    QCOMPARE(cardTitle->text(), QStringLiteral("Server file missing"));
+    QVERIFY(targetRow->text().contains(QStringLiteral("Server file missing")));
+
+    // Stop SSH server -> Server not reachable
+    m_sshServer.reset();
+    syncButton->click();
+    QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("offline"), 10000);
+    QCOMPARE(syncButton->text(), QStringLiteral("Server not reachable"));
+}
+
+void TestModernGui::testSyncChangeListPrivacyAndSafety()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 7, 1), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("changes-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("changes-local.kdbx"));
+    const auto otherPath = m_dir.filePath(QStringLiteral("changes-other.kdbx"));
+
+    const QUuid sharedUuid = QUuid::createUuid();
+    const QUuid deletedUuid = QUuid::createUuid();
+
+    // Base database with Shared Entry + To Delete + Remote target (Synchronize mode so deletions merge)
+    auto localDb = QSharedPointer<Database>::create();
+    QVERIFY(localDb->setKey(m_key));
+    localDb->rootGroup()->setMergeMode(Group::Synchronize);
+    {
+        auto* shared = new Entry;
+        shared->setUuid(sharedUuid);
+        shared->setTitle(QStringLiteral("Shared Account"));
+        shared->setUsername(QStringLiteral("old-user"));
+        shared->setGroup(localDb->rootGroup());
+
+        auto* toDelete = new Entry;
+        toDelete->setUuid(deletedUuid);
+        toDelete->setTitle(QStringLiteral("Obsolete Login"));
+        toDelete->setGroup(localDb->rootGroup());
+    }
+    addSyncTarget(localDb, serverPath, false);
+    QString err;
+    QVERIFY2(localDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(localPath, serverPath));
+
+    // Advance clock so server modifications and deletions win cleanly
+    clock->advanceSecond(60);
+
+    // Mutate server copy: add HTML-titled entry, modify Shared Account, delete Obsolete Login, add secret custom data
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+
+        auto* htmlEntry = new Entry;
+        htmlEntry->setUuid(QUuid::createUuid());
+        htmlEntry->setTitle(QStringLiteral("<b>Bank & Trust</b>"));
+        htmlEntry->setGroup(serverDb.rootGroup());
+
+        auto* shared = serverDb.rootGroup()->findEntryByUuid(sharedUuid);
+        QVERIFY(shared);
+        shared->setUsername(QStringLiteral("updated-user"));
+
+        auto* obsolete = serverDb.rootGroup()->findEntryByUuid(deletedUuid);
+        QVERIFY(obsolete);
+        delete obsolete;
+
+        serverDb.metadata()->customData()->set(QStringLiteral("SecretPluginKey"),
+                                               QStringLiteral("SUPER_SECRET_CUSTOM_VALUE_12345"));
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    // Also add a new local entry so both pushed and pulled changes are verified
+    {
+        Database localMut;
+        QVERIFY2(localMut.open(localPath, m_key, &err), qPrintable(err));
+        auto* localNew = new Entry;
+        localNew->setUuid(QUuid::createUuid());
+        localNew->setTitle(QStringLiteral("Local New Entry"));
+        localNew->setGroup(localMut.rootGroup());
+        QVERIFY2(localMut.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    QVERIFY(createSyncDatabase(otherPath, QStringLiteral("Other Vault Entry")));
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && syncMenu && pages);
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    GuiFrontendHost::activeHost()->activeDatabase()->rootGroup()->setMergeMode(Group::Synchronize);
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    // 1. Inspect change list in sync menu: plain text, accurate items, zero custom-data leakage
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* changesHeader = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesHeader"));
+    auto* changesList = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList"));
+    auto* cardDetail = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardDetail"));
+    QVERIFY(changesHeader && changesList && cardDetail);
+    QCOMPARE(changesHeader->textFormat(), Qt::PlainText);
+    QCOMPARE(changesList->textFormat(), Qt::PlainText);
+    const QString headerText = changesHeader->text();
+    const QString listText = changesList->text();
+    QVERIFY2(headerText.contains(QStringLiteral("2 added")), qPrintable(headerText + QStringLiteral(" | ") + listText));
+    QVERIFY2(headerText.contains(QStringLiteral("1 changed")),
+             qPrintable(headerText + QStringLiteral(" | ") + listText));
+    QVERIFY2(headerText.contains(QStringLiteral("1 deleted")),
+             qPrintable(headerText + QStringLiteral(" | ") + listText));
+    QVERIFY(listText.contains(QStringLiteral("Added (received): <b>Bank & Trust</b>")));
+    QVERIFY(listText.contains(QStringLiteral("Added (sent): Local New Entry")));
+    QVERIFY(listText.contains(QStringLiteral("Changed (received): Shared Account")));
+    QVERIFY(listText.contains(QStringLiteral("Deleted (received): Obsolete Login")));
+
+    // Custom data key and value MUST NEVER appear anywhere in UI or tooltip
+    QVERIFY(!listText.contains(QStringLiteral("SUPER_SECRET_CUSTOM_VALUE_12345")));
+    QVERIFY(!listText.contains(QStringLiteral("SecretPluginKey")));
+    QVERIFY(!cardDetail->text().contains(QStringLiteral("SUPER_SECRET_CUSTOM_VALUE_12345")));
+    QVERIFY(!syncButton->toolTip().contains(QStringLiteral("SUPER_SECRET_CUSTOM_VALUE_12345")));
+
+    // 2. Entry titles and custom data values MUST NEVER be persisted to Config
+    const QString persistedJson = config()->get(Config::GUI_RemoteSyncState).toString();
+    QVERIFY(!persistedJson.contains(QStringLiteral("Bank & Trust")));
+    QVERIFY(!persistedJson.contains(QStringLiteral("Local New Entry")));
+    QVERIFY(!persistedJson.contains(QStringLiteral("Shared Account")));
+    QVERIFY(!persistedJson.contains(QStringLiteral("Obsolete Login")));
+    QVERIFY(!persistedJson.contains(QStringLiteral("SUPER_SECRET_CUSTOM_VALUE_12345")));
+
+    // 3. Locking MUST clear in-memory change list and menu widgets immediately
+    lockWindow();
+    QVERIFY(syncMenu->actions().isEmpty());
+    QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList")) == nullptr);
+
+    // Reopening the database MUST NOT show the cleared change list
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList")) == nullptr);
+
+    // 4. Switching to another database clears any active sync change list
+    QVERIFY(addEntryToFile(serverPath, QStringLiteral("Switch Test Entry")));
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList")) != nullptr);
+
+    m_window->openDatabase(otherPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(syncMenu->actions().isEmpty());
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList")) == nullptr);
+}
+
+void TestModernGui::testSyncChangeListRecycledIsDeleted()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 7, 2), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("recycle-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("recycle-local.kdbx"));
+    const QUuid bankUuid = QUuid::createUuid();
+    const QUuid localDeleteUuid = QUuid::createUuid();
+    const QUuid alreadyRecycledUuid = QUuid::createUuid();
+
+    // Default merge mode (Group::KeepNewer) with no Recycle Bin initially on either side
+    auto localDb = QSharedPointer<Database>::create();
+    QVERIFY(localDb->setKey(m_key));
+    QCOMPARE(localDb->rootGroup()->mergeMode(), Group::KeepNewer);
+    {
+        auto* bank = new Entry;
+        bank->setUuid(bankUuid);
+        bank->setTitle(QStringLiteral("Bank"));
+        bank->setGroup(localDb->rootGroup());
+
+        auto* localDel = new Entry;
+        localDel->setUuid(localDeleteUuid);
+        localDel->setTitle(QStringLiteral("Local Trash"));
+        localDel->setGroup(localDb->rootGroup());
+
+        auto* recycled = new Entry;
+        recycled->setUuid(alreadyRecycledUuid);
+        recycled->setTitle(QStringLiteral("Already Binned"));
+        recycled->setGroup(localDb->rootGroup());
+    }
+    addSyncTarget(localDb, serverPath, false);
+    QString err;
+    QVERIFY2(localDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(localPath, serverPath));
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && syncMenu && pages);
+
+    // 1. Recycle "Bank" on the server copy (creates Recycle Bin on server only) and modify it at the same time
+    clock->advanceSecond(60);
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        auto* bank = serverDb.rootGroup()->findEntryByUuid(bankUuid);
+        QVERIFY(bank);
+        bank->setUsername(QStringLiteral("updated-before-delete"));
+        serverDb.recycleEntry(bank);
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* changesHeader = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesHeader"));
+    auto* changesList = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList"));
+    QVERIFY(changesHeader && changesList);
+    QVERIFY2(changesHeader->text().contains(QStringLiteral("1 deleted")), qPrintable(changesHeader->text()));
+    QVERIFY2(!changesHeader->text().contains(QStringLiteral("added")), qPrintable(changesHeader->text()));
+    QVERIFY2(!changesHeader->text().contains(QStringLiteral("changed")), qPrintable(changesHeader->text()));
+    QCOMPARE(changesList->text(), QStringLiteral("Deleted (received): Bank"));
+
+    // 2. Recycle an entry locally (creating a local Recycle Bin) and push to server
+    clock->advanceSecond(60);
+    {
+        auto openDb = GuiFrontendHost::activeHost()->activeDatabase();
+        auto* localDel = openDb->rootGroup()->findEntryByUuid(localDeleteUuid);
+        QVERIFY(localDel);
+        openDb->recycleEntry(localDel);
+        auto* alreadyRecycled = openDb->rootGroup()->findEntryByUuid(alreadyRecycledUuid);
+        QVERIFY(alreadyRecycled);
+        openDb->recycleEntry(alreadyRecycled);
+        QVERIFY2(openDb->save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    changesHeader = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesHeader"));
+    changesList = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList"));
+    QVERIFY(changesHeader && changesList);
+    QVERIFY2(changesHeader->text().contains(QStringLiteral("2 deleted")), qPrintable(changesHeader->text()));
+    QVERIFY2(!changesList->text().contains(QStringLiteral("Recycle Bin")), qPrintable(changesList->text()));
+    QVERIFY(changesList->text().contains(QStringLiteral("Deleted (sent): Local Trash")));
+    QVERIFY(changesList->text().contains(QStringLiteral("Deleted (sent): Already Binned")));
+
+    // 3. Modifying an already-recycled entry is reported as Changed, not Deleted
+    clock->advanceSecond(60);
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        auto* alreadyRecycled = serverDb.rootGroup()->findEntryByUuid(alreadyRecycledUuid);
+        QVERIFY(alreadyRecycled);
+        alreadyRecycled->setUsername(QStringLiteral("changed-in-bin"));
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    changesHeader = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesHeader"));
+    changesList = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList"));
+    QVERIFY(changesHeader && changesList);
+    QVERIFY2(changesHeader->text().contains(QStringLiteral("1 changed")), qPrintable(changesHeader->text()));
+    QVERIFY2(!changesHeader->text().contains(QStringLiteral("deleted")), qPrintable(changesHeader->text()));
+    QCOMPARE(changesList->text(), QStringLiteral("Changed (received): Already Binned"));
+}
+
+void TestModernGui::testSyncChangeListPersistsAcrossNoOpAutoSync()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 7, 3), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("auto-persist-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("auto-persist-local.kdbx"));
+
+    auto db = createSyncDatabase(localPath, QStringLiteral("Bank"));
+    addSyncTarget(db, serverPath, false);
+    QString err;
+    QVERIFY2(db->save(Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(localPath, serverPath));
+    allowAutomaticSync(localPath);
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && syncMenu && timer && pages);
+
+    // First auto-sync pulls "From phone"
+    clock->advanceSecond(60);
+    QVERIFY(addEntryToFile(serverPath, QStringLiteral("From phone")));
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY_WITH_TIMEOUT(entryTitlesInFile(localPath).contains(QStringLiteral("From phone")), 10000);
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* changesHeader = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesHeader"));
+    auto* changesList = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList"));
+    QVERIFY(changesHeader && changesList);
+    QCOMPARE(changesHeader->text(), QStringLiteral("Last sync changes (just now) · 1 added"));
+    QCOMPARE(changesList->text(), QStringLiteral("Added (received): From phone"));
+
+    // 10 minutes later, an automatic sync that finds no changes MUST keep the last change list with its own age
+    clock->advanceSecond(600);
+    timer->start(0);
+    QTRY_COMPARE_WITH_TIMEOUT(
+        RemoteSyncState::loadForDatabase(localPath).profiles.value(QStringLiteral("Server")).lastSyncEpochSec,
+        clock->currentDateTimeUtc().toSecsSinceEpoch(),
+        10000);
+
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    changesHeader = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesHeader"));
+    changesList = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList"));
+    QVERIFY(changesHeader && changesList);
+    QCOMPARE(changesHeader->text(), QStringLiteral("Last sync changes (10m ago) · 1 added"));
+    QCOMPARE(changesList->text(), QStringLiteral("Added (received): From phone"));
+
+    // Locking still clears the list immediately
+    lockWindow();
+    QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList")) == nullptr);
+}
+
+void TestModernGui::testSyncChangeListDownloadOnlyTarget()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 7, 4), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("dlonly-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("dlonly-local.kdbx"));
+
+    auto db = createSyncDatabase(localPath, QStringLiteral("Bank"));
+    {
+        RemoteSettings remoteSettings(db);
+        auto* params = new RemoteParams;
+        params->name = QStringLiteral("ReadOnly");
+        params->downloadCommand = QStringLiteral("cp \"%1\" {TEMP_DATABASE}").arg(serverPath);
+        params->downloadTimeoutMsec = 10000;
+        remoteSettings.addRemoteParams(params);
+        remoteSettings.saveSettings();
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
+    QString err;
+    QVERIFY2(db->save(Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(localPath, serverPath));
+
+    // Add a local-only entry that can never be uploaded to this target
+    clock->advanceSecond(60);
+    QVERIFY(addEntryToFile(localPath, QStringLiteral("Only here")));
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && syncMenu && pages);
+
+    // 1. Server unchanged: no change list, and outcome is not "pushed"
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    QCOMPARE(RemoteSyncState::loadForDatabase(localPath).profiles.value(QStringLiteral("ReadOnly")).lastOutcome,
+             QStringLiteral("up_to_date"));
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList")) == nullptr);
+    QVERIFY(!entryTitlesInFile(serverPath).contains(QStringLiteral("Only here")));
+
+    // 2. Server adds an entry: only the received entry is listed, never "Only here"
+    clock->advanceSecond(60);
+    QVERIFY(addEntryToFile(serverPath, QStringLiteral("From server")));
+    syncButton->click();
+    QTRY_COMPARE(RemoteSyncState::loadForDatabase(localPath).profiles.value(QStringLiteral("ReadOnly")).lastOutcome,
+                 QStringLiteral("pulled"));
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* changesHeader = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesHeader"));
+    auto* changesList = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList"));
+    QVERIFY(changesHeader && changesList);
+    QCOMPARE(changesHeader->text(), QStringLiteral("Last sync changes (just now) · 1 added"));
+    QCOMPARE(changesList->text(), QStringLiteral("Added (received): From server"));
+    QVERIFY(!entryTitlesInFile(serverPath).contains(QStringLiteral("Only here")));
+}
+
+void TestModernGui::testSyncChangeListSanitizesFormatAndSurrogates()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 7, 5), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("sanitize-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("sanitize-local.kdbx"));
+
+    auto db = createSyncDatabase(localPath, QStringLiteral("Base"));
+    addSyncTarget(db, serverPath, false);
+    QString err;
+    QVERIFY2(db->save(Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(localPath, serverPath));
+
+    clock->advanceSecond(60);
+    const QString bidiTitle = QStringLiteral("Safe\u202E\u200BLabel");
+    const QString emojiTitle = QString(59, QLatin1Char('A')) + QString::fromUcs4(U"\U0001F511") + QLatin1Char('B');
+    const QString emptyAfterSanitize = QStringLiteral("\u202E \u200B\x07");
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        for (const auto& title : {bidiTitle, emojiTitle, emptyAfterSanitize}) {
+            auto* entry = new Entry;
+            entry->setUuid(QUuid::createUuid());
+            entry->setTitle(title);
+            entry->setGroup(serverDb.rootGroup());
+        }
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && syncMenu && pages);
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* changesList = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList"));
+    QVERIFY(changesList);
+    const QString listText = changesList->text();
+
+    // Invisible Other_Format characters (BiDi overrides, zero-width spaces) are stripped
+    for (const QChar ch : listText) {
+        QVERIFY2(ch.category() != QChar::Other_Format, qPrintable(QString::number(ch.unicode(), 16)));
+    }
+    // Truncation keeps the full supplementary emoji code point intact (no lone surrogates)
+    for (int i = 0; i < listText.size(); ++i) {
+        if (listText.at(i).isHighSurrogate()) {
+            QVERIFY(i + 1 < listText.size() && listText.at(i + 1).isLowSurrogate());
+            ++i;
+        } else {
+            QVERIFY(!listText.at(i).isLowSurrogate());
+        }
+    }
+    QVERIFY(listText.contains(QStringLiteral("Added (received): SafeLabel")));
+    const QString expectedTruncated = QString(59, QLatin1Char('A')) + QString::fromUcs4(U"\U0001F511") + QChar(0x2026);
+    QVERIFY2(listText.contains(QStringLiteral("Added (received): ") + expectedTruncated), qPrintable(listText));
+    QVERIFY2(listText.contains(QStringLiteral("Added (received): (Untitled entry)")), qPrintable(listText));
 }
 
 #include "TestModernGui.moc"

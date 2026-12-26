@@ -29,14 +29,19 @@ struct RemoteParams;
 
 namespace RemoteSyncState
 {
-    enum class SyncVisualState
+    enum class TargetStatus
     {
-        NoProfiles,
-        Syncing,
-        Error,
-        LocalPending,
         NeverSynced,
-        Synced
+        Synced,
+        LocalChanged,
+        ServerChanged,
+        BothChanged,
+        ServerUnreachable,
+        ServerFileMissing,
+        NeedsApproval,
+        NeedsUser,
+        Error,
+        Syncing
     };
 
     struct ProfileRecord
@@ -46,6 +51,30 @@ namespace RemoteSyncState
         QString lastOutcome;
         // The server file at the last sync. If neither file changed since, an automatic sync has nothing to merge.
         QString serverFileSha256;
+    };
+
+    struct TargetStatusInput
+    {
+        ProfileRecord record;
+        QString currentLocalSha256;
+        /// Latest SHA-256 seen on the server during this session (in-memory only; empty if unchecked or upload-only)
+        QString observedServerSha256;
+        bool hasUnsavedChanges = false;
+        /// False for upload-only targets (custom commands without download); they never have a server state
+        bool canCheckServer = true;
+        bool isSyncing = false;
+        bool needsApproval = false;
+        bool hasError = false;
+        bool serverUnreachable = false;
+        bool serverFileMissing = false;
+        bool needsUser = false;
+    };
+
+    struct TargetStatusResult
+    {
+        TargetStatus status = TargetStatus::NeverSynced;
+        bool localChanged = false;
+        bool serverChanged = false;
     };
 
     struct DatabaseRecord
@@ -71,6 +100,11 @@ namespace RemoteSyncState
     /// run any program. Someone else who changes the database must not start such a command, so automatic sync only
     /// runs while this value is the one that the user allowed on this computer.
     QString approvalFor(const RemoteParams& params, const QSharedPointer<Database>& db);
+
+    /// Single source of truth for sync target status across button, status card, and target rows.
+    TargetStatusResult evaluateTargetStatus(const TargetStatusInput& input);
+    QString statusStateProperty(TargetStatus status);
+    QString statusTitle(TargetStatus status);
 
     QString outcomeCode(bool localChanged, bool remoteChanged, bool uploaded);
     QString formatOutcomeText(const QString& outcome);

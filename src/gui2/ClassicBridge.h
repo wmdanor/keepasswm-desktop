@@ -20,9 +20,11 @@
 
 #include "config-keepassx.h"
 
+#include <QList>
 #include <QSharedPointer>
 #include <QString>
 #include <QStringList>
+#include <QUuid>
 
 #include <functional>
 #include <optional>
@@ -42,10 +44,44 @@ namespace ClassicBridge
         /// Nothing special: either no error, or one that errorMessage explains
         None,
         ServerUnreachable,
+        /// The configured database file does not exist on the server
+        ServerFileMissing,
         /// Only a sync started by the user can continue, because it has to ask something
         NeedsUser,
         /// A merge would have disturbed the user, so nothing was changed. Try again later.
         Postponed
+    };
+
+    /// Safe in-memory summary of one merged entry or group change. Never persisted to config and never holds
+    /// custom-data values or raw Merger::Change::details().
+    struct SyncChange
+    {
+        enum class Action
+        {
+            Added,
+            Changed,
+            Deleted
+        };
+
+        enum class Direction
+        {
+            Pulled,
+            Pushed,
+            Both
+        };
+
+        Action action = Action::Changed;
+        Direction direction = Direction::Pulled;
+        bool isGroup = false;
+        QString label;
+        QUuid uuid;
+    };
+
+    struct RemoteTargetInfo
+    {
+        QString name;
+        bool canDownload = false;
+        QString approval;
     };
 
     struct RemoteSyncResult
@@ -60,8 +96,10 @@ namespace ClassicBridge
         SyncProblem problem = SyncProblem::None;
         /// The database file, if this sync saved it
         QString savedLocalSha256;
-        /// The file that this sync left on the server. Empty if unknown.
+        /// The file that this sync saw or left on the server. Empty if unknown or upload-only.
         QString serverSha256;
+        /// Safe in-memory list of entries/groups added, changed, or deleted during this sync.
+        QList<SyncChange> changes;
     };
 
     /// Set for a sync that the user did not start. It never asks anything.
@@ -95,6 +133,7 @@ namespace ClassicBridge
     QSharedPointer<Database> runImportWizard(QWidget* parent);
 
     QStringList remoteSyncProfileNames(const QSharedPointer<Database>& db);
+    QList<RemoteTargetInfo> remoteSyncTargets(const QSharedPointer<Database>& db);
     /// RemoteSyncState::approvalFor() of the target with this name, or empty if there is none
     QString remoteSyncApproval(const QSharedPointer<Database>& db, const QString& profileName);
     QSharedPointer<Database> promptUnlockDatabase(QWidget* parent, const QString& filePath, const QString& title = {});

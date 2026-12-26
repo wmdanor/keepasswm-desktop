@@ -1251,8 +1251,12 @@ namespace ModernTheme
             QLabel#syncCardStateLabel[syncState="synced"] {
                 color: %8;
             }
-            QLabel#syncCardStateLabel[syncState="pending"] {
+            QLabel#syncCardStateLabel[syncState="pending"],
+            QLabel#syncCardStateLabel[syncState="attention"] {
                 color: %9;
+            }
+            QLabel#syncCardStateLabel[syncState="offline"] {
+                color: %4;
             }
             QLabel#syncCardStateLabel[syncState="syncing"] {
                 color: %7;
@@ -1283,6 +1287,21 @@ namespace ModernTheme
             QLabel#syncCardRemoteNote {
                 color: %5;
                 font-size: 8pt;
+            }
+            QFrame#syncCardChangesDivider {
+                background: %2;
+                border: none;
+                min-height: 1px;
+                max-height: 1px;
+            }
+            QLabel#syncCardChangesHeader {
+                color: %4;
+                font-size: 8pt;
+                font-weight: 600;
+            }
+            QLabel#syncCardChangesList {
+                color: %3;
+                font-size: 8.5pt;
             }
         )")
                                  .arg(c.cardBg.name(),

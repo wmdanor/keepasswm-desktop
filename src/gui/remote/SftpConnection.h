@@ -69,6 +69,8 @@ public:
 
     /// Why the last step failed: the server could not be reached or stopped answering
     bool isServerUnreachable() const;
+    /// Why the last step failed: the configured database file was not found on the server
+    bool isFileMissing() const;
     /// Why open() failed: the user has to confirm the server first
     bool needsConfirmation() const;
 

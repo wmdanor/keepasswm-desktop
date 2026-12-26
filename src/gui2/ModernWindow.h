@@ -195,7 +195,10 @@ private:
     void updateSyncButtonsEnabled();
     void updateSyncTargets();
     QString displayedSyncTarget() const;
-    QString remoteSyncNote() const;
+    QString activeDisplaySyncTarget() const;
+    RemoteSyncState::TargetStatusResult evaluateSyncStatus(const QString& profileName, bool forTargetRow = false) const;
+    QString remoteSyncNote(const QString& profileName, const RemoteSyncState::ProfileRecord& record) const;
+    void clearSyncRuntimeState();
     void scheduleAutoSync(int delayMs);
     void scheduleAutoSyncAfterChange();
     void runAutoSync();
@@ -450,8 +453,20 @@ private:
     QMenu* m_recentMenu = nullptr;
     QMenu* m_exportMenu = nullptr;
     QStringList m_remoteSyncProfiles;
+    QMap<QString, bool> m_remoteSyncCanDownload;
+    QMap<QString, QString> m_remoteSyncApprovals;
     RemoteSyncState::DatabaseRecord m_syncRecord;
+    QString m_syncContextDbKey;
     QString m_currentDbFileSha256;
+    /// In-memory only (cleared on lock/close/switch): latest server hash observed per target during this session
+    QMap<QString, QString> m_observedServerSha256;
+    struct LastSyncChanges
+    {
+        qint64 epochSec = 0;
+        QList<ClassicBridge::SyncChange> items;
+    };
+    /// In-memory only (cleared on lock/close/switch): safe plain-text summary of the last sync that changed items
+    QMap<QString, LastSyncChanges> m_lastSyncChanges;
     QString m_activeSyncProfile;
     QString m_activeSyncStage;
     QString m_lastSyncError;
