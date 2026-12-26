@@ -155,7 +155,8 @@ jobs:
           fi
 
           # The PR can be closed while this job runs, after the cleanup job has already looked for the release.
-          if [ "$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq .state)" != "open" ]; then
+          PR_STATE="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq .state)"
+          if [ "$PR_STATE" = "closed" ]; then
             if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
               gh release delete "$RELEASE_TAG" --yes --cleanup-tag
             fi
@@ -163,4 +164,7 @@ jobs:
               gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" >/dev/null
             fi
             echo "::notice::PR #${PR_NUMBER} was closed, so its preview was deleted again."
+          elif [ "$PR_STATE" != "open" ]; then
+            echo "::error::Unexpected PR #${PR_NUMBER} state: ${PR_STATE}"
+            exit 1
           fi
