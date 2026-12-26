@@ -153,3 +153,14 @@ jobs:
             gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
               --title "$TITLE" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA" --prerelease
           fi
+
+          # The PR can be closed while this job runs, after the cleanup job has already looked for the release.
+          if [ "$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq .state)" != "open" ]; then
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              gh release delete "$RELEASE_TAG" --yes --cleanup-tag
+            fi
+            if gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" >/dev/null
+            fi
+            echo "::notice::PR #${PR_NUMBER} was closed, so its preview was deleted again."
+          fi

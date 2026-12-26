@@ -7,6 +7,11 @@ on:
   pull_request:
     branches:
       - modern-ui
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - closed
   workflow_dispatch:
 
 concurrency:
@@ -28,6 +33,7 @@ jobs:
       github.repository_owner == 'wmdanor' &&
       github.actor == 'wmdanor' &&
       (github.event_name == 'pull_request' &&
+       github.event.action != 'closed' &&
        github.event.pull_request.head.repo.full_name == github.repository ||
        github.event_name != 'pull_request' && github.ref == 'refs/heads/modern-ui')
     runs-on: ubuntu-24.04
@@ -252,3 +258,37 @@ jobs:
           # Fails if the release exists, so a published stable build is never replaced.
           gh release create "$RELEASE_TAG" "$APP_PATH" "$APP_PATH.zsync" "$APP_PATH.manifest.json" "$APP_PATH.manifest.json.sig" \
             --title "KeePassWM ${RELEASE_TAG}" --notes-file "$NOTES_FILE" --target "$COMMIT_SHA"
+
+  cleanup-pr-preview:
+    name: Cleanup PR Preview Release
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'closed' &&
+      github.repository_owner == 'wmdanor' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Delete temporary PR preview release and tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number: ${PR_NUMBER}"
+            exit 1
+          fi
+          PR_TAG="pr-${PR_NUMBER}"
+          if gh release view "$PR_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY"
+            echo "Deleted temporary PR preview release and tag ${PR_TAG}."
+          else
+            echo "No temporary PR preview release found for ${PR_TAG}."
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null
+            echo "Deleted lingering tag ${PR_TAG}."
+          fi
