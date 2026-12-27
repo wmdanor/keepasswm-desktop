@@ -496,9 +496,7 @@ private:
     QTimer m_syncBannerTimer;
     int m_syncBannerAutoHideMs = 0;
 
-    QFrame* m_syncSplitGroup = nullptr;
     QPushButton* m_syncButton = nullptr;
-    QPushButton* m_syncMenuButton = nullptr;
     QMenu* m_syncMenu = nullptr;
     QFrame* m_syncBanner = nullptr;
 

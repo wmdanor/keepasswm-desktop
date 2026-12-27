@@ -1000,8 +1000,11 @@ int main(int argc, char* argv[])
 
                 RemoteHandler::setRemoteProcessFunc(
                     [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
-                syncBtn->click();
-                pumpUi(120);
+                QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
+                if (auto* syncAction = menu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton"))) {
+                    syncAction->click();
+                }
+                pumpUi(150);
                 rec.snap(&window, outDir + QStringLiteral("/modern_15_sync_toast_light.png"));
                 if (auto* dismissBtn = window.findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"))) {
                     dismissBtn->click();
@@ -1346,9 +1349,12 @@ int main(int argc, char* argv[])
 
         RemoteHandler::setRemoteProcessFunc(
             [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
-        if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
-            syncBtn->click();
-            pumpUi(120);
+        if (auto* menu = window.findChild<QMenu*>(QStringLiteral("syncMenu"))) {
+            QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
+            if (auto* syncAction = menu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton"))) {
+                syncAction->click();
+            }
+            pumpUi(150);
             rec.snap(&window, outDir + QStringLiteral("/modern_14_sync_error_dark.png"));
             if (auto* dismissBtn = window.findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"))) {
                 dismissBtn->click();

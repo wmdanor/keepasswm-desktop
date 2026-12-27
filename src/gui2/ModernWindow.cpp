@@ -935,54 +935,30 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     buildVaultMenu();
     ModernTheme::attachButtonMenu(m_vaultMenuButton, m_vaultMenu, m_vaultMenuButton, false);
 
-    m_syncSplitGroup = new QFrame(m_body);
-    m_syncSplitGroup->setObjectName(QStringLiteral("syncSplitGroup"));
-    m_syncSplitGroup->setAttribute(Qt::WA_Hover, true);
-    m_syncSplitGroup->setProperty("syncState", QStringLiteral("none"));
-    auto* syncButtons = new QHBoxLayout(m_syncSplitGroup);
-    syncButtons->setContentsMargins(0, 0, 0, 0);
-    syncButtons->setSpacing(0);
-
-    m_syncButton = new QPushButton(tr("Sync"), m_syncSplitGroup);
+    m_syncButton = new QPushButton(tr("Sync"), m_body);
     m_syncButton->setObjectName(QStringLiteral("syncButton"));
     m_syncButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_syncButton->setProperty("hasMenu", true);
     m_syncButton->setProperty("syncState", QStringLiteral("none"));
     m_syncButton->setIconSize(QSize(16, 16));
-
-    auto* syncDivider = new QFrame(m_syncSplitGroup);
-    syncDivider->setObjectName(QStringLiteral("syncSplitDivider"));
-    syncDivider->setFixedWidth(1);
-    syncDivider->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
-
-    m_syncMenuButton = new QPushButton(m_syncSplitGroup);
-    m_syncMenuButton->setObjectName(QStringLiteral("syncMenuButton"));
-    m_syncMenuButton->setProperty("role", QStringLiteral("subtleAction"));
-    m_syncMenuButton->setProperty("hasMenu", true);
-    m_syncMenuButton->setProperty("syncState", QStringLiteral("none"));
-    m_syncMenuButton->setFixedWidth(22);
-    m_syncMenuButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
-    m_syncMenuButton->setToolTip(tr("Sync status, targets and settings"));
-    m_syncMenuButton->setAccessibleName(tr("Sync status, targets and settings"));
     buildSyncMenu();
-    ModernTheme::attachButtonMenu(m_syncMenuButton, m_syncMenu, m_syncSplitGroup, true);
-    syncButtons->addWidget(m_syncButton);
-    syncButtons->addWidget(syncDivider);
-    syncButtons->addWidget(m_syncMenuButton);
+    ModernTheme::attachButtonMenu(m_syncButton, m_syncMenu, m_syncButton, true);
 
     m_generatorButton = new QPushButton(tr("Generator…"), m_body);
     m_generatorButton->setObjectName(QStringLiteral("generatorButton"));
     m_generatorButton->setProperty("role", QStringLiteral("subtleAction"));
 
-    m_appMenuButton = new QPushButton(m_body);
+    m_appMenuButton = new QPushButton(tr("Menu"), m_body);
     m_appMenuButton->setObjectName(QStringLiteral("appMenuButton"));
     m_appMenuButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_appMenuButton->setProperty("hasMenu", true);
     m_appMenuButton->setToolTip(tr("Menu"));
     m_appMenuButton->setAccessibleName(tr("Menu"));
     buildAppMenu();
     ModernTheme::attachButtonMenu(m_appMenuButton, m_appMenu, m_appMenuButton, true);
 
     toolbar->addWidget(m_vaultMenuButton);
-    toolbar->addWidget(m_syncSplitGroup);
+    toolbar->addWidget(m_syncButton);
     toolbar->addWidget(m_generatorButton);
     toolbar->addWidget(m_appMenuButton);
     layout->addLayout(toolbar);
@@ -1102,7 +1078,6 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_autoSyncTimer.setParent(this);
     m_autoSyncTimer.setSingleShot(true);
     connect(&m_autoSyncTimer, &QTimer::timeout, this, &ModernWindow::runAutoSync);
-    connect(m_syncButton, &QPushButton::clicked, this, &ModernWindow::triggerQuickSync);
     // Not every system reports this. Then the next attempt finds the server.
     if (QNetworkInformation::loadBackendByFeatures(QNetworkInformation::Feature::Reachability)) {
         connect(QNetworkInformation::instance(),
@@ -1463,7 +1438,7 @@ void ModernWindow::buildVaultMenu()
 
 void ModernWindow::buildSyncMenu()
 {
-    m_syncMenu = new QMenu(m_syncMenuButton);
+    m_syncMenu = new QMenu(m_syncButton);
     m_syncMenu->setObjectName(QStringLiteral("syncMenu"));
     ModernTheme::configureMenu(m_syncMenu);
     connect(m_syncMenu, &QMenu::aboutToShow, this, &ModernWindow::rebuildSyncMenu);
@@ -1513,8 +1488,8 @@ void ModernWindow::rebuildSyncMenu()
             detailLine = m_activeSyncStage.isEmpty() ? tr("Running remote sync…") : m_activeSyncStage;
             break;
         case RemoteSyncState::TargetStatus::NeedsApproval:
-            detailLine = tr("Automatic sync is paused because the sync target changed since you allowed it. Click the "
-                            "Sync button to review it.");
+            detailLine = tr("Automatic sync is paused because the sync target changed since you allowed it. Review its "
+                            "settings to allow it again.");
             break;
         case RemoteSyncState::TargetStatus::ServerUnreachable:
         case RemoteSyncState::TargetStatus::ConcurrentChange:
@@ -1527,8 +1502,8 @@ void ModernWindow::rebuildSyncMenu()
             detailIsError = true;
             break;
         case RemoteSyncState::TargetStatus::NeverSynced:
-            detailLine = m_remoteSyncProfiles.size() > 1 ? tr("Choose a target below to sync.")
-                                                         : tr("Click the Sync button to run the first sync.");
+            detailLine = m_mainSyncTarget.isEmpty() ? tr("Choose a target below to sync.")
+                                                    : tr("Click Sync Now to run the first sync.");
             break;
         case RemoteSyncState::TargetStatus::Synced: {
             if (!canCheckServer) {
@@ -1691,6 +1666,50 @@ void ModernWindow::rebuildSyncMenu()
             changesList->setTextFormat(Qt::PlainText);
             changesList->setWordWrap(true);
             cardLayout->addWidget(changesList);
+        }
+
+        if (!m_remoteSyncProfiles.isEmpty() && (!m_mainSyncTarget.isEmpty() || m_autoSync == AutoSync::Paused)) {
+            const bool isNeedsApproval = (evaluated.status == RemoteSyncState::TargetStatus::NeedsApproval);
+            const bool isErrorLike = (evaluated.status == RemoteSyncState::TargetStatus::Error
+                                      || evaluated.status == RemoteSyncState::TargetStatus::ServerUnreachable
+                                      || evaluated.status == RemoteSyncState::TargetStatus::ServerFileMissing
+                                      || evaluated.status == RemoteSyncState::TargetStatus::ConcurrentChange
+                                      || evaluated.status == RemoteSyncState::TargetStatus::NeedsUser);
+            const bool isBusySyncing = (evaluated.status == RemoteSyncState::TargetStatus::Syncing)
+                                       && (!m_autoSyncing || !m_queuedSyncProfile.isEmpty());
+
+            QString actionButtonText;
+            QString actionButtonTooltip;
+            if (isBusySyncing) {
+                actionButtonText = tr("Syncing…");
+                actionButtonTooltip = tr("Remote sync is in progress");
+            } else if (isNeedsApproval) {
+                actionButtonText = tr("Review Settings…");
+                actionButtonTooltip = tr("Review and approve remote sync settings");
+            } else if (isErrorLike) {
+                actionButtonText = tr("Retry Sync");
+                actionButtonTooltip = tr("Retry remote sync (Ctrl+Shift+S)");
+            } else {
+                actionButtonText = tr("Sync Now");
+                actionButtonTooltip = tr("Sync now (Ctrl+Shift+S)");
+            }
+
+            auto* syncActionBtn = new QPushButton(actionButtonText, card);
+            syncActionBtn->setObjectName(QStringLiteral("syncPopoverActionButton"));
+            syncActionBtn->setProperty("role", QStringLiteral("primaryAction"));
+            syncActionBtn->setCursor(Qt::PointingHandCursor);
+            syncActionBtn->setEnabled(!isBusySyncing && !m_session.isBusy());
+            syncActionBtn->setAccessibleName(actionButtonText);
+            syncActionBtn->setToolTip(ModernTheme::plainToolTip(actionButtonTooltip));
+            connect(syncActionBtn, &QPushButton::clicked, this, [this, syncActionBtn] {
+                syncActionBtn->setEnabled(false);
+                if (m_syncMenu) {
+                    m_syncMenu->close();
+                }
+                QTimer::singleShot(0, this, &ModernWindow::triggerQuickSync);
+            });
+            cardLayout->addSpacing(4);
+            cardLayout->addWidget(syncActionBtn);
         }
 
         auto* cardAction = new QWidgetAction(m_syncMenu);
@@ -1970,37 +1989,17 @@ void ModernWindow::updateFixedButtonMetrics()
     }
 
     int topBarHeight = 0;
-    for (auto* btn : {m_vaultMenuButton, m_generatorButton, m_appMenuButton}) {
+    for (auto* btn : {m_vaultMenuButton, m_syncButton, m_generatorButton, m_appMenuButton}) {
         if (btn) {
             btn->ensurePolished();
             topBarHeight = std::max(topBarHeight, btn->sizeHint().height());
         }
     }
-    for (auto* btn : {m_syncButton, m_syncMenuButton}) {
-        if (btn) {
-            btn->ensurePolished();
-            // Account for the 1px top and 1px bottom border owned by m_syncSplitGroup.
-            topBarHeight = std::max(topBarHeight, btn->sizeHint().height() + 2);
-        }
-    }
     if (topBarHeight > 0) {
-        for (auto* btn : {m_vaultMenuButton, m_generatorButton, m_appMenuButton}) {
+        for (auto* btn : {m_vaultMenuButton, m_syncButton, m_generatorButton, m_appMenuButton}) {
             if (btn) {
                 btn->setFixedHeight(topBarHeight);
             }
-        }
-        if (m_syncSplitGroup) {
-            m_syncSplitGroup->setFixedHeight(topBarHeight);
-        }
-        const int innerSyncHeight = std::max(1, topBarHeight - 2);
-        if (m_syncButton) {
-            m_syncButton->setFixedHeight(innerSyncHeight);
-        }
-        if (m_syncMenuButton) {
-            m_syncMenuButton->setFixedHeight(innerSyncHeight);
-        }
-        if (m_appMenuButton) {
-            m_appMenuButton->setFixedWidth(std::max(topBarHeight, 32));
         }
     }
 
@@ -2028,7 +2027,7 @@ void ModernWindow::setSyncButtonText(const QString& text)
     const QFontMetrics fm(m_syncButton->font());
     const int iconAllowance = m_syncButton->icon().isNull() ? 0 : (m_syncButton->iconSize().width() + 4);
     const int targetWidth = m_syncButton->minimumWidth() > 0 ? m_syncButton->minimumWidth() : m_syncButton->width();
-    const int availableTextWidth = std::max(24, targetWidth - iconAllowance - 18);
+    const int availableTextWidth = std::max(24, targetWidth - iconAllowance - 34);
     const QString displayText = (fm.horizontalAdvance(text) > availableTextWidth)
                                     ? fm.elidedText(text, Qt::ElideRight, availableTextWidth)
                                     : text;
@@ -2854,8 +2853,7 @@ void ModernWindow::updateActionIcons()
         m_generatorButton->setIcon(icons()->icon(QStringLiteral("password-generator")));
     }
     if (m_appMenuButton) {
-        m_appMenuButton->setIcon(QIcon(isDark ? QStringLiteral(":/modern/icons/menu-dark.svg")
-                                              : QStringLiteral(":/modern/icons/menu-light.svg")));
+        m_appMenuButton->setIcon(icons()->icon(QStringLiteral("configure")));
     }
     if (m_openButton) {
         m_openButton->setIcon(icons()->icon(QStringLiteral("document-open")));
@@ -4541,11 +4539,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
             m_activeSyncStage.clear();
         });
 
-        if (m_syncSplitGroup) {
-            m_syncSplitGroup->setEnabled(false);
-        }
         m_syncButton->setEnabled(false);
-        m_syncMenuButton->setEnabled(false);
         if (m_saveAction) {
             m_saveAction->setEnabled(false);
         }
@@ -4703,8 +4697,8 @@ void ModernWindow::triggerQuickSync()
         openDatabaseSettings(2, 0);
     } else if (!m_mainSyncTarget.isEmpty()) {
         syncWithRemote(m_mainSyncTarget);
-    } else if (m_syncMenuButton->isEnabled()) {
-        m_syncMenuButton->showMenu();
+    } else if (m_syncButton && m_syncButton->isEnabled()) {
+        m_syncButton->showMenu();
     }
 }
 
@@ -4713,11 +4707,7 @@ void ModernWindow::updateSyncButtonsEnabled()
     // A click during an automatic sync starts another one after it
     const bool enabled =
         m_session.isUnlocked() && m_session.canEdit() && !m_session.isBusy() && (!m_syncing || m_autoSyncing);
-    if (m_syncSplitGroup) {
-        m_syncSplitGroup->setEnabled(enabled);
-    }
     m_syncButton->setEnabled(enabled);
-    m_syncMenuButton->setEnabled(enabled);
 }
 
 void ModernWindow::updateSyncTargets()
@@ -5047,11 +5037,7 @@ void ModernWindow::mergeFromDatabase()
     bool merged = false;
     {
         QScopedValueRollback<bool> syncGuard(m_syncing, true);
-        if (m_syncSplitGroup) {
-            m_syncSplitGroup->setEnabled(false);
-        }
         m_syncButton->setEnabled(false);
-        m_syncMenuButton->setEnabled(false);
         if (m_saveAction) {
             m_saveAction->setEnabled(false);
         }
@@ -5202,7 +5188,7 @@ void ModernWindow::updateSyncUi()
             buttonText = compactFallback;
             accessibleSummary = title;
             lines << tr("Automatic sync is paused because the sync target changed since you allowed it.");
-            lines << tr("Click to review its settings and allow it again.");
+            lines << tr("Open Sync to review its settings and allow it again.");
             break;
         case RemoteSyncState::TargetStatus::ServerUnreachable:
         case RemoteSyncState::TargetStatus::ServerFileMissing:
@@ -5282,13 +5268,9 @@ void ModernWindow::updateSyncUi()
         m_syncButton->setToolTip(safeTooltip);
     }
     const bool stateChanged = m_syncButton->property("syncState").toString() != stateStr;
-    for (QWidget* widget : {static_cast<QWidget*>(m_syncSplitGroup),
-                            static_cast<QWidget*>(m_syncButton),
-                            static_cast<QWidget*>(m_syncMenuButton)}) {
-        if (widget && widget->property("syncState").toString() != stateStr) {
-            widget->setProperty("syncState", stateStr);
-            repolishWidget(widget);
-        }
+    if (stateChanged) {
+        m_syncButton->setProperty("syncState", stateStr);
+        repolishWidget(m_syncButton);
     }
     if (stateChanged || m_syncButton->icon().isNull()) {
         m_syncButton->setIcon(ModernTheme::syncStatusIcon(stateStr, ModernTheme::colors(palette())));

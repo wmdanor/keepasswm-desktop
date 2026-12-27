@@ -133,6 +133,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSemaphore>
+#include <QShortcut>
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QSplitter>
@@ -258,6 +259,18 @@ namespace
             }
         });
         timer->start();
+    }
+
+    void triggerSyncPopoverAction(QWidget* window)
+    {
+        auto* syncMenu = window ? window->findChild<QMenu*>(QStringLiteral("syncMenu")) : nullptr;
+        QVERIFY(syncMenu);
+        QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+        auto* actionBtn = syncMenu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton"));
+        QVERIFY(actionBtn);
+        QVERIFY(actionBtn->isEnabled());
+        actionBtn->click();
+        QApplication::processEvents();
     }
 
     template <typename Handler> void handleNextModalDialog(Handler&& handler)
@@ -1286,7 +1299,7 @@ void TestModernGui::testSyncButtonRemoteSyncAndMerge()
     QVERIFY(setupAction && importMenu && mergeAction);
     QCOMPARE(setupAction->text(), QStringLiteral("Sync Settings…"));
 
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QApplication::processEvents();
 
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
@@ -1304,6 +1317,9 @@ void TestModernGui::testSyncButtonRemoteSyncAndMerge()
     }
 
     // Verify Setup Remote Sync opens DatabaseSettingsDialog on Remote Sync page
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    setupAction = syncMenu->findChild<QAction*>(QStringLiteral("actionSetupRemoteSync"));
+    QVERIFY(setupAction);
     setupAction->trigger();
     QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>() != nullptr);
     auto* dbSettingsDlg = qobject_cast<QDialog*>(m_window->findChild<DatabaseSettingsDialog*>()->window());
@@ -4278,7 +4294,7 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
 
     // 2. Execute sync -> Synced Now + top floating success banner (no layout shift)
     const QRect pagesGeomBefore = pages->geometry();
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QApplication::processEvents();
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     QCOMPARE(syncButton->text(), QStringLiteral("Now"));
@@ -4352,7 +4368,7 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QVERIFY(syncButton->toolTip().contains(QStringLiteral("5m ago")));
 
     // 7. Re-sync -> Synced Now
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QApplication::processEvents();
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     QCOMPARE(syncButton->text(), QStringLiteral("Now"));
@@ -4360,7 +4376,7 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
 
     // 8. Upload failure -> Error state + bottom-right floating banner + 20s auto-hide with hover pause + Retry
     failUpload = true;
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QApplication::processEvents();
 
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("error"));
@@ -5515,7 +5531,7 @@ void TestModernGui::testRemoteSyncStopsWhenVaultLocks()
         acted = true;
         downloadGate.release();
     });
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     downloadGate.release();
 
     QVERIFY(acted);
@@ -9767,21 +9783,21 @@ void TestModernGui::testMainSyncTarget()
         return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, serverPath, {}));
     });
     auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
-    auto* menuButton = m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton"));
     auto* menu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
     auto* pages = m_window->findChild<QStackedWidget*>();
-    QVERIFY(syncButton && menuButton && menu);
-    QVERIFY(!syncButton->menu());
-    QCOMPARE(menuButton->menu(), menu);
+    QVERIFY(syncButton && menu);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton")) == nullptr);
+    QCOMPARE(syncButton->menu(), menu);
 
-    // 1. The only target is the main one, so one click syncs
+    // 1. The only target is the main one, so the popover exposes 1-click Sync Now
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QCOMPARE(RemoteSyncState::loadForDatabase(localPath).lastProfile, QStringLiteral("Backup"));
-    QVERIFY(syncButton->isEnabled() && menuButton->isEnabled());
+    QVERIFY(syncButton->isEnabled());
 
-    // 2. With two targets, the user has to choose, so a click opens the menu
+    // 2. With two targets and no main target, the user chooses from target rows (popover hides Sync Now,
+    // both clicking Sync button and Ctrl+Shift+S open the menu)
     emit kpxcApp->lockRequested();
     db = QSharedPointer<Database>::create();
     QVERIFY(db->open(localPath, m_key));
@@ -9789,6 +9805,8 @@ void TestModernGui::testMainSyncTarget()
     QVERIFY(db->save());
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
+    QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
+    QVERIFY(menu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton")) == nullptr);
     bool menuOpened = false;
     QTimer::singleShot(100, menu, [&] {
         menuOpened = menu->isVisible();
@@ -9796,6 +9814,23 @@ void TestModernGui::testMainSyncTarget()
     });
     syncButton->click();
     QTRY_VERIFY(menuOpened);
+    QTRY_VERIFY(!menu->isVisible());
+
+    QShortcut* quickSyncShortcut = nullptr;
+    for (auto* sc : m_window->findChildren<QShortcut*>()) {
+        if (sc->key() == QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S)) {
+            quickSyncShortcut = sc;
+            break;
+        }
+    }
+    QVERIFY(quickSyncShortcut);
+    bool shortcutMenuOpened = false;
+    QTimer::singleShot(100, menu, [&] {
+        shortcutMenuOpened = menu->isVisible();
+        menu->close();
+    });
+    emit quickSyncShortcut->activated();
+    QTRY_VERIFY(shortcutMenuOpened);
     QTRY_VERIFY(!menu->isVisible());
 
     // The approved target is gone, for example because another device removed it. Saving ends the pause.
@@ -9844,7 +9879,7 @@ void TestModernGui::testMainSyncTarget()
     emit kpxcApp->lockRequested();
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     const auto record = RemoteSyncState::loadForDatabase(localPath);
     QCOMPARE(record.lastProfile, QStringLiteral("Server"));
     QCOMPARE(record.mainTarget, QStringLiteral("Server"));
@@ -9898,7 +9933,7 @@ void TestModernGui::testAutomaticSync()
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
     QVERIFY(!timer->isActive());
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     QVERIFY(!timer->isActive());
     {
@@ -10046,7 +10081,7 @@ void TestModernGui::testAutomaticSyncNeedsApproval()
     QCOMPARE(commandsRun.load(), 0);
 
     // The button leads to the settings instead of running the new command
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>());
     QPointer<QDialog> dialog = qobject_cast<QDialog*>(m_window->findChild<DatabaseSettingsDialog*>()->window());
     QVERIFY(dialog);
@@ -10064,7 +10099,7 @@ void TestModernGui::testAutomaticSyncNeedsApproval()
     QTRY_VERIFY(!dialog);
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("attention"));
 
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>());
     dialog = qobject_cast<QDialog*>(m_window->findChild<DatabaseSettingsDialog*>()->window());
     page = dialog->findChild<DatabaseSettingsWidgetRemote*>();
@@ -10279,7 +10314,7 @@ void TestModernGui::testAutomaticSyncWaitsForUser()
     bool bannerAfter = false;
     duringNextCommand = [&] {
         bannerBefore = banner->isVisible();
-        syncButton->click();
+        triggerSyncPopoverAction(m_window.get());
         bannerAfter = banner->isVisible();
     };
     timer->start(0);
@@ -10368,7 +10403,6 @@ void TestModernGui::testAutomaticSyncAcrossSessions()
     commandWatch.start(5);
 
     auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
-    auto* syncMenuButton = m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton"));
     auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
     auto* pages = m_window->findChild<QStackedWidget*>();
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
@@ -10419,7 +10453,7 @@ void TestModernGui::testAutomaticSyncAcrossSessions()
     timer->start(0);
     QTRY_VERIFY(acted);
     QVERIFY(unlockedAgain);
-    QTRY_VERIFY(syncButton->isEnabled() && syncMenuButton->isEnabled());
+    QTRY_VERIFY(syncButton->isEnabled());
     QTRY_COMPARE(entries->count(), 3); // Reloaded
 }
 
@@ -10718,7 +10752,7 @@ void TestModernGui::testSyncDetailedStatusStates()
     // 1. Manual sync with auto-sync OFF -> Synced + "as of the last check", no extra background calls
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     const int callsAfterManualSync = commandsStarted.load();
     QTest::qWait(150);
@@ -10751,7 +10785,7 @@ void TestModernGui::testSyncDetailedStatusStates()
     }
 
     // Sync to return to clean Synced baseline (saves + uploads)
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
 
     // 3. Enable automatic sync, modify server, and trigger postponed sync -> Newer version on the server
@@ -10848,7 +10882,7 @@ void TestModernGui::testSyncDetailedStatusStates()
     // Close editor and run sync -> merges both sides and returns to Synced
     closeEditor();
     timer->stop();
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     QVERIFY(entryTitlesInFile(serverPath).contains(QStringLiteral("Server Newer Entry")));
     QVERIFY(entryTitlesInFile(serverPath).contains(QStringLiteral("Both Sides Local")));
@@ -10894,7 +10928,7 @@ void TestModernGui::testSyncDetailedStatusStates()
 
     m_window->openDatabase(uploadOnlyPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     const auto uploadRec =
         RemoteSyncState::loadForDatabase(uploadOnlyPath).profiles.value(QStringLiteral("UploadOnly"));
@@ -10932,7 +10966,7 @@ void TestModernGui::testSyncServerFileMissing()
     // First sync confirms host and establishes synced state
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("synced"), 10000);
 
     // Remove the file on the server -> SftpConnection detects SSH_FX_NO_SUCH_FILE -> ServerFileMissing
@@ -10944,7 +10978,7 @@ void TestModernGui::testSyncServerFileMissing()
     QVERIFY(!directResult.success);
     QCOMPARE(directResult.problem, ClassicBridge::SyncProblem::ServerFileMissing);
 
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("error"), 10000);
     QVERIFY(!syncButton->text().contains(QStringLiteral("Server file missing")));
     QVERIFY(syncButton->toolTip().contains(QStringLiteral("Server file missing")));
@@ -10956,7 +10990,7 @@ void TestModernGui::testSyncServerFileMissing()
 
     // Stop SSH server -> Server not reachable
     m_sshServer.reset();
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("offline"), 10000);
     QVERIFY(!syncButton->text().contains(QStringLiteral("Server not reachable")));
     QVERIFY(syncButton->toolTip().contains(QStringLiteral("Server not reachable")));
@@ -11054,7 +11088,7 @@ void TestModernGui::testSyncChangeListPrivacyAndSafety()
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
     GuiFrontendHost::activeHost()->activeDatabase()->rootGroup()->setMergeMode(Group::Synchronize);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
 
     // 1. Inspect change list in sync menu: plain text, accurate items, zero custom-data leakage
@@ -11104,7 +11138,7 @@ void TestModernGui::testSyncChangeListPrivacyAndSafety()
 
     // 4. Switching to another database clears any active sync change list
     QVERIFY(addEntryToFile(serverPath, QStringLiteral("Switch Test Entry")));
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardChangesList")) != nullptr);
@@ -11181,7 +11215,7 @@ void TestModernGui::testSyncChangeListRecycledIsDeleted()
 
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
 
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
@@ -11205,7 +11239,7 @@ void TestModernGui::testSyncChangeListRecycledIsDeleted()
         openDb->recycleEntry(alreadyRecycled);
         QVERIFY2(openDb->save(Database::Atomic, {}, &err), qPrintable(err));
     }
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
 
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
@@ -11227,7 +11261,7 @@ void TestModernGui::testSyncChangeListRecycledIsDeleted()
         alreadyRecycled->setUsername(QStringLiteral("changed-in-bin"));
         QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
     }
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
 
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
@@ -11350,7 +11384,7 @@ void TestModernGui::testSyncChangeListDownloadOnlyTarget()
     // 1. Server unchanged: no change list, and outcome is not "pushed"
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
 
     QCOMPARE(RemoteSyncState::loadForDatabase(localPath).profiles.value(QStringLiteral("ReadOnly")).lastOutcome,
@@ -11362,7 +11396,7 @@ void TestModernGui::testSyncChangeListDownloadOnlyTarget()
     // 2. Server adds an entry: only the received entry is listed, never "Only here"
     clock->advanceSecond(60);
     QVERIFY(addEntryToFile(serverPath, QStringLiteral("From server")));
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(RemoteSyncState::loadForDatabase(localPath).profiles.value(QStringLiteral("ReadOnly")).lastOutcome,
                  QStringLiteral("pulled"));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
@@ -11421,7 +11455,7 @@ void TestModernGui::testSyncChangeListSanitizesFormatAndSurrogates()
 
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
 
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
@@ -11542,7 +11576,7 @@ void TestModernGui::testSyncSameSecondConcurrentEditsConverge()
 
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QCOMPARE(RemoteSyncState::loadForDatabase(localPath).lastProfile, QStringLiteral("Server"));
 
     // Reload both files from disk and verify convergence + zero data loss
@@ -11703,7 +11737,7 @@ void TestModernGui::testSpecModernSyncFixedPointNoPingPong()
     QVERIFY(syncButton && pages);
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    syncButton->click();
+    triggerSyncPopoverAction(m_window.get());
     QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), settledServerHash);
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
 
@@ -11742,15 +11776,16 @@ void TestModernGui::testTopBarAndMenuCleanup()
     config()->sync();
     lockWindow();
 
-    // 1. Top bar exposes the 4 controls (Vault, compact Sync split, Generator, App Menu) and removes
-    // Save/Lock/Theme/Tools/Settings buttons
+    // 1. Top bar exposes the 4 uniform non-split controls (Vault ▾, Sync ▾, Generator…, Menu ▾) with zero split
+    // dividers and removes Save/Lock/Theme/Tools/Settings buttons
     auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
-    auto* syncSplitGroup = m_window->findChild<QFrame*>(QStringLiteral("syncSplitGroup"));
     auto* syncBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
-    auto* syncMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton"));
     auto* genBtn = m_window->findChild<QPushButton*>(QStringLiteral("generatorButton"));
     auto* appMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton"));
-    QVERIFY(vaultBtn && syncSplitGroup && syncBtn && syncMenuBtn && genBtn && appMenuBtn);
+    QVERIFY(vaultBtn && syncBtn && genBtn && appMenuBtn);
+    QVERIFY(m_window->findChild<QFrame*>(QStringLiteral("syncSplitGroup")) == nullptr);
+    QVERIFY(m_window->findChild<QFrame*>(QStringLiteral("syncSplitDivider")) == nullptr);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton")) == nullptr);
     QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("saveButton")) == nullptr);
     QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("lockButton")) == nullptr);
     QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("themeButton")) == nullptr);
@@ -11758,14 +11793,17 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("settingsButton")) == nullptr);
 
     QCOMPARE(vaultBtn->text(), QStringLiteral("Vault"));
+    QVERIFY(vaultBtn->property("hasMenu").toBool());
+    QVERIFY(syncBtn->property("hasMenu").toBool());
     QCOMPARE(genBtn->text(), QStringLiteral("Generator…"));
-    QVERIFY(appMenuBtn->text().isEmpty());
+    QCOMPARE(appMenuBtn->text(), QStringLiteral("Menu"));
+    QVERIFY(appMenuBtn->property("hasMenu").toBool());
     QVERIFY(!appMenuBtn->icon().isNull());
     QCOMPARE(appMenuBtn->toolTip(), QStringLiteral("Menu"));
     QCOMPARE(appMenuBtn->accessibleName(), QStringLiteral("Menu"));
 
     auto* vaultMenu = vaultBtn->menu();
-    auto* syncMenu = syncMenuBtn->menu();
+    auto* syncMenu = syncBtn->menu();
     auto* appMenu = appMenuBtn->menu();
     QVERIFY(vaultMenu && syncMenu && appMenu);
     QCOMPARE(vaultMenu->objectName(), QStringLiteral("vaultMenu"));
@@ -11835,7 +11873,7 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QVERIFY(vaultMenu->findChild<QAction*>(QStringLiteral("actionDatabaseSettings")) == nullptr);
     QVERIFY(vaultMenu->findChild<QAction*>(QStringLiteral("actionClearSSHAgent")) == nullptr);
 
-    // App & Settings menu (☰) holds settings, appearance, optional SSH unload, updates, about, quit
+    // App & Settings menu (Menu ▾) holds settings, appearance, optional SSH unload, updates, about, quit
     auto* appSettingsAct = appMenu->findChild<QAction*>(QStringLiteral("actionApplicationSettings"));
     auto* vaultSettingsAct = appMenu->findChild<QAction*>(QStringLiteral("actionDatabaseSettings"));
     auto* aboutAct = appMenu->findChild<QAction*>(QStringLiteral("actionAbout"));
@@ -11946,9 +11984,10 @@ void TestModernGui::testTopBarAndMenuCleanup()
     m_window->openDatabase(zeroTargetPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
 
-    // 0-target Sync menu: Set Up Remote Sync…, no card, no target rows, no Merge
+    // 0-target Sync menu: Set Up Remote Sync…, no card, no Sync Now button, no target rows, no Merge
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     QVERIFY(syncMenu->findChild<QFrame*>(QStringLiteral("syncStatusCard")) == nullptr);
+    QVERIFY(syncMenu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton")) == nullptr);
     QVERIFY(syncMenu->findChild<QAction*>(QStringLiteral("actionMergeDatabase")) == nullptr);
     auto* setupAct = syncMenu->findChild<QAction*>(QStringLiteral("actionSetupRemoteSync"));
     QVERIFY(setupAct);
@@ -11960,7 +11999,8 @@ void TestModernGui::testTopBarAndMenuCleanup()
     };
     QVERIFY(!hasRemoteSyncHeader());
 
-    // 5. 1-target Sync menu: hides redundant Remote Sync header + target row across NeverSynced, Synced, Error
+    // 5. 1-target Sync menu: hides redundant Remote Sync header + target row, exposes adaptive Sync Now / Retry Sync
+    // CTA
     const auto oneLocalPath = m_dir.filePath(QStringLiteral("menu-cleanup-one.kdbx"));
     const auto oneRemotePath = createDisposableVault(QStringLiteral("menu-cleanup-one-remote.kdbx"));
     const auto oneUploadedPath = m_dir.filePath(QStringLiteral("menu-cleanup-one-uploaded.kdbx"));
@@ -11992,6 +12032,9 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QTRY_COMPARE(pages->currentIndex(), 1);
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     QVERIFY(syncMenu->findChild<QFrame*>(QStringLiteral("syncStatusCard")) != nullptr);
+    auto* syncNowBtn = syncMenu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton"));
+    QVERIFY(syncNowBtn && syncNowBtn->isEnabled());
+    QCOMPARE(syncNowBtn->text(), QStringLiteral("Sync Now"));
     QVERIFY(!hasRemoteSyncHeader());
     QVERIFY(syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Primary")) == nullptr);
     QVERIFY(syncMenu->findChild<QAction*>(QStringLiteral("actionMergeDatabase")) == nullptr);
@@ -11999,25 +12042,37 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QVERIFY(setupAct);
     QCOMPARE(setupAct->text(), QStringLiteral("Sync Settings…"));
 
-    // Synced state with 1 target
-    syncBtn->click();
+    // Popover Sync Now button triggers real sync and closes menu
+    syncMenu->popup(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())));
+    QTRY_VERIFY(syncMenu->isVisible());
+    syncNowBtn = syncMenu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton"));
+    QVERIFY(syncNowBtn && syncNowBtn->isEnabled());
+    syncNowBtn->click();
+    QTRY_VERIFY(!syncMenu->isVisible());
     QTRY_COMPARE(syncBtn->property("syncState").toString(), QStringLiteral("synced"));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     QVERIFY(syncMenu->findChild<QFrame*>(QStringLiteral("syncStatusCard")) != nullptr);
+    syncNowBtn = syncMenu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton"));
+    QVERIFY(syncNowBtn && syncNowBtn->isEnabled());
+    QCOMPARE(syncNowBtn->text(), QStringLiteral("Sync Now"));
     QVERIFY(!hasRemoteSyncHeader());
     QVERIFY(syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Primary")) == nullptr);
 
-    // Error state with 1 target
+    // Error state with 1 target adapts CTA label to Retry Sync
     failRemote = true;
-    syncBtn->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncBtn->property("syncState").toString(), QStringLiteral("error"));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     auto* errCardState = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
     QVERIFY(errCardState);
+    auto* retryBtn = syncMenu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton"));
+    QVERIFY(retryBtn && retryBtn->isEnabled());
+    QCOMPARE(retryBtn->text(), QStringLiteral("Retry Sync"));
     QVERIFY(!hasRemoteSyncHeader());
     QVERIFY(syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Primary")) == nullptr);
 
-    // 6. 2-target Sync menu: shows Remote Sync header widget + BOTH target rows, no Merge
+    // 6. 2-target Sync menu: shows Remote Sync header widget + BOTH target rows, omits ambiguous Sync Now CTA without
+    // main target, no Merge
     failRemote = false;
     const auto twoLocalPath = m_dir.filePath(QStringLiteral("menu-cleanup-two.kdbx"));
     const auto twoUploadedPath = m_dir.filePath(QStringLiteral("menu-cleanup-two-uploaded.kdbx"));
@@ -12052,6 +12107,7 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QTRY_COMPARE(pages->currentIndex(), 1);
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     QVERIFY(syncMenu->findChild<QFrame*>(QStringLiteral("syncStatusCard")) != nullptr);
+    QVERIFY(syncMenu->findChild<QPushButton*>(QStringLiteral("syncPopoverActionButton")) == nullptr);
     QVERIFY(hasRemoteSyncHeader());
     auto* primaryRow = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Primary"));
     auto* secondaryRow = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Secondary"));
@@ -12067,7 +12123,7 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QVERIFY(cardBadge);
     QCOMPARE(cardBadge->text(), QStringLiteral("Secondary"));
 
-    // 7. Theme and Interface switching works cleanly through App menu (☰)
+    // 7. Theme and Interface switching works cleanly through App menu (Menu ▾)
     auto* darkAct = themeMenu->findChild<QAction*>(QStringLiteral("actionThemeDark"));
     auto* lightAct = themeMenu->findChild<QAction*>(QStringLiteral("actionThemeLight"));
     auto* classicIfaceAct = interfaceMenu->findChild<QAction*>(QStringLiteral("actionInterface_classic"));
@@ -12115,9 +12171,7 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
 
     auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
-    auto* syncGroup = m_window->findChild<QFrame*>(QStringLiteral("syncSplitGroup"));
     auto* syncBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
-    auto* syncMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton"));
     auto* genBtn = m_window->findChild<QPushButton*>(QStringLiteral("generatorButton"));
     auto* appMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton"));
     auto* saveAct = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
@@ -12125,21 +12179,20 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     auto* newMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
     auto* pages = m_window->findChild<QStackedWidget*>();
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
-    QVERIFY(vaultBtn && syncGroup && syncBtn && syncMenuBtn && genBtn && appMenuBtn && saveAct && newBtn && newMenuBtn
-            && pages && entries);
+    QVERIFY(vaultBtn && syncBtn && genBtn && appMenuBtn && saveAct && newBtn && newMenuBtn && pages && entries);
+    QVERIFY(m_window->findChild<QFrame*>(QStringLiteral("syncSplitGroup")) == nullptr);
+    QVERIFY(m_window->findChild<QFrame*>(QStringLiteral("syncSplitDivider")) == nullptr);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton")) == nullptr);
     QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("saveButton")) == nullptr);
     QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("lockButton")) == nullptr);
 
-    // Compact fixed-width Sync split button stays sleek (never an oversized 200px+ bar)
-    QVERIFY2(syncGroup->width() <= 130,
-             qPrintable(QStringLiteral("Sync split group too wide: %1px").arg(syncGroup->width())));
+    // Compact fixed-width unified Sync menu button stays sleek (never an oversized 200px+ bar)
+    QVERIFY2(syncBtn->width() <= 130, qPrintable(QStringLiteral("Sync button too wide: %1px").arg(syncBtn->width())));
 
     struct TopBarGeom
     {
         QRect vault;
-        QRect syncGroup;
         QRect sync;
-        QRect syncMenu;
         QRect gen;
         QRect appMenu;
     };
@@ -12150,9 +12203,7 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
         QApplication::processEvents();
         return {
             rectInWindow(vaultBtn),
-            rectInWindow(syncGroup),
             rectInWindow(syncBtn),
-            rectInWindow(syncMenuBtn),
             rectInWindow(genBtn),
             rectInWindow(appMenuBtn),
         };
@@ -12168,9 +12219,7 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
                                     .arg(actual.width())));
         };
         check(baseline.vault, current.vault, "vaultMenuButton");
-        check(baseline.syncGroup, current.syncGroup, "syncSplitGroup");
         check(baseline.sync, current.sync, "syncButton");
-        check(baseline.syncMenu, current.syncMenu, "syncMenuButton");
         check(baseline.gen, current.gen, "generatorButton");
         check(baseline.appMenu, current.appMenu, "appMenuButton");
     };
@@ -12208,14 +12257,14 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
 
     const TopBarGeom baseline = captureTopBar();
 
-    // 1. Unlock vault (NeverSynced) -> verify 0px top-bar shift + exact split-button height alignment
+    // 1. Unlock vault (NeverSynced) -> verify 0px top-bar shift + exact entry-list split-button height alignment
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
     QTRY_VERIFY(entries->count() >= 1);
     QApplication::processEvents();
     assertSameTopBar(baseline, captureTopBar(), "NeverSynced");
 
-    // Verify BOTH split buttons (+ New | ▾ and Sync | ▾) have exact matching height, top, and bottom
+    // Verify entry-list + New | ▾ split button has exact matching height, top, and bottom
     QCOMPARE(newBtn->height(), newMenuBtn->height());
     QCOMPARE(newBtn->geometry().top(), newMenuBtn->geometry().top());
     QCOMPARE(newBtn->geometry().bottom(), newMenuBtn->geometry().bottom());
@@ -12223,27 +12272,14 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     QCOMPARE(newBtn->mapToGlobal(QPoint(0, newBtn->height())).y(),
              newMenuBtn->mapToGlobal(QPoint(0, newMenuBtn->height())).y());
 
-    QCOMPARE(syncBtn->height(), syncMenuBtn->height());
-    QCOMPARE(syncBtn->geometry().top(), syncMenuBtn->geometry().top());
-    QCOMPARE(syncBtn->geometry().bottom(), syncMenuBtn->geometry().bottom());
-    QCOMPARE(syncBtn->mapToGlobal(QPoint(0, 0)).y(), syncMenuBtn->mapToGlobal(QPoint(0, 0)).y());
-    QCOMPARE(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())).y(),
-             syncMenuBtn->mapToGlobal(QPoint(0, syncMenuBtn->height())).y());
-
-    // All 4 top-bar controls share uniform outer height; borderless sync halves sit 1px inside syncSplitGroup
-    for (auto* control : {static_cast<QWidget*>(vaultBtn),
-                          static_cast<QWidget*>(syncGroup),
-                          static_cast<QWidget*>(genBtn),
-                          static_cast<QWidget*>(appMenuBtn)}) {
+    // All 4 non-split top-bar controls share exact uniform outer height
+    for (auto* control : {vaultBtn, syncBtn, genBtn, appMenuBtn}) {
         QCOMPARE(control->height(), vaultBtn->height());
     }
-    QCOMPARE(syncBtn->height(), syncGroup->height() - 2);
-    QCOMPARE(syncMenuBtn->height(), syncGroup->height() - 2);
 
     // 2. Cycle through live Synced -> LocalChanged (Save dirty <-> clean) -> Failed states
-    syncBtn->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncBtn->property("syncState").toString(), QStringLiteral("synced"));
-    QCOMPARE(syncGroup->property("syncState").toString(), QStringLiteral("synced"));
     QCOMPARE(syncBtn->text(), QStringLiteral("Now"));
     assertSameTopBar(baseline, captureTopBar(), "Synced");
 
@@ -12255,7 +12291,6 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     QMetaObject::invokeMethod(m_window.get(), "updateSyncUi", Qt::DirectConnection);
     QTRY_VERIFY(saveAct->isEnabled());
     QCOMPARE(syncBtn->property("syncState").toString(), QStringLiteral("pending"));
-    QCOMPARE(syncGroup->property("syncState").toString(), QStringLiteral("pending"));
     assertSameTopBar(baseline, captureTopBar(), "LocalChanged+SaveDirty");
 
     // Save via action -> clean again
@@ -12266,9 +12301,8 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
 
     // Sync failure -> Error state
     failRemote = true;
-    syncBtn->click();
+    triggerSyncPopoverAction(m_window.get());
     QTRY_COMPARE(syncBtn->property("syncState").toString(), QStringLiteral("error"));
-    QCOMPARE(syncGroup->property("syncState").toString(), QStringLiteral("error"));
     assertSameTopBar(baseline, captureTopBar(), "Failed");
 
     // Cycle every compact sync status text & state property to guarantee 0px shift across all states
@@ -12287,11 +12321,7 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
         {QStringLiteral("error"), QStringLiteral("26 Dec")},
     };
     for (const auto& [stateProp, labelText] : allSyncVisualStates) {
-        syncGroup->setProperty("syncState", stateProp);
         syncBtn->setProperty("syncState", stateProp);
-        syncMenuBtn->setProperty("syncState", stateProp);
-        syncGroup->style()->unpolish(syncGroup);
-        syncGroup->style()->polish(syncGroup);
         syncBtn->style()->unpolish(syncBtn);
         syncBtn->style()->polish(syncBtn);
         syncBtn->setText(labelText);
@@ -12417,17 +12447,16 @@ void TestModernGui::testSplitButtonsMenusScrollbarsAndMessageBoxPolish()
     QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton")) != nullptr);
     QApplication::processEvents();
 
-    // 1. Unified split-button outer frames with WA_Hover and 1px inset dividers
-    auto* syncGroup = m_window->findChild<QFrame*>(QStringLiteral("syncSplitGroup"));
-    auto* syncDivider = m_window->findChild<QFrame*>(QStringLiteral("syncSplitDivider"));
+    // 1. Top bar has zero split dividers; entry-list + New | ▾ keeps its unified outer frame, WA_Hover, and 1px divider
+    QVERIFY(m_window->findChild<QFrame*>(QStringLiteral("syncSplitGroup")) == nullptr);
+    QVERIFY(m_window->findChild<QFrame*>(QStringLiteral("syncSplitDivider")) == nullptr);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton")) == nullptr);
     auto* newGroup = m_window->findChild<QFrame*>(QStringLiteral("newEntrySplitGroup"));
     auto* newDivider = m_window->findChild<QFrame*>(QStringLiteral("newEntrySplitDivider"));
     auto* newBtn = m_window->findChild<QPushButton*>(QStringLiteral("newEntryButton"));
     auto* newTmplBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
-    QVERIFY(syncGroup && syncDivider && newGroup && newDivider && newBtn && newTmplBtn);
-    QVERIFY(syncGroup->testAttribute(Qt::WA_Hover));
+    QVERIFY(newGroup && newDivider && newBtn && newTmplBtn);
     QVERIFY(newGroup->testAttribute(Qt::WA_Hover));
-    QCOMPARE(syncDivider->width(), 1);
     QCOMPARE(newDivider->width(), 1);
     QCOMPARE(newGroup->height(), newBtn->height() + 2);
     QCOMPARE(newBtn->height(), newTmplBtn->height());
@@ -12497,10 +12526,11 @@ void TestModernGui::testSplitButtonsMenusScrollbarsAndMessageBoxPolish()
         menu->hide();
         QApplication::processEvents();
     };
+    auto* syncBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* appMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton"));
     verifyButtonMenuPopup(vaultBtn, vaultBtn, "Vault");
-    verifyButtonMenuPopup(m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton")),
-                          m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton")),
-                          "AppMenu");
+    verifyButtonMenuPopup(syncBtn, syncBtn, "Sync");
+    verifyButtonMenuPopup(appMenuBtn, appMenuBtn, "Menu");
     verifyButtonMenuPopup(newTmplBtn, newGroup, "NewTemplate");
     verifyButtonMenuPopup(m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton")),
                           m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton")),
