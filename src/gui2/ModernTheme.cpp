@@ -17,11 +17,24 @@
 
 #include "ModernTheme.h"
 
+#include <QAction>
+#include <QEvent>
 #include <QFontMetrics>
+#include <QGuiApplication>
 #include <QIcon>
+#include <QLabel>
+#include <QMenu>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
+#include <QPointer>
+#include <QPushButton>
+#include <QScopedValueRollback>
+#include <QScreen>
+#include <QStyle>
+#include <QStyleOptionButton>
 #include <QTextDocument>
+#include <QWidgetAction>
 
 #include <algorithm>
 #include <cmath>
@@ -50,6 +63,184 @@ namespace
             .arg(color.blue())
             .arg(QString::number(std::clamp(alpha, 0.0, 1.0), 'f', 3));
     }
+
+    class ButtonMenuPositioner final : public QObject
+    {
+    public:
+        ButtonMenuPositioner(QMenu* menu, QWidget* anchor, bool rightAlign)
+            : QObject(menu)
+            , m_menu(menu)
+            , m_anchor(anchor)
+            , m_rightAlign(rightAlign)
+        {
+            setObjectName(QStringLiteral("modernButtonMenuPositioner"));
+        }
+
+        void updateTarget(QWidget* anchor, bool rightAlign)
+        {
+            m_anchor = anchor;
+            m_rightAlign = rightAlign;
+        }
+
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (watched == m_menu && event && (event->type() == QEvent::Move || event->type() == QEvent::Show)) {
+                reposition();
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        void reposition()
+        {
+            if (!m_menu || !m_anchor || !m_anchor->isVisible() || m_adjusting) {
+                return;
+            }
+            constexpr int popupGapPx = 4;
+            constexpr int windowEdgeInsetPx = 8;
+
+            const QPoint anchorTopLeft = m_anchor->mapToGlobal(QPoint(0, 0));
+            const QPoint anchorBottomLeft = m_anchor->mapToGlobal(QPoint(0, m_anchor->height()));
+            const QSize menuSize = m_menu->sizeHint().isValid() ? m_menu->sizeHint() : m_menu->size();
+
+            int targetX = m_rightAlign ? (anchorTopLeft.x() + m_anchor->width() - menuSize.width()) : anchorTopLeft.x();
+            int targetY = (m_menu->pos().y() < anchorTopLeft.y()) ? (anchorTopLeft.y() - menuSize.height() - popupGapPx)
+                                                                  : (anchorBottomLeft.y() + popupGapPx);
+
+            if (QWidget* topWin = m_anchor->window(); topWin && topWin->isVisible()) {
+                const QRect winRect(topWin->mapToGlobal(QPoint(0, 0)), topWin->size());
+                const int minWinX = winRect.left() + windowEdgeInsetPx;
+                const int maxWinX = winRect.right() + 1 - windowEdgeInsetPx - menuSize.width();
+                if (maxWinX >= minWinX) {
+                    targetX = std::clamp(targetX, minWinX, maxWinX);
+                }
+            }
+
+            QScreen* scr = QGuiApplication::screenAt(anchorBottomLeft);
+            if (!scr && m_anchor->window()) {
+                scr = m_anchor->window()->screen();
+            }
+            if (scr) {
+                const QRect avail = scr->availableGeometry();
+                if (targetY + menuSize.height() > avail.bottom() + 1
+                    && anchorTopLeft.y() - menuSize.height() - popupGapPx >= avail.top()) {
+                    targetY = anchorTopLeft.y() - menuSize.height() - popupGapPx;
+                }
+                targetX =
+                    std::clamp(targetX, avail.left(), std::max(avail.left(), avail.right() + 1 - menuSize.width()));
+                targetY =
+                    std::clamp(targetY, avail.top(), std::max(avail.top(), avail.bottom() + 1 - menuSize.height()));
+            }
+
+            const QPoint targetPos(targetX, targetY);
+            if (m_menu->pos() != targetPos) {
+                QScopedValueRollback<bool> guard(m_adjusting, true);
+                m_menu->move(targetPos);
+            }
+        }
+
+        QPointer<QMenu> m_menu;
+        QPointer<QWidget> m_anchor;
+        bool m_rightAlign = false;
+        bool m_adjusting = false;
+    };
+
+    class SubMenuPositioner final : public QObject
+    {
+    public:
+        SubMenuPositioner(QMenu* subMenu, QMenu* parentMenu)
+            : QObject(subMenu)
+            , m_subMenu(subMenu)
+            , m_parentMenu(parentMenu)
+        {
+            setObjectName(QStringLiteral("modernSubMenuPositioner"));
+        }
+
+        void updateParentMenu(QMenu* parentMenu)
+        {
+            m_parentMenu = parentMenu;
+        }
+
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (watched == m_subMenu && event
+                && (event->type() == QEvent::Move || event->type() == QEvent::Resize
+                    || event->type() == QEvent::Show)) {
+                reposition();
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        void reposition()
+        {
+            if (!m_subMenu || !m_parentMenu || !m_parentMenu->isVisible() || m_adjusting) {
+                return;
+            }
+            constexpr int submenuGapPx = 4;
+
+            const QRect parentGeo = m_parentMenu->geometry();
+            const QSize subSize =
+                (m_subMenu->width() > 0 && m_subMenu->height() > 0) ? m_subMenu->size() : m_subMenu->sizeHint();
+            if (!parentGeo.isValid() || !subSize.isValid() || subSize.width() <= 0) {
+                return;
+            }
+
+            const int rightX = parentGeo.right() + 1 + submenuGapPx;
+            const int leftX = parentGeo.left() - submenuGapPx - subSize.width();
+
+            QScreen* scr = QGuiApplication::screenAt(parentGeo.center());
+            if (!scr && m_parentMenu->window()) {
+                scr = m_parentMenu->window()->screen();
+            }
+            const QRect avail = scr ? scr->availableGeometry() : QRect();
+
+            QWidget* ownerWidget = m_parentMenu;
+            while (auto* ownerMenu = qobject_cast<QMenu*>(ownerWidget)) {
+                ownerWidget = ownerMenu->parentWidget();
+            }
+            QRect winRect;
+            if (QWidget* topWin = ownerWidget ? ownerWidget->window() : nullptr; topWin && topWin->isVisible()) {
+                winRect = QRect(topWin->mapToGlobal(QPoint(0, 0)), topWin->size());
+            }
+
+            const auto fitsIn = [&](int x, const QRect& bounds) {
+                return !bounds.isValid() || (x >= bounds.left() && x + subSize.width() <= bounds.right() + 1);
+            };
+
+            const bool rtl = m_parentMenu->isRightToLeft();
+            const int preferredX = rtl ? leftX : rightX;
+            const int alternateX = rtl ? rightX : leftX;
+
+            int targetX = preferredX;
+            if (!fitsIn(preferredX, avail)) {
+                if (fitsIn(alternateX, avail)) {
+                    targetX = alternateX;
+                } else if (avail.isValid()) {
+                    const int rightRoom = avail.right() + 1 - rightX;
+                    const int leftRoom = (parentGeo.left() - submenuGapPx) - avail.left();
+                    targetX = (rightRoom >= leftRoom) ? rightX : leftX;
+                }
+            } else if (winRect.isValid() && !fitsIn(preferredX, winRect) && fitsIn(alternateX, winRect)
+                       && fitsIn(alternateX, avail)) {
+                // Keep submenus of edge-aligned menus (e.g., Menu -> Theme) inside the window so Wayland
+                // compositors do not slide an overflowing submenu back on top of its parent menu.
+                targetX = alternateX;
+            }
+
+            const QPoint targetPos(targetX, m_subMenu->pos().y());
+            if (m_subMenu->pos() != targetPos) {
+                QScopedValueRollback<bool> guard(m_adjusting, true);
+                m_subMenu->move(targetPos);
+            }
+        }
+
+        QPointer<QMenu> m_subMenu;
+        QPointer<QMenu> m_parentMenu;
+        bool m_adjusting = false;
+    };
 } // namespace
 
 namespace ModernTheme
@@ -62,6 +253,217 @@ namespace ModernTheme
     QString plainActionText(QString text)
     {
         return text.replace(QLatin1Char('&'), QLatin1String("&&"));
+    }
+
+    int computeButtonWidthForLabels(QPushButton* button,
+                                    const QStringList& candidateLabels,
+                                    const QFont* overrideFont,
+                                    int extraPadding)
+    {
+        if (!button) {
+            return 0;
+        }
+        button->ensurePolished();
+        const QFont font = overrideFont ? *overrideFont : button->font();
+        const QFontMetrics fm(font);
+        const QSize iconSize = button->icon().isNull() ? QSize(0, 0) : button->iconSize();
+        int maxWidth = button->sizeHint().width();
+        for (const auto& text : candidateLabels) {
+            QStyleOptionButton opt;
+            opt.initFrom(button);
+            opt.text = text;
+            opt.icon = button->icon();
+            opt.iconSize = iconSize;
+            opt.fontMetrics = fm;
+            if (button->menu()) {
+                opt.features |= QStyleOptionButton::HasMenu;
+            }
+            QSize contentSize = fm.size(Qt::TextShowMnemonic, text);
+            if (!iconSize.isEmpty()) {
+                contentSize.setWidth(contentSize.width() + iconSize.width() + 4);
+                contentSize.setHeight(std::max(contentSize.height(), iconSize.height()));
+            }
+            const QSize sz = button->style()->sizeFromContents(QStyle::CT_PushButton, &opt, contentSize, button);
+            maxWidth = std::max(maxWidth, sz.width());
+        }
+        if (maxWidth > 0) {
+            maxWidth += extraPadding;
+        }
+        return maxWidth;
+    }
+
+    void lockButtonWidthForLabels(QPushButton* button,
+                                  const QStringList& candidateLabels,
+                                  bool fixed,
+                                  const QFont* overrideFont,
+                                  int extraPadding)
+    {
+        if (!button) {
+            return;
+        }
+        const int width = computeButtonWidthForLabels(button, candidateLabels, overrideFont, extraPadding);
+        if (width <= 0) {
+            return;
+        }
+        if (fixed) {
+            button->setFixedWidth(width);
+        } else {
+            button->setMinimumWidth(width);
+        }
+    }
+
+    void configureMenu(QMenu* menu)
+    {
+        if (!menu) {
+            return;
+        }
+        menu->setWindowFlag(Qt::FramelessWindowHint, true);
+        menu->setWindowFlag(Qt::NoDropShadowWindowHint, true);
+        menu->setAttribute(Qt::WA_TranslucentBackground, true);
+        for (auto* action : menu->actions()) {
+            if (auto* subMenu = action->menu()) {
+                configureMenu(subMenu);
+                if (auto* existing = subMenu->findChild<SubMenuPositioner*>(QStringLiteral("modernSubMenuPositioner"),
+                                                                            Qt::FindDirectChildrenOnly)) {
+                    existing->updateParentMenu(menu);
+                } else {
+                    auto* positioner = new SubMenuPositioner(subMenu, menu);
+                    subMenu->installEventFilter(positioner);
+                }
+            }
+        }
+    }
+
+    void attachButtonMenu(QPushButton* button, QMenu* menu, QWidget* anchor, bool rightAlign)
+    {
+        if (!button || !menu) {
+            return;
+        }
+        configureMenu(menu);
+        QWidget* effectiveAnchor = anchor ? anchor : button;
+        if (auto* existing = menu->findChild<ButtonMenuPositioner*>(QStringLiteral("modernButtonMenuPositioner"),
+                                                                    Qt::FindDirectChildrenOnly)) {
+            existing->updateTarget(effectiveAnchor, rightAlign);
+        } else {
+            auto* positioner = new ButtonMenuPositioner(menu, effectiveAnchor, rightAlign);
+            menu->installEventFilter(positioner);
+        }
+        if (button->menu() != menu) {
+            button->setMenu(menu);
+        }
+    }
+
+    QWidgetAction* addMenuSectionHeader(QMenu* menu, const QString& title, const QString& objectName)
+    {
+        if (!menu) {
+            return nullptr;
+        }
+        auto* label = new QLabel(title, menu);
+        label->setTextFormat(Qt::PlainText);
+        label->setProperty("role", QStringLiteral("menuSectionHeader"));
+        if (!objectName.isEmpty()) {
+            label->setObjectName(objectName);
+        }
+        auto* action = new QWidgetAction(menu);
+        action->setDefaultWidget(label);
+        menu->addAction(action);
+        return action;
+    }
+
+    QIcon syncStatusIcon(const QString& syncState, const ModernColors& c)
+    {
+        constexpr int logicalSize = 16;
+        constexpr qreal dpr = 2.0;
+        QPixmap pm(static_cast<int>(logicalSize * dpr), static_cast<int>(logicalSize * dpr));
+        pm.setDevicePixelRatio(dpr);
+        pm.fill(Qt::transparent);
+
+        QColor strokeColor = c.labelText;
+        if (syncState == QLatin1String("synced")) {
+            strokeColor = c.strengthGood;
+        } else if (syncState == QLatin1String("syncing")) {
+            strokeColor = c.linkText;
+        } else if (syncState == QLatin1String("pending") || syncState == QLatin1String("attention")) {
+            strokeColor = c.strengthWeak;
+        } else if (syncState == QLatin1String("error")) {
+            strokeColor = c.dangerText;
+        } else if (syncState == QLatin1String("offline") || syncState == QLatin1String("never")) {
+            strokeColor = c.infoText;
+        }
+
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        // Clean 16x16 cloud silhouette
+        QPainterPath cloud;
+        cloud.moveTo(4.2, 12.2);
+        cloud.lineTo(11.7, 12.2);
+        cloud.cubicTo(13.5, 12.2, 14.7, 11.0, 14.7, 9.4);
+        cloud.cubicTo(14.7, 8.0, 13.7, 6.9, 12.3, 6.7);
+        cloud.cubicTo(12.0, 4.5, 10.2, 3.0, 8.0, 3.0);
+        cloud.cubicTo(6.0, 3.0, 4.4, 4.3, 3.9, 6.2);
+        cloud.cubicTo(2.4, 6.5, 1.3, 7.7, 1.3, 9.3);
+        cloud.cubicTo(1.3, 11.0, 2.5, 12.2, 4.2, 12.2);
+        cloud.closeSubpath();
+
+        QPen cloudPen(strokeColor, 1.45, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        p.setPen(cloudPen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(cloud);
+
+        if (syncState == QLatin1String("synced")) {
+            // Green cloud with crisp inner checkmark
+            QPainterPath check;
+            check.moveTo(5.6, 8.4);
+            check.lineTo(7.3, 10.1);
+            check.lineTo(10.6, 6.6);
+            p.setPen(QPen(strokeColor, 1.55, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawPath(check);
+        } else if (syncState == QLatin1String("syncing")) {
+            // Blue cloud with crisp circular sync arrows inside
+            const QRectF arcRect(5.5, 5.9, 5.0, 5.0);
+            p.setPen(QPen(strokeColor, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawArc(arcRect, 35 * 16, 130 * 16);
+            p.drawArc(arcRect, 215 * 16, 130 * 16);
+            // Tiny arrowheads
+            QPainterPath topHead;
+            topHead.moveTo(9.8, 5.7);
+            topHead.lineTo(10.6, 6.8);
+            topHead.lineTo(9.3, 7.1);
+            p.drawPath(topHead);
+            QPainterPath botHead;
+            botHead.moveTo(6.2, 11.1);
+            botHead.lineTo(5.4, 10.0);
+            botHead.lineTo(6.7, 9.7);
+            p.drawPath(botHead);
+        } else if (syncState == QLatin1String("pending") || syncState == QLatin1String("attention")) {
+            // Amber cloud with bold bottom-right status dot (clear cutout halo)
+            p.setCompositionMode(QPainter::CompositionMode_Clear);
+            p.setPen(Qt::NoPen);
+            p.setBrush(Qt::transparent);
+            p.drawEllipse(QPointF(12.5, 11.6), 3.1, 3.1);
+            p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+            p.setBrush(strokeColor);
+            p.drawEllipse(QPointF(12.5, 11.6), 2.2, 2.2);
+        } else if (syncState == QLatin1String("offline")) {
+            // Muted grey cloud with diagonal slash (clear cutout halo)
+            p.setCompositionMode(QPainter::CompositionMode_Clear);
+            p.setPen(QPen(Qt::transparent, 3.0, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(2.6, 2.6), QPointF(13.4, 13.4));
+            p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+            p.setPen(QPen(strokeColor, 1.45, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(2.6, 2.6), QPointF(13.4, 13.4));
+        } else if (syncState == QLatin1String("error")) {
+            // Red cloud with bold exclamation mark inside
+            p.setPen(QPen(strokeColor, 1.65, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(8.0, 5.6), QPointF(8.0, 8.6));
+            p.setPen(Qt::NoPen);
+            p.setBrush(strokeColor);
+            p.drawEllipse(QPointF(8.0, 10.35), 0.9, 0.9);
+        }
+
+        p.end();
+        return QIcon(pm);
     }
 
     ModernColors colors(const QPalette& palette)
@@ -156,10 +558,13 @@ namespace ModernTheme
         ensureModernResources();
         const QString chevronDown = c.dark ? QStringLiteral(":/modern/icons/chevron-down-dark.svg")
                                            : QStringLiteral(":/modern/icons/chevron-down-light.svg");
+        const QString chevronRight = c.dark ? QStringLiteral(":/modern/icons/chevron-right-dark.svg")
+                                            : QStringLiteral(":/modern/icons/chevron-right-light.svg");
         const QString chevronUp = c.dark ? QStringLiteral(":/modern/icons/chevron-up-dark.svg")
                                          : QStringLiteral(":/modern/icons/chevron-up-light.svg");
 
-        const auto baseCss = QStringLiteral(R"(
+        const auto baseCss =
+            QStringLiteral(R"(
             QWidget#modernBody, QDialog#modernDialog, QDialog[modernDialog="true"] {
                 background: %1;
                 color: %2;
@@ -265,8 +670,9 @@ namespace ModernTheme
             }
             QScrollBar:vertical {
                 background: transparent;
+                border: none;
                 width: 8px;
-                margin: 4px 2px 4px 0px;
+                margin: 0px 2px 0px 0px;
             }
             QScrollBar::handle:vertical {
                 background: %7;
@@ -278,8 +684,9 @@ namespace ModernTheme
             }
             QScrollBar:horizontal {
                 background: transparent;
+                border: none;
                 height: 8px;
-                margin: 0px 4px 2px 4px;
+                margin: 0px 0px 2px 0px;
             }
             QScrollBar::handle:horizontal {
                 background: %7;
@@ -290,12 +697,23 @@ namespace ModernTheme
                 background: %4;
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
-            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
-            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+                border: none;
                 background: transparent;
                 height: 0px;
                 width: 0px;
+                subcontrol-origin: margin;
+            }
+            QScrollBar::up-arrow:vertical, QScrollBar::down-arrow:vertical,
+            QScrollBar::left-arrow:horizontal, QScrollBar::right-arrow:horizontal {
+                border: none;
+                background: transparent;
+                height: 0px;
+                width: 0px;
+            }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+                background: transparent;
             }
             QFrame#fieldCard, QFrame#batchSelectionCard, QFrame#detailSshKeyCard {
                 background: %8;
@@ -401,13 +819,18 @@ namespace ModernTheme
                 color: %4;
                 border: 1px solid %9;
             }
-            QPushButton[role="primaryAction"], QPushButton:default {
+            QPushButton[role="primaryAction"] {
                 background: %12;
                 color: %15;
                 border: 1px solid %12;
                 border-radius: 6px;
                 padding: 5px 12px;
                 font-weight: 600;
+            }
+            QPushButton:default {
+                background: %12;
+                color: %15;
+                border: 1px solid %12;
             }
             QPushButton[role="primaryAction"]:hover, QPushButton:default:hover {
                 background: %16;
@@ -417,6 +840,11 @@ namespace ModernTheme
                 background: %10;
                 color: %4;
                 border: 1px solid %9;
+            }
+            QMessageBox QPushButton, QDialogButtonBox QPushButton {
+                min-width: 56px;
+                padding: 5px 16px;
+                font-weight: 600;
             }
             QPushButton[role="subtleAction"] {
                 background: %10;
@@ -481,16 +909,37 @@ namespace ModernTheme
                 border: none;
             }
             QFrame#newEntrySplitGroup {
-                background: transparent;
+                background: %12;
+                border: 1px solid %12;
+                border-radius: 6px;
+                padding: 0px;
+            }
+            QFrame#newEntrySplitGroup:hover {
+                border: 1px solid %16;
+            }
+            QFrame#newEntrySplitGroup:disabled {
+                background: %10;
+                border: 1px solid %9;
+            }
+            QFrame#newEntrySplitDivider {
+                background: %19;
                 border: none;
+                margin: 5px 0px;
+                min-width: 1px;
+                max-width: 1px;
+            }
+            QFrame#newEntrySplitGroup:hover QFrame#newEntrySplitDivider {
+                background: %20;
+            }
+            QFrame#newEntrySplitGroup:disabled QFrame#newEntrySplitDivider {
+                background: %9;
             }
             QPushButton[role="splitPrimaryLeft"] {
-                background: %12;
+                background: transparent;
                 color: %15;
-                border: 1px solid %12;
-                border-right: none;
-                border-top-left-radius: 6px;
-                border-bottom-left-radius: 6px;
+                border: none;
+                border-top-left-radius: 5px;
+                border-bottom-left-radius: 5px;
                 border-top-right-radius: 0px;
                 border-bottom-right-radius: 0px;
                 padding: 4px 10px 4px 12px;
@@ -498,36 +947,34 @@ namespace ModernTheme
             }
             QPushButton[role="splitPrimaryLeft"]:hover {
                 background: %16;
-                border: 1px solid %16;
-                border-right: none;
+                border: none;
             }
             QPushButton[role="splitPrimaryLeft"]:disabled {
-                background: %10;
+                background: transparent;
                 color: %4;
-                border: 1px solid %9;
-                border-right: none;
+                border: none;
             }
             QPushButton[role="splitPrimaryRight"] {
-                background: %12;
+                background: transparent;
                 color: %15;
-                border: 1px solid %12;
-                border-left: 1px solid rgba(255, 255, 255, 0.28);
+                border: none;
                 border-top-left-radius: 0px;
                 border-bottom-left-radius: 0px;
-                border-top-right-radius: 6px;
-                border-bottom-right-radius: 6px;
+                border-top-right-radius: 5px;
+                border-bottom-right-radius: 5px;
                 padding: 4px 0px;
                 font-weight: 600;
             }
-            QPushButton[role="splitPrimaryRight"]:hover {
+            QPushButton[role="splitPrimaryRight"]:hover,
+            QPushButton[role="splitPrimaryRight"]:open,
+            QPushButton[role="splitPrimaryRight"]:open:hover {
                 background: %16;
-                border: 1px solid %16;
-                border-left: 1px solid rgba(255, 255, 255, 0.36);
+                border: none;
             }
             QPushButton[role="splitPrimaryRight"]:disabled {
-                background: %10;
+                background: transparent;
                 color: %4;
-                border: 1px solid %9;
+                border: none;
             }
             QPushButton#viewFavoriteButton {
                 padding: 4px 8px;
@@ -574,51 +1021,125 @@ namespace ModernTheme
             QSlider::handle:horizontal:hover {
                 background: %12;
             }
-            QMenu {
-                background: %8;
+        )")
+                .arg(c.windowBg.name(),
+                     c.primaryText.name(),
+                     c.labelText.name(),
+                     c.infoText.name(),
+                     c.linkText.name(),
+                     c.paneBg.name(),
+                     c.cardBorder.name(),
+                     c.cardBg.name(),
+                     c.divider.name(),
+                     c.pillBg.name(),
+                     c.dangerText.name(),
+                     c.accent.name(),
+                     rgbaCss(c.dangerText, c.dark ? 0.18 : 0.10),
+                     c.hoverBg.name(),
+                     c.accentText.name(),
+                     (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name(),
+                     rgbaCss(QColor(QStringLiteral("#f59e0b")), c.dark ? 0.18 : 0.14),
+                     c.dark ? QStringLiteral("#f59e0b") : QStringLiteral("#d97706"),
+                     blend(c.accentText, c.accent, c.dark ? 0.20 : 0.26).name(),
+                     blend(c.accentText, c.dark ? c.accent.lighter(114) : c.accent.darker(108), c.dark ? 0.26 : 0.32)
+                         .name());
+
+        const auto menuCss =
+            QStringLiteral(R"(
+            QPushButton[role="subtleAction"]:open,
+            QPushButton[role="subtleAction"]:open:hover,
+            QToolButton:open,
+            QToolButton:open:hover {
+                background: %10;
                 color: %2;
-                border: 1px solid %7;
-                padding: 5px;
+                border: 1px solid %11;
+            }
+            QMenu {
+                background: %1;
+                color: %2;
+                border: 1px solid %3;
+                border-radius: 8px;
+                padding: 6px;
             }
             QMenu::item {
-                padding: 5px 22px 5px 10px;
-                border-radius: 5px;
+                padding: 6px 28px 6px 10px;
+                margin: 1px 0px;
+                border-radius: 6px;
                 background: transparent;
             }
             QMenu::item:selected {
-                background: %12;
-                color: %15;
+                background: %4;
+                color: %2;
             }
             QMenu::item:disabled {
-                color: %4;
-                font-weight: 600;
-                font-size: 8.5pt;
-                padding: 4px 10px 2px 10px;
+                color: %5;
+                background: transparent;
+            }
+            QMenu::icon {
+                padding-left: 10px;
+            }
+            QMenu::indicator {
+                width: 14px;
+                height: 14px;
+                margin-left: 8px;
+            }
+            QMenu::indicator:non-exclusive:unchecked {
+                border: 1px solid %8;
+                border-radius: 4px;
+                background: %9;
+            }
+            QMenu::indicator:non-exclusive:checked {
+                border: 1px solid %12;
+                border-radius: 4px;
+                background: %12;
+                image: url(:/modern/icons/checkmark-light.svg);
+            }
+            QMenu::indicator:exclusive:unchecked {
+                border: 1px solid %8;
+                border-radius: 7px;
+                background: %9;
+            }
+            QMenu::indicator:exclusive:checked {
+                width: 6px;
+                height: 6px;
+                border: 4px solid %12;
+                border-radius: 7px;
+                background: %13;
+            }
+            QMenu::right-arrow {
+                image: url(%7);
+                width: 10px;
+                height: 10px;
+                right: 10px;
             }
             QMenu::separator {
                 height: 1px;
-                background: %9;
+                background: %6;
                 margin: 5px 8px;
             }
+            QLabel#syncMenuSectionHeader,
+            QLabel[role="menuSectionHeader"] {
+                color: %14;
+                font-weight: 700;
+                font-size: 8pt;
+                padding: 4px 10px 2px 10px;
+                background: transparent;
+            }
         )")
-                                 .arg(c.windowBg.name(),
-                                      c.primaryText.name(),
-                                      c.labelText.name(),
-                                      c.infoText.name(),
-                                      c.linkText.name(),
-                                      c.paneBg.name(),
-                                      c.cardBorder.name(),
-                                      c.cardBg.name(),
-                                      c.divider.name(),
-                                      c.pillBg.name(),
-                                      c.dangerText.name(),
-                                      c.accent.name(),
-                                      rgbaCss(c.dangerText, c.dark ? 0.18 : 0.10),
-                                      c.hoverBg.name(),
-                                      c.accentText.name(),
-                                      (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name(),
-                                      rgbaCss(QColor(QStringLiteral("#f59e0b")), c.dark ? 0.18 : 0.14),
-                                      c.dark ? QStringLiteral("#f59e0b") : QStringLiteral("#d97706"));
+                .arg(c.cardBg.name(),
+                     c.primaryText.name(),
+                     blend(c.primaryText, c.cardBg, c.dark ? 0.18 : 0.16).name(),
+                     blend(c.primaryText, c.cardBg, c.dark ? 0.10 : 0.08).name(),
+                     blend(c.primaryText, c.cardBg, c.dark ? 0.42 : 0.40).name(),
+                     blend(c.primaryText, c.cardBg, c.dark ? 0.14 : 0.12).name(),
+                     chevronRight,
+                     (c.dark ? blend(c.primaryText, c.cardBg, 0.38) : blend(c.primaryText, c.cardBg, 0.34)).name(),
+                     c.paneBg.name(),
+                     blend(c.primaryText, c.pillBg, c.dark ? 0.12 : 0.08).name(),
+                     blend(c.primaryText, c.cardBg, c.dark ? 0.24 : 0.22).name(),
+                     c.accent.name(),
+                     c.accentText.name(),
+                     c.infoText.name());
 
         const auto controlsCss =
             QStringLiteral(R"(
@@ -783,7 +1304,7 @@ namespace ModernTheme
                 right: 6px;
             }
             QPushButton[role="splitPrimaryRight"][hasMenu="true"] {
-                padding: 5px 0px;
+                padding: 4px 0px;
             }
             QPushButton[role="splitPrimaryRight"]::menu-indicator {
                 image: url(:/modern/icons/chevron-down-white.svg);
@@ -1095,85 +1616,77 @@ namespace ModernTheme
                                            c.primaryText.name());
 
         const auto syncCss = QStringLiteral(R"(
-            QPushButton#syncButton[syncState="synced"],
-            QPushButton#syncMenuButton[syncState="synced"] {
-                background: %11;
-                color: %8;
-                border: 1px solid %13;
-                font-weight: 600;
+            QPushButton#syncButton {
+                background: %6;
+                color: %3;
+                border: 1px solid %2;
+                border-radius: 6px;
+                padding: 4px 22px 4px 10px;
             }
-            QPushButton#syncButton[syncState="synced"]:hover,
-            QPushButton#syncMenuButton[syncState="synced"]:hover {
+            QPushButton#syncButton:hover {
+                background: %20;
+                color: %3;
+                border: 1px solid %26;
+            }
+            QPushButton#syncButton:disabled {
+                background: transparent;
+                color: %5;
+                border: 1px solid %21;
+            }
+            QPushButton#syncButton[syncState="synced"] {
+                background: %11;
+                color: %3;
+                border: 1px solid %13;
+            }
+            QPushButton#syncButton[syncState="synced"]:hover {
                 background: %12;
                 border: 1px solid %8;
             }
             QPushButton#syncButton[syncState="pending"],
-            QPushButton#syncButton[syncState="attention"],
-            QPushButton#syncMenuButton[syncState="pending"],
-            QPushButton#syncMenuButton[syncState="attention"] {
+            QPushButton#syncButton[syncState="attention"] {
                 background: %14;
-                color: %9;
+                color: %3;
                 border: 1px solid %16;
-                font-weight: 600;
             }
             QPushButton#syncButton[syncState="pending"]:hover,
-            QPushButton#syncButton[syncState="attention"]:hover,
-            QPushButton#syncMenuButton[syncState="pending"]:hover,
-            QPushButton#syncMenuButton[syncState="attention"]:hover {
+            QPushButton#syncButton[syncState="attention"]:hover {
                 background: %15;
                 border: 1px solid %9;
             }
             QPushButton#syncButton[syncState="never"],
-            QPushButton#syncButton[syncState="offline"],
-            QPushButton#syncMenuButton[syncState="never"],
-            QPushButton#syncMenuButton[syncState="offline"] {
+            QPushButton#syncButton[syncState="offline"] {
                 background: %6;
                 color: %4;
                 border: 1px solid %2;
             }
             QPushButton#syncButton[syncState="never"]:hover,
-            QPushButton#syncButton[syncState="offline"]:hover,
-            QPushButton#syncMenuButton[syncState="never"]:hover,
-            QPushButton#syncMenuButton[syncState="offline"]:hover {
+            QPushButton#syncButton[syncState="offline"]:hover {
                 background: %20;
                 color: %3;
-                border: 1px solid %7;
+                border: 1px solid %26;
             }
             QPushButton#syncButton[syncState="syncing"],
-            QPushButton#syncMenuButton[syncState="syncing"],
-            QPushButton#syncButton[syncState="syncing"]:disabled,
-            QPushButton#syncMenuButton[syncState="syncing"]:disabled {
+            QPushButton#syncButton[syncState="syncing"]:disabled {
                 background: %17;
                 color: %3;
-                border: 1px solid %7;
-                font-weight: 600;
+                border: 1px solid %27;
             }
-            QPushButton#syncButton[syncState="error"],
-            QPushButton#syncMenuButton[syncState="error"] {
+            QPushButton#syncButton[syncState="error"] {
                 background: %18;
                 color: %10;
-                border: 1px solid %10;
-                font-weight: 600;
+                border: 1px solid %28;
             }
-            QPushButton#syncButton[syncState="error"]:hover,
-            QPushButton#syncMenuButton[syncState="error"]:hover {
+            QPushButton#syncButton[syncState="error"]:hover {
                 background: %19;
                 border: 1px solid %10;
             }
-            QPushButton#syncButton {
-                border-top-right-radius: 0px;
-                border-bottom-right-radius: 0px;
-            }
-            QPushButton#syncMenuButton {
-                border-top-left-radius: 0px;
-                border-bottom-left-radius: 0px;
-                padding-left: 0px;
-                padding-right: 0px;
-            }
-            QPushButton#syncMenuButton[syncState],
-            QPushButton#syncMenuButton[syncState]:hover,
-            QPushButton#syncMenuButton[syncState]:disabled {
-                border-left: none;
+            QPushButton#syncButton:open,
+            QPushButton#syncButton:open:hover,
+            QPushButton#syncButton[syncState]:open,
+            QPushButton#syncButton[syncState]:open:hover {
+                background: %29;
+                color: %3;
+                border: 1px solid %30;
             }
             QFrame#syncStatusBanner {
                 background: %1;
@@ -1243,6 +1756,16 @@ namespace ModernTheme
                 border: 1px solid %2;
                 border-radius: 8px;
             }
+            QPushButton#syncPopoverActionButton {
+                padding: 6px 12px;
+                font-size: 9pt;
+                font-weight: 600;
+            }
+            QPushButton#syncPopoverActionButton:disabled {
+                background: %1;
+                color: %5;
+                border: 1px solid %21;
+            }
             QLabel#syncCardStateLabel {
                 color: %3;
                 font-weight: 700;
@@ -1259,7 +1782,7 @@ namespace ModernTheme
                 color: %4;
             }
             QLabel#syncCardStateLabel[syncState="syncing"] {
-                color: %7;
+                color: %31;
             }
             QLabel#syncCardStateLabel[syncState="error"] {
                 color: %10;
@@ -1314,21 +1837,27 @@ namespace ModernTheme
                                       c.strengthGood.name(),
                                       c.strengthWeak.name(),
                                       c.dangerText.name(),
-                                      rgbaCss(c.strengthGood, c.dark ? 0.16 : 0.10),
-                                      rgbaCss(c.strengthGood, c.dark ? 0.24 : 0.17),
-                                      rgbaCss(c.strengthGood, c.dark ? 0.50 : 0.42),
-                                      rgbaCss(c.strengthWeak, c.dark ? 0.20 : 0.12),
-                                      rgbaCss(c.strengthWeak, c.dark ? 0.28 : 0.19),
-                                      rgbaCss(c.strengthWeak, c.dark ? 0.58 : 0.48),
-                                      rgbaCss(c.accent, c.dark ? 0.22 : 0.13),
-                                      rgbaCss(c.dangerText, c.dark ? 0.20 : 0.11),
-                                      rgbaCss(c.dangerText, c.dark ? 0.28 : 0.18),
+                                      blend(c.strengthGood, c.pillBg, c.dark ? 0.05 : 0.03).name(),
+                                      blend(c.strengthGood, c.pillBg, c.dark ? 0.13 : 0.09).name(),
+                                      blend(c.strengthGood, c.cardBorder, c.dark ? 0.35 : 0.30).name(),
+                                      blend(c.strengthWeak, c.pillBg, c.dark ? 0.08 : 0.05).name(),
+                                      blend(c.strengthWeak, c.pillBg, c.dark ? 0.16 : 0.11).name(),
+                                      blend(c.strengthWeak, c.cardBorder, c.dark ? 0.55 : 0.45).name(),
+                                      blend(c.linkText, c.pillBg, c.dark ? 0.09 : 0.05).name(),
+                                      blend(c.dangerText, c.pillBg, c.dark ? 0.10 : 0.06).name(),
+                                      blend(c.dangerText, c.pillBg, c.dark ? 0.18 : 0.12).name(),
                                       c.hoverBg.name(),
                                       c.divider.name(),
                                       blend(c.accent, c.cardBg, c.dark ? 0.24 : 0.13).name(),
                                       blend(c.strengthGood, c.cardBg, c.dark ? 0.22 : 0.12).name(),
                                       blend(c.strengthGood, c.cardBorder, 0.72).name(),
-                                      blend(c.dangerText, c.cardBg, c.dark ? 0.24 : 0.12).name());
+                                      blend(c.dangerText, c.cardBg, c.dark ? 0.24 : 0.12).name(),
+                                      blend(c.primaryText, c.cardBg, c.dark ? 0.24 : 0.22).name(),
+                                      blend(c.linkText, c.cardBorder, c.dark ? 0.55 : 0.45).name(),
+                                      blend(c.dangerText, c.cardBorder, c.dark ? 0.62 : 0.52).name(),
+                                      blend(c.primaryText, c.pillBg, c.dark ? 0.12 : 0.08).name(),
+                                      blend(c.primaryText, c.cardBg, c.dark ? 0.30 : 0.26).name(),
+                                      c.linkText.name());
 
         const QString templateCss =
             QStringLiteral(
@@ -1483,7 +2012,7 @@ namespace ModernTheme
                                            blend(c.accent, c.cardBg, c.dark ? 0.20 : 0.10).name(),
                                            (c.dark ? c.strengthExcellent : c.accent.darker(115)).name());
 
-        return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss + syncCss
+        return baseCss + menuCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss + syncCss
                + templateCss + updateCss;
     }
 } // namespace ModernTheme

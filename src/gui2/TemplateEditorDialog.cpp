@@ -337,9 +337,10 @@ TemplateEditorDialog::TemplateEditorDialog(VaultSession* session,
     m_addStandardButton = new QPushButton(tr("+ Standard"), this);
     m_addStandardButton->setObjectName(QStringLiteral("templateAddStandardButton"));
     m_addStandardButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_addStandardButton->setProperty("hasMenu", true);
     m_standardMenu = new QMenu(m_addStandardButton);
     m_standardMenu->setObjectName(QStringLiteral("templateStandardFieldsMenu"));
-    m_addStandardButton->setMenu(m_standardMenu);
+    ModernTheme::attachButtonMenu(m_addStandardButton, m_standardMenu, m_addStandardButton, true);
     fieldsToolbar->addWidget(m_addStandardButton);
 
     root->addLayout(fieldsToolbar);
@@ -885,6 +886,7 @@ TemplateManagerDialog::TemplateManagerDialog(VaultSession* session, QWidget* par
     m_editButton = new QPushButton(tr("Edit…"), this);
     m_editButton->setObjectName(QStringLiteral("templateManagerEditButton"));
     m_editButton->setProperty("role", QStringLiteral("subtleAction"));
+    ModernTheme::lockButtonWidthForLabels(m_editButton, {tr("Edit…"), tr("Customize…")});
 
     m_duplicateButton = new QPushButton(tr("Duplicate…"), this);
     m_duplicateButton->setObjectName(QStringLiteral("templateManagerDuplicateButton"));

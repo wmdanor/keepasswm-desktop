@@ -549,6 +549,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_showTotpSecret->setIcon(icons()->icon(QStringLiteral("password-show-on")));
     m_showTotpSecret->setProperty("role", QStringLiteral("subtleAction"));
     m_showTotpSecret->setCheckable(true);
+    ModernTheme::lockButtonWidthForLabels(m_showTotpSecret, {tr("Show"), tr("Hide")});
     m_pasteTotpUri = new QPushButton(tr("Paste URI"), m_totpDrawer);
     m_pasteTotpUri->setObjectName(QStringLiteral("editorTotpPasteUri"));
     m_pasteTotpUri->setProperty("role", QStringLiteral("subtleAction"));
@@ -930,6 +931,7 @@ void EntryEditorWidget::initUi(const QString& heading,
         m_browserToggle->setProperty("role", QStringLiteral("subtleAction"));
         m_browserToggle->setCheckable(true);
         m_browserToggle->setChecked(hasBrowserCustom);
+        ModernTheme::lockButtonWidthForLabels(m_browserToggle, {tr("Configure"), tr("Hide")});
         browserHeader->addWidget(m_browserToggle);
         cardLayout->addLayout(browserHeader);
 
@@ -1012,6 +1014,7 @@ void EntryEditorWidget::initUi(const QString& heading,
         m_sshToggle->setObjectName(QStringLiteral("editorSshToggle"));
         m_sshToggle->setProperty("role", QStringLiteral("subtleAction"));
         m_sshToggle->setCheckable(true);
+        ModernTheme::lockButtonWidthForLabels(m_sshToggle, {tr("Configure"), tr("Hide")});
         sshHeader->addWidget(m_sshToggle);
         sshCardLayout->addLayout(sshHeader);
 
@@ -1296,6 +1299,7 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
         m_showPassword->setIcon(icons()->icon(QStringLiteral("password-show-on")));
         m_showPassword->setProperty("role", QStringLiteral("subtleAction"));
         m_showPassword->setCheckable(true);
+        ModernTheme::lockButtonWidthForLabels(m_showPassword, {tr("Show"), tr("Hide")});
         controls->addWidget(m_showPassword);
 
         m_generateToggle = new QPushButton(tr("Generate"), container);
@@ -1394,6 +1398,7 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
             row.show->setIcon(icons()->icon(QStringLiteral("password-show-on")));
             row.show->setCheckable(true);
             row.show->setAccessibleName(tr("Show %1").arg(field.label));
+            ModernTheme::lockButtonWidthForLabels(row.show, {tr("Show"), tr("Hide")});
             controls->addWidget(row.show);
             vbox->addLayout(controls);
 
@@ -1469,6 +1474,7 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
             row.show->setIcon(icons()->icon(QStringLiteral("password-show-on")));
             row.show->setCheckable(true);
             row.show->setAccessibleName(tr("Show %1").arg(field.label));
+            ModernTheme::lockButtonWidthForLabels(row.show, {tr("Show"), tr("Hide")});
             controls->addWidget(row.show);
             auto* rowLabel = makeLabel(field.label, parent, QStringLiteral("fieldLabel"));
             if (field.key == EntryAttributes::UserNameKey) {
@@ -1603,6 +1609,7 @@ void EntryEditorWidget::rebuildTemplateFields()
                 row.show->setCheckable(true);
                 row.show->setChecked(!startMasked);
                 row.show->setAccessibleName(tr("Show %1").arg(sf.label));
+                ModernTheme::lockButtonWidthForLabels(row.show, {tr("Show"), tr("Hide")});
                 controls->addWidget(row.show);
                 vbox->addLayout(controls);
 
@@ -1655,6 +1662,7 @@ void EntryEditorWidget::rebuildTemplateFields()
                 row.show->setIcon(icons()->icon(QStringLiteral("password-show-on")));
                 row.show->setCheckable(true);
                 row.show->setAccessibleName(tr("Show %1").arg(sf.label));
+                ModernTheme::lockButtonWidthForLabels(row.show, {tr("Show"), tr("Hide")});
                 controls->addWidget(row.show);
 
                 connect(row.show, &QPushButton::toggled, row.line, [line = row.line, showBtn = row.show](bool show) {

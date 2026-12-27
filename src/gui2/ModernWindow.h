@@ -113,7 +113,10 @@ private:
     void rebuildSyncMenu();
     void buildNewTemplateMenu();
     void rebuildNewTemplateMenu();
-    void buildThemeMenu();
+    void buildAppMenu();
+    void setNewEntrySplitEnabled(bool enabled);
+    void updateFixedButtonMetrics();
+    void setSyncButtonText(const QString& text);
     void applyThemeStyles();
     void applySettingsChanges();
     void registerGlobalAutoTypeShortcut();
@@ -417,6 +420,7 @@ private:
     QPointer<QMenu> m_trayMenu;
     QPointer<QAction> m_trayLockAction;
     QPointer<QAction> m_quitAction;
+    QPointer<QAction> m_clearSshAgentSeparator;
     QPointer<QAction> m_clearSshAgentAction;
 #ifdef KPXC_FEATURE_BROWSER
     QPointer<QAction> m_importPasskeyAction;
@@ -451,6 +455,7 @@ private:
     QPushButton* m_vaultMenuButton = nullptr;
     QMenu* m_vaultMenu = nullptr;
     QMenu* m_recentMenu = nullptr;
+    QMenu* m_importMenu = nullptr;
     QMenu* m_exportMenu = nullptr;
     QStringList m_remoteSyncProfiles;
     QMap<QString, bool> m_remoteSyncCanDownload;
@@ -492,11 +497,8 @@ private:
     int m_syncBannerAutoHideMs = 0;
 
     QPushButton* m_syncButton = nullptr;
-    QPushButton* m_syncMenuButton = nullptr;
     QMenu* m_syncMenu = nullptr;
     QFrame* m_syncBanner = nullptr;
-
-    QAction* m_manageTemplatesAction = nullptr;
 
     void createTemplateInteractive(QWidget* dialogParent = nullptr);
     void editTemplateInteractive(const QString& templateId, QWidget* dialogParent = nullptr);
@@ -517,8 +519,12 @@ private:
     QPushButton* m_updateBannerDismissButton = nullptr;
     QString m_pendingUpdateBannerTag;
 #endif
-    QPushButton* m_themeMenuButton = nullptr;
+    QPushButton* m_generatorButton = nullptr;
+    QPushButton* m_appMenuButton = nullptr;
+    QMenu* m_appMenu = nullptr;
     QMenu* m_themeMenu = nullptr;
+    QMenu* m_interfaceMenu = nullptr;
+    QMenu* m_viewMenu = nullptr;
     QActionGroup* m_interfaceActions = nullptr;
     QActionGroup* m_themeActions = nullptr;
     QAction* m_alwaysOnTopAction = nullptr;
@@ -527,21 +533,22 @@ private:
     QAction* m_openAction = nullptr;
     QAction* m_newDatabaseAction = nullptr;
     QAction* m_importAction = nullptr;
+    QAction* m_mergeAction = nullptr;
+    QAction* m_saveAction = nullptr;
     QAction* m_saveAsAction = nullptr;
     QAction* m_saveBackupAction = nullptr;
+    QAction* m_exportCsvAction = nullptr;
+    QAction* m_exportHtmlAction = nullptr;
+    QAction* m_exportXmlAction = nullptr;
+    QAction* m_lockAction = nullptr;
+    QAction* m_appSettingsAction = nullptr;
     QAction* m_dbSettingsAction = nullptr;
-    QAction* m_changeKeyAction = nullptr;
     QAction* m_reportsAction = nullptr;
-    QAction* m_quickAutoTypeAction = nullptr;
     QAction* m_checkUpdatesAction = nullptr;
     QAction* m_aboutAction = nullptr;
-    QPushButton* m_generatorButton = nullptr;
-    QPushButton* m_settingsButton = nullptr;
     QPushButton* m_openButton = nullptr;
     QPushButton* m_newDatabaseButton = nullptr;
     QPushButton* m_unlockButton = nullptr;
-    QPushButton* m_lockButton = nullptr;
-    QPushButton* m_saveButton = nullptr;
     QPushButton* m_newGroupButton = nullptr;
     QFrame* m_newEntrySplitGroup = nullptr;
     QPushButton* m_newEntryButton = nullptr;

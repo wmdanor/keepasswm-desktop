@@ -22,7 +22,15 @@
 
 #include <QColor>
 #include <QPalette>
+#include <QStringList>
 #include <QStyledItemDelegate>
+
+class QFont;
+class QIcon;
+class QMenu;
+class QPushButton;
+class QWidget;
+class QWidgetAction;
 
 struct ModernColors
 {
@@ -103,6 +111,25 @@ namespace ModernTheme
     // Menus and buttons use "&" to mark a shortcut key and hide it. Pass vault/file-derived names through this so
     // they are shown as they are. Labels, window titles and item views show "&" already.
     QString plainActionText(QString text);
+    // Compute the button width needed to fit the widest label in candidateLabels without clipping.
+    int computeButtonWidthForLabels(QPushButton* button,
+                                    const QStringList& candidateLabels,
+                                    const QFont* overrideFont = nullptr,
+                                    int extraPadding = 0);
+    // Lock a dynamic-text button's width so changing its text never shifts neighboring widgets.
+    void lockButtonWidthForLabels(QPushButton* button,
+                                  const QStringList& candidateLabels,
+                                  bool fixed = true,
+                                  const QFont* overrideFont = nullptr,
+                                  int extraPadding = 0);
+    // Configure a QMenu (and its existing submenus) for clean rounded corners and non-overlapping submenu gaps.
+    void configureMenu(QMenu* menu);
+    // Attach a QMenu to a QPushButton with a crisp 4px popup gap and window/screen clamping.
+    void attachButtonMenu(QPushButton* button, QMenu* menu, QWidget* anchor = nullptr, bool rightAlign = false);
+    // Add a non-interactive section header widget to a QMenu without relying on disabled QAction styling.
+    QWidgetAction* addMenuSectionHeader(QMenu* menu, const QString& title, const QString& objectName = {});
+    // Render a crisp 2x HiDPI color-coded cloud status icon for the compact top-bar Sync button.
+    QIcon syncStatusIcon(const QString& syncState, const ModernColors& c);
 } // namespace ModernTheme
 
 class SidebarDelegate : public QStyledItemDelegate

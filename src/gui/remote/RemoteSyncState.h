@@ -111,6 +111,7 @@ namespace RemoteSyncState
     QString outcomeCode(bool localChanged, bool remoteChanged, bool uploaded);
     QString formatOutcomeText(const QString& outcome);
     QString formatRelativeTime(qint64 epochSec, qint64 nowEpochSec);
+    QString formatCompactRelativeTime(qint64 epochSec, qint64 nowEpochSec);
     QString formatAbsoluteTime(qint64 epochSec, qint64 nowEpochSec);
 } // namespace RemoteSyncState
 

@@ -238,6 +238,7 @@ QuickUnlockDialog::QuickUnlockDialog(bool allowScreenCapture, QWidget* parent)
     m_submitButton->setProperty("role", QStringLiteral("primaryAction"));
     m_submitButton->setDefault(false);
     m_submitButton->setAutoDefault(false);
+    ModernTheme::lockButtonWidthForLabels(m_submitButton, {tr("Unlock"), tr("Unlocking…")});
     footerRow->addWidget(m_submitButton);
 
     cardLayout->addLayout(footerRow);
