@@ -763,9 +763,9 @@ void AutoTypeQuickDialog::showItemContextMenu(const QPoint& pos)
     }
     auto* menu = new QMenu(this);
     menu->setAttribute(Qt::WA_DeleteOnClose);
+    ModernTheme::configureMenu(menu);
 
-    auto* typeHeader = menu->addAction(tr("Auto-Type"));
-    typeHeader->setEnabled(false);
+    ModernTheme::addMenuSectionHeader(menu, tr("Auto-Type"));
 
     menu->addAction(icons()->icon(QStringLiteral("auto-type")),
                     tr("Auto-Type Default"),
@@ -789,8 +789,7 @@ void AutoTypeQuickDialog::showItemContextMenu(const QPoint& pos)
     urlType->setEnabled(m_typeUrlButton->isEnabled());
 
     menu->addSeparator();
-    auto* copyHeader = menu->addAction(tr("Copy"));
-    copyHeader->setEnabled(false);
+    ModernTheme::addMenuSectionHeader(menu, tr("Copy"));
 
     auto* userCopy = menu->addAction(icons()->icon(QStringLiteral("username-copy")), tr("Copy Username"), this, [this] {
         copyFieldAndClose(CopyUsername);

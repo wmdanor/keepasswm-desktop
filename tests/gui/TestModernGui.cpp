@@ -576,9 +576,9 @@ void TestModernGui::lockWindow()
     if (!m_window) {
         return;
     }
-    if (auto* lockButton = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+    if (auto* lockButton = m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"));
         lockButton && lockButton->isEnabled()) {
-        lockButton->click();
+        lockButton->trigger();
         QApplication::processEvents();
     }
 }
@@ -673,14 +673,14 @@ void TestModernGui::testLiveTotpAndLockClearsClipboard()
 
     auto* totpCode = m_window->findChild<QLabel*>(QStringLiteral("viewTotpCode"));
     auto* totpCopy = m_window->findChild<QPushButton*>(QStringLiteral("viewTotpCopy"));
-    auto* lockButton = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+    auto* lockButton = m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"));
     QVERIFY(totpCode && totpCopy && lockButton);
 
     QCOMPARE(totpCode->text(), QStringLiteral("287 082"));
     totpCopy->click();
     QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("287082"));
 
-    lockButton->click();
+    lockButton->trigger();
     QApplication::processEvents();
     QVERIFY(QApplication::clipboard()->text().isEmpty());
 }
@@ -739,9 +739,9 @@ void TestModernGui::testInPaneNewEntryWithGeneratorAndReopen()
     QVERIFY(viewTitle);
     QCOMPARE(viewTitle->text(), QStringLiteral("Generated Account"));
 
-    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDbButton = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(saveDbButton && saveDbButton->isEnabled());
-    saveDbButton->click();
+    saveDbButton->trigger();
     QApplication::processEvents();
     QVERIFY(!saveDbButton->isEnabled());
 
@@ -785,7 +785,7 @@ void TestModernGui::testInPaneEditDiscardAndSave()
     QApplication::processEvents();
 
     QVERIFY(!m_window->findChild<EntryEditorWidget*>());
-    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDbButton = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(saveDbButton && !saveDbButton->isEnabled());
     QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Starter Entry"));
 
@@ -822,7 +822,7 @@ void TestModernGui::testLockDuringUnsavedDraftIsImmediate()
     QTest::keyClicks(titleEdit, QStringLiteral(" Draft"));
     QVERIFY(editor->isDirty());
 
-    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->trigger();
     QApplication::processEvents();
 
     auto* pages = m_window->findChild<QStackedWidget*>();
@@ -1059,7 +1059,7 @@ void TestModernGui::testClassicBridgeSettingsDatabaseSettingsAndReports()
     QPointer<QDialog> dbSettingsDlg = qobject_cast<QDialog*>(m_window->findChild<DatabaseSettingsDialog*>()->window());
     QVERIFY(dbSettingsDlg && dbSettingsDlg->isVisible());
 
-    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->trigger();
     QTRY_VERIFY(dbSettingsDlg.isNull());
 
     // 4. Classic ReportsDialog opens for unlocked vault and closes automatically on lock
@@ -1071,7 +1071,7 @@ void TestModernGui::testClassicBridgeSettingsDatabaseSettingsAndReports()
     QPointer<QDialog> reportsDlg = qobject_cast<QDialog*>(m_window->findChild<ReportsDialog*>()->window());
     QVERIFY(reportsDlg && reportsDlg->isVisible());
 
-    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->trigger();
     QTRY_VERIFY(reportsDlg.isNull());
 }
 
@@ -1443,9 +1443,9 @@ void TestModernGui::testCreditCardEmptyFieldsAndTemplates()
     QCOMPARE(savedCvvLabel->text(), QStringLiteral("8431"));
 
     // Save to disk and verify _etm_template_uuid + Templates/Credit Card persisted
-    auto* saveDb = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDb = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(saveDb && saveDb->isEnabled());
-    saveDb->click();
+    saveDb->trigger();
     QApplication::processEvents();
 
     Database reopened;
@@ -1650,9 +1650,9 @@ void TestModernGui::testGroupManagementAndMoveEntry()
     QVERIFY(!findSidebarItem(groups, QStringLiteral("Wealth")));
 
     // 6. Save and verify persistence
-    auto* saveDb = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDb = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(saveDb && saveDb->isEnabled());
-    saveDb->click();
+    saveDb->trigger();
     QApplication::processEvents();
 
     Database reopened;
@@ -1790,9 +1790,9 @@ void TestModernGui::testAttachmentsAndHistory()
     QVERIFY(!m_window->findChild<QWidget*>(QStringLiteral("viewHistoryCard")));
 
     // 5. Save to disk and verify persistence
-    auto* saveDb = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDb = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(saveDb && saveDb->isEnabled());
-    saveDb->click();
+    saveDb->trigger();
     QApplication::processEvents();
 
     Database reopened;
@@ -1850,9 +1850,9 @@ void TestModernGui::testMetadataIconsExpiryAndTotpQr()
     editorSaveBtn->click();
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
 
-    if (auto* saveDbBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    if (auto* saveDbBtn = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
         saveDbBtn && saveDbBtn->isEnabled()) {
-        saveDbBtn->click();
+        saveDbBtn->trigger();
         QTRY_VERIFY(!saveDbBtn->isEnabled());
     }
     {
@@ -1886,9 +1886,9 @@ void TestModernGui::testMetadataIconsExpiryAndTotpQr()
     QCOMPARE(editor->selectedIconNumber(), 19);
     editorSaveBtn->click();
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
-    if (auto* saveDbBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    if (auto* saveDbBtn = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
         saveDbBtn && saveDbBtn->isEnabled()) {
-        saveDbBtn->click();
+        saveDbBtn->trigger();
         QTRY_VERIFY(!saveDbBtn->isEnabled());
     }
     {
@@ -2016,7 +2016,7 @@ void TestModernGui::testMetadataIconsExpiryAndTotpQr()
     QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("otpauth://totp/")));
     QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("JBSWY3DPEHPK3PXP")));
 
-    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->trigger();
     QTRY_VERIFY(qrDlg.isNull());
     QVERIFY(QApplication::clipboard()->text().isEmpty());
 }
@@ -2055,12 +2055,12 @@ void TestModernGui::testUnlockRecentDatabasesAndHardwareKeyUi()
 
     m_window->openDatabase(db1Path, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
-    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->trigger();
     QTRY_COMPARE(pages->currentIndex(), 0);
 
     m_window->openDatabase(db2Path, QStringLiteral("disposable"), keyFilePath);
     QTRY_COMPARE(pages->currentIndex(), 1);
-    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->trigger();
     QTRY_COMPARE(pages->currentIndex(), 0);
 
     // 1. Recent Databases list & Vault submenu contain both unlocked vaults in MRU order
@@ -2119,9 +2119,9 @@ void TestModernGui::testUnlockRecentDatabasesAndHardwareKeyUi()
     pwEdit->setText(QStringLiteral("disposable"));
     QTest::keyClick(pwEdit, Qt::Key_Return);
     QTRY_COMPARE(pages->currentIndex(), 1);
-    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->isEnabled());
+    QVERIFY(m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->isEnabled());
 
-    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->trigger();
     QTRY_COMPARE(pages->currentIndex(), 0);
 
     clearRecentBtn->click();
@@ -2150,7 +2150,7 @@ void TestModernGui::testUnlockErrorLayoutAndBusyState()
     auto* pages = m_window->findChild<QStackedWidget*>();
     QVERIFY(pages);
     QTRY_COMPARE(pages->currentIndex(), 1);
-    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->trigger();
     QTRY_COMPARE(pages->currentIndex(), 0);
 
     auto* unlockScroll = m_window->findChild<QScrollArea*>(QStringLiteral("unlockScroll"));
@@ -2578,12 +2578,12 @@ void TestModernGui::testExternalReloadAndSshAgentAndTrayBehavior()
     auto reloadedDb = host->activeDatabase();
     QVERIFY(reloadedDb && reloadedDb != initialDb);
 
-    auto* saveBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveBtn = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(saveBtn);
     QVERIFY(!saveBtn->isEnabled());
     reloadedDb->markAsModified();
     QTRY_VERIFY(saveBtn->isEnabled());
-    saveBtn->click();
+    saveBtn->trigger();
     QTRY_VERIFY(!saveBtn->isEnabled());
 
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -4242,7 +4242,7 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     });
 
     auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
-    auto* saveButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveButton = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     auto* banner = m_window->findChild<QFrame*>(QStringLiteral("syncStatusBanner"));
     auto* bannerTitle = m_window->findChild<QLabel*>(QStringLiteral("syncBannerTitle"));
     auto* bannerDetail = m_window->findChild<QLabel*>(QStringLiteral("syncBannerDetail"));
@@ -4259,7 +4259,8 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QTRY_COMPARE(pages->currentIndex(), 1);
     QVERIFY(syncButton->isEnabled());
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("never"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("Not synced")));
+    QCOMPARE(syncButton->text(), QStringLiteral("--"));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Not synced yet")));
     QVERIFY(!banner->isVisible());
 
     auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
@@ -4273,12 +4274,13 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QCOMPARE(cardBadge->text(), QStringLiteral("Cloud"));
     QVERIFY(cardLastSync->text().contains(QStringLiteral("Never")));
 
-    // 2. Execute sync -> Synced just now + top floating success banner (no layout shift)
+    // 2. Execute sync -> Synced Now + top floating success banner (no layout shift)
     const QRect pagesGeomBefore = pages->geometry();
     syncButton->click();
     QApplication::processEvents();
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
+    QCOMPARE(syncButton->text(), QStringLiteral("Now"));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("just now")));
     QVERIFY(banner->isVisible());
     QCOMPARE(pages->geometry(), pagesGeomBefore);
     QVERIFY(banner->geometry().left() >= 0);
@@ -4287,13 +4289,14 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QVERIFY(bannerTitle->text().contains(QStringLiteral("Cloud")));
     QVERIFY(bannerDetail->text().contains(QStringLiteral("Today")));
 
-    // 3. Advance clock by 5 minutes + trigger age refresh -> "Synced · 5m ago"
+    // 3. Advance clock by 5 minutes + trigger age refresh -> compact "5m", full "5m ago" in tooltip
     clock->advanceSecond(305);
     QMetaObject::invokeMethod(m_window.get(), "updateSyncUi", Qt::DirectConnection);
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("5m ago")));
+    QCOMPARE(syncButton->text(), QStringLiteral("5m"));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("5m ago")));
 
-    // 4. Edit an entry without saving -> Local pending · 5m ago
+    // 4. Edit an entry without saving -> pending state, compact "5m", full status in tooltip
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
     QVERIFY(entries && entries->count() >= 2);
     entries->setCurrentRow(0);
@@ -4313,14 +4316,16 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
 
     QTRY_VERIFY(saveButton->isEnabled());
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("Local pending")));
-    QVERIFY(syncButton->text().contains(QStringLiteral("5m ago")));
+    QCOMPARE(syncButton->text(), QStringLiteral("5m"));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Changes here to upload")));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("5m ago")));
 
-    // 5. Save database locally -> must REMAIN Local pending (SHA-256 differs from synced baseline!)
-    saveButton->click();
+    // 5. Save database locally -> must REMAIN pending (SHA-256 differs from synced baseline!)
+    saveButton->trigger();
     QTRY_VERIFY(!saveButton->isEnabled());
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("Local pending")));
+    QCOMPARE(syncButton->text(), QStringLiteral("5m"));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Saved local changes not yet uploaded")));
 
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     auto* cardStateLocal = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
@@ -4340,14 +4345,16 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("Local pending")));
-    QVERIFY(syncButton->text().contains(QStringLiteral("5m ago")));
+    QCOMPARE(syncButton->text(), QStringLiteral("5m"));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Changes here to upload")));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("5m ago")));
 
-    // 7. Re-sync -> Synced · just now
+    // 7. Re-sync -> Synced Now
     syncButton->click();
     QApplication::processEvents();
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
+    QCOMPARE(syncButton->text(), QStringLiteral("Now"));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("just now")));
 
     // 8. Upload failure -> Error state + bottom-right floating banner + 20s auto-hide with hover pause + Retry
     failUpload = true;
@@ -4355,7 +4362,8 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QApplication::processEvents();
 
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("error"));
-    QCOMPARE(syncButton->text(), QStringLiteral("Sync failed"));
+    QCOMPARE(syncButton->text(), QStringLiteral("Now"));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Sync failed")));
     QVERIFY(banner->isVisible());
     QCOMPARE(pages->geometry(), pagesGeomBefore);
     const QWidget* central = m_window->centralWidget();
@@ -4382,7 +4390,8 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     retryBtn->click();
     QApplication::processEvents();
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
+    QCOMPARE(syncButton->text(), QStringLiteral("Now"));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("just now")));
     QCOMPARE(banner->property("bannerState").toString(), QStringLiteral("success"));
     QVERIFY(banner->property("autoHideActive").toBool());
     QCOMPARE(pages->geometry(), pagesGeomBefore);
@@ -4680,6 +4689,16 @@ void TestModernGui::testRemoteSyncStateUnitAndCorruptConfig()
     const QString olderRel = RemoteSyncState::formatRelativeTime(nowSec - 14 * 86400, nowSec);
     QVERIFY(!olderRel.isEmpty() && !olderRel.contains(QStringLiteral("ago")));
 
+    QVERIFY(RemoteSyncState::formatCompactRelativeTime(0, nowSec).isEmpty());
+    QVERIFY(RemoteSyncState::formatCompactRelativeTime(-10, nowSec).isEmpty());
+    QCOMPARE(RemoteSyncState::formatCompactRelativeTime(nowSec + 30, nowSec), QStringLiteral("Now"));
+    QCOMPARE(RemoteSyncState::formatCompactRelativeTime(nowSec - 20, nowSec), QStringLiteral("Now"));
+    QCOMPARE(RemoteSyncState::formatCompactRelativeTime(nowSec - 120, nowSec), QStringLiteral("2m"));
+    QCOMPARE(RemoteSyncState::formatCompactRelativeTime(nowSec - 7200, nowSec), QStringLiteral("2h"));
+    QCOMPARE(RemoteSyncState::formatCompactRelativeTime(nowSec - 2 * 86400, nowSec), QStringLiteral("2d"));
+    const QString olderCompact = RemoteSyncState::formatCompactRelativeTime(nowSec - 14 * 86400, nowSec);
+    QVERIFY(!olderCompact.isEmpty() && !olderCompact.contains(QStringLiteral("ago")));
+
     QVERIFY(RemoteSyncState::formatAbsoluteTime(0, nowSec).isEmpty());
     QVERIFY(RemoteSyncState::formatAbsoluteTime(nowSec - 60, nowSec).contains(QStringLiteral("Today")));
     QVERIFY(RemoteSyncState::formatAbsoluteTime(nowSec - 86400, nowSec).contains(QStringLiteral("Yesterday")));
@@ -4959,9 +4978,9 @@ void TestModernGui::testBrowserReliabilityTrayCloseAndTemplateListLayout()
         QCOMPARE(unlockedSpy.count(), 1);
         QCOMPARE(activeChangedSpy.count(), 0);
 
-        auto* lockBtn = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+        auto* lockBtn = m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"));
         QVERIFY(lockBtn);
-        lockBtn->click();
+        lockBtn->trigger();
         QTRY_COMPARE(pages->currentIndex(), 0);
         QCOMPARE(lockedSpy.count(), 1);
         QCOMPARE(activeChangedSpy.count(), 0);
@@ -7237,7 +7256,7 @@ void TestModernGui::testEditableProtectedPasswordTemplateAndCustomFields()
     m_window->openDatabase(path, QStringLiteral("disposable"));
     auto* pages = m_window->findChild<QStackedWidget*>();
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
-    auto* saveDbBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDbBtn = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(pages && entries && saveDbBtn);
     QTRY_COMPARE(pages->currentIndex(), 1);
     QTRY_COMPARE(entries->count(), 2);
@@ -7300,7 +7319,7 @@ void TestModernGui::testEditableProtectedPasswordTemplateAndCustomFields()
     QVERIFY(editor->isDirty());
     saveEditor->click();
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
-    saveDbBtn->click();
+    saveDbBtn->trigger();
     QTRY_VERIFY(!saveDbBtn->isEnabled());
 
     {
@@ -7420,7 +7439,7 @@ void TestModernGui::testEditableProtectedPasswordTemplateAndCustomFields()
 
     saveEditor->click();
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
-    saveDbBtn->click();
+    saveDbBtn->trigger();
     QTRY_VERIFY(!saveDbBtn->isEnabled());
 
     {
@@ -7466,7 +7485,7 @@ void TestModernGui::testEditableProtectedPasswordTemplateAndCustomFields()
 
     saveEditor->click();
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
-    saveDbBtn->click();
+    saveDbBtn->trigger();
     QTRY_VERIFY(!saveDbBtn->isEnabled());
 
     {
@@ -7496,7 +7515,7 @@ void TestModernGui::testEditableProtectedPasswordTemplateAndCustomFields()
     notesEdit->setPlainText(QStringLiteral("Secret Line 1\nSecret Line 2\nUpdated"));
     saveEditor->click();
     QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
-    saveDbBtn->click();
+    saveDbBtn->trigger();
     QTRY_VERIFY(!saveDbBtn->isEnabled());
 
     {
@@ -7511,7 +7530,7 @@ void TestModernGui::testEditableProtectedPasswordTemplateAndCustomFields()
 
     QVERIFY(openEditor());
     QVERIFY(m_window->findChild<EntryEditorWidget*>());
-    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"))->trigger();
     QTRY_COMPARE(pages->currentIndex(), 0);
     QVERIFY(!m_window->findChild<EntryEditorWidget*>());
 }
@@ -7874,7 +7893,7 @@ void TestModernGui::testSshKeyTemplateWorkflow()
     auto* pages = m_window->findChild<QStackedWidget*>();
     auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
     auto* tmplBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
-    auto* saveDbBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDbBtn = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(pages && groups && tmplBtn && tmplBtn->menu() && saveDbBtn);
     QTRY_COMPARE(pages->currentIndex(), 1);
 
@@ -7956,7 +7975,7 @@ void TestModernGui::testSshKeyTemplateWorkflow()
 
     // Save DB and verify materialized /Templates/SSH Key + KeeAgent.settings persistence
     QVERIFY(saveDbBtn->isEnabled());
-    saveDbBtn->click();
+    saveDbBtn->trigger();
     QTRY_VERIFY(!saveDbBtn->isEnabled());
     {
         Database reopened;
@@ -8058,9 +8077,9 @@ void TestModernGui::testSshKeyTemplateWorkflow()
     QCOMPARE(fpView->text().trimmed(), rotatedFp);
 
     // 6. Lock wipes SSH secrets and detail/editor panels cleanly
-    auto* lockBtn = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+    auto* lockBtn = m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"));
     QVERIFY(lockBtn);
-    lockBtn->click();
+    lockBtn->trigger();
     QTRY_COMPARE(pages->currentIndex(), 0);
     QVERIFY(!m_window->findChild<QFrame*>(QStringLiteral("detailSshKeyCard")));
     QVERIFY(!m_window->findChild<EntryEditorWidget*>());
@@ -8530,7 +8549,7 @@ void TestModernGui::testNewEntryDetailsShownWhileAutoSaving()
     m_window->openDatabase(path, QStringLiteral("disposable"));
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
     auto* newButton = m_window->findChild<QPushButton*>(QStringLiteral("newEntryButton"));
-    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDbButton = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(entries && newButton && saveDbButton);
     QTRY_COMPARE(entries->count(), entryCount);
 
@@ -8567,7 +8586,7 @@ void TestModernGui::testSelectingEntryWhileSavingShowsDetails()
     QVERIFY(!path.isEmpty());
     m_window->openDatabase(path, QStringLiteral("disposable"));
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
-    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDbButton = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(entries && saveDbButton);
     QTRY_COMPARE(entries->count(), 3);
 
@@ -8582,7 +8601,7 @@ void TestModernGui::testSelectingEntryWhileSavingShowsDetails()
         QTest::mouseClick(
             entries->viewport(), Qt::LeftButton, Qt::NoModifier, entries->visualItemRect(entries->item(2)).center());
     });
-    saveDbButton->click();
+    saveDbButton->trigger();
     QVERIFY(selectedDuringSave);
     QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle")));
     QTRY_COMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Entry 002"));
@@ -8595,7 +8614,7 @@ void TestModernGui::testListRefreshDuringSaveIsNotLost()
     m_window->openDatabase(path, QStringLiteral("disposable"));
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
     auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
-    auto* saveDbButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveDbButton = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(entries && sortCombo && saveDbButton);
     QTRY_COMPARE(entries->count(), 150);
 
@@ -8609,7 +8628,7 @@ void TestModernGui::testListRefreshDuringSaveIsNotLost()
         sortedDuringSave = !saveDbButton->isEnabled();
         sortCombo->setCurrentIndex(sortCombo->findData(static_cast<int>(VaultSession::SortOrder::TitleDesc)));
     });
-    saveDbButton->click();
+    saveDbButton->trigger();
     QVERIFY(sortedDuringSave);
     QTRY_COMPARE(entries->count(), 150);
     QTRY_VERIFY(entries->item(0) && entries->item(0)->text() == QStringLiteral("Entry 149"));
@@ -9639,7 +9658,7 @@ void TestModernGui::testClosingSettingsDuringConnectionTest()
     addSyncTarget(db, path, true);
     QVERIFY(db->save());
     m_window->openDatabase(path, QStringLiteral("disposable"));
-    auto* lockButton = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+    auto* lockButton = m_window->findChild<QAction*>(QStringLiteral("actionLockDatabase"));
     QTRY_VERIFY(lockButton->isEnabled());
     m_window->findChild<QAction*>(QStringLiteral("actionDatabaseSettings"))->trigger();
     QPointer<DatabaseSettingsWidgetRemote> page;
@@ -9654,7 +9673,7 @@ void TestModernGui::testClosingSettingsDuringConnectionTest()
         timer.stop();
         asked = whileAsking;
         if (lock) {
-            lockButton->click();
+            lockButton->trigger();
         } else {
             delete page->window();
         }
@@ -10125,7 +10144,8 @@ void TestModernGui::testAutomaticSyncNeverAsks()
     m_sshServer.reset();
     timer->start(0);
     QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("offline"), 10000);
-    QCOMPARE(syncButton->text(), QStringLiteral("Server not reachable"));
+    QVERIFY(!syncButton->text().contains(QStringLiteral("Server not reachable")));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Server not reachable")));
     auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     auto* cardTitle = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
@@ -10782,7 +10802,8 @@ void TestModernGui::testSyncDetailedStatusStates()
     timer->start(0);
     QTRY_COMPARE(commandsStarted.load(), beforePostponed + 1);
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("Server newer")));
+    QVERIFY(!syncButton->text().contains(QStringLiteral("Server newer")));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Newer version on the server")));
     {
         auto [title, detail, note, row] = openSyncMenuCard();
         QVERIFY(title && detail && row == nullptr);
@@ -10800,7 +10821,8 @@ void TestModernGui::testSyncDetailedStatusStates()
     QVERIFY(openDb->isModified());
     QMetaObject::invokeMethod(m_window.get(), "updateSyncUi", Qt::DirectConnection);
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
-    QVERIFY(syncButton->text().contains(QStringLiteral("Merge needed")));
+    QVERIFY(!syncButton->text().contains(QStringLiteral("Merge needed")));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Changes on both sides")));
     {
         auto [title, detail, note, row] = openSyncMenuCard();
         QVERIFY(title && detail && row == nullptr);
@@ -10809,10 +10831,10 @@ void TestModernGui::testSyncDetailedStatusStates()
     }
 
     // Save locally via UI -> still Changes on both sides, will be merged (with saved detail)
-    auto* saveButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* saveButton = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     QVERIFY(saveButton);
     saveButton->setEnabled(true);
-    saveButton->click();
+    saveButton->trigger();
     QTRY_VERIFY(!openDb->isModified());
     {
         auto [title, detail, note, row] = openSyncMenuCard();
@@ -10839,7 +10861,8 @@ void TestModernGui::testSyncDetailedStatusStates()
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("attention"));
-    QCOMPARE(syncButton->text(), QStringLiteral("Needs approval"));
+    QVERIFY(!syncButton->text().contains(QStringLiteral("Needs approval")));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Automatic sync is paused")));
     {
         auto [title, detail, note, row] = openSyncMenuCard();
         QVERIFY(title && row == nullptr);
@@ -10921,7 +10944,8 @@ void TestModernGui::testSyncServerFileMissing()
 
     syncButton->click();
     QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("error"), 10000);
-    QCOMPARE(syncButton->text(), QStringLiteral("Server file missing"));
+    QVERIFY(!syncButton->text().contains(QStringLiteral("Server file missing")));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Server file missing")));
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     auto* cardTitle = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
     QVERIFY(cardTitle);
@@ -10932,7 +10956,8 @@ void TestModernGui::testSyncServerFileMissing()
     m_sshServer.reset();
     syncButton->click();
     QTRY_COMPARE_WITH_TIMEOUT(syncButton->property("syncState").toString(), QStringLiteral("offline"), 10000);
-    QCOMPARE(syncButton->text(), QStringLiteral("Server not reachable"));
+    QVERIFY(!syncButton->text().contains(QStringLiteral("Server not reachable")));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Server not reachable")));
 }
 
 void TestModernGui::testSyncChangeListPrivacyAndSafety()
@@ -11715,24 +11740,23 @@ void TestModernGui::testTopBarAndMenuCleanup()
     config()->sync();
     lockWindow();
 
-    // 1. Top bar exposes the 5 controls + hamburger app menu and removes old Theme / Tools / Settings buttons
+    // 1. Top bar exposes the 4 controls (Vault, compact Sync split, Generator, App Menu) and removes
+    // Save/Lock/Theme/Tools/Settings buttons
     auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
     auto* syncSplitGroup = m_window->findChild<QFrame*>(QStringLiteral("syncSplitGroup"));
     auto* syncBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
     auto* syncMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton"));
     auto* genBtn = m_window->findChild<QPushButton*>(QStringLiteral("generatorButton"));
-    auto* saveBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
-    auto* lockBtn = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
     auto* appMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton"));
-    QVERIFY(vaultBtn && syncSplitGroup && syncBtn && syncMenuBtn && genBtn && saveBtn && lockBtn && appMenuBtn);
+    QVERIFY(vaultBtn && syncSplitGroup && syncBtn && syncMenuBtn && genBtn && appMenuBtn);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("saveButton")) == nullptr);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("lockButton")) == nullptr);
     QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("themeButton")) == nullptr);
     QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("toolsMenuButton")) == nullptr);
     QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("settingsButton")) == nullptr);
 
     QCOMPARE(vaultBtn->text(), QStringLiteral("Vault"));
     QCOMPARE(genBtn->text(), QStringLiteral("Generator…"));
-    QCOMPARE(saveBtn->text(), QStringLiteral("Save"));
-    QCOMPARE(lockBtn->text(), QStringLiteral("Lock"));
     QVERIFY(appMenuBtn->text().isEmpty());
     QVERIFY(!appMenuBtn->icon().isNull());
     QCOMPARE(appMenuBtn->toolTip(), QStringLiteral("Menu"));
@@ -11746,7 +11770,7 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QCOMPARE(syncMenu->objectName(), QStringLiteral("syncMenu"));
     QCOMPARE(appMenu->objectName(), QStringLiteral("appMenu"));
 
-    // 2. Verify Vault and App menus, Title Case, and zero duplicate or removed actions
+    // 2. Verify Vault and App menus, Title Case, Save/Lock shortcuts, icons, and zero duplicate or removed actions
     auto* importMenu = vaultMenu->findChild<QMenu*>(QStringLiteral("importMenu"));
     auto* exportMenu = vaultMenu->findChild<QMenu*>(QStringLiteral("exportMenu"));
     auto* recentMenu = vaultMenu->findChild<QMenu*>(QStringLiteral("recentDatabasesMenu"));
@@ -11754,6 +11778,9 @@ void TestModernGui::testTopBarAndMenuCleanup()
     auto* interfaceMenu = appMenu->findChild<QMenu*>(QStringLiteral("interfaceMenu"));
     auto* viewMenu = appMenu->findChild<QMenu*>(QStringLiteral("viewMenu"));
     QVERIFY(importMenu && exportMenu && recentMenu && themeMenu && interfaceMenu && viewMenu);
+    QVERIFY(!themeMenu->icon().isNull());
+    QVERIFY(!interfaceMenu->icon().isNull());
+    QVERIFY(!viewMenu->icon().isNull());
 
     QCOMPARE(recentMenu->title(), QStringLiteral("Recent Vaults"));
     QCOMPARE(importMenu->title(), QStringLiteral("Import"));
@@ -11765,6 +11792,7 @@ void TestModernGui::testTopBarAndMenuCleanup()
 
     auto* openAct = vaultMenu->findChild<QAction*>(QStringLiteral("actionOpenDatabase"));
     auto* newAct = vaultMenu->findChild<QAction*>(QStringLiteral("actionNewDatabase"));
+    auto* saveAct = vaultMenu->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     auto* saveAsAct = vaultMenu->findChild<QAction*>(QStringLiteral("actionSaveDatabaseAs"));
     auto* saveBackupAct = vaultMenu->findChild<QAction*>(QStringLiteral("actionSaveBackup"));
     auto* importFileAct = importMenu->findChild<QAction*>(QStringLiteral("actionImportDatabase"));
@@ -11773,11 +11801,15 @@ void TestModernGui::testTopBarAndMenuCleanup()
     auto* exportHtmlAct = exportMenu->findChild<QAction*>(QStringLiteral("actionExportHtml"));
     auto* exportXmlAct = exportMenu->findChild<QAction*>(QStringLiteral("actionExportXml"));
     auto* reportsAct = vaultMenu->findChild<QAction*>(QStringLiteral("actionDatabaseReports"));
-    QVERIFY(openAct && newAct && saveAsAct && saveBackupAct && importFileAct && mergeAct && exportCsvAct
-            && exportHtmlAct && exportXmlAct && reportsAct);
+    auto* lockAct = vaultMenu->findChild<QAction*>(QStringLiteral("actionLockDatabase"));
+    QVERIFY(openAct && newAct && saveAct && saveAsAct && saveBackupAct && importFileAct && mergeAct && exportCsvAct
+            && exportHtmlAct && exportXmlAct && reportsAct && lockAct);
 
     QCOMPARE(openAct->text(), QStringLiteral("Open Vault…"));
+    QCOMPARE(openAct->shortcut(), QKeySequence::Open);
     QCOMPARE(newAct->text(), QStringLiteral("New Vault…"));
+    QCOMPARE(saveAct->text(), QStringLiteral("Save Vault"));
+    QCOMPARE(saveAct->shortcut(), QKeySequence::Save);
     QCOMPARE(saveAsAct->text(), QStringLiteral("Save Vault As…"));
     QCOMPARE(saveBackupAct->text(), QStringLiteral("Save Backup Copy…"));
     QCOMPARE(importFileAct->text(), QStringLiteral("From File…"));
@@ -11786,13 +11818,15 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QCOMPARE(exportHtmlAct->text(), QStringLiteral("HTML File…"));
     QCOMPARE(exportXmlAct->text(), QStringLiteral("XML File…"));
     QCOMPARE(reportsAct->text(), QStringLiteral("Database Reports…"));
+    QCOMPARE(lockAct->text(), QStringLiteral("Lock Vault"));
+    QCOMPARE(lockAct->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_L));
 #ifdef KPXC_FEATURE_BROWSER
     auto* importPasskeyAct = importMenu->findChild<QAction*>(QStringLiteral("actionImportPasskey"));
     QVERIFY(importPasskeyAct);
     QCOMPARE(importPasskeyAct->text(), QStringLiteral("Passkey…"));
 #endif
 
-    // Vault menu strictly holds vault files & reports (no app items, no settings)
+    // Vault menu strictly holds vault files, save/lock & reports (no app items, no settings)
     QVERIFY(vaultMenu->findChild<QAction*>(QStringLiteral("actionCheckForUpdates")) == nullptr);
     QVERIFY(vaultMenu->findChild<QAction*>(QStringLiteral("actionAbout")) == nullptr);
     QVERIFY(vaultMenu->findChild<QAction*>(QStringLiteral("actionQuit")) == nullptr);
@@ -11851,6 +11885,7 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QVERIFY(newAct->isEnabled());
     QVERIFY(importMenu->isEnabled());
     QVERIFY(importFileAct->isEnabled());
+    QVERIFY(!saveAct->isEnabled());
     QVERIFY(!saveAsAct->isEnabled());
     QVERIFY(!saveBackupAct->isEnabled());
     QVERIFY(!mergeAct->isEnabled());
@@ -11859,16 +11894,15 @@ void TestModernGui::testTopBarAndMenuCleanup()
 #endif
     QVERIFY(!exportMenu->isEnabled());
     QVERIFY(!reportsAct->isEnabled());
+    QVERIFY(!lockAct->isEnabled());
     QVERIFY(genBtn->isEnabled());
     QVERIFY(appSettingsAct->isEnabled());
     QVERIFY(!vaultSettingsAct->isEnabled());
     QVERIFY(aboutAct->isEnabled());
     QVERIFY(quitAct->isEnabled());
     QVERIFY(!syncBtn->isEnabled());
-    QVERIFY(!saveBtn->isEnabled());
-    QVERIFY(!lockBtn->isEnabled());
 
-    // 4. Unlock vault with 0 sync targets -> verify unlocked enabled states + 0-target Sync menu
+    // 4. Unlock vault with 0 sync targets -> verify unlocked enabled states, global Ctrl+S/Ctrl+L, + 0-target Sync menu
     const auto zeroTargetPath = createDisposableVault(QStringLiteral("menu-cleanup-zero.kdbx"));
     QVERIFY(!zeroTargetPath.isEmpty());
     m_window->openDatabase(zeroTargetPath, QStringLiteral("disposable"));
@@ -11876,6 +11910,7 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QVERIFY(pages);
     QTRY_COMPARE(pages->currentIndex(), 1);
 
+    QVERIFY(!saveAct->isEnabled());
     QVERIFY(saveAsAct->isEnabled());
     QVERIFY(saveBackupAct->isEnabled());
     QVERIFY(mergeAct->isEnabled());
@@ -11884,10 +11919,30 @@ void TestModernGui::testTopBarAndMenuCleanup()
 #endif
     QVERIFY(exportMenu->isEnabled());
     QVERIFY(reportsAct->isEnabled());
+    QVERIFY(lockAct->isEnabled());
     QVERIFY(genBtn->isEnabled());
     QVERIFY(vaultSettingsAct->isEnabled());
     QVERIFY(syncBtn->isEnabled());
-    QVERIFY(lockBtn->isEnabled());
+
+    // Global Ctrl+S and Ctrl+L shortcuts work directly on the main window without opening Vault menu
+    m_window->show();
+    QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
+    m_window->activateWindow();
+    QApplication::processEvents();
+    auto zeroDb = GuiFrontendHost::activeHost()->activeDatabase();
+    QVERIFY(zeroDb);
+    zeroDb->rootGroup()->entries().first()->setNotes(QStringLiteral("Shortcut save test"));
+    QTRY_VERIFY(saveAct->isEnabled());
+    QTest::keyClick(m_window.get(), Qt::Key_S, Qt::ControlModifier);
+    QTRY_VERIFY(!zeroDb->isModified());
+    QTRY_VERIFY(!saveAct->isEnabled());
+    QTest::keyClick(m_window.get(), Qt::Key_L, Qt::ControlModifier);
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QVERIFY(!lockAct->isEnabled());
+
+    // Re-open unlocked for remaining Sync menu checks
+    m_window->openDatabase(zeroTargetPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
 
     // 0-target Sync menu: Set Up Remote Sync…, no card, no target rows, no Merge
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
@@ -11898,12 +11953,8 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QCOMPARE(setupAct->text(), QStringLiteral("Set Up Remote Sync…"));
 
     const auto hasRemoteSyncHeader = [&]() {
-        for (auto* act : syncMenu->actions()) {
-            if (!act->isSeparator() && !act->isEnabled() && act->text() == QStringLiteral("Remote Sync")) {
-                return true;
-            }
-        }
-        return false;
+        auto* hdr = syncMenu->findChild<QLabel*>(QStringLiteral("syncMenuSectionHeader"));
+        return hdr != nullptr && hdr->text() == QStringLiteral("Remote Sync");
     };
     QVERIFY(!hasRemoteSyncHeader());
 
@@ -11964,7 +12015,7 @@ void TestModernGui::testTopBarAndMenuCleanup()
     QVERIFY(!hasRemoteSyncHeader());
     QVERIFY(syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Primary")) == nullptr);
 
-    // 6. 2-target Sync menu: shows Remote Sync header + BOTH target rows, no Merge
+    // 6. 2-target Sync menu: shows Remote Sync header widget + BOTH target rows, no Merge
     failRemote = false;
     const auto twoLocalPath = m_dir.filePath(QStringLiteral("menu-cleanup-two.kdbx"));
     const auto twoUploadedPath = m_dir.filePath(QStringLiteral("menu-cleanup-two-uploaded.kdbx"));
@@ -12066,15 +12117,20 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     auto* syncBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
     auto* syncMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncMenuButton"));
     auto* genBtn = m_window->findChild<QPushButton*>(QStringLiteral("generatorButton"));
-    auto* saveBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
-    auto* lockBtn = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
     auto* appMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton"));
+    auto* saveAct = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
     auto* newBtn = m_window->findChild<QPushButton*>(QStringLiteral("newEntryButton"));
     auto* newMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
     auto* pages = m_window->findChild<QStackedWidget*>();
     auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
-    QVERIFY(vaultBtn && syncGroup && syncBtn && syncMenuBtn && genBtn && saveBtn && lockBtn && appMenuBtn && newBtn
-            && newMenuBtn && pages && entries);
+    QVERIFY(vaultBtn && syncGroup && syncBtn && syncMenuBtn && genBtn && appMenuBtn && saveAct && newBtn && newMenuBtn
+            && pages && entries);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("saveButton")) == nullptr);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("lockButton")) == nullptr);
+
+    // Compact fixed-width Sync split button stays sleek (never an oversized 200px+ bar)
+    QVERIFY2(syncGroup->width() <= 130,
+             qPrintable(QStringLiteral("Sync split group too wide: %1px").arg(syncGroup->width())));
 
     struct TopBarGeom
     {
@@ -12083,8 +12139,6 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
         QRect sync;
         QRect syncMenu;
         QRect gen;
-        QRect save;
-        QRect lock;
         QRect appMenu;
     };
     const auto rectInWindow = [this](const QWidget* w) {
@@ -12098,8 +12152,6 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
             rectInWindow(syncBtn),
             rectInWindow(syncMenuBtn),
             rectInWindow(genBtn),
-            rectInWindow(saveBtn),
-            rectInWindow(lockBtn),
             rectInWindow(appMenuBtn),
         };
     };
@@ -12118,8 +12170,6 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
         check(baseline.sync, current.sync, "syncButton");
         check(baseline.syncMenu, current.syncMenu, "syncMenuButton");
         check(baseline.gen, current.gen, "generatorButton");
-        check(baseline.save, current.save, "saveButton");
-        check(baseline.lock, current.lock, "lockButton");
         check(baseline.appMenu, current.appMenu, "appMenuButton");
     };
 
@@ -12163,7 +12213,7 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     QApplication::processEvents();
     assertSameTopBar(baseline, captureTopBar(), "NeverSynced");
 
-    // Verify BOTH split buttons (+ New | ▾ and Synced | ▾) have exact matching height, top, and bottom
+    // Verify BOTH split buttons (+ New | ▾ and Sync | ▾) have exact matching height, top, and bottom
     QCOMPARE(newBtn->height(), newMenuBtn->height());
     QCOMPARE(newBtn->geometry().top(), newMenuBtn->geometry().top());
     QCOMPARE(newBtn->geometry().bottom(), newMenuBtn->geometry().bottom());
@@ -12178,30 +12228,31 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     QCOMPARE(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())).y(),
              syncMenuBtn->mapToGlobal(QPoint(0, syncMenuBtn->height())).y());
 
-    // All top-bar controls share uniform height
-    for (auto* btn : {vaultBtn, syncBtn, syncMenuBtn, genBtn, saveBtn, lockBtn, appMenuBtn}) {
+    // All 4 top-bar controls share uniform height
+    for (auto* btn : {vaultBtn, syncBtn, syncMenuBtn, genBtn, appMenuBtn}) {
         QCOMPARE(btn->height(), vaultBtn->height());
     }
 
     // 2. Cycle through live Synced -> LocalChanged (Save dirty <-> clean) -> Failed states
     syncBtn->click();
     QTRY_COMPARE(syncBtn->property("syncState").toString(), QStringLiteral("synced"));
+    QCOMPARE(syncBtn->text(), QStringLiteral("Now"));
     assertSameTopBar(baseline, captureTopBar(), "Synced");
 
-    // Dirty local DB -> Save enables + Sync becomes LocalChanged
+    // Dirty local DB -> Save action enables + Sync becomes pending
     auto openDb = GuiFrontendHost::activeHost()->activeDatabase();
     QVERIFY(openDb);
     openDb->rootGroup()->entries().first()->setNotes(QStringLiteral("Dirty change"));
     QVERIFY(openDb->isModified());
     QMetaObject::invokeMethod(m_window.get(), "updateSyncUi", Qt::DirectConnection);
-    QTRY_VERIFY(saveBtn->isEnabled());
+    QTRY_VERIFY(saveAct->isEnabled());
     QCOMPARE(syncBtn->property("syncState").toString(), QStringLiteral("pending"));
     assertSameTopBar(baseline, captureTopBar(), "LocalChanged+SaveDirty");
 
-    // Save -> clean again
-    saveBtn->click();
+    // Save via action -> clean again
+    saveAct->trigger();
     QTRY_VERIFY(!openDb->isModified());
-    QTRY_VERIFY(!saveBtn->isEnabled());
+    QTRY_VERIFY(!saveAct->isEnabled());
     assertSameTopBar(baseline, captureTopBar(), "SavedClean");
 
     // Sync failure -> Error state
@@ -12210,25 +12261,20 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     QTRY_COMPARE(syncBtn->property("syncState").toString(), QStringLiteral("error"));
     assertSameTopBar(baseline, captureTopBar(), "Failed");
 
-    // Cycle every remaining sync status text & state property to guarantee 0px shift across all states
+    // Cycle every compact sync status text & state property to guarantee 0px shift across all states
     const QList<QPair<QString, QString>> allSyncVisualStates = {
         {QStringLiteral("none"), QStringLiteral("Sync")},
-        {QStringLiteral("never"), QStringLiteral("Not synced")},
-        {QStringLiteral("syncing"), QStringLiteral("Syncing…")},
-        {QStringLiteral("syncing"), QStringLiteral("Downloading…")},
-        {QStringLiteral("syncing"), QStringLiteral("Merging…")},
-        {QStringLiteral("syncing"), QStringLiteral("Uploading…")},
-        {QStringLiteral("synced"), QStringLiteral("Synced · just now")},
-        {QStringLiteral("synced"), QStringLiteral("Synced · 59m ago")},
-        {QStringLiteral("pending"), QStringLiteral("Local pending · just now")},
-        {QStringLiteral("pending"), QStringLiteral("Server newer · just now")},
-        {QStringLiteral("pending"), QStringLiteral("Merge needed · just now")},
-        {QStringLiteral("pending"), QStringLiteral("Sync pending")},
-        {QStringLiteral("offline"), QStringLiteral("Server not reachable")},
-        {QStringLiteral("error"), QStringLiteral("Server file missing")},
-        {QStringLiteral("attention"), QStringLiteral("Needs approval")},
-        {QStringLiteral("attention"), QStringLiteral("Action needed")},
-        {QStringLiteral("error"), QStringLiteral("Sync failed")},
+        {QStringLiteral("never"), QStringLiteral("--")},
+        {QStringLiteral("syncing"), QStringLiteral("…")},
+        {QStringLiteral("synced"), QStringLiteral("Now")},
+        {QStringLiteral("synced"), QStringLiteral("59m")},
+        {QStringLiteral("synced"), QStringLiteral("23h")},
+        {QStringLiteral("synced"), QStringLiteral("6d")},
+        {QStringLiteral("synced"), QStringLiteral("26 Dec")},
+        {QStringLiteral("pending"), QStringLiteral("3m")},
+        {QStringLiteral("attention"), QStringLiteral("--")},
+        {QStringLiteral("offline"), QStringLiteral("2h")},
+        {QStringLiteral("error"), QStringLiteral("26 Dec")},
     };
     for (const auto& [stateProp, labelText] : allSyncVisualStates) {
         syncBtn->setProperty("syncState", stateProp);

@@ -982,7 +982,7 @@ int main(int argc, char* argv[])
                 QPixmap shot = window.grab();
                 const QPixmap menuShot = menu->grab();
                 QPainter painter(&shot);
-                painter.drawPixmap(syncBtn->mapTo(&window, QPoint(0, syncBtn->height())), menuShot);
+                painter.drawPixmap(window.mapFromGlobal(menu->pos()), menuShot);
                 painter.end();
                 shot.save(outDir + QStringLiteral("/modern_12_sync_menu_light.png"));
                 menu->close();
@@ -1109,8 +1109,8 @@ int main(int argc, char* argv[])
             QTest::keyClick(entries, Qt::Key_D, Qt::ControlModifier);
         }
         rec.record(&window, 6);
-        if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
-            lockBtn->click();
+        if (auto* lockAct = window.findChild<QAction*>(QStringLiteral("actionLockDatabase"))) {
+            lockAct->trigger();
         }
         rec.record(&window, 6);
 
@@ -1189,8 +1189,8 @@ int main(int argc, char* argv[])
                            outDir + QStringLiteral("/modern_22_updates_stable_light.png"),
                            outDir + QStringLiteral("/modern_23_updates_previews_light.png"),
                            outDir + QStringLiteral("/modern_24_update_banner_light.png"));
-        if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
-            lockBtn->click();
+        if (auto* lockAct = window.findChild<QAction*>(QStringLiteral("actionLockDatabase"))) {
+            lockAct->trigger();
             pumpUi(60);
         }
         {
@@ -1227,7 +1227,7 @@ int main(int argc, char* argv[])
                 QPixmap shot = window.grab();
                 const QPixmap menuShot = menu->grab();
                 QPainter painter(&shot);
-                painter.drawPixmap(syncBtn->mapTo(&window, QPoint(0, syncBtn->height())), menuShot);
+                painter.drawPixmap(window.mapFromGlobal(menu->pos()), menuShot);
                 painter.end();
                 shot.save(outDir + QStringLiteral("/modern_13_sync_menu_dark.png"));
                 menu->close();
@@ -1276,13 +1276,20 @@ int main(int argc, char* argv[])
             if (auto* btn = window.findChild<QPushButton*>(buttonName)) {
                 if (auto* menu = btn->menu()) {
                     menu->popup(btn->mapToGlobal(QPoint(0, btn->height())));
+                    for (auto* act : menu->actions()) {
+                        if (!act->isSeparator() && act->isEnabled()) {
+                            menu->setActiveAction(act);
+                            break;
+                        }
+                    }
                     pumpUi(150);
                     QPixmap shot = window.grab();
                     const QPixmap menuShot = menu->grab();
-                    const QPoint btnPos = btn->mapTo(&window, QPoint(0, btn->height()));
-                    const int menuX = std::clamp(btnPos.x(), 0, std::max(0, shot.width() - menuShot.width()));
+                    const QPoint menuPos = window.mapFromGlobal(menu->pos());
+                    const int menuX = std::clamp(menuPos.x(), 0, std::max(0, shot.width() - menuShot.width()));
+                    const int menuY = std::clamp(menuPos.y(), 0, std::max(0, shot.height() - menuShot.height()));
                     QPainter painter(&shot);
-                    painter.drawPixmap(QPoint(menuX, btnPos.y()), menuShot);
+                    painter.drawPixmap(QPoint(menuX, menuY), menuShot);
                     painter.end();
                     shot.save(outPath);
                     menu->close();
@@ -1410,8 +1417,8 @@ int main(int argc, char* argv[])
                            outDir + QStringLiteral("/modern_23b_updates_previews_dark.png"),
                            outDir + QStringLiteral("/modern_24b_update_banner_dark.png"));
 
-        if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
-            lockBtn->click();
+        if (auto* lockAct = window.findChild<QAction*>(QStringLiteral("actionLockDatabase"))) {
+            lockAct->trigger();
             pumpUi(60);
         }
 

@@ -377,6 +377,28 @@ namespace RemoteSyncState
         return QLocale().toString(syncDate, QLocale::ShortFormat);
     }
 
+    QString formatCompactRelativeTime(qint64 epochSec, qint64 nowEpochSec)
+    {
+        if (epochSec <= 0) {
+            return {};
+        }
+        const qint64 diff = std::max<qint64>(0, nowEpochSec - epochSec);
+        if (diff < 45) {
+            return syncTr("Now");
+        }
+        if (diff < 3600) {
+            return syncTr("%1m").arg(std::max<qint64>(1, diff / 60));
+        }
+        if (diff < 86400) {
+            return syncTr("%1h").arg(diff / 3600);
+        }
+        if (diff < 7 * 86400) {
+            return syncTr("%1d").arg(diff / 86400);
+        }
+        const QDate syncDate = QDateTime::fromSecsSinceEpoch(epochSec, Qt::UTC).toLocalTime().date();
+        return QLocale().toString(syncDate, QStringLiteral("d MMM"));
+    }
+
     QString formatAbsoluteTime(qint64 epochSec, qint64 nowEpochSec)
     {
         if (epochSec <= 0) {

@@ -26,7 +26,10 @@
 #include <QStyledItemDelegate>
 
 class QFont;
+class QIcon;
+class QMenu;
 class QPushButton;
+class QWidgetAction;
 
 struct ModernColors
 {
@@ -118,6 +121,12 @@ namespace ModernTheme
                                   bool fixed = true,
                                   const QFont* overrideFont = nullptr,
                                   int extraPadding = 0);
+    // Configure a QMenu (and its existing submenus) for clean rounded corners without compositor artifacts.
+    void configureMenu(QMenu* menu);
+    // Add a non-interactive section header widget to a QMenu without relying on disabled QAction styling.
+    QWidgetAction* addMenuSectionHeader(QMenu* menu, const QString& title, const QString& objectName = {});
+    // Render a crisp 2x HiDPI color-coded cloud status icon for the compact top-bar Sync button.
+    QIcon syncStatusIcon(const QString& syncState, const ModernColors& c);
 } // namespace ModernTheme
 
 class SidebarDelegate : public QStyledItemDelegate
