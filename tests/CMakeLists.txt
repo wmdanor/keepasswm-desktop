@@ -115,6 +115,13 @@ add_unit_test(NAME testentry SOURCES TestEntry.cpp
 add_unit_test(NAME testmerge SOURCES TestMerge.cpp
         LIBS testsupport ${TEST_LIBRARIES})
 
+add_unit_test(NAME testkeepasswmcore SOURCES TestKeepasswmCore.cpp
+        LIBS ${TEST_LIBRARIES})
+
+add_unit_test(NAME testsharedmergecases SOURCES TestSharedMergeCases.cpp
+        LIBS testsupport ${TEST_LIBRARIES})
+target_compile_definitions(testsharedmergecases PRIVATE KEEPASSWM_CORE_CASES_DIR="${KEEPASSWM_CORE_CASES_DIR}")
+
 add_unit_test(NAME testpasswordgenerator SOURCES TestPasswordGenerator.cpp
         LIBS ${TEST_LIBRARIES})
 

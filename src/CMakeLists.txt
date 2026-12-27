@@ -35,6 +35,7 @@ set(core_SOURCES
         core/Group.cpp
         core/HibpOffline.cpp
         core/InactivityTimer.cpp
+        core/KeepasswmCore.cpp
         core/Merger.cpp
         core/Metadata.cpp
         core/ModifiableObject.cpp
@@ -358,6 +359,7 @@ add_library(keepassxc_core STATIC ${core_SOURCES})
 target_compile_definitions(keepassxc_core PRIVATE KPXC_BUILDING_CORE)
 target_link_libraries(keepassxc_core 
         ${qrcode_LIB}
+        keepasswm::core
         Qt6::Core
         Qt6::Concurrent
         ${BOTAN_LIBRARIES}

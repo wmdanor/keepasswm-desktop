@@ -317,6 +317,26 @@ if errors:
 print("OK [appimage update-info]: verified stable-only wmdanor/keepasswm-desktop latest update info.")
 PY
 
+# 6. Compiled native libraries (including Rust libkeepasswm_core.*) must never be committed
+python3 - <<'PY' || fail "Compiled native library check failed."
+import re
+import subprocess
+import sys
+
+FORBIDDEN_BIN_RE = re.compile(r"(?:^|/)libkeepasswm_core(?:\.|$)|\.(?:a|so(?:\.\d+)*|dll|dylib|lib)$", re.IGNORECASE)
+tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+offenders = [
+    path.decode("utf-8", errors="replace")
+    for path in tracked
+    if path and FORBIDDEN_BIN_RE.search(path.decode("utf-8", errors="replace"))
+]
+if offenders:
+    for item in offenders:
+        print(f"ERROR: compiled native library must not be committed to git: {item}", file=sys.stderr)
+    sys.exit(1)
+print("OK [native-binaries]: 0 compiled native libraries tracked in git.")
+PY
+
 if [[ "$failures" -ne 0 ]]; then
     exit 1
 fi
