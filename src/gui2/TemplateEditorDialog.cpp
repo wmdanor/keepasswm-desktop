@@ -885,6 +885,7 @@ TemplateManagerDialog::TemplateManagerDialog(VaultSession* session, QWidget* par
     m_editButton = new QPushButton(tr("Edit…"), this);
     m_editButton->setObjectName(QStringLiteral("templateManagerEditButton"));
     m_editButton->setProperty("role", QStringLiteral("subtleAction"));
+    ModernTheme::lockButtonWidthForLabels(m_editButton, {tr("Edit…"), tr("Customize…")});
 
     m_duplicateButton = new QPushButton(tr("Duplicate…"), this);
     m_duplicateButton->setObjectName(QStringLiteral("templateManagerDuplicateButton"));

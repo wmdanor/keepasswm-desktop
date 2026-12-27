@@ -1117,8 +1117,8 @@ int main(int argc, char* argv[])
         // 7. Standalone Generator dialog
         window.openDatabase(vaultPath, QStringLiteral("disposable"));
         pumpUi(80);
-        if (auto* genAct = window.findChild<QAction*>(QStringLiteral("actionPasswordGenerator"))) {
-            genAct->trigger();
+        if (auto* genBtn = window.findChild<QPushButton*>(QStringLiteral("generatorButton"))) {
+            genBtn->click();
         }
         pumpUi(150);
         if (auto* dlg = window.findChild<QDialog*>()) {
@@ -1279,8 +1279,10 @@ int main(int argc, char* argv[])
                     pumpUi(150);
                     QPixmap shot = window.grab();
                     const QPixmap menuShot = menu->grab();
+                    const QPoint btnPos = btn->mapTo(&window, QPoint(0, btn->height()));
+                    const int menuX = std::clamp(btnPos.x(), 0, std::max(0, shot.width() - menuShot.width()));
                     QPainter painter(&shot);
-                    painter.drawPixmap(btn->mapTo(&window, QPoint(0, btn->height())), menuShot);
+                    painter.drawPixmap(QPoint(menuX, btnPos.y()), menuShot);
                     painter.end();
                     shot.save(outPath);
                     menu->close();
@@ -1288,9 +1290,8 @@ int main(int argc, char* argv[])
                 }
             }
         };
-        snapTopMenu(QStringLiteral("settingsButton"), outDir + QStringLiteral("/modern_10_theme_menu_dark.png"));
+        snapTopMenu(QStringLiteral("appMenuButton"), outDir + QStringLiteral("/modern_10_theme_menu_dark.png"));
         snapTopMenu(QStringLiteral("vaultMenuButton"), outDir + QStringLiteral("/modern_10b_vault_menu_dark.png"));
-        snapTopMenu(QStringLiteral("toolsMenuButton"), outDir + QStringLiteral("/modern_10c_tools_menu_dark.png"));
 
         if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
             QTimer discardTimer;

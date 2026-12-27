@@ -22,7 +22,11 @@
 
 #include <QColor>
 #include <QPalette>
+#include <QStringList>
 #include <QStyledItemDelegate>
+
+class QFont;
+class QPushButton;
 
 struct ModernColors
 {
@@ -103,6 +107,17 @@ namespace ModernTheme
     // Menus and buttons use "&" to mark a shortcut key and hide it. Pass vault/file-derived names through this so
     // they are shown as they are. Labels, window titles and item views show "&" already.
     QString plainActionText(QString text);
+    // Compute the button width needed to fit the widest label in candidateLabels without clipping.
+    int computeButtonWidthForLabels(QPushButton* button,
+                                    const QStringList& candidateLabels,
+                                    const QFont* overrideFont = nullptr,
+                                    int extraPadding = 0);
+    // Lock a dynamic-text button's width so changing its text never shifts neighboring widgets.
+    void lockButtonWidthForLabels(QPushButton* button,
+                                  const QStringList& candidateLabels,
+                                  bool fixed = true,
+                                  const QFont* overrideFont = nullptr,
+                                  int extraPadding = 0);
 } // namespace ModernTheme
 
 class SidebarDelegate : public QStyledItemDelegate

@@ -113,8 +113,9 @@ private:
     void rebuildSyncMenu();
     void buildNewTemplateMenu();
     void rebuildNewTemplateMenu();
-    void buildToolsMenu();
-    void buildSettingsMenu();
+    void buildAppMenu();
+    void updateFixedButtonMetrics();
+    void setSyncButtonText(const QString& text);
     void applyThemeStyles();
     void applySettingsChanges();
     void registerGlobalAutoTypeShortcut();
@@ -494,12 +495,11 @@ private:
     QTimer m_syncBannerTimer;
     int m_syncBannerAutoHideMs = 0;
 
+    QFrame* m_syncSplitGroup = nullptr;
     QPushButton* m_syncButton = nullptr;
     QPushButton* m_syncMenuButton = nullptr;
     QMenu* m_syncMenu = nullptr;
     QFrame* m_syncBanner = nullptr;
-
-    QAction* m_manageTemplatesAction = nullptr;
 
     void createTemplateInteractive(QWidget* dialogParent = nullptr);
     void editTemplateInteractive(const QString& templateId, QWidget* dialogParent = nullptr);
@@ -520,9 +520,9 @@ private:
     QPushButton* m_updateBannerDismissButton = nullptr;
     QString m_pendingUpdateBannerTag;
 #endif
-    QPushButton* m_toolsMenuButton = nullptr;
-    QMenu* m_toolsMenu = nullptr;
-    QMenu* m_settingsMenu = nullptr;
+    QPushButton* m_generatorButton = nullptr;
+    QPushButton* m_appMenuButton = nullptr;
+    QMenu* m_appMenu = nullptr;
     QMenu* m_themeMenu = nullptr;
     QMenu* m_interfaceMenu = nullptr;
     QMenu* m_viewMenu = nullptr;
@@ -537,16 +537,11 @@ private:
     QAction* m_mergeAction = nullptr;
     QAction* m_saveAsAction = nullptr;
     QAction* m_saveBackupAction = nullptr;
-    QAction* m_generatorAction = nullptr;
     QAction* m_appSettingsAction = nullptr;
     QAction* m_dbSettingsAction = nullptr;
-    QAction* m_changeKeyAction = nullptr;
-    QAction* m_remoteSyncSettingsAction = nullptr;
     QAction* m_reportsAction = nullptr;
-    QAction* m_quickAutoTypeAction = nullptr;
     QAction* m_checkUpdatesAction = nullptr;
     QAction* m_aboutAction = nullptr;
-    QPushButton* m_settingsButton = nullptr;
     QPushButton* m_openButton = nullptr;
     QPushButton* m_newDatabaseButton = nullptr;
     QPushButton* m_unlockButton = nullptr;

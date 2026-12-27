@@ -227,6 +227,8 @@ namespace
             m_showSecret->setIcon(icons()->icon(QStringLiteral("password-show-on")));
             m_showSecret->setProperty("role", QStringLiteral("subtleAction"));
             m_showSecret->setCheckable(true);
+            ModernTheme::lockButtonWidthForLabels(m_showSecret,
+                                                  {CustomFieldsEditor::tr("Show"), CustomFieldsEditor::tr("Hide")});
             m_showSecret->setAccessibleName(CustomFieldsEditor::tr("Show protected value"));
             secretRow->addWidget(m_showSecret);
 

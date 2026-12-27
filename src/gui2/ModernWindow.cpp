@@ -934,39 +934,33 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     buildVaultMenu();
     m_vaultMenuButton->setMenu(m_vaultMenu);
 
-    m_syncButton = new QPushButton(tr("Sync"), m_body);
+    m_syncSplitGroup = new QFrame(m_body);
+    m_syncSplitGroup->setObjectName(QStringLiteral("syncSplitGroup"));
+    auto* syncButtons = new QHBoxLayout(m_syncSplitGroup);
+    syncButtons->setContentsMargins(0, 0, 0, 0);
+    syncButtons->setSpacing(0);
+
+    m_syncButton = new QPushButton(tr("Sync"), m_syncSplitGroup);
     m_syncButton->setObjectName(QStringLiteral("syncButton"));
     m_syncButton->setProperty("role", QStringLiteral("subtleAction"));
     m_syncButton->setProperty("syncState", QStringLiteral("none"));
-    m_syncMenuButton = new QPushButton(m_body);
+    m_syncMenuButton = new QPushButton(m_syncSplitGroup);
     m_syncMenuButton->setObjectName(QStringLiteral("syncMenuButton"));
     m_syncMenuButton->setProperty("role", QStringLiteral("subtleAction"));
     m_syncMenuButton->setProperty("hasMenu", true);
     m_syncMenuButton->setProperty("syncState", QStringLiteral("none"));
-    m_syncMenuButton->setFixedWidth(24);
+    m_syncMenuButton->setFixedWidth(26);
     m_syncMenuButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     m_syncMenuButton->setToolTip(tr("Sync status, targets and settings"));
     m_syncMenuButton->setAccessibleName(tr("Sync status, targets and settings"));
     buildSyncMenu();
     m_syncMenuButton->setMenu(m_syncMenu);
-    auto* syncButtons = new QHBoxLayout;
-    syncButtons->setSpacing(0);
     syncButtons->addWidget(m_syncButton);
     syncButtons->addWidget(m_syncMenuButton);
 
-    m_toolsMenuButton = new QPushButton(tr("Tools"), m_body);
-    m_toolsMenuButton->setObjectName(QStringLiteral("toolsMenuButton"));
-    m_toolsMenuButton->setProperty("role", QStringLiteral("subtleAction"));
-    m_toolsMenuButton->setProperty("hasMenu", true);
-    buildToolsMenu();
-    m_toolsMenuButton->setMenu(m_toolsMenu);
-
-    m_settingsButton = new QPushButton(tr("Settings"), m_body);
-    m_settingsButton->setObjectName(QStringLiteral("settingsButton"));
-    m_settingsButton->setProperty("role", QStringLiteral("subtleAction"));
-    m_settingsButton->setProperty("hasMenu", true);
-    buildSettingsMenu();
-    m_settingsButton->setMenu(m_settingsMenu);
+    m_generatorButton = new QPushButton(tr("Generator…"), m_body);
+    m_generatorButton->setObjectName(QStringLiteral("generatorButton"));
+    m_generatorButton->setProperty("role", QStringLiteral("subtleAction"));
 
     m_saveButton = new QPushButton(tr("Save"), m_body);
     m_saveButton->setObjectName(QStringLiteral("saveButton"));
@@ -976,12 +970,20 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_lockButton->setObjectName(QStringLiteral("lockButton"));
     m_lockButton->setProperty("role", QStringLiteral("subtleAction"));
 
+    m_appMenuButton = new QPushButton(m_body);
+    m_appMenuButton->setObjectName(QStringLiteral("appMenuButton"));
+    m_appMenuButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_appMenuButton->setToolTip(tr("Menu"));
+    m_appMenuButton->setAccessibleName(tr("Menu"));
+    buildAppMenu();
+    m_appMenuButton->setMenu(m_appMenu);
+
     toolbar->addWidget(m_vaultMenuButton);
-    toolbar->addLayout(syncButtons);
-    toolbar->addWidget(m_toolsMenuButton);
-    toolbar->addWidget(m_settingsButton);
+    toolbar->addWidget(m_syncSplitGroup);
+    toolbar->addWidget(m_generatorButton);
     toolbar->addWidget(m_saveButton);
     toolbar->addWidget(m_lockButton);
+    toolbar->addWidget(m_appMenuButton);
     layout->addLayout(toolbar);
 
     m_syncBanner = new QFrame(m_body);
@@ -1132,10 +1134,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         updateSyncUi();
     });
 
-    connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma), this),
-            &QShortcut::activated,
-            this,
-            &ModernWindow::openApplicationSettings);
+    connect(m_generatorButton, &QPushButton::clicked, this, &ModernWindow::openGeneratorDialog);
     connect(m_openButton, &QPushButton::clicked, this, &ModernWindow::chooseDatabase);
     connect(m_newDatabaseButton, &QPushButton::clicked, this, &ModernWindow::createNewDatabase);
     connect(new QShortcut(QKeySequence::Open, this), &QShortcut::activated, this, &ModernWindow::chooseDatabase);
@@ -1444,17 +1443,8 @@ void ModernWindow::buildVaultMenu()
     exportXmlAction->setObjectName(QStringLiteral("actionExportXml"));
 
     m_vaultMenu->addSeparator();
-#ifdef KPXC_FEATURE_UPDATES
-    m_checkUpdatesAction = m_vaultMenu->addAction(tr("Updates && Previews…"), this, &ModernWindow::checkForUpdates);
-    m_checkUpdatesAction->setObjectName(QStringLiteral("actionCheckForUpdates"));
-#endif
-    m_aboutAction = m_vaultMenu->addAction(tr("About KeePassWM…"), this, &ModernWindow::openAboutDialog);
-    m_aboutAction->setObjectName(QStringLiteral("actionAbout"));
-    m_quitAction = m_vaultMenu->addAction(tr("Quit"), this, &ModernWindow::quitApplication);
-    m_quitAction->setObjectName(QStringLiteral("actionQuit"));
-    m_quitAction->setShortcut(QKeySequence::Quit);
-    m_quitAction->setShortcutContext(Qt::WindowShortcut);
-    addAction(m_quitAction);
+    m_reportsAction = m_vaultMenu->addAction(tr("Database Reports…"), this, &ModernWindow::openDatabaseReports);
+    m_reportsAction->setObjectName(QStringLiteral("actionDatabaseReports"));
 }
 
 void ModernWindow::buildSyncMenu()
@@ -1819,57 +1809,24 @@ void ModernWindow::rebuildNewTemplateMenu()
     connect(manageTemplatesAction, &QAction::triggered, this, &ModernWindow::openTemplateManager);
 }
 
-void ModernWindow::buildToolsMenu()
+void ModernWindow::buildAppMenu()
 {
-    m_toolsMenu = new QMenu(m_toolsMenuButton);
-    m_toolsMenu->setObjectName(QStringLiteral("toolsMenu"));
-
-    m_generatorAction = m_toolsMenu->addAction(tr("Password Generator…"), this, &ModernWindow::openGeneratorDialog);
-    m_generatorAction->setObjectName(QStringLiteral("actionPasswordGenerator"));
-
-    m_manageTemplatesAction = m_toolsMenu->addAction(tr("Templates…"), this, &ModernWindow::openTemplateManager);
-    m_manageTemplatesAction->setObjectName(QStringLiteral("actionVaultManageTemplates"));
-
-    m_reportsAction = m_toolsMenu->addAction(tr("Database Reports…"), this, &ModernWindow::openDatabaseReports);
-    m_reportsAction->setObjectName(QStringLiteral("actionDatabaseReports"));
-
-    m_quickAutoTypeAction = m_toolsMenu->addAction(tr("Quick Auto-Type…"), this, [this] { performGlobalAutoType({}); });
-    m_quickAutoTypeAction->setObjectName(QStringLiteral("actionQuickAutoType"));
-    m_quickAutoTypeAction->setVisible(autoType()->isAvailable());
-
-#ifdef KPXC_FEATURE_SSHAGENT
-    m_clearSshAgentSeparator = m_toolsMenu->addSeparator();
-    m_clearSshAgentSeparator->setVisible(sshAgent()->isEnabled());
-    m_clearSshAgentAction = m_toolsMenu->addAction(tr("Clear SSH Agent"), this, &ModernWindow::clearSshAgent);
-    m_clearSshAgentAction->setObjectName(QStringLiteral("actionClearSSHAgent"));
-    m_clearSshAgentAction->setVisible(sshAgent()->isEnabled());
-    m_clearSshAgentAction->setEnabled(sshAgent()->isEnabled());
-#endif
-}
-
-void ModernWindow::buildSettingsMenu()
-{
-    m_settingsMenu = new QMenu(m_settingsButton);
-    m_settingsMenu->setObjectName(QStringLiteral("settingsMenu"));
+    m_appMenu = new QMenu(m_appMenuButton);
+    m_appMenu->setObjectName(QStringLiteral("appMenu"));
 
     m_appSettingsAction =
-        m_settingsMenu->addAction(tr("Application Settings…"), this, &ModernWindow::openApplicationSettings);
+        m_appMenu->addAction(tr("Application Settings…"), this, &ModernWindow::openApplicationSettings);
     m_appSettingsAction->setObjectName(QStringLiteral("actionApplicationSettings"));
+    m_appSettingsAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma));
+    m_appSettingsAction->setShortcutContext(Qt::WindowShortcut);
+    addAction(m_appSettingsAction);
 
-    m_dbSettingsAction = m_settingsMenu->addAction(tr("Vault Settings…"), this, [this] { openDatabaseSettings(0, 0); });
+    m_dbSettingsAction = m_appMenu->addAction(tr("Vault Settings…"), this, [this] { openDatabaseSettings(0, 0); });
     m_dbSettingsAction->setObjectName(QStringLiteral("actionDatabaseSettings"));
 
-    m_changeKeyAction =
-        m_settingsMenu->addAction(tr("Change Master Key…"), this, [this] { openDatabaseSettings(1, 0); });
-    m_changeKeyAction->setObjectName(QStringLiteral("actionChangeMasterKey"));
+    m_appMenu->addSeparator();
 
-    m_remoteSyncSettingsAction =
-        m_settingsMenu->addAction(tr("Remote Sync…"), this, [this] { openDatabaseSettings(2, 0); });
-    m_remoteSyncSettingsAction->setObjectName(QStringLiteral("actionRemoteSyncSettings"));
-
-    m_settingsMenu->addSeparator();
-
-    m_themeMenu = m_settingsMenu->addMenu(tr("Theme"));
+    m_themeMenu = m_appMenu->addMenu(tr("Theme"));
     m_themeMenu->setObjectName(QStringLiteral("themeMenu"));
 
     m_themeActions = new QActionGroup(m_themeMenu);
@@ -1890,7 +1847,7 @@ void ModernWindow::buildSettingsMenu()
     addThemeChoice(tr("Dark"), QStringLiteral("dark"), QStringLiteral("actionThemeDark"));
     addThemeChoice(tr("Classic (Platform-native)"), QStringLiteral("classic"), QStringLiteral("actionThemeClassic"));
 
-    m_interfaceMenu = m_settingsMenu->addMenu(tr("Interface"));
+    m_interfaceMenu = m_appMenu->addMenu(tr("Interface"));
     m_interfaceMenu->setObjectName(QStringLiteral("interfaceMenu"));
     m_interfaceMenu->menuAction()->setVisible(GuiFrontendRegistry::hasMultipleFrontends());
 
@@ -1912,7 +1869,7 @@ void ModernWindow::buildSettingsMenu()
         connect(action, &QAction::triggered, this, [this, id = frontend.id] { switchInterface(id); });
     }
 
-    m_viewMenu = m_settingsMenu->addMenu(tr("View"));
+    m_viewMenu = m_appMenu->addMenu(tr("View"));
     m_viewMenu->setObjectName(QStringLiteral("viewMenu"));
 
     m_alwaysOnTopAction = m_viewMenu->addAction(tr("Always on Top"));
@@ -1931,6 +1888,131 @@ void ModernWindow::buildSettingsMenu()
     m_compactModeAction->setObjectName(QStringLiteral("actionCompactMode"));
     m_compactModeAction->setCheckable(true);
     connect(m_compactModeAction, &QAction::toggled, this, &ModernWindow::setCompactMode);
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    m_clearSshAgentSeparator = m_appMenu->addSeparator();
+    m_clearSshAgentSeparator->setVisible(sshAgent()->isEnabled());
+    m_clearSshAgentAction = m_appMenu->addAction(tr("Unload SSH Keys from Agent"), this, &ModernWindow::clearSshAgent);
+    m_clearSshAgentAction->setObjectName(QStringLiteral("actionClearSSHAgent"));
+    m_clearSshAgentAction->setVisible(sshAgent()->isEnabled());
+    m_clearSshAgentAction->setEnabled(sshAgent()->isEnabled());
+#endif
+
+    m_appMenu->addSeparator();
+#ifdef KPXC_FEATURE_UPDATES
+    m_checkUpdatesAction = m_appMenu->addAction(tr("Updates && Previews…"), this, &ModernWindow::checkForUpdates);
+    m_checkUpdatesAction->setObjectName(QStringLiteral("actionCheckForUpdates"));
+#endif
+    m_aboutAction = m_appMenu->addAction(tr("About KeePassWM…"), this, &ModernWindow::openAboutDialog);
+    m_aboutAction->setObjectName(QStringLiteral("actionAbout"));
+
+    m_appMenu->addSeparator();
+    m_quitAction = m_appMenu->addAction(tr("Quit"), this, &ModernWindow::quitApplication);
+    m_quitAction->setObjectName(QStringLiteral("actionQuit"));
+    m_quitAction->setShortcut(QKeySequence::Quit);
+    m_quitAction->setShortcutContext(Qt::WindowShortcut);
+    addAction(m_quitAction);
+}
+
+void ModernWindow::updateFixedButtonMetrics()
+{
+    if (m_syncButton) {
+        QFont syncFont = m_syncButton->font();
+        syncFont.setWeight(QFont::DemiBold);
+        const QString sampleJustNow = QCoreApplication::translate("RemoteSyncState", "just now");
+        const QString sampleMins = QCoreApplication::translate("RemoteSyncState", "%1m ago").arg(59);
+        const QString sampleDate = QLocale().toString(QDate(2099, 12, 31), QLocale::ShortFormat);
+        const QStringList syncCandidates = {
+            tr("Sync"),
+            tr("Syncing…"),
+            tr("Uploading…"),
+            tr("Downloading…"),
+            tr("Merging…"),
+            tr("Not synced"),
+            tr("Needs approval"),
+            tr("Server not reachable"),
+            tr("Server file missing"),
+            tr("Sync pending"),
+            tr("Action needed"),
+            tr("Sync failed"),
+            tr("Synced · %1").arg(sampleJustNow),
+            tr("Synced · %1").arg(sampleDate),
+            tr("Local pending · %1").arg(sampleJustNow),
+            tr("Local pending · %1").arg(sampleMins),
+            tr("Local pending · %1").arg(sampleDate),
+            tr("Server newer · %1").arg(sampleJustNow),
+            tr("Server newer · %1").arg(sampleDate),
+            tr("Merge needed · %1").arg(sampleJustNow),
+            tr("Merge needed · %1").arg(sampleMins),
+            tr("Merge needed · %1").arg(sampleDate),
+        };
+        ModernTheme::lockButtonWidthForLabels(m_syncButton, syncCandidates, true, &syncFont, 6);
+    }
+
+    if (m_unlockButton) {
+        ModernTheme::lockButtonWidthForLabels(m_unlockButton, {tr("Unlock"), tr("Unlocking…")});
+    }
+
+    int topBarHeight = 0;
+    const auto topBarButtons = {m_vaultMenuButton,
+                                m_syncButton,
+                                m_syncMenuButton,
+                                m_generatorButton,
+                                m_saveButton,
+                                m_lockButton,
+                                m_appMenuButton};
+    for (auto* btn : topBarButtons) {
+        if (btn) {
+            btn->ensurePolished();
+            topBarHeight = std::max(topBarHeight, btn->sizeHint().height());
+        }
+    }
+    if (topBarHeight > 0) {
+        for (auto* btn : topBarButtons) {
+            if (btn) {
+                btn->setFixedHeight(topBarHeight);
+            }
+        }
+        if (m_syncSplitGroup) {
+            m_syncSplitGroup->setFixedHeight(topBarHeight);
+        }
+        if (m_appMenuButton) {
+            m_appMenuButton->setFixedWidth(std::max(topBarHeight, 32));
+        }
+    }
+
+    if (m_newEntryButton && m_newTemplateButton) {
+        m_newEntryButton->ensurePolished();
+        m_newTemplateButton->ensurePolished();
+        const int splitHeight =
+            std::max(m_newEntryButton->sizeHint().height(), m_newTemplateButton->sizeHint().height());
+        if (splitHeight > 0) {
+            m_newEntryButton->setFixedHeight(splitHeight);
+            m_newTemplateButton->setFixedHeight(splitHeight);
+            if (m_newEntrySplitGroup) {
+                m_newEntrySplitGroup->setFixedHeight(splitHeight);
+            }
+        }
+    }
+}
+
+void ModernWindow::setSyncButtonText(const QString& text)
+{
+    if (!m_syncButton) {
+        return;
+    }
+    QFont syncFont = m_syncButton->font();
+    syncFont.setWeight(QFont::DemiBold);
+    const QFontMetrics fm(syncFont);
+    const int iconAllowance = m_syncButton->icon().isNull() ? 0 : (m_syncButton->iconSize().width() + 6);
+    const int targetWidth = m_syncButton->minimumWidth() > 0 ? m_syncButton->minimumWidth() : m_syncButton->width();
+    const int availableTextWidth = std::max(32, targetWidth - iconAllowance - 22);
+    const QString displayText = (fm.horizontalAdvance(text) > availableTextWidth)
+                                    ? fm.elidedText(text, Qt::ElideRight, availableTextWidth)
+                                    : text;
+    if (m_syncButton->text() != displayText) {
+        m_syncButton->setText(displayText);
+    }
 }
 
 void ModernWindow::applyThemeStyles()
@@ -1944,6 +2026,7 @@ void ModernWindow::applyThemeStyles()
         m_resolvedIconCache.clear();
         updateActionIcons();
     }
+    updateFixedButtonMetrics();
     if (m_generatorDialog && m_generatorDialog->styleSheet() != stylesheet) {
         m_generatorDialog->setStyleSheet(stylesheet);
     }
@@ -2735,17 +2818,19 @@ void ModernWindow::updateThemeMenu()
 
 void ModernWindow::updateActionIcons()
 {
+    const bool isDark = ModernTheme::colors(palette()).dark;
     if (m_vaultMenuButton) {
         m_vaultMenuButton->setIcon(icons()->icon(QStringLiteral("database-settings")));
     }
     if (m_syncButton) {
         m_syncButton->setIcon(icons()->icon(QStringLiteral("remote-sync")));
     }
-    if (m_toolsMenuButton) {
-        m_toolsMenuButton->setIcon(icons()->icon(QStringLiteral("hammer-wrench")));
+    if (m_generatorButton) {
+        m_generatorButton->setIcon(icons()->icon(QStringLiteral("password-generator")));
     }
-    if (m_settingsButton) {
-        m_settingsButton->setIcon(icons()->icon(QStringLiteral("configure")));
+    if (m_appMenuButton) {
+        m_appMenuButton->setIcon(QIcon(isDark ? QStringLiteral(":/modern/icons/menu-dark.svg")
+                                              : QStringLiteral(":/modern/icons/menu-light.svg")));
     }
     if (m_openButton) {
         m_openButton->setIcon(icons()->icon(QStringLiteral("document-open")));
@@ -2794,6 +2879,9 @@ void ModernWindow::updateActionIcons()
     if (m_exportMenu) {
         m_exportMenu->setIcon(icons()->icon(QStringLiteral("document-export")));
     }
+    if (m_reportsAction) {
+        m_reportsAction->setIcon(icons()->icon(QStringLiteral("reports")));
+    }
 #ifdef KPXC_FEATURE_UPDATES
     if (m_checkUpdatesAction) {
         m_checkUpdatesAction->setIcon(icons()->icon(QStringLiteral("system-software-update")));
@@ -2805,18 +2893,6 @@ void ModernWindow::updateActionIcons()
     if (m_quitAction) {
         m_quitAction->setIcon(icons()->icon(QStringLiteral("application-exit")));
     }
-    if (m_generatorAction) {
-        m_generatorAction->setIcon(icons()->icon(QStringLiteral("password-generator")));
-    }
-    if (m_manageTemplatesAction) {
-        m_manageTemplatesAction->setIcon(icons()->icon(QStringLiteral("entry-edit")));
-    }
-    if (m_reportsAction) {
-        m_reportsAction->setIcon(icons()->icon(QStringLiteral("reports")));
-    }
-    if (m_quickAutoTypeAction) {
-        m_quickAutoTypeAction->setIcon(icons()->icon(QStringLiteral("auto-type")));
-    }
 #ifdef KPXC_FEATURE_SSHAGENT
     if (m_clearSshAgentAction) {
         m_clearSshAgentAction->setIcon(icons()->icon(QStringLiteral("utilities-terminal")));
@@ -2827,12 +2903,6 @@ void ModernWindow::updateActionIcons()
     }
     if (m_dbSettingsAction) {
         m_dbSettingsAction->setIcon(icons()->icon(QStringLiteral("database-settings")));
-    }
-    if (m_changeKeyAction) {
-        m_changeKeyAction->setIcon(icons()->icon(QStringLiteral("database-change-key")));
-    }
-    if (m_remoteSyncSettingsAction) {
-        m_remoteSyncSettingsAction->setIcon(icons()->icon(QStringLiteral("remote-sync")));
     }
 }
 
@@ -4453,9 +4523,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
             },
             [this](const QString& progress) {
                 m_activeSyncStage = progress;
-                if (m_syncButton) {
-                    m_syncButton->setText(progress);
-                }
+                setSyncButtonText(progress);
                 if (m_syncBannerDetail) {
                     m_syncBannerDetail->setText(progress);
                     repositionSyncBanner();
@@ -5139,9 +5207,7 @@ void ModernWindow::updateSyncUi()
         tooltip = lines.join(QLatin1Char('\n'));
     }
 
-    if (m_syncButton->text() != buttonText) {
-        m_syncButton->setText(buttonText);
-    }
+    setSyncButtonText(buttonText);
     const auto safeTooltip = ModernTheme::plainToolTip(tooltip);
     if (m_syncButton->toolTip() != safeTooltip) {
         m_syncButton->setToolTip(safeTooltip);
@@ -6215,20 +6281,8 @@ void ModernWindow::updateSession(bool unlocked)
     if (m_dbSettingsAction) {
         m_dbSettingsAction->setEnabled(unlocked && m_session.canEdit());
     }
-    if (m_changeKeyAction) {
-        m_changeKeyAction->setEnabled(unlocked && m_session.canEdit());
-    }
-    if (m_remoteSyncSettingsAction) {
-        m_remoteSyncSettingsAction->setEnabled(unlocked && m_session.canEdit());
-    }
     if (m_reportsAction) {
         m_reportsAction->setEnabled(unlocked);
-    }
-    if (m_manageTemplatesAction) {
-        m_manageTemplatesAction->setEnabled(unlocked && m_session.canEdit() && !m_session.isBusy());
-    }
-    if (m_quickAutoTypeAction) {
-        m_quickAutoTypeAction->setEnabled(unlocked && autoType()->isAvailable() && !m_session.isBusy());
     }
     if (m_exportMenu) {
         m_exportMenu->setEnabled(unlocked);
@@ -7172,6 +7226,7 @@ void ModernWindow::updateDetail()
                     reveal->setIcon(icons()->icon(QStringLiteral("password-show-on")));
                     reveal->setCheckable(true);
                     reveal->setAccessibleName(tr("Reveal %1").arg(field.label));
+                    ModernTheme::lockButtonWidthForLabels(reveal, {tr("Reveal"), tr("Hide")});
                     if (field.key == EntryAttributes::PasswordKey) {
                         reveal->setObjectName(QStringLiteral("viewPasswordReveal"));
                     } else if (!field.custom && field.key == EntryAttributes::NotesKey) {
@@ -7261,6 +7316,10 @@ void ModernWindow::updateDetail()
                 m_totpTimerLabel = label({}, card, QStringLiteral("infoText"));
                 m_totpTimerLabel->setObjectName(QStringLiteral("viewTotpTimer"));
                 m_totpTimerLabel->setWordWrap(false);
+                m_totpTimerLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                const int maxTimerSample = details.totp.step >= 100 ? 999 : 99;
+                m_totpTimerLabel->setMinimumWidth(
+                    m_totpTimerLabel->fontMetrics().horizontalAdvance(tr("%1s").arg(maxTimerSample)) + 2);
 
                 auto* qrTotp = new QPushButton(tr("QR"), card);
                 qrTotp->setObjectName(QStringLiteral("viewTotpQrButton"));
@@ -7284,6 +7343,7 @@ void ModernWindow::updateDetail()
                     reveal->setIcon(icons()->icon(QStringLiteral("password-show-on")));
                     reveal->setCheckable(true);
                     reveal->setAccessibleName(tr("Reveal one-time password"));
+                    ModernTheme::lockButtonWidthForLabels(reveal, {tr("Reveal"), tr("Hide")});
                     totpRow->addWidget(reveal);
                     connect(reveal, &QPushButton::toggled, this, [this, reveal](bool show) {
                         reveal->setText(show ? tr("Hide") : tr("Reveal"));
@@ -8218,6 +8278,7 @@ void ModernWindow::buildSshPrivateKeySection(QWidget* panel,
         revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-on")));
         revealBtn->setCheckable(true);
         revealBtn->setEnabled(hasAttachment);
+        ModernTheme::lockButtonWidthForLabels(revealBtn, {tr("Reveal"), tr("Hide")});
         privRow->addWidget(revealBtn, 0, Qt::AlignTop);
 
         auto* copyPrivBtn = new QPushButton(tr("Copy"), sshCard);
@@ -9589,6 +9650,7 @@ void ModernWindow::showTotpQrDialog(const QUuid& id)
     revealBtn->setProperty("role", QStringLiteral("subtleAction"));
     revealBtn->setCheckable(true);
     revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+    ModernTheme::lockButtonWidthForLabels(revealBtn, {tr("Reveal"), tr("Hide")});
 
     auto* copyBtn = new QPushButton(tr("Copy URI"), uriCard);
     copyBtn->setObjectName(QStringLiteral("totpQrCopyUriButton"));
@@ -10943,6 +11005,7 @@ void ModernWindow::viewHistorySnapshot(const QUuid& id, int historyIndex)
             revealBtn->setObjectName(QStringLiteral("historyReveal_%1").arg(field.key));
             revealBtn->setProperty("role", QStringLiteral("subtleAction"));
             revealBtn->setCheckable(true);
+            ModernTheme::lockButtonWidthForLabels(revealBtn, {tr("Reveal"), tr("Hide")});
             valRow->addWidget(revealBtn, 0, Qt::AlignTop);
             const auto normalFont = valLabel->font();
             connect(revealBtn,
@@ -11135,6 +11198,10 @@ void ModernWindow::changeEvent(QEvent* event)
             refreshGroups();
             updateEntries(m_currentEntryId);
         }
+    } else if (event->type() == QEvent::FontChange || event->type() == QEvent::ApplicationFontChange
+               || event->type() == QEvent::StyleChange) {
+        updateFixedButtonMetrics();
+        updateSyncUi();
     } else if (event->type() == QEvent::WindowStateChange && isMinimized()) {
 #ifdef KPXC_FEATURE_BROWSER
         if (!m_session.isUnlocked()) {

@@ -21,6 +21,9 @@
 #include <QIcon>
 #include <QPainter>
 #include <QPixmap>
+#include <QPushButton>
+#include <QStyle>
+#include <QStyleOptionButton>
 #include <QTextDocument>
 
 #include <algorithm>
@@ -62,6 +65,63 @@ namespace ModernTheme
     QString plainActionText(QString text)
     {
         return text.replace(QLatin1Char('&'), QLatin1String("&&"));
+    }
+
+    int computeButtonWidthForLabels(QPushButton* button,
+                                    const QStringList& candidateLabels,
+                                    const QFont* overrideFont,
+                                    int extraPadding)
+    {
+        if (!button) {
+            return 0;
+        }
+        button->ensurePolished();
+        const QFont font = overrideFont ? *overrideFont : button->font();
+        const QFontMetrics fm(font);
+        const QSize iconSize = button->icon().isNull() ? QSize(0, 0) : button->iconSize();
+        int maxWidth = button->sizeHint().width();
+        for (const auto& text : candidateLabels) {
+            QStyleOptionButton opt;
+            opt.initFrom(button);
+            opt.text = text;
+            opt.icon = button->icon();
+            opt.iconSize = iconSize;
+            opt.fontMetrics = fm;
+            if (button->menu()) {
+                opt.features |= QStyleOptionButton::HasMenu;
+            }
+            QSize contentSize = fm.size(Qt::TextShowMnemonic, text);
+            if (!iconSize.isEmpty()) {
+                contentSize.setWidth(contentSize.width() + iconSize.width() + 4);
+                contentSize.setHeight(std::max(contentSize.height(), iconSize.height()));
+            }
+            const QSize sz = button->style()->sizeFromContents(QStyle::CT_PushButton, &opt, contentSize, button);
+            maxWidth = std::max(maxWidth, sz.width());
+        }
+        if (maxWidth > 0) {
+            maxWidth += extraPadding;
+        }
+        return maxWidth;
+    }
+
+    void lockButtonWidthForLabels(QPushButton* button,
+                                  const QStringList& candidateLabels,
+                                  bool fixed,
+                                  const QFont* overrideFont,
+                                  int extraPadding)
+    {
+        if (!button) {
+            return;
+        }
+        const int width = computeButtonWidthForLabels(button, candidateLabels, overrideFont, extraPadding);
+        if (width <= 0) {
+            return;
+        }
+        if (fixed) {
+            button->setFixedWidth(width);
+        } else {
+            button->setMinimumWidth(width);
+        }
     }
 
     ModernColors colors(const QPalette& palette)
@@ -159,7 +219,8 @@ namespace ModernTheme
         const QString chevronUp = c.dark ? QStringLiteral(":/modern/icons/chevron-up-dark.svg")
                                          : QStringLiteral(":/modern/icons/chevron-up-light.svg");
 
-        const auto baseCss = QStringLiteral(R"(
+        const auto baseCss =
+            QStringLiteral(R"(
             QWidget#modernBody, QDialog#modernDialog, QDialog[modernDialog="true"] {
                 background: %1;
                 color: %2;
@@ -480,7 +541,7 @@ namespace ModernTheme
                 background: transparent;
                 border: none;
             }
-            QFrame#newEntrySplitGroup {
+            QFrame#newEntrySplitGroup, QFrame#syncSplitGroup {
                 background: transparent;
                 border: none;
             }
@@ -511,7 +572,8 @@ namespace ModernTheme
                 background: %12;
                 color: %15;
                 border: 1px solid %12;
-                border-left: 1px solid rgba(255, 255, 255, 0.28);
+                border-left: 1px solid qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 %12, stop:0.18 %12, stop:0.19 %19, stop:0.81 %19, stop:0.82 %12, stop:1 %12);
                 border-top-left-radius: 0px;
                 border-bottom-left-radius: 0px;
                 border-top-right-radius: 6px;
@@ -522,7 +584,8 @@ namespace ModernTheme
             QPushButton[role="splitPrimaryRight"]:hover {
                 background: %16;
                 border: 1px solid %16;
-                border-left: 1px solid rgba(255, 255, 255, 0.36);
+                border-left: 1px solid qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 %16, stop:0.18 %16, stop:0.19 %20, stop:0.81 %20, stop:0.82 %16, stop:1 %16);
             }
             QPushButton[role="splitPrimaryRight"]:disabled {
                 background: %10;
@@ -601,24 +664,27 @@ namespace ModernTheme
                 margin: 5px 8px;
             }
         )")
-                                 .arg(c.windowBg.name(),
-                                      c.primaryText.name(),
-                                      c.labelText.name(),
-                                      c.infoText.name(),
-                                      c.linkText.name(),
-                                      c.paneBg.name(),
-                                      c.cardBorder.name(),
-                                      c.cardBg.name(),
-                                      c.divider.name(),
-                                      c.pillBg.name(),
-                                      c.dangerText.name(),
-                                      c.accent.name(),
-                                      rgbaCss(c.dangerText, c.dark ? 0.18 : 0.10),
-                                      c.hoverBg.name(),
-                                      c.accentText.name(),
-                                      (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name(),
-                                      rgbaCss(QColor(QStringLiteral("#f59e0b")), c.dark ? 0.18 : 0.14),
-                                      c.dark ? QStringLiteral("#f59e0b") : QStringLiteral("#d97706"));
+                .arg(c.windowBg.name(),
+                     c.primaryText.name(),
+                     c.labelText.name(),
+                     c.infoText.name(),
+                     c.linkText.name(),
+                     c.paneBg.name(),
+                     c.cardBorder.name(),
+                     c.cardBg.name(),
+                     c.divider.name(),
+                     c.pillBg.name(),
+                     c.dangerText.name(),
+                     c.accent.name(),
+                     rgbaCss(c.dangerText, c.dark ? 0.18 : 0.10),
+                     c.hoverBg.name(),
+                     c.accentText.name(),
+                     (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name(),
+                     rgbaCss(QColor(QStringLiteral("#f59e0b")), c.dark ? 0.18 : 0.14),
+                     c.dark ? QStringLiteral("#f59e0b") : QStringLiteral("#d97706"),
+                     blend(c.accentText, c.accent, c.dark ? 0.20 : 0.26).name(),
+                     blend(c.accentText, c.dark ? c.accent.lighter(114) : c.accent.darker(108), c.dark ? 0.26 : 0.32)
+                         .name());
 
         const auto controlsCss =
             QStringLiteral(R"(
@@ -783,7 +849,7 @@ namespace ModernTheme
                 right: 6px;
             }
             QPushButton[role="splitPrimaryRight"][hasMenu="true"] {
-                padding: 5px 0px;
+                padding: 4px 0px;
             }
             QPushButton[role="splitPrimaryRight"]::menu-indicator {
                 image: url(:/modern/icons/chevron-down-white.svg);
@@ -792,6 +858,14 @@ namespace ModernTheme
                 width: 10px;
                 height: 10px;
                 right: 0px;
+            }
+            QPushButton#appMenuButton {
+                padding: 4px;
+            }
+            QPushButton#appMenuButton::menu-indicator {
+                image: none;
+                width: 0px;
+                height: 0px;
             }
         )")
                 .arg(chevronDown,
@@ -1163,13 +1237,24 @@ namespace ModernTheme
             QPushButton#syncButton {
                 border-top-right-radius: 0px;
                 border-bottom-right-radius: 0px;
+                padding: 4px 10px;
             }
-            QPushButton#syncMenuButton {
+            QPushButton#syncMenuButton,
+            QPushButton#syncMenuButton[hasMenu="true"] {
                 border-top-left-radius: 0px;
                 border-bottom-left-radius: 0px;
-                padding-left: 0px;
-                padding-right: 0px;
+                padding: 4px 0px;
             }
+            QPushButton#syncMenuButton::menu-indicator {
+                subcontrol-origin: padding;
+                subcontrol-position: center;
+                width: 10px;
+                height: 10px;
+                right: 0px;
+            }
+            QPushButton#syncMenuButton,
+            QPushButton#syncMenuButton:hover,
+            QPushButton#syncMenuButton:disabled,
             QPushButton#syncMenuButton[syncState],
             QPushButton#syncMenuButton[syncState]:hover,
             QPushButton#syncMenuButton[syncState]:disabled {
