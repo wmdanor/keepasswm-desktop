@@ -867,7 +867,15 @@ namespace ClassicBridge
                 localToRemote.setForcedMergeMode(Group::Synchronize);
             }
             const auto remoteChanges = localToRemote.merge();
+            if (localToRemote.hasError()) {
+                result.errorMessage = QObject::tr("Sync merge failed: %1").arg(localToRemote.lastError());
+                return result;
+            }
             const auto localChanges = remoteToLocal.merge();
+            if (remoteToLocal.hasError()) {
+                result.errorMessage = QObject::tr("Sync merge failed: %1").arg(remoteToLocal.lastError());
+                return result;
+            }
             const bool remoteChanged = !remoteChanges.isEmpty();
             const bool localChanged = !localChanges.isEmpty();
             result.localChanged |= localChanged;

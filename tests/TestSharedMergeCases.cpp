@@ -52,73 +52,6 @@ namespace
     const QUuid FIXED_ROOT_UUID = QUuid::fromRfc4122(QByteArray::fromHex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     const QDateTime FIXED_ROOT_TIME = QDateTime::fromSecsSinceEpoch(1700000000, Qt::UTC);
 
-    // Documented Step 3 baseline failures on Desktop's current C++ merge code,
-    // mapped to tracking GitHub issues in wmdanor/keepasswm-desktop to fix in Step 5.
-    const QMap<QString, QString>& knownFailingMergeCases()
-    {
-        static const QMap<QString, QString> map = {
-            // #76: Canonical kpwm-entry-size-v1 and greedy-skip HistoryMaxSize pruning
-            {QStringLiteral("18_history_size_limit_greedy_skip_keeps_smaller_older"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/76")},
-            {QStringLiteral("19_history_size_limit_oversized_losing_edit_trimmed"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/76")},
-            {QStringLiteral("31_three_devices_full_history_and_size_limit"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/76")},
-
-            // #77: Identical-content different-second backup & HistoryMaxItems == 0 truncation
-            {QStringLiteral("07_identical_content_different_second"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/77")},
-            {QStringLiteral("12_history_limit_zero_drops_loser"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/77")},
-
-            // #78: Symmetric resolution & persistence of conflicting database history limits
-            {QStringLiteral("20_conflicting_db_limits_more_generous_wins"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/78")},
-            {QStringLiteral("21_conflicting_db_limits_unlimited_beats_finite"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/78")},
-
-            // #79: Keep edited entry on same-second delete-vs-edit tie (edit_time >= deletion_time)
-            {QStringLiteral("24_delete_vs_edit_same_second_keeps_edit"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/79")},
-
-            // #80: Integrated max-digest heap sweep for same-second / consecutive-second placement
-            {QStringLiteral("09_consecutive_seconds_full_history_loser_survives"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/80")},
-            {QStringLiteral("32_three_devices_same_second_tie_and_deletion"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/80")},
-
-            // #81: Clamp clock-skewed history timestamps strictly below winner.time
-            {QStringLiteral("27_clock_skew_far_past_and_far_future_and_clamped_history"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/81")},
-        };
-        return map;
-    }
-
-    const QMap<QString, QString>& knownFailingFingerprintDigestVectors()
-    {
-        static const QMap<QString, QString> map = {
-            // #76: norm_utf8 XML 1.0 invalid control-char and U+FFFE/U+FFFF stripping
-            {QStringLiteral("xml_invalid_chars_stripped"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/76")},
-        };
-        return map;
-    }
-
-    const QMap<QString, QString>& knownFailingFingerprintSizeVectors()
-    {
-        static const QMap<QString, QString> map = {
-            // #76: Canonical kpwm-entry-size-v1 vs current Entry::size()
-            {QStringLiteral("golden_v1"), QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/76")},
-            {QStringLiteral("golden_v1_volatile_and_ignored_mutations"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/76")},
-            {QStringLiteral("expiry_enabled_binaries_and_multiset_autotype"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/76")},
-            {QStringLiteral("xml_invalid_chars_stripped"),
-             QStringLiteral("https://github.com/wmdanor/keepasswm-desktop/issues/76")},
-        };
-        return map;
-    }
-
     QString findCasesDir()
     {
 #ifdef KEEPASSWM_CORE_CASES_DIR
@@ -553,11 +486,12 @@ class TestSharedMergeCases : public QObject
 private slots:
     void initTestCase();
     void cleanupTestCase();
-    void testCorpusDiscoveryAndAllowlistIntegrity();
+    void testCorpusDiscovery();
     void testFingerprintVectors();
     void testTwoDeviceCases();
     void testThreeDeviceCases();
     void testBadInputCases();
+    void testMinTimeClampBoundAndOneSidedNormalization();
 
 private:
     QString m_casesDir;
@@ -580,13 +514,12 @@ void TestSharedMergeCases::cleanupTestCase()
     m_clock = nullptr;
 }
 
-void TestSharedMergeCases::testCorpusDiscoveryAndAllowlistIntegrity()
+void TestSharedMergeCases::testCorpusDiscovery()
 {
     const QStringList files = QDir(m_casesDir).entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
     QVERIFY2(files.size() >= 36,
              qPrintable(QStringLiteral("Expected >= 36 shared JSON files, got %1").arg(files.size())));
 
-    QSet<QString> discoveredIds;
     int fingerprints = 0;
     int twoDevice = 0;
     int threeDevice = 0;
@@ -601,13 +534,10 @@ void TestSharedMergeCases::testCorpusDiscoveryAndAllowlistIntegrity()
             ++fingerprints;
         } else if (kind == QStringLiteral("two_device")) {
             ++twoDevice;
-            discoveredIds.insert(obj.value(QStringLiteral("id")).toString());
         } else if (kind == QStringLiteral("three_device")) {
             ++threeDevice;
-            discoveredIds.insert(obj.value(QStringLiteral("id")).toString());
         } else if (kind == QStringLiteral("bad_input")) {
             ++badInput;
-            discoveredIds.insert(obj.value(QStringLiteral("id")).toString());
         } else {
             QFAIL(qPrintable(QStringLiteral("Unrecognized case kind '%1' in %2").arg(kind, name)));
         }
@@ -617,35 +547,12 @@ void TestSharedMergeCases::testCorpusDiscoveryAndAllowlistIntegrity()
     QVERIFY2(twoDevice >= 32, qPrintable(QStringLiteral("Expected >= 32 two_device cases, got %1").arg(twoDevice)));
     QVERIFY2(threeDevice >= 2, qPrintable(QStringLiteral("Expected >= 2 three_device cases, got %1").arg(threeDevice)));
     QVERIFY2(badInput >= 1, qPrintable(QStringLiteral("Expected >= 1 bad_input cases, got %1").arg(badInput)));
-
-    for (auto it = knownFailingMergeCases().constBegin(); it != knownFailingMergeCases().constEnd(); ++it) {
-        QVERIFY2(discoveredIds.contains(it.key()),
-                 qPrintable(QStringLiteral("Stale allowlist entry not found in corpus: %1").arg(it.key())));
-    }
-
-    QString fpErr;
-    const QJsonObject fpObj = loadJsonObject(QDir(m_casesDir).filePath(QStringLiteral("fingerprints.json")), fpErr);
-    QVERIFY2(fpErr.isEmpty(), qPrintable(fpErr));
-    QSet<QString> fpIds;
-    for (const QJsonValue& v : fpObj.value(QStringLiteral("vectors")).toArray()) {
-        fpIds.insert(v.toObject().value(QStringLiteral("id")).toString());
-    }
-    for (auto it = knownFailingFingerprintDigestVectors().constBegin();
-         it != knownFailingFingerprintDigestVectors().constEnd();
-         ++it) {
-        QVERIFY2(fpIds.contains(it.key()),
-                 qPrintable(QStringLiteral("Stale fingerprint digest allowlist entry: %1").arg(it.key())));
-    }
-    for (auto it = knownFailingFingerprintSizeVectors().constBegin();
-         it != knownFailingFingerprintSizeVectors().constEnd();
-         ++it) {
-        QVERIFY2(fpIds.contains(it.key()),
-                 qPrintable(QStringLiteral("Stale fingerprint size allowlist entry: %1").arg(it.key())));
-    }
 }
 
 void TestSharedMergeCases::testFingerprintVectors()
 {
+    QCOMPARE(Merger::entryContentSize(nullptr), quint64(0));
+
     QString err;
     const QJsonObject fp = loadJsonObject(QDir(m_casesDir).filePath(QStringLiteral("fingerprints.json")), err);
     QVERIFY2(err.isEmpty(), qPrintable(err));
@@ -661,32 +568,22 @@ void TestSharedMergeCases::testFingerprintVectors()
         const QString id = vec.value(QStringLiteral("id")).toString();
         const QString entryId = vec.value(QStringLiteral("entry_id")).toString();
         const QString expectedDigest = vec.value(QStringLiteral("expected_digest")).toString();
-        const int expectedSize = static_cast<int>(vec.value(QStringLiteral("expected_size")).toInteger());
+        const quint64 expectedSize = static_cast<quint64>(vec.value(QStringLiteral("expected_size")).toInteger());
 
         QScopedPointer<Entry> entry(
             buildEntryFromContent(entryId, vec.value(QStringLiteral("content")).toObject(), 0, false));
         const QString actualDigest = formatDigestHex(entry.data());
-        const int actualSize = entry->size();
+        const quint64 actualSize = Merger::entryContentSize(entry.data());
 
-        const bool knownDigestFail = knownFailingFingerprintDigestVectors().contains(id);
         if (actualDigest == expectedDigest) {
             ++digestPassed;
-            if (knownDigestFail) {
-                failures.append(QStringLiteral("UNEXPECTED DIGEST PASS for allowlisted vector %1 (%2)")
-                                    .arg(id, knownFailingFingerprintDigestVectors().value(id)));
-            }
-        } else if (!knownDigestFail) {
+        } else {
             failures.append(QStringLiteral("DIGEST %1: expected %2, actual %3").arg(id, expectedDigest, actualDigest));
         }
 
-        const bool knownSizeFail = knownFailingFingerprintSizeVectors().contains(id);
         if (actualSize == expectedSize) {
             ++sizePassed;
-            if (knownSizeFail) {
-                failures.append(QStringLiteral("UNEXPECTED SIZE PASS for allowlisted vector %1 (%2)")
-                                    .arg(id, knownFailingFingerprintSizeVectors().value(id)));
-            }
-        } else if (!knownSizeFail) {
+        } else {
             failures.append(
                 QStringLiteral("SIZE %1: expected %2, actual %3").arg(id).arg(expectedSize).arg(actualSize));
         }
@@ -698,6 +595,8 @@ void TestSharedMergeCases::testFingerprintVectors()
                              .arg(sizePassed)
                              .arg(vectors.size());
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+    QCOMPARE(digestPassed, vectors.size());
+    QCOMPARE(sizePassed, vectors.size());
 }
 
 void TestSharedMergeCases::testTwoDeviceCases()
@@ -750,6 +649,9 @@ void TestSharedMergeCases::testTwoDeviceCases()
         {
             Merger merger(remoteDb.get(), localDb.get());
             merger.merge();
+            if (merger.hasError()) {
+                diffs.append(QStringLiteral("forward merge error: %1").arg(merger.lastError()));
+            }
         }
         diffs.append(compareDatabaseToExpected(localDb.get(),
                                                expected.value(QStringLiteral("effective_limits")).toObject(),
@@ -762,6 +664,9 @@ void TestSharedMergeCases::testTwoDeviceCases()
         {
             Merger merger(localDb2.get(), remoteDb2.get());
             merger.merge();
+            if (merger.hasError()) {
+                diffs.append(QStringLiteral("reverse merge error: %1").arg(merger.lastError()));
+            }
         }
         const QString sigAB = databaseStateSignature(localDb.get());
         const QString sigBA = databaseStateSignature(remoteDb2.get());
@@ -776,6 +681,9 @@ void TestSharedMergeCases::testTwoDeviceCases()
             const QString beforeA = databaseStateSignature(settledA.get());
             Merger settleA(origA.get(), settledA.get());
             settleA.merge();
+            if (settleA.hasError()) {
+                diffs.append(QStringLiteral("settleA merge error: %1").arg(settleA.lastError()));
+            }
             if (databaseStateSignature(settledA.get()) != beforeA) {
                 diffs.append(QStringLiteral("settles mismatch: merge(R, A) mutated state"));
             }
@@ -785,29 +693,26 @@ void TestSharedMergeCases::testTwoDeviceCases()
             const QString beforeB = databaseStateSignature(settledB.get());
             Merger settleB(origB.get(), settledB.get());
             settleB.merge();
+            if (settleB.hasError()) {
+                diffs.append(QStringLiteral("settleB merge error: %1").arg(settleB.lastError()));
+            }
             if (databaseStateSignature(settledB.get()) != beforeB) {
                 diffs.append(QStringLiteral("settles mismatch: merge(R, B) mutated state"));
             }
         }
 
-        const bool isKnownFail = knownFailingMergeCases().contains(caseId);
         if (diffs.isEmpty()) {
             ++passed;
-            if (isKnownFail) {
-                failures.append(QStringLiteral("UNEXPECTED PASS for allowlisted case %1 (%2)")
-                                    .arg(caseId, knownFailingMergeCases().value(caseId)));
-            }
         } else {
             qInfo().noquote()
                 << QStringLiteral("FAIL two_device %1:\n  - %2").arg(caseId, diffs.join(QStringLiteral("\n  - ")));
-            if (!isKnownFail) {
-                failures.append(QStringLiteral("%1: %2").arg(caseId, diffs.join(QStringLiteral("; "))));
-            }
+            failures.append(QStringLiteral("%1: %2").arg(caseId, diffs.join(QStringLiteral("; "))));
         }
     }
 
     qInfo().noquote() << QStringLiteral("Two-device summary: %1/%2 PASS").arg(passed).arg(total);
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+    QCOMPARE(passed, total);
 }
 
 void TestSharedMergeCases::testThreeDeviceCases()
@@ -866,11 +771,17 @@ void TestSharedMergeCases::testThreeDeviceCases()
                 {
                     Merger m1(rightSnapshot.get(), dbs.at(left).get());
                     m1.merge();
+                    if (m1.hasError()) {
+                        diffs.append(QStringLiteral("order %1 m1 error: %2").arg(ordName, m1.lastError()));
+                    }
                 }
                 auto leftSnapshot = cloneDatabase(dbs.at(left).get());
                 {
                     Merger m2(leftSnapshot.get(), dbs.at(right).get());
                     m2.merge();
+                    if (m2.hasError()) {
+                        diffs.append(QStringLiteral("order %1 m2 error: %2").arg(ordName, m2.lastError()));
+                    }
                 }
             }
 
@@ -897,24 +808,18 @@ void TestSharedMergeCases::testThreeDeviceCases()
             }
         }
 
-        const bool isKnownFail = knownFailingMergeCases().contains(caseId);
         if (diffs.isEmpty()) {
             ++passed;
-            if (isKnownFail) {
-                failures.append(QStringLiteral("UNEXPECTED PASS for allowlisted case %1 (%2)")
-                                    .arg(caseId, knownFailingMergeCases().value(caseId)));
-            }
         } else {
             qInfo().noquote()
                 << QStringLiteral("FAIL three_device %1:\n  - %2").arg(caseId, diffs.join(QStringLiteral("\n  - ")));
-            if (!isKnownFail) {
-                failures.append(QStringLiteral("%1: %2").arg(caseId, diffs.join(QStringLiteral("; "))));
-            }
+            failures.append(QStringLiteral("%1: %2").arg(caseId, diffs.join(QStringLiteral("; "))));
         }
     }
 
     qInfo().noquote() << QStringLiteral("Three-device summary: %1/%2 PASS").arg(passed).arg(total);
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+    QCOMPARE(passed, total);
 }
 
 void TestSharedMergeCases::testBadInputCases()
@@ -948,6 +853,176 @@ void TestSharedMergeCases::testBadInputCases()
     }
 
     QVERIFY(checked >= 1);
+}
+
+void TestSharedMergeCases::testMinTimeClampBoundAndOneSidedNormalization()
+{
+    constexpr qint64 minTime = -62135596800LL;
+    const QString entryId = QStringLiteral("34343434343434343434343434343434");
+
+    auto makeSide = [](const QString& title, qint64 t, const QJsonArray& hist = {}) {
+        QJsonObject content;
+        content.insert(QStringLiteral("title"), title);
+        QJsonObject cur;
+        cur.insert(QStringLiteral("time"), t);
+        cur.insert(QStringLiteral("content"), content);
+        QJsonObject side;
+        side.insert(QStringLiteral("current"), cur);
+        side.insert(QStringLiteral("history"), hist);
+        return side;
+    };
+
+    // 1. Mirrors 35_bad_input_min_time_clamp: two distinct entries at MIN_TIME with history_max_items=1
+    //    must be rejected without mutating targetDb (both directions).
+    {
+        QJsonObject limits;
+        limits.insert(QStringLiteral("history_max_items"), 1);
+        limits.insert(QStringLiteral("history_max_size"), -1);
+
+        auto dbA = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("epoch-b"), minTime)}}, {});
+        auto dbB = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("epoch-a"), minTime)}}, {});
+        const QString beforeA = databaseStateSignature(dbA.get());
+        const QString beforeB = databaseStateSignature(dbB.get());
+
+        Merger m1(dbB.get(), dbA.get());
+        const auto changes1 = m1.merge();
+        QVERIFY(m1.hasError());
+        QVERIFY(changes1.isEmpty());
+        QCOMPARE(databaseStateSignature(dbA.get()), beforeA);
+
+        Merger m2(dbA.get(), dbB.get());
+        const auto changes2 = m2.merge();
+        QVERIFY(m2.hasError());
+        QVERIFY(changes2.isEmpty());
+        QCOMPARE(databaseStateSignature(dbB.get()), beforeB);
+    }
+
+    // 2. Final fitting history item placed *at* MIN_TIME succeeds when no second fitting item needs placement.
+    {
+        QJsonObject limits;
+        limits.insert(QStringLiteral("history_max_items"), 2);
+        limits.insert(QStringLiteral("history_max_size"), -1);
+
+        auto dbA = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("epoch-b"), minTime + 1)}}, {});
+        auto dbB = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("epoch-a"), minTime + 1)}}, {});
+        Merger m(dbB.get(), dbA.get());
+        m.merge();
+        QVERIFY(!m.hasError());
+        const Entry* merged = dbA->rootGroup()->findEntryByUuid(parseUuidHex(entryId));
+        QVERIFY(merged != nullptr);
+        QCOMPARE(merged->historyItems().size(), 1);
+        QCOMPARE(toUnixUtcSeconds(merged->historyItems().first()->timeInfo().lastModificationTime()), minTime);
+    }
+
+    // 3. Second fitting history candidate when MIN_TIME slot is already exhausted must be rejected cleanly.
+    {
+        QJsonObject limits;
+        limits.insert(QStringLiteral("history_max_items"), 3);
+        limits.insert(QStringLiteral("history_max_size"), -1);
+
+        QJsonObject histContent;
+        histContent.insert(QStringLiteral("title"), QStringLiteral("epoch-c"));
+        QJsonObject histItem;
+        histItem.insert(QStringLiteral("time"), minTime);
+        histItem.insert(QStringLiteral("content"), histContent);
+        QJsonArray histArr;
+        histArr.append(histItem);
+
+        auto dbA = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("epoch-b"), minTime + 1, histArr)}}, {});
+        auto dbB = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("epoch-a"), minTime + 1)}}, {});
+        const QString beforeA = databaseStateSignature(dbA.get());
+        Merger m(dbB.get(), dbA.get());
+        const auto changes = m.merge();
+        QVERIFY(m.hasError());
+        QVERIFY(changes.isEmpty());
+        QCOMPARE(databaseStateSignature(dbA.get()), beforeA);
+    }
+
+    // 4. One-sided entry with pre-existing history under history_max_items=0 truncates symmetrically in both
+    // directions.
+    {
+        QJsonObject limits;
+        limits.insert(QStringLiteral("history_max_items"), 0);
+        limits.insert(QStringLiteral("history_max_size"), -1);
+
+        QJsonObject histContent;
+        histContent.insert(QStringLiteral("title"), QStringLiteral("old"));
+        QJsonObject histItem;
+        histItem.insert(QStringLiteral("time"), 1766700050);
+        histItem.insert(QStringLiteral("content"), histContent);
+        QJsonArray histArr;
+        histArr.append(histItem);
+
+        auto dbA1 = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("cur"), 1766700100, histArr)}}, {});
+        auto dbB1 = buildDatabase(limits, {}, {});
+        Merger bIntoA(dbB1.get(), dbA1.get());
+        bIntoA.merge();
+        QVERIFY(!bIntoA.hasError());
+
+        auto dbA2 = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("cur"), 1766700100, histArr)}}, {});
+        auto dbB2 = buildDatabase(limits, {}, {});
+        Merger aIntoB(dbA2.get(), dbB2.get());
+        aIntoB.merge();
+        QVERIFY(!aIntoB.hasError());
+
+        QCOMPARE(databaseStateSignature(dbA1.get()), databaseStateSignature(dbB2.get()));
+        const Entry* eA = dbA1->rootGroup()->findEntryByUuid(parseUuidHex(entryId));
+        QVERIFY(eA != nullptr);
+        QVERIFY(eA->historyItems().isEmpty());
+    }
+
+    // 5. Conflicting database history limits must also resolve symmetrically for entries inside nested child groups.
+    {
+        const QUuid childGroupUuid = QUuid::fromRfc4122(QByteArray::fromHex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        auto makeNestedDb = [&](int maxItems, const QString& currentTitle, qint64 curTime, const QJsonArray& hist) {
+            QJsonObject limits;
+            limits.insert(QStringLiteral("history_max_items"), maxItems);
+            limits.insert(QStringLiteral("history_max_size"), -1);
+            auto db = buildDatabase(limits, {}, {});
+            auto* child = new Group();
+            child->setUpdateTimeinfo(false);
+            child->setUuid(childGroupUuid);
+            child->setName(QStringLiteral("Nested"));
+            child->setTimeInfo(db->rootGroup()->timeInfo());
+            child->setParent(db->rootGroup());
+
+            QJsonObject curContent;
+            curContent.insert(QStringLiteral("title"), currentTitle);
+            Entry* e = buildEntryFromContent(entryId, curContent, curTime, true);
+            for (const QJsonValue& hv : hist) {
+                const QJsonObject ho = hv.toObject();
+                e->addHistoryItem(buildEntryFromContent(entryId,
+                                                        ho.value(QStringLiteral("content")).toObject(),
+                                                        ho.value(QStringLiteral("time")).toInteger(),
+                                                        true));
+            }
+            e->setGroup(child);
+            return db;
+        };
+
+        auto makeHistObj = [](const QString& title, qint64 t) {
+            QJsonObject content;
+            content.insert(QStringLiteral("title"), title);
+            QJsonObject obj;
+            obj.insert(QStringLiteral("time"), t);
+            obj.insert(QStringLiteral("content"), content);
+            return obj;
+        };
+        QJsonArray histA;
+        histA.append(makeHistObj(QStringLiteral("h1"), 1766700100));
+        histA.append(makeHistObj(QStringLiteral("h2"), 1766700150));
+
+        auto dbTight = makeNestedDb(1, QStringLiteral("newest"), 1766700300, histA);
+        auto dbGenerous = makeNestedDb(3, QStringLiteral("older"), 1766700200, {});
+
+        Merger mergeIntoTight(dbGenerous.get(), dbTight.get());
+        mergeIntoTight.merge();
+        QVERIFY(!mergeIntoTight.hasError());
+        QCOMPARE(dbTight->metadata()->historyMaxItems(), 3);
+        const Entry* merged = dbTight->rootGroup()->findEntryByUuid(parseUuidHex(entryId));
+        QVERIFY(merged != nullptr);
+        QCOMPARE(merged->historyItems().size(), 3);
+    }
 }
 
 QTEST_GUILESS_MAIN(TestSharedMergeCases)
