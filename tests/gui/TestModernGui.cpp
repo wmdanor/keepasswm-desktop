@@ -12490,11 +12490,14 @@ void TestModernGui::testSplitButtonsMenusScrollbarsAndMessageBoxPolish()
     assertFlushTopScrollBar(detailScroll->verticalScrollBar(), "detailScroll");
     assertFlushTopScrollBar(entries->verticalScrollBar(), "entryList");
 
-    // 3. Submenu horizontal gap via negative PM_SubMenuOverlap
+    // 3. BaseStyle PM_SubMenuOverlap must be non-negative (negative values pull submenus into their parent in Qt)
     auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
-    QVERIFY(vaultBtn && vaultBtn->menu());
+    auto* syncBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* appMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton"));
+    QVERIFY(vaultBtn && vaultBtn->menu() && syncBtn && appMenuBtn && appMenuBtn->menu());
     const int subOverlap = vaultBtn->menu()->style()->pixelMetric(QStyle::PM_SubMenuOverlap, nullptr, vaultBtn->menu());
-    QVERIFY2(subOverlap < 0, qPrintable(QStringLiteral("Expected negative PM_SubMenuOverlap, got %1").arg(subOverlap)));
+    QVERIFY2(subOverlap >= 0,
+             qPrintable(QStringLiteral("Expected non-negative PM_SubMenuOverlap, got %1").arg(subOverlap)));
 
     // 4. All button-attached menus open with a 4px vertical gap and clamp inside the KeePassWM window
     const QRect winRect(m_window->mapToGlobal(QPoint(0, 0)), m_window->size());
@@ -12526,8 +12529,6 @@ void TestModernGui::testSplitButtonsMenusScrollbarsAndMessageBoxPolish()
         menu->hide();
         QApplication::processEvents();
     };
-    auto* syncBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
-    auto* appMenuBtn = m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton"));
     verifyButtonMenuPopup(vaultBtn, vaultBtn, "Vault");
     verifyButtonMenuPopup(syncBtn, syncBtn, "Sync");
     verifyButtonMenuPopup(appMenuBtn, appMenuBtn, "Menu");
@@ -12538,6 +12539,175 @@ void TestModernGui::testSplitButtonsMenusScrollbarsAndMessageBoxPolish()
     if (auto* autoTypeBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailAutoTypeButton"))) {
         verifyButtonMenuPopup(autoTypeBtn, autoTypeBtn, "AutoType");
     }
+
+    // 4b. Submenus open with zero overlap and an exact 4px horizontal gap on both right-opening and left-flipping sides
+    const auto savedRememberLast = config()->get(Config::RememberLastDatabases);
+    const auto savedLastDbs = config()->get(Config::LastDatabases);
+    const auto restoreRecent = qScopeGuard([savedRememberLast, savedLastDbs] {
+        config()->set(Config::RememberLastDatabases, savedRememberLast);
+        config()->set(Config::LastDatabases, savedLastDbs);
+        config()->sync();
+    });
+    config()->set(Config::RememberLastDatabases, true);
+    config()->set(Config::LastDatabases, QStringList{dbPath});
+    config()->sync();
+
+    const auto assertSubMenuGap =
+        [&](QMenu* parentMenu, QMenu* subMenu, std::optional<bool> expectedRightSide, const char* label) {
+            QVERIFY2(parentMenu && subMenu && parentMenu->isVisible() && subMenu->isVisible(), label);
+            QVERIFY2(!subMenu->actions().isEmpty(), label);
+            const QRect parentGeo = parentMenu->geometry();
+            const QRect subGeo = subMenu->geometry();
+            QVERIFY2(!parentGeo.intersects(subGeo),
+                     qPrintable(QStringLiteral("%1 submenu overlaps parent: parent=%2 sub=%3")
+                                    .arg(QLatin1String(label))
+                                    .arg(QStringLiteral("%1,%2 %3x%4")
+                                             .arg(parentGeo.x())
+                                             .arg(parentGeo.y())
+                                             .arg(parentGeo.width())
+                                             .arg(parentGeo.height()))
+                                    .arg(QStringLiteral("%1,%2 %3x%4")
+                                             .arg(subGeo.x())
+                                             .arg(subGeo.y())
+                                             .arg(subGeo.width())
+                                             .arg(subGeo.height()))));
+            const int rightGap = subGeo.left() - (parentGeo.right() + 1);
+            const int leftGap = parentGeo.left() - (subGeo.right() + 1);
+            if (expectedRightSide.has_value()) {
+                if (*expectedRightSide) {
+                    QCOMPARE(rightGap, 4);
+                } else {
+                    QCOMPARE(leftGap, 4);
+                    QVERIFY2(subGeo.left() >= winRect.left(),
+                             qPrintable(
+                                 QStringLiteral("%1 left-flipped submenu overflows window left: subLeft=%2 winLeft=%3")
+                                     .arg(QLatin1String(label))
+                                     .arg(subGeo.left())
+                                     .arg(winRect.left())));
+                }
+            } else {
+                QVERIFY2(rightGap == 4 || leftGap == 4,
+                         qPrintable(QStringLiteral("%1 expected 4px gap on either side, got rightGap=%2 leftGap=%3")
+                                        .arg(QLatin1String(label))
+                                        .arg(rightGap)
+                                        .arg(leftGap)));
+            }
+        };
+
+    const auto verifySubMenuNoOverlap = [&](QPushButton* button,
+                                            const QString& subMenuObjectName,
+                                            std::optional<bool> expectedRightSide,
+                                            const char* label) {
+        QVERIFY2(button && button->menu(), label);
+        QMenu* parentMenu = button->menu();
+        QMenu* subMenu = parentMenu->findChild<QMenu*>(subMenuObjectName);
+        QVERIFY2(subMenu != nullptr, label);
+        QAction* subAction = subMenu->menuAction();
+        QVERIFY2(subAction != nullptr && subAction->isVisible(), label);
+
+        const QPoint anchorBottom = button->mapToGlobal(QPoint(0, button->height()));
+        parentMenu->popup(anchorBottom);
+        QTRY_VERIFY2(parentMenu->isVisible(), label);
+        parentMenu->setActiveAction(subAction);
+        QTest::keyClick(parentMenu, Qt::Key_Right);
+        QTRY_VERIFY2(subMenu->isVisible(), label);
+        QApplication::processEvents();
+
+        assertSubMenuGap(parentMenu, subMenu, expectedRightSide, label);
+
+        subMenu->hide();
+        parentMenu->hide();
+        QApplication::processEvents();
+    };
+
+    // Edge-aligned top-bar submenus flip cleanly to the left inside the window with an exact 4px gap
+    verifySubMenuNoOverlap(vaultBtn, QStringLiteral("recentDatabasesMenu"), false, "Vault->RecentVaults(1)");
+    verifySubMenuNoOverlap(vaultBtn, QStringLiteral("recentDatabasesMenu"), false, "Vault->RecentVaults(2)");
+    verifySubMenuNoOverlap(vaultBtn, QStringLiteral("importMenu"), false, "Vault->Import");
+    verifySubMenuNoOverlap(appMenuBtn, QStringLiteral("themeMenu"), false, "Menu->Theme(1)");
+    verifySubMenuNoOverlap(appMenuBtn, QStringLiteral("themeMenu"), false, "Menu->Theme(2)");
+    verifySubMenuNoOverlap(appMenuBtn, QStringLiteral("viewMenu"), false, "Menu->View");
+
+    // Right-opening submenu positioned on the left side of the window (repeats cleanly + stays open across 4px gap)
+    const auto verifyRightOpeningSubMenu = [&](const char* label) {
+        QMenu parentMenu(m_window.get());
+        parentMenu.addAction(QStringLiteral("Open Vault…"));
+        QMenu* subMenu = parentMenu.addMenu(QStringLiteral("Recent Vaults"));
+        subMenu->addAction(QStringLiteral("DemoVault.kdbx"));
+        subMenu->addAction(QStringLiteral("TeamVault.kdbx"));
+        parentMenu.addAction(QStringLiteral("New Vault…"));
+        ModernTheme::configureMenu(&parentMenu);
+
+        for (int pass = 1; pass <= 2; ++pass) {
+            parentMenu.popup(m_window->mapToGlobal(QPoint(24, 60)));
+            QTRY_VERIFY2(parentMenu.isVisible(), label);
+            parentMenu.setActiveAction(subMenu->menuAction());
+            QTest::keyClick(&parentMenu, Qt::Key_Right);
+            QTRY_VERIFY2(subMenu->isVisible(), label);
+            QApplication::processEvents();
+
+            assertSubMenuGap(&parentMenu, subMenu, true, label);
+
+            // Moving pointer into the 4px gap between parent and submenu must not dismiss the submenu
+            const QPoint gapPoint(parentMenu.geometry().right() + 2, subMenu->geometry().center().y());
+            QMouseEvent gapMove(QEvent::MouseMove,
+                                QPointF(parentMenu.mapFromGlobal(gapPoint)),
+                                QPointF(gapPoint),
+                                Qt::NoButton,
+                                Qt::NoButton,
+                                Qt::NoModifier);
+            QApplication::sendEvent(&parentMenu, &gapMove);
+            QApplication::processEvents();
+            QVERIFY2(subMenu->isVisible(), label);
+
+            subMenu->hide();
+            parentMenu.hide();
+            QApplication::processEvents();
+        }
+    };
+    verifyRightOpeningSubMenu("Dark:LeftSide->RightOpeningSubMenu");
+
+    // Also verify real entryContextMenu -> Move to Group opens to the right with exact 4px gap
+    {
+        const QRect firstItemRect = entries->visualItemRect(entries->item(0));
+        QVERIFY(firstItemRect.isValid());
+        QContextMenuEvent ctxEvent(
+            QContextMenuEvent::Mouse, firstItemRect.center(), entries->viewport()->mapToGlobal(firstItemRect.center()));
+        QApplication::sendEvent(entries->viewport(), &ctxEvent);
+        QMenu* ctxMenu = nullptr;
+        QTRY_VERIFY((ctxMenu = m_window->findChild<QMenu*>(QStringLiteral("entryContextMenu"))) != nullptr
+                    && ctxMenu->isVisible());
+        QMenu* moveSubMenu = nullptr;
+        for (auto* act : ctxMenu->actions()) {
+            if (act->menu() && act->text() == QStringLiteral("Move to Group")) {
+                moveSubMenu = act->menu();
+                break;
+            }
+        }
+        QVERIFY(moveSubMenu != nullptr);
+        ctxMenu->setActiveAction(moveSubMenu->menuAction());
+        QTest::keyClick(ctxMenu, Qt::Key_Right);
+        QTRY_VERIFY(moveSubMenu->isVisible());
+        QApplication::processEvents();
+        assertSubMenuGap(ctxMenu, moveSubMenu, true, "EntryContext->MoveToGroup");
+        moveSubMenu->hide();
+        ctxMenu->hide();
+        QApplication::processEvents();
+    }
+
+    // Also verify non-overlapping submenus under Classic (native/non-BaseStyle) theme
+    config()->set(Config::GUI_ApplicationTheme, QStringLiteral("classic"));
+    config()->sync();
+    kpxcApp->applyTheme();
+    QApplication::processEvents();
+    verifySubMenuNoOverlap(vaultBtn, QStringLiteral("recentDatabasesMenu"), false, "Classic:Vault->RecentVaults");
+    verifySubMenuNoOverlap(appMenuBtn, QStringLiteral("themeMenu"), false, "Classic:Menu->Theme");
+    verifyRightOpeningSubMenu("Classic:LeftSide->RightOpeningSubMenu");
+
+    config()->set(Config::GUI_ApplicationTheme, QStringLiteral("dark"));
+    config()->sync();
+    kpxcApp->applyTheme();
+    QApplication::processEvents();
 
     // 5. QMessageBox dark-mode warning icon is high-contrast amber (not black) and buttons never clip text
     QMessageBox msgBox(m_window.get());

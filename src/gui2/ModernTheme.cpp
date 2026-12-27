@@ -145,6 +145,102 @@ namespace
         bool m_rightAlign = false;
         bool m_adjusting = false;
     };
+
+    class SubMenuPositioner final : public QObject
+    {
+    public:
+        SubMenuPositioner(QMenu* subMenu, QMenu* parentMenu)
+            : QObject(subMenu)
+            , m_subMenu(subMenu)
+            , m_parentMenu(parentMenu)
+        {
+            setObjectName(QStringLiteral("modernSubMenuPositioner"));
+        }
+
+        void updateParentMenu(QMenu* parentMenu)
+        {
+            m_parentMenu = parentMenu;
+        }
+
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (watched == m_subMenu && event
+                && (event->type() == QEvent::Move || event->type() == QEvent::Resize
+                    || event->type() == QEvent::Show)) {
+                reposition();
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        void reposition()
+        {
+            if (!m_subMenu || !m_parentMenu || !m_parentMenu->isVisible() || m_adjusting) {
+                return;
+            }
+            constexpr int submenuGapPx = 4;
+
+            const QRect parentGeo = m_parentMenu->geometry();
+            const QSize subSize =
+                (m_subMenu->width() > 0 && m_subMenu->height() > 0) ? m_subMenu->size() : m_subMenu->sizeHint();
+            if (!parentGeo.isValid() || !subSize.isValid() || subSize.width() <= 0) {
+                return;
+            }
+
+            const int rightX = parentGeo.right() + 1 + submenuGapPx;
+            const int leftX = parentGeo.left() - submenuGapPx - subSize.width();
+
+            QScreen* scr = QGuiApplication::screenAt(parentGeo.center());
+            if (!scr && m_parentMenu->window()) {
+                scr = m_parentMenu->window()->screen();
+            }
+            const QRect avail = scr ? scr->availableGeometry() : QRect();
+
+            QWidget* ownerWidget = m_parentMenu;
+            while (auto* ownerMenu = qobject_cast<QMenu*>(ownerWidget)) {
+                ownerWidget = ownerMenu->parentWidget();
+            }
+            QRect winRect;
+            if (QWidget* topWin = ownerWidget ? ownerWidget->window() : nullptr; topWin && topWin->isVisible()) {
+                winRect = QRect(topWin->mapToGlobal(QPoint(0, 0)), topWin->size());
+            }
+
+            const auto fitsIn = [&](int x, const QRect& bounds) {
+                return !bounds.isValid() || (x >= bounds.left() && x + subSize.width() <= bounds.right() + 1);
+            };
+
+            const bool rtl = m_parentMenu->isRightToLeft();
+            const int preferredX = rtl ? leftX : rightX;
+            const int alternateX = rtl ? rightX : leftX;
+
+            int targetX = preferredX;
+            if (!fitsIn(preferredX, avail)) {
+                if (fitsIn(alternateX, avail)) {
+                    targetX = alternateX;
+                } else if (avail.isValid()) {
+                    const int rightRoom = avail.right() + 1 - rightX;
+                    const int leftRoom = (parentGeo.left() - submenuGapPx) - avail.left();
+                    targetX = (rightRoom >= leftRoom) ? rightX : leftX;
+                }
+            } else if (winRect.isValid() && !fitsIn(preferredX, winRect) && fitsIn(alternateX, winRect)
+                       && fitsIn(alternateX, avail)) {
+                // Keep submenus of edge-aligned menus (e.g., Menu -> Theme) inside the window so Wayland
+                // compositors do not slide an overflowing submenu back on top of its parent menu.
+                targetX = alternateX;
+            }
+
+            const QPoint targetPos(targetX, m_subMenu->pos().y());
+            if (m_subMenu->pos() != targetPos) {
+                QScopedValueRollback<bool> guard(m_adjusting, true);
+                m_subMenu->move(targetPos);
+            }
+        }
+
+        QPointer<QMenu> m_subMenu;
+        QPointer<QMenu> m_parentMenu;
+        bool m_adjusting = false;
+    };
 } // namespace
 
 namespace ModernTheme
@@ -227,6 +323,13 @@ namespace ModernTheme
         for (auto* action : menu->actions()) {
             if (auto* subMenu = action->menu()) {
                 configureMenu(subMenu);
+                if (auto* existing = subMenu->findChild<SubMenuPositioner*>(QStringLiteral("modernSubMenuPositioner"),
+                                                                            Qt::FindDirectChildrenOnly)) {
+                    existing->updateParentMenu(menu);
+                } else {
+                    auto* positioner = new SubMenuPositioner(subMenu, menu);
+                    subMenu->installEventFilter(positioner);
+                }
             }
         }
     }
@@ -238,7 +341,8 @@ namespace ModernTheme
         }
         configureMenu(menu);
         QWidget* effectiveAnchor = anchor ? anchor : button;
-        if (auto* existing = menu->findChild<ButtonMenuPositioner*>(QStringLiteral("modernButtonMenuPositioner"))) {
+        if (auto* existing = menu->findChild<ButtonMenuPositioner*>(QStringLiteral("modernButtonMenuPositioner"),
+                                                                    Qt::FindDirectChildrenOnly)) {
             existing->updateTarget(effectiveAnchor, rightAlign);
         } else {
             auto* positioner = new ButtonMenuPositioner(menu, effectiveAnchor, rightAlign);

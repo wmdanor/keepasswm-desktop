@@ -3935,7 +3935,7 @@ int BaseStyle::pixelMetric(PixelMetric metric, const QStyleOption* option, const
         break;
     }
     case PM_SubMenuOverlap:
-        val = -4;
+        val = 0;
         break;
     case PM_DockWidgetHandleExtent:
     case PM_SplitterWidth:

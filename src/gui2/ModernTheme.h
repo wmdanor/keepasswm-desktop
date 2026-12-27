@@ -122,7 +122,7 @@ namespace ModernTheme
                                   bool fixed = true,
                                   const QFont* overrideFont = nullptr,
                                   int extraPadding = 0);
-    // Configure a QMenu (and its existing submenus) for clean rounded corners without compositor artifacts.
+    // Configure a QMenu (and its existing submenus) for clean rounded corners and non-overlapping submenu gaps.
     void configureMenu(QMenu* menu);
     // Attach a QMenu to a QPushButton with a crisp 4px popup gap and window/screen clamping.
     void attachButtonMenu(QPushButton* button, QMenu* menu, QWidget* anchor = nullptr, bool rightAlign = false);

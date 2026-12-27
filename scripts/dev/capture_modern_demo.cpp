@@ -38,6 +38,7 @@
 #include <QComboBox>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QContextMenuEvent>
 #include <QCursor>
 #include <QDialog>
 #include <QDir>
@@ -942,6 +943,128 @@ int main(int argc, char* argv[])
         }
     };
 
+    const auto snapTopMenu = [&](const QString& buttonName,
+                                 const QString& subMenuObjectName,
+                                 const QString& outPath,
+                                 const QString& sceneLabel) {
+        if (auto* btn = window.findChild<QPushButton*>(buttonName)) {
+            if (auto* menu = btn->menu()) {
+                menu->popup(btn->mapToGlobal(QPoint(0, btn->height())));
+                pumpUi(80);
+                QMenu* subMenu = subMenuObjectName.isEmpty() ? nullptr : menu->findChild<QMenu*>(subMenuObjectName);
+                if (subMenu && subMenu->menuAction() && subMenu->menuAction()->isVisible()) {
+                    menu->setActiveAction(subMenu->menuAction());
+                    QTest::keyClick(menu, Qt::Key_Right);
+                    pumpUi(150);
+                } else {
+                    for (auto* act : menu->actions()) {
+                        if (!act->isSeparator() && act->isEnabled()) {
+                            menu->setActiveAction(act);
+                            break;
+                        }
+                    }
+                    pumpUi(150);
+                }
+
+                QPixmap shot = window.grab();
+                const QPixmap menuShot = menu->grab();
+                const QPoint menuPos = window.mapFromGlobal(menu->pos());
+                QPainter painter(&shot);
+                painter.drawPixmap(menuPos, menuShot);
+                if (subMenu && subMenu->isVisible()) {
+                    const QRect menuGeo = menu->geometry();
+                    const QRect subGeo = subMenu->geometry();
+                    if (checkLayout && menuGeo.intersects(subGeo)) {
+                        layoutFailures.append(
+                            QStringLiteral("%1: submenu overlaps parent menu (parent=%2,%3 %4x%5 sub=%6,%7 %8x%9)")
+                                .arg(sceneLabel)
+                                .arg(menuGeo.x())
+                                .arg(menuGeo.y())
+                                .arg(menuGeo.width())
+                                .arg(menuGeo.height())
+                                .arg(subGeo.x())
+                                .arg(subGeo.y())
+                                .arg(subGeo.width())
+                                .arg(subGeo.height()));
+                    }
+                    const QPixmap subShot = subMenu->grab();
+                    painter.drawPixmap(window.mapFromGlobal(subMenu->pos()), subShot);
+                } else if (checkLayout && !subMenuObjectName.isEmpty()) {
+                    layoutFailures.append(
+                        QStringLiteral("%1: expected submenu '%2' to be visible").arg(sceneLabel, subMenuObjectName));
+                }
+                painter.end();
+                shot.save(outPath);
+                if (subMenu) {
+                    subMenu->close();
+                }
+                menu->close();
+                pumpUi(60);
+            }
+        }
+    };
+
+    const auto snapEntryContextSubMenu = [&](const QString& outPath, const QString& sceneLabel) {
+        auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (!entries || entries->count() == 0) {
+            return;
+        }
+        const QRect firstItemRect = entries->visualItemRect(entries->item(0));
+        if (!firstItemRect.isValid()) {
+            return;
+        }
+        QContextMenuEvent ctxEvent(
+            QContextMenuEvent::Mouse, firstItemRect.center(), entries->viewport()->mapToGlobal(firstItemRect.center()));
+        QApplication::sendEvent(entries->viewport(), &ctxEvent);
+        pumpUi(100);
+        auto* menu = window.findChild<QMenu*>(QStringLiteral("entryContextMenu"));
+        if (!menu || !menu->isVisible()) {
+            return;
+        }
+        QMenu* subMenu = nullptr;
+        for (auto* act : menu->actions()) {
+            if (act->menu() && act->text() == QStringLiteral("Move to Group")) {
+                subMenu = act->menu();
+                break;
+            }
+        }
+        if (subMenu && subMenu->menuAction() && subMenu->menuAction()->isVisible()) {
+            menu->setActiveAction(subMenu->menuAction());
+            QTest::keyClick(menu, Qt::Key_Right);
+            pumpUi(150);
+        }
+        QPixmap shot = window.grab();
+        QPainter painter(&shot);
+        painter.drawPixmap(window.mapFromGlobal(menu->pos()), menu->grab());
+        if (subMenu && subMenu->isVisible()) {
+            const QRect menuGeo = menu->geometry();
+            const QRect subGeo = subMenu->geometry();
+            if (checkLayout && (menuGeo.intersects(subGeo) || subGeo.left() <= menuGeo.right())) {
+                layoutFailures.append(QStringLiteral("%1: right-opening submenu overlaps or failed to open right "
+                                                     "(parent=%2,%3 %4x%5 sub=%6,%7 %8x%9)")
+                                          .arg(sceneLabel)
+                                          .arg(menuGeo.x())
+                                          .arg(menuGeo.y())
+                                          .arg(menuGeo.width())
+                                          .arg(menuGeo.height())
+                                          .arg(subGeo.x())
+                                          .arg(subGeo.y())
+                                          .arg(subGeo.width())
+                                          .arg(subGeo.height()));
+            }
+            painter.drawPixmap(window.mapFromGlobal(subMenu->pos()), subMenu->grab());
+        } else if (checkLayout) {
+            layoutFailures.append(QStringLiteral("%1: expected Move to Group submenu to be visible").arg(sceneLabel));
+        }
+        painter.end();
+        shot.save(outPath);
+        if (subMenu) {
+            subMenu->close();
+        }
+        menu->close();
+        pumpUi(60);
+    };
+
     if (theme == QStringLiteral("light")) {
         // 1. Unlock screen
         window.openDatabase(vaultPath);
@@ -954,6 +1077,16 @@ int main(int argc, char* argv[])
         selectDemoEntry();
         rec.snap(&window, outDir + QStringLiteral("/modern_02_vault_light.png"));
         maybeAudit(&window, QStringLiteral("light/vault/1180x740"), true);
+        snapTopMenu(QStringLiteral("appMenuButton"),
+                    QStringLiteral("themeMenu"),
+                    outDir + QStringLiteral("/modern_10c_theme_menu_light.png"),
+                    QStringLiteral("light/menu-theme"));
+        snapTopMenu(QStringLiteral("vaultMenuButton"),
+                    QStringLiteral("recentDatabasesMenu"),
+                    outDir + QStringLiteral("/modern_10d_vault_menu_light.png"),
+                    QStringLiteral("light/vault-recent"));
+        snapEntryContextSubMenu(outDir + QStringLiteral("/modern_10f_context_submenu_light.png"),
+                                QStringLiteral("light/context-move"));
         if (checkLayout) {
             window.resize(960, 640);
             pumpUi(80);
@@ -1275,33 +1408,16 @@ int main(int argc, char* argv[])
             }
         }
 
-        const auto snapTopMenu = [&](const QString& buttonName, const QString& outPath) {
-            if (auto* btn = window.findChild<QPushButton*>(buttonName)) {
-                if (auto* menu = btn->menu()) {
-                    menu->popup(btn->mapToGlobal(QPoint(0, btn->height())));
-                    for (auto* act : menu->actions()) {
-                        if (!act->isSeparator() && act->isEnabled()) {
-                            menu->setActiveAction(act);
-                            break;
-                        }
-                    }
-                    pumpUi(150);
-                    QPixmap shot = window.grab();
-                    const QPixmap menuShot = menu->grab();
-                    const QPoint menuPos = window.mapFromGlobal(menu->pos());
-                    const int menuX = std::clamp(menuPos.x(), 0, std::max(0, shot.width() - menuShot.width()));
-                    const int menuY = std::clamp(menuPos.y(), 0, std::max(0, shot.height() - menuShot.height()));
-                    QPainter painter(&shot);
-                    painter.drawPixmap(QPoint(menuX, menuY), menuShot);
-                    painter.end();
-                    shot.save(outPath);
-                    menu->close();
-                    pumpUi(60);
-                }
-            }
-        };
-        snapTopMenu(QStringLiteral("appMenuButton"), outDir + QStringLiteral("/modern_10_theme_menu_dark.png"));
-        snapTopMenu(QStringLiteral("vaultMenuButton"), outDir + QStringLiteral("/modern_10b_vault_menu_dark.png"));
+        snapTopMenu(QStringLiteral("appMenuButton"),
+                    QStringLiteral("themeMenu"),
+                    outDir + QStringLiteral("/modern_10_theme_menu_dark.png"),
+                    QStringLiteral("dark/menu-theme"));
+        snapTopMenu(QStringLiteral("vaultMenuButton"),
+                    QStringLiteral("recentDatabasesMenu"),
+                    outDir + QStringLiteral("/modern_10b_vault_menu_dark.png"),
+                    QStringLiteral("dark/vault-recent"));
+        snapEntryContextSubMenu(outDir + QStringLiteral("/modern_10e_context_submenu_dark.png"),
+                                QStringLiteral("dark/context-move"));
 
         if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
             QTimer discardTimer;
