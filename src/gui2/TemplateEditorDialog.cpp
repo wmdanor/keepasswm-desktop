@@ -337,10 +337,10 @@ TemplateEditorDialog::TemplateEditorDialog(VaultSession* session,
     m_addStandardButton = new QPushButton(tr("+ Standard"), this);
     m_addStandardButton->setObjectName(QStringLiteral("templateAddStandardButton"));
     m_addStandardButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_addStandardButton->setProperty("hasMenu", true);
     m_standardMenu = new QMenu(m_addStandardButton);
     m_standardMenu->setObjectName(QStringLiteral("templateStandardFieldsMenu"));
-    ModernTheme::configureMenu(m_standardMenu);
-    m_addStandardButton->setMenu(m_standardMenu);
+    ModernTheme::attachButtonMenu(m_addStandardButton, m_standardMenu, m_addStandardButton, true);
     fieldsToolbar->addWidget(m_addStandardButton);
 
     root->addLayout(fieldsToolbar);

@@ -18,14 +18,19 @@
 #include "ModernTheme.h"
 
 #include <QAction>
+#include <QEvent>
 #include <QFontMetrics>
+#include <QGuiApplication>
 #include <QIcon>
 #include <QLabel>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QPointer>
 #include <QPushButton>
+#include <QScopedValueRollback>
+#include <QScreen>
 #include <QStyle>
 #include <QStyleOptionButton>
 #include <QTextDocument>
@@ -58,6 +63,88 @@ namespace
             .arg(color.blue())
             .arg(QString::number(std::clamp(alpha, 0.0, 1.0), 'f', 3));
     }
+
+    class ButtonMenuPositioner final : public QObject
+    {
+    public:
+        ButtonMenuPositioner(QMenu* menu, QWidget* anchor, bool rightAlign)
+            : QObject(menu)
+            , m_menu(menu)
+            , m_anchor(anchor)
+            , m_rightAlign(rightAlign)
+        {
+            setObjectName(QStringLiteral("modernButtonMenuPositioner"));
+        }
+
+        void updateTarget(QWidget* anchor, bool rightAlign)
+        {
+            m_anchor = anchor;
+            m_rightAlign = rightAlign;
+        }
+
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (watched == m_menu && event && (event->type() == QEvent::Move || event->type() == QEvent::Show)) {
+                reposition();
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        void reposition()
+        {
+            if (!m_menu || !m_anchor || !m_anchor->isVisible() || m_adjusting) {
+                return;
+            }
+            constexpr int popupGapPx = 4;
+            constexpr int windowEdgeInsetPx = 8;
+
+            const QPoint anchorTopLeft = m_anchor->mapToGlobal(QPoint(0, 0));
+            const QPoint anchorBottomLeft = m_anchor->mapToGlobal(QPoint(0, m_anchor->height()));
+            const QSize menuSize = m_menu->sizeHint().isValid() ? m_menu->sizeHint() : m_menu->size();
+
+            int targetX = m_rightAlign ? (anchorTopLeft.x() + m_anchor->width() - menuSize.width()) : anchorTopLeft.x();
+            int targetY = (m_menu->pos().y() < anchorTopLeft.y()) ? (anchorTopLeft.y() - menuSize.height() - popupGapPx)
+                                                                  : (anchorBottomLeft.y() + popupGapPx);
+
+            if (QWidget* topWin = m_anchor->window(); topWin && topWin->isVisible()) {
+                const QRect winRect(topWin->mapToGlobal(QPoint(0, 0)), topWin->size());
+                const int minWinX = winRect.left() + windowEdgeInsetPx;
+                const int maxWinX = winRect.right() + 1 - windowEdgeInsetPx - menuSize.width();
+                if (maxWinX >= minWinX) {
+                    targetX = std::clamp(targetX, minWinX, maxWinX);
+                }
+            }
+
+            QScreen* scr = QGuiApplication::screenAt(anchorBottomLeft);
+            if (!scr && m_anchor->window()) {
+                scr = m_anchor->window()->screen();
+            }
+            if (scr) {
+                const QRect avail = scr->availableGeometry();
+                if (targetY + menuSize.height() > avail.bottom() + 1
+                    && anchorTopLeft.y() - menuSize.height() - popupGapPx >= avail.top()) {
+                    targetY = anchorTopLeft.y() - menuSize.height() - popupGapPx;
+                }
+                targetX =
+                    std::clamp(targetX, avail.left(), std::max(avail.left(), avail.right() + 1 - menuSize.width()));
+                targetY =
+                    std::clamp(targetY, avail.top(), std::max(avail.top(), avail.bottom() + 1 - menuSize.height()));
+            }
+
+            const QPoint targetPos(targetX, targetY);
+            if (m_menu->pos() != targetPos) {
+                QScopedValueRollback<bool> guard(m_adjusting, true);
+                m_menu->move(targetPos);
+            }
+        }
+
+        QPointer<QMenu> m_menu;
+        QPointer<QWidget> m_anchor;
+        bool m_rightAlign = false;
+        bool m_adjusting = false;
+    };
 } // namespace
 
 namespace ModernTheme
@@ -141,6 +228,24 @@ namespace ModernTheme
             if (auto* subMenu = action->menu()) {
                 configureMenu(subMenu);
             }
+        }
+    }
+
+    void attachButtonMenu(QPushButton* button, QMenu* menu, QWidget* anchor, bool rightAlign)
+    {
+        if (!button || !menu) {
+            return;
+        }
+        configureMenu(menu);
+        QWidget* effectiveAnchor = anchor ? anchor : button;
+        if (auto* existing = menu->findChild<ButtonMenuPositioner*>(QStringLiteral("modernButtonMenuPositioner"))) {
+            existing->updateTarget(effectiveAnchor, rightAlign);
+        } else {
+            auto* positioner = new ButtonMenuPositioner(menu, effectiveAnchor, rightAlign);
+            menu->installEventFilter(positioner);
+        }
+        if (button->menu() != menu) {
+            button->setMenu(menu);
         }
     }
 
@@ -461,8 +566,9 @@ namespace ModernTheme
             }
             QScrollBar:vertical {
                 background: transparent;
+                border: none;
                 width: 8px;
-                margin: 4px 2px 4px 0px;
+                margin: 0px 2px 0px 0px;
             }
             QScrollBar::handle:vertical {
                 background: %7;
@@ -474,8 +580,9 @@ namespace ModernTheme
             }
             QScrollBar:horizontal {
                 background: transparent;
+                border: none;
                 height: 8px;
-                margin: 0px 4px 2px 4px;
+                margin: 0px 0px 2px 0px;
             }
             QScrollBar::handle:horizontal {
                 background: %7;
@@ -486,12 +593,23 @@ namespace ModernTheme
                 background: %4;
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
-            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
-            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+                border: none;
                 background: transparent;
                 height: 0px;
                 width: 0px;
+                subcontrol-origin: margin;
+            }
+            QScrollBar::up-arrow:vertical, QScrollBar::down-arrow:vertical,
+            QScrollBar::left-arrow:horizontal, QScrollBar::right-arrow:horizontal {
+                border: none;
+                background: transparent;
+                height: 0px;
+                width: 0px;
+            }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+                background: transparent;
             }
             QFrame#fieldCard, QFrame#batchSelectionCard, QFrame#detailSshKeyCard {
                 background: %8;
@@ -597,13 +715,18 @@ namespace ModernTheme
                 color: %4;
                 border: 1px solid %9;
             }
-            QPushButton[role="primaryAction"], QPushButton:default {
+            QPushButton[role="primaryAction"] {
                 background: %12;
                 color: %15;
                 border: 1px solid %12;
                 border-radius: 6px;
                 padding: 5px 12px;
                 font-weight: 600;
+            }
+            QPushButton:default {
+                background: %12;
+                color: %15;
+                border: 1px solid %12;
             }
             QPushButton[role="primaryAction"]:hover, QPushButton:default:hover {
                 background: %16;
@@ -613,6 +736,11 @@ namespace ModernTheme
                 background: %10;
                 color: %4;
                 border: 1px solid %9;
+            }
+            QMessageBox QPushButton, QDialogButtonBox QPushButton {
+                min-width: 56px;
+                padding: 5px 16px;
+                font-weight: 600;
             }
             QPushButton[role="subtleAction"] {
                 background: %10;
@@ -676,17 +804,38 @@ namespace ModernTheme
                 background: transparent;
                 border: none;
             }
-            QFrame#newEntrySplitGroup, QFrame#syncSplitGroup {
-                background: transparent;
+            QFrame#newEntrySplitGroup {
+                background: %12;
+                border: 1px solid %12;
+                border-radius: 6px;
+                padding: 0px;
+            }
+            QFrame#newEntrySplitGroup:hover {
+                border: 1px solid %16;
+            }
+            QFrame#newEntrySplitGroup:disabled {
+                background: %10;
+                border: 1px solid %9;
+            }
+            QFrame#newEntrySplitDivider {
+                background: %19;
                 border: none;
+                margin: 5px 0px;
+                min-width: 1px;
+                max-width: 1px;
+            }
+            QFrame#newEntrySplitGroup:hover QFrame#newEntrySplitDivider {
+                background: %20;
+            }
+            QFrame#newEntrySplitGroup:disabled QFrame#newEntrySplitDivider {
+                background: %9;
             }
             QPushButton[role="splitPrimaryLeft"] {
-                background: %12;
+                background: transparent;
                 color: %15;
-                border: 1px solid %12;
-                border-right: none;
-                border-top-left-radius: 6px;
-                border-bottom-left-radius: 6px;
+                border: none;
+                border-top-left-radius: 5px;
+                border-bottom-left-radius: 5px;
                 border-top-right-radius: 0px;
                 border-bottom-right-radius: 0px;
                 padding: 4px 10px 4px 12px;
@@ -694,38 +843,34 @@ namespace ModernTheme
             }
             QPushButton[role="splitPrimaryLeft"]:hover {
                 background: %16;
-                border: 1px solid %16;
-                border-right: none;
+                border: none;
             }
             QPushButton[role="splitPrimaryLeft"]:disabled {
-                background: %10;
+                background: transparent;
                 color: %4;
-                border: 1px solid %9;
-                border-right: none;
+                border: none;
             }
             QPushButton[role="splitPrimaryRight"] {
-                background: %12;
+                background: transparent;
                 color: %15;
-                border: 1px solid %12;
-                border-left: 1px solid qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 %12, stop:0.18 %12, stop:0.19 %19, stop:0.81 %19, stop:0.82 %12, stop:1 %12);
+                border: none;
                 border-top-left-radius: 0px;
                 border-bottom-left-radius: 0px;
-                border-top-right-radius: 6px;
-                border-bottom-right-radius: 6px;
+                border-top-right-radius: 5px;
+                border-bottom-right-radius: 5px;
                 padding: 4px 0px;
                 font-weight: 600;
             }
-            QPushButton[role="splitPrimaryRight"]:hover {
+            QPushButton[role="splitPrimaryRight"]:hover,
+            QPushButton[role="splitPrimaryRight"]:open,
+            QPushButton[role="splitPrimaryRight"]:open:hover {
                 background: %16;
-                border: 1px solid %16;
-                border-left: 1px solid qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 %16, stop:0.18 %16, stop:0.19 %20, stop:0.81 %20, stop:0.82 %16, stop:1 %16);
+                border: none;
             }
             QPushButton[role="splitPrimaryRight"]:disabled {
-                background: %10;
+                background: transparent;
                 color: %4;
-                border: 1px solid %9;
+                border: none;
             }
             QPushButton#viewFavoriteButton {
                 padding: 4px 8px;
@@ -1375,39 +1520,117 @@ namespace ModernTheme
                                            c.primaryText.name());
 
         const auto syncCss = QStringLiteral(R"(
+            QFrame#syncSplitGroup {
+                background: %6;
+                border: 1px solid %2;
+                border-radius: 6px;
+                padding: 0px;
+            }
+            QFrame#syncSplitGroup:hover {
+                border: 1px solid %26;
+            }
+            QFrame#syncSplitGroup:disabled {
+                background: transparent;
+                border: 1px solid %21;
+            }
+            QFrame#syncSplitGroup[syncState="synced"] {
+                background: %11;
+                border: 1px solid %13;
+            }
+            QFrame#syncSplitGroup[syncState="synced"]:hover {
+                border: 1px solid %8;
+            }
+            QFrame#syncSplitGroup[syncState="pending"],
+            QFrame#syncSplitGroup[syncState="attention"] {
+                background: %14;
+                border: 1px solid %16;
+            }
+            QFrame#syncSplitGroup[syncState="pending"]:hover,
+            QFrame#syncSplitGroup[syncState="attention"]:hover {
+                border: 1px solid %9;
+            }
+            QFrame#syncSplitGroup[syncState="never"],
+            QFrame#syncSplitGroup[syncState="offline"] {
+                background: %6;
+                border: 1px solid %2;
+            }
+            QFrame#syncSplitGroup[syncState="never"]:hover,
+            QFrame#syncSplitGroup[syncState="offline"]:hover {
+                border: 1px solid %26;
+            }
+            QFrame#syncSplitGroup[syncState="syncing"],
+            QFrame#syncSplitGroup[syncState="syncing"]:disabled {
+                background: %17;
+                border: 1px solid %27;
+            }
+            QFrame#syncSplitGroup[syncState="error"] {
+                background: %18;
+                border: 1px solid %28;
+            }
+            QFrame#syncSplitGroup[syncState="error"]:hover {
+                border: 1px solid %10;
+            }
+            QFrame#syncSplitDivider {
+                background: %30;
+                border: none;
+                margin: 5px 0px;
+                min-width: 1px;
+                max-width: 1px;
+            }
+            QFrame#syncSplitGroup:disabled QFrame#syncSplitDivider {
+                background: %21;
+            }
+            QPushButton#syncButton,
+            QPushButton#syncMenuButton {
+                background: transparent;
+                color: %3;
+                border: none;
+            }
+            QPushButton#syncButton:hover,
+            QPushButton#syncMenuButton:hover {
+                background: %20;
+                color: %3;
+                border: none;
+            }
+            QPushButton#syncButton:disabled,
+            QPushButton#syncMenuButton:disabled {
+                background: transparent;
+                color: %5;
+                border: none;
+            }
             QPushButton#syncButton[syncState="synced"],
             QPushButton#syncMenuButton[syncState="synced"] {
-                background: %11;
+                background: transparent;
                 color: %3;
-                border: 1px solid %13;
+                border: none;
             }
             QPushButton#syncButton[syncState="synced"]:hover,
             QPushButton#syncMenuButton[syncState="synced"]:hover {
                 background: %12;
-                border: 1px solid %8;
+                border: none;
             }
             QPushButton#syncButton[syncState="pending"],
             QPushButton#syncButton[syncState="attention"],
             QPushButton#syncMenuButton[syncState="pending"],
             QPushButton#syncMenuButton[syncState="attention"] {
-                background: %14;
+                background: transparent;
                 color: %3;
-                border: 1px solid %16;
+                border: none;
             }
             QPushButton#syncButton[syncState="pending"]:hover,
             QPushButton#syncButton[syncState="attention"]:hover,
             QPushButton#syncMenuButton[syncState="pending"]:hover,
             QPushButton#syncMenuButton[syncState="attention"]:hover {
                 background: %15;
-                border: 1px solid %9;
+                border: none;
             }
             QPushButton#syncButton[syncState="never"],
             QPushButton#syncButton[syncState="offline"],
             QPushButton#syncMenuButton[syncState="never"],
             QPushButton#syncMenuButton[syncState="offline"] {
-                background: %6;
+                background: transparent;
                 color: %4;
-                border: 1px solid %2;
+                border: none;
             }
             QPushButton#syncButton[syncState="never"]:hover,
             QPushButton#syncButton[syncState="offline"]:hover,
@@ -1415,26 +1638,26 @@ namespace ModernTheme
             QPushButton#syncMenuButton[syncState="offline"]:hover {
                 background: %20;
                 color: %3;
-                border: 1px solid %26;
+                border: none;
             }
             QPushButton#syncButton[syncState="syncing"],
             QPushButton#syncMenuButton[syncState="syncing"],
             QPushButton#syncButton[syncState="syncing"]:disabled,
             QPushButton#syncMenuButton[syncState="syncing"]:disabled {
-                background: %17;
+                background: transparent;
                 color: %3;
-                border: 1px solid %27;
+                border: none;
             }
             QPushButton#syncButton[syncState="error"],
             QPushButton#syncMenuButton[syncState="error"] {
-                background: %18;
+                background: transparent;
                 color: %10;
-                border: 1px solid %28;
+                border: none;
             }
             QPushButton#syncButton[syncState="error"]:hover,
             QPushButton#syncMenuButton[syncState="error"]:hover {
                 background: %19;
-                border: 1px solid %10;
+                border: none;
             }
             QPushButton#syncMenuButton:open,
             QPushButton#syncMenuButton:open:hover,
@@ -1442,25 +1665,21 @@ namespace ModernTheme
             QPushButton#syncMenuButton[syncState]:open:hover {
                 background: %29;
                 color: %3;
-                border: 1px solid %26;
+                border: none;
             }
             QPushButton#syncButton {
+                border-top-left-radius: 5px;
+                border-bottom-left-radius: 5px;
                 border-top-right-radius: 0px;
                 border-bottom-right-radius: 0px;
                 padding: 4px 8px;
-            }
-            QPushButton#syncButton,
-            QPushButton#syncButton:hover,
-            QPushButton#syncButton:disabled,
-            QPushButton#syncButton[syncState],
-            QPushButton#syncButton[syncState]:hover,
-            QPushButton#syncButton[syncState]:disabled {
-                border-right: none;
             }
             QPushButton#syncMenuButton,
             QPushButton#syncMenuButton[hasMenu="true"] {
                 border-top-left-radius: 0px;
                 border-bottom-left-radius: 0px;
+                border-top-right-radius: 5px;
+                border-bottom-right-radius: 5px;
                 padding: 4px 0px;
             }
             QPushButton#syncMenuButton::menu-indicator {
@@ -1469,17 +1688,6 @@ namespace ModernTheme
                 width: 10px;
                 height: 10px;
                 right: 0px;
-            }
-            QPushButton#syncMenuButton,
-            QPushButton#syncMenuButton:hover,
-            QPushButton#syncMenuButton:disabled,
-            QPushButton#syncMenuButton:open,
-            QPushButton#syncMenuButton[syncState],
-            QPushButton#syncMenuButton[syncState]:hover,
-            QPushButton#syncMenuButton[syncState]:disabled,
-            QPushButton#syncMenuButton[syncState]:open {
-                border-left: 1px solid qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 transparent, stop:0.18 transparent, stop:0.19 %30, stop:0.81 %30, stop:0.82 transparent, stop:1 transparent);
             }
             QFrame#syncStatusBanner {
                 background: %1;

@@ -114,7 +114,7 @@ private:
     void buildNewTemplateMenu();
     void rebuildNewTemplateMenu();
     void buildAppMenu();
-    void positionTopBarMenu(QMenu* menu);
+    void setNewEntrySplitEnabled(bool enabled);
     void updateFixedButtonMetrics();
     void setSyncButtonText(const QString& text);
     void applyThemeStyles();
@@ -548,7 +548,6 @@ private:
     QAction* m_reportsAction = nullptr;
     QAction* m_checkUpdatesAction = nullptr;
     QAction* m_aboutAction = nullptr;
-    bool m_adjustingMenuPopup = false;
     QPushButton* m_openButton = nullptr;
     QPushButton* m_newDatabaseButton = nullptr;
     QPushButton* m_unlockButton = nullptr;

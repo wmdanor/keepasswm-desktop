@@ -29,6 +29,7 @@ class QFont;
 class QIcon;
 class QMenu;
 class QPushButton;
+class QWidget;
 class QWidgetAction;
 
 struct ModernColors
@@ -123,6 +124,8 @@ namespace ModernTheme
                                   int extraPadding = 0);
     // Configure a QMenu (and its existing submenus) for clean rounded corners without compositor artifacts.
     void configureMenu(QMenu* menu);
+    // Attach a QMenu to a QPushButton with a crisp 4px popup gap and window/screen clamping.
+    void attachButtonMenu(QPushButton* button, QMenu* menu, QWidget* anchor = nullptr, bool rightAlign = false);
     // Add a non-interactive section header widget to a QMenu without relying on disabled QAction styling.
     QWidgetAction* addMenuSectionHeader(QMenu* menu, const QString& title, const QString& objectName = {});
     // Render a crisp 2x HiDPI color-coded cloud status icon for the compact top-bar Sync button.

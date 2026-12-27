@@ -3073,6 +3073,15 @@ QPalette BaseStyle::standardPalette() const
 
 QIcon BaseStyle::standardIcon(StandardPixmap sp, const QStyleOption* opt, const QWidget* widget) const
 {
+    const auto resolveMessageBoxPalette = [&]() -> QPalette {
+        if (opt) {
+            return opt->palette;
+        }
+        if (widget) {
+            return widget->palette();
+        }
+        return QApplication::palette();
+    };
     switch (sp) {
     case SP_ToolBarHorizontalExtensionButton:
         return icons()->icon("chevron-double-down");
@@ -3081,6 +3090,24 @@ QIcon BaseStyle::standardIcon(StandardPixmap sp, const QStyleOption* opt, const 
     case SP_LineEditClearButton:
         return icons()->icon(
             QString("edit-clear-locationbar-").append((opt->direction == Qt::LeftToRight) ? "rtl" : "ltr"));
+    case SP_MessageBoxWarning: {
+        const bool dark = resolveMessageBoxPalette().color(QPalette::Window).lightness() < 128;
+        return icons()->icon(QStringLiteral("dialog-warning"),
+                             true,
+                             dark ? QColor(QStringLiteral("#f0a44b")) : QColor(QStringLiteral("#b86614")));
+    }
+    case SP_MessageBoxCritical: {
+        const bool dark = resolveMessageBoxPalette().color(QPalette::Window).lightness() < 128;
+        return icons()->icon(QStringLiteral("dialog-error"),
+                             true,
+                             dark ? QColor(QStringLiteral("#ff8a8a")) : QColor(QStringLiteral("#c93737")));
+    }
+    case SP_MessageBoxInformation: {
+        const bool dark = resolveMessageBoxPalette().color(QPalette::Window).lightness() < 128;
+        return icons()->icon(QStringLiteral("dialog-information"),
+                             true,
+                             dark ? QColor(QStringLiteral("#6db4ff")) : QColor(QStringLiteral("#135fd0")));
+    }
     default:
         return QCommonStyle::standardIcon(sp, opt, widget);
     }
@@ -3908,7 +3935,7 @@ int BaseStyle::pixelMetric(PixelMetric metric, const QStyleOption* option, const
         break;
     }
     case PM_SubMenuOverlap:
-        val = 0;
+        val = -4;
         break;
     case PM_DockWidgetHandleExtent:
     case PM_SplitterWidth:

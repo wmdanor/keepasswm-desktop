@@ -138,6 +138,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QStyleOptionSlider>
 #include <QStyledItemDelegate>
 #include <QTabWidget>
 #include <QTcpServer>
@@ -439,6 +440,7 @@ private slots:
     void testSpecModernSyncFixedPointNoPingPong();
     void testTopBarAndMenuCleanup();
     void testTopBarAndDynamicButtonsNeverShiftLayout();
+    void testSplitButtonsMenusScrollbarsAndMessageBoxPolish();
 
 private:
     bool startSshServer();
@@ -12228,14 +12230,20 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     QCOMPARE(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())).y(),
              syncMenuBtn->mapToGlobal(QPoint(0, syncMenuBtn->height())).y());
 
-    // All 4 top-bar controls share uniform height
-    for (auto* btn : {vaultBtn, syncBtn, syncMenuBtn, genBtn, appMenuBtn}) {
-        QCOMPARE(btn->height(), vaultBtn->height());
+    // All 4 top-bar controls share uniform outer height; borderless sync halves sit 1px inside syncSplitGroup
+    for (auto* control : {static_cast<QWidget*>(vaultBtn),
+                          static_cast<QWidget*>(syncGroup),
+                          static_cast<QWidget*>(genBtn),
+                          static_cast<QWidget*>(appMenuBtn)}) {
+        QCOMPARE(control->height(), vaultBtn->height());
     }
+    QCOMPARE(syncBtn->height(), syncGroup->height() - 2);
+    QCOMPARE(syncMenuBtn->height(), syncGroup->height() - 2);
 
     // 2. Cycle through live Synced -> LocalChanged (Save dirty <-> clean) -> Failed states
     syncBtn->click();
     QTRY_COMPARE(syncBtn->property("syncState").toString(), QStringLiteral("synced"));
+    QCOMPARE(syncGroup->property("syncState").toString(), QStringLiteral("synced"));
     QCOMPARE(syncBtn->text(), QStringLiteral("Now"));
     assertSameTopBar(baseline, captureTopBar(), "Synced");
 
@@ -12247,6 +12255,7 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     QMetaObject::invokeMethod(m_window.get(), "updateSyncUi", Qt::DirectConnection);
     QTRY_VERIFY(saveAct->isEnabled());
     QCOMPARE(syncBtn->property("syncState").toString(), QStringLiteral("pending"));
+    QCOMPARE(syncGroup->property("syncState").toString(), QStringLiteral("pending"));
     assertSameTopBar(baseline, captureTopBar(), "LocalChanged+SaveDirty");
 
     // Save via action -> clean again
@@ -12259,6 +12268,7 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     failRemote = true;
     syncBtn->click();
     QTRY_COMPARE(syncBtn->property("syncState").toString(), QStringLiteral("error"));
+    QCOMPARE(syncGroup->property("syncState").toString(), QStringLiteral("error"));
     assertSameTopBar(baseline, captureTopBar(), "Failed");
 
     // Cycle every compact sync status text & state property to guarantee 0px shift across all states
@@ -12277,8 +12287,11 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
         {QStringLiteral("error"), QStringLiteral("26 Dec")},
     };
     for (const auto& [stateProp, labelText] : allSyncVisualStates) {
+        syncGroup->setProperty("syncState", stateProp);
         syncBtn->setProperty("syncState", stateProp);
         syncMenuBtn->setProperty("syncState", stateProp);
+        syncGroup->style()->unpolish(syncGroup);
+        syncGroup->style()->polish(syncGroup);
         syncBtn->style()->unpolish(syncBtn);
         syncBtn->style()->polish(syncBtn);
         syncBtn->setText(labelText);
@@ -12339,6 +12352,208 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
     QVERIFY(cancelBtn);
     cancelBtn->click();
     QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+}
+
+void TestModernGui::testSplitButtonsMenusScrollbarsAndMessageBoxPolish()
+{
+    const auto savedTheme = config()->get(Config::GUI_ApplicationTheme);
+    const auto restore = qScopeGuard([this, savedTheme] {
+        config()->set(Config::GUI_ApplicationTheme, savedTheme);
+        config()->sync();
+        kpxcApp->applyTheme();
+        lockWindow();
+    });
+
+    config()->set(Config::GUI_ApplicationTheme, QStringLiteral("dark"));
+    config()->sync();
+    kpxcApp->applyTheme();
+
+    // Create a vault with many entries and custom fields so sidebar, entry list, and detail scrollbars are all active.
+    const auto dbPath = m_dir.filePath(QStringLiteral("polish-regression.kdbx"));
+    {
+        auto db = QSharedPointer<Database>::create();
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
+        db->setKey(key);
+        auto* root = db->rootGroup();
+        for (int g = 0; g < 16; ++g) {
+            auto* grp = new Group();
+            grp->setName(QStringLiteral("Folder %1").arg(g + 1, 2, 10, QLatin1Char('0')));
+            grp->setParent(root);
+        }
+        for (int i = 0; i < 24; ++i) {
+            auto* entry = new Entry();
+            entry->setTitle(QStringLiteral("Polish Entry %1").arg(i + 1, 2, 10, QLatin1Char('0')));
+            entry->setUsername(QStringLiteral("user%1@example.com").arg(i + 1));
+            entry->setPassword(QStringLiteral("LongStrongPass-%1-!@#").arg(i + 1));
+            entry->setUrl(QStringLiteral("https://example.com/item/%1").arg(i + 1));
+            if (i == 0) {
+                entry->setNotes(QStringLiteral("Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8"));
+                for (int f = 0; f < 10; ++f) {
+                    entry->attributes()->set(QStringLiteral("Custom Field %1").arg(f + 1),
+                                             QStringLiteral("Value for custom field %1").arg(f + 1),
+                                             false);
+                }
+            }
+            entry->setGroup(root);
+        }
+        QString err;
+        QVERIFY2(db->saveAs(dbPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->resize(1020, 680);
+    m_window->show();
+    QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
+    m_window->openDatabase(dbPath, QStringLiteral("disposable"));
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* detailScroll = m_window->findChild<QScrollArea*>(QStringLiteral("detailScroll"));
+    QVERIFY(pages && entries && groups && detailScroll);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_COMPARE(entries->count(), 24);
+    entries->setCurrentRow(0);
+    QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton")) != nullptr);
+    QApplication::processEvents();
+
+    // 1. Unified split-button outer frames with WA_Hover and 1px inset dividers
+    auto* syncGroup = m_window->findChild<QFrame*>(QStringLiteral("syncSplitGroup"));
+    auto* syncDivider = m_window->findChild<QFrame*>(QStringLiteral("syncSplitDivider"));
+    auto* newGroup = m_window->findChild<QFrame*>(QStringLiteral("newEntrySplitGroup"));
+    auto* newDivider = m_window->findChild<QFrame*>(QStringLiteral("newEntrySplitDivider"));
+    auto* newBtn = m_window->findChild<QPushButton*>(QStringLiteral("newEntryButton"));
+    auto* newTmplBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+    QVERIFY(syncGroup && syncDivider && newGroup && newDivider && newBtn && newTmplBtn);
+    QVERIFY(syncGroup->testAttribute(Qt::WA_Hover));
+    QVERIFY(newGroup->testAttribute(Qt::WA_Hover));
+    QCOMPARE(syncDivider->width(), 1);
+    QCOMPARE(newDivider->width(), 1);
+    QCOMPARE(newGroup->height(), newBtn->height() + 2);
+    QCOMPARE(newBtn->height(), newTmplBtn->height());
+
+    // 2. Vertical scrollbars start flush at top (y == 0) at value() == 0 with zero sub-line offset
+    const auto assertFlushTopScrollBar = [](QScrollBar* bar, const char* name) {
+        QVERIFY2(bar != nullptr, name);
+        bar->setValue(0);
+        QApplication::processEvents();
+        QVERIFY2(bar->isVisible() && bar->maximum() > 0,
+                 qPrintable(QStringLiteral("%1 scrollbar expected visible & scrollable").arg(QLatin1String(name))));
+        QStyleOptionSlider opt;
+        opt.initFrom(bar);
+        opt.orientation = bar->orientation();
+        opt.minimum = bar->minimum();
+        opt.maximum = bar->maximum();
+        opt.sliderPosition = bar->sliderPosition();
+        opt.sliderValue = bar->value();
+        opt.pageStep = bar->pageStep();
+        opt.singleStep = bar->singleStep();
+        opt.subControls = QStyle::SC_All;
+        const QRect subLine =
+            bar->style()->subControlRect(QStyle::CC_ScrollBar, &opt, QStyle::SC_ScrollBarSubLine, bar);
+        const QRect slider = bar->style()->subControlRect(QStyle::CC_ScrollBar, &opt, QStyle::SC_ScrollBarSlider, bar);
+        QVERIFY2(subLine.height() == 0,
+                 qPrintable(QStringLiteral("%1 sub-line height=%2").arg(QLatin1String(name)).arg(subLine.height())));
+        QVERIFY2(
+            slider.top() == 0,
+            qPrintable(QStringLiteral("%1 slider top=%2 (expected 0)").arg(QLatin1String(name)).arg(slider.top())));
+    };
+    assertFlushTopScrollBar(detailScroll->verticalScrollBar(), "detailScroll");
+    assertFlushTopScrollBar(entries->verticalScrollBar(), "entryList");
+
+    // 3. Submenu horizontal gap via negative PM_SubMenuOverlap
+    auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
+    QVERIFY(vaultBtn && vaultBtn->menu());
+    const int subOverlap = vaultBtn->menu()->style()->pixelMetric(QStyle::PM_SubMenuOverlap, nullptr, vaultBtn->menu());
+    QVERIFY2(subOverlap < 0, qPrintable(QStringLiteral("Expected negative PM_SubMenuOverlap, got %1").arg(subOverlap)));
+
+    // 4. All button-attached menus open with a 4px vertical gap and clamp inside the KeePassWM window
+    const QRect winRect(m_window->mapToGlobal(QPoint(0, 0)), m_window->size());
+    const auto verifyButtonMenuPopup = [&](QPushButton* button, QWidget* anchor, const char* label) {
+        QVERIFY2(button && button->menu() && anchor, label);
+        QMenu* menu = button->menu();
+        const QPoint anchorBottom = anchor->mapToGlobal(QPoint(0, anchor->height()));
+        const QPoint anchorTop = anchor->mapToGlobal(QPoint(0, 0));
+        menu->popup(anchorBottom);
+        QApplication::processEvents();
+        const bool gapBelow = (menu->pos().y() == anchorBottom.y() + 4);
+        const bool gapAbove = (menu->pos().y() + menu->height() == anchorTop.y() - 4);
+        QVERIFY2(gapBelow || gapAbove,
+                 qPrintable(QStringLiteral("%1 menu gap mismatch: menuY=%2 anchorBottom=%3 anchorTop=%4")
+                                .arg(QLatin1String(label))
+                                .arg(menu->pos().y())
+                                .arg(anchorBottom.y())
+                                .arg(anchorTop.y())));
+        QVERIFY2(menu->pos().x() + menu->width() <= winRect.right() + 1,
+                 qPrintable(QStringLiteral("%1 menu overflows window right edge: menuRight=%2 winRight=%3")
+                                .arg(QLatin1String(label))
+                                .arg(menu->pos().x() + menu->width())
+                                .arg(winRect.right() + 1)));
+        QVERIFY2(menu->pos().x() >= winRect.left(),
+                 qPrintable(QStringLiteral("%1 menu overflows window left edge: menuLeft=%2 winLeft=%3")
+                                .arg(QLatin1String(label))
+                                .arg(menu->pos().x())
+                                .arg(winRect.left())));
+        menu->hide();
+        QApplication::processEvents();
+    };
+    verifyButtonMenuPopup(vaultBtn, vaultBtn, "Vault");
+    verifyButtonMenuPopup(m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton")),
+                          m_window->findChild<QPushButton*>(QStringLiteral("appMenuButton")),
+                          "AppMenu");
+    verifyButtonMenuPopup(newTmplBtn, newGroup, "NewTemplate");
+    verifyButtonMenuPopup(m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton")),
+                          m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton")),
+                          "More");
+    if (auto* autoTypeBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailAutoTypeButton"))) {
+        verifyButtonMenuPopup(autoTypeBtn, autoTypeBtn, "AutoType");
+    }
+
+    // 5. QMessageBox dark-mode warning icon is high-contrast amber (not black) and buttons never clip text
+    QMessageBox msgBox(m_window.get());
+    msgBox.setIcon(QMessageBox::Warning);
+    msgBox.setWindowTitle(QStringLiteral("Install Unreviewed Preview?"));
+    msgBox.setText(QStringLiteral("Preview warning text"));
+    auto* continueBtn = msgBox.addButton(QStringLiteral("Continue"), QMessageBox::AcceptRole);
+    auto* cancelBtn = msgBox.addButton(QStringLiteral("Cancel"), QMessageBox::RejectRole);
+    msgBox.setDefaultButton(cancelBtn);
+    msgBox.layout()->setSizeConstraint(QLayout::SetMinimumSize);
+    msgBox.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&msgBox));
+    QApplication::processEvents();
+
+    const QImage iconImg = msgBox.iconPixmap().toImage().convertToFormat(QImage::Format_ARGB32);
+    QVERIFY(!iconImg.isNull());
+    int brightWarmPixels = 0;
+    for (int y = 0; y < iconImg.height(); ++y) {
+        for (int x = 0; x < iconImg.width(); ++x) {
+            const QColor px = iconImg.pixelColor(x, y);
+            if (px.alpha() > 128 && px.red() > 180 && px.green() > 120 && px.red() > px.blue() + 40) {
+                ++brightWarmPixels;
+            }
+        }
+    }
+    QVERIFY2(brightWarmPixels > 20,
+             qPrintable(QStringLiteral("Expected bright amber warning icon in dark mode, found %1 amber pixels")
+                            .arg(brightWarmPixels)));
+
+    const auto verifyButtonNotClipped = [](QPushButton* btn, const char* phase) {
+        btn->ensurePolished();
+        const int textW = QFontMetrics(btn->font()).horizontalAdvance(btn->text());
+        QVERIFY2(btn->width() >= textW + 24,
+                 qPrintable(QStringLiteral("[%1] button '%2' width=%3 too narrow for textWidth=%4")
+                                .arg(QLatin1String(phase), btn->text())
+                                .arg(btn->width())
+                                .arg(textW)));
+    };
+    verifyButtonNotClipped(continueBtn, "initial");
+    verifyButtonNotClipped(cancelBtn, "initial");
+    msgBox.setDefaultButton(continueBtn);
+    continueBtn->setFocus();
+    QApplication::processEvents();
+    verifyButtonNotClipped(continueBtn, "continue-default");
+    verifyButtonNotClipped(cancelBtn, "continue-default");
+    msgBox.hide();
 }
 
 #include "TestModernGui.moc"

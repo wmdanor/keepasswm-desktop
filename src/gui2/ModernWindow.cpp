@@ -933,10 +933,12 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_vaultMenuButton->setProperty("role", QStringLiteral("subtleAction"));
     m_vaultMenuButton->setProperty("hasMenu", true);
     buildVaultMenu();
-    m_vaultMenuButton->setMenu(m_vaultMenu);
+    ModernTheme::attachButtonMenu(m_vaultMenuButton, m_vaultMenu, m_vaultMenuButton, false);
 
     m_syncSplitGroup = new QFrame(m_body);
     m_syncSplitGroup->setObjectName(QStringLiteral("syncSplitGroup"));
+    m_syncSplitGroup->setAttribute(Qt::WA_Hover, true);
+    m_syncSplitGroup->setProperty("syncState", QStringLiteral("none"));
     auto* syncButtons = new QHBoxLayout(m_syncSplitGroup);
     syncButtons->setContentsMargins(0, 0, 0, 0);
     syncButtons->setSpacing(0);
@@ -946,6 +948,12 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_syncButton->setProperty("role", QStringLiteral("subtleAction"));
     m_syncButton->setProperty("syncState", QStringLiteral("none"));
     m_syncButton->setIconSize(QSize(16, 16));
+
+    auto* syncDivider = new QFrame(m_syncSplitGroup);
+    syncDivider->setObjectName(QStringLiteral("syncSplitDivider"));
+    syncDivider->setFixedWidth(1);
+    syncDivider->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+
     m_syncMenuButton = new QPushButton(m_syncSplitGroup);
     m_syncMenuButton->setObjectName(QStringLiteral("syncMenuButton"));
     m_syncMenuButton->setProperty("role", QStringLiteral("subtleAction"));
@@ -956,8 +964,9 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_syncMenuButton->setToolTip(tr("Sync status, targets and settings"));
     m_syncMenuButton->setAccessibleName(tr("Sync status, targets and settings"));
     buildSyncMenu();
-    m_syncMenuButton->setMenu(m_syncMenu);
+    ModernTheme::attachButtonMenu(m_syncMenuButton, m_syncMenu, m_syncSplitGroup, true);
     syncButtons->addWidget(m_syncButton);
+    syncButtons->addWidget(syncDivider);
     syncButtons->addWidget(m_syncMenuButton);
 
     m_generatorButton = new QPushButton(tr("Generator…"), m_body);
@@ -970,7 +979,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_appMenuButton->setToolTip(tr("Menu"));
     m_appMenuButton->setAccessibleName(tr("Menu"));
     buildAppMenu();
-    m_appMenuButton->setMenu(m_appMenu);
+    ModernTheme::attachButtonMenu(m_appMenuButton, m_appMenu, m_appMenuButton, true);
 
     toolbar->addWidget(m_vaultMenuButton);
     toolbar->addWidget(m_syncSplitGroup);
@@ -1450,7 +1459,6 @@ void ModernWindow::buildVaultMenu()
     addAction(m_lockAction);
 
     ModernTheme::configureMenu(m_vaultMenu);
-    m_vaultMenu->installEventFilter(this);
 }
 
 void ModernWindow::buildSyncMenu()
@@ -1458,7 +1466,6 @@ void ModernWindow::buildSyncMenu()
     m_syncMenu = new QMenu(m_syncMenuButton);
     m_syncMenu->setObjectName(QStringLiteral("syncMenu"));
     ModernTheme::configureMenu(m_syncMenu);
-    m_syncMenu->installEventFilter(this);
     connect(m_syncMenu, &QMenu::aboutToShow, this, &ModernWindow::rebuildSyncMenu);
 }
 
@@ -1920,56 +1927,18 @@ void ModernWindow::buildAppMenu()
     addAction(m_quitAction);
 
     ModernTheme::configureMenu(m_appMenu);
-    m_appMenu->installEventFilter(this);
 }
 
-void ModernWindow::positionTopBarMenu(QMenu* menu)
+void ModernWindow::setNewEntrySplitEnabled(bool enabled)
 {
-    if (!menu || m_adjustingMenuPopup) {
-        return;
+    if (m_newEntrySplitGroup) {
+        m_newEntrySplitGroup->setEnabled(enabled);
     }
-    QWidget* anchor = nullptr;
-    bool rightAlign = false;
-    if (menu == m_vaultMenu) {
-        anchor = m_vaultMenuButton;
-    } else if (menu == m_syncMenu) {
-        anchor = m_syncSplitGroup;
-        rightAlign = true;
-    } else if (menu == m_appMenu) {
-        anchor = m_appMenuButton;
-        rightAlign = true;
+    if (m_newEntryButton) {
+        m_newEntryButton->setEnabled(enabled);
     }
-    if (!anchor || !anchor->isVisible()) {
-        return;
-    }
-
-    constexpr int popupGapPx = 4;
-    const QPoint anchorTopLeft = anchor->mapToGlobal(QPoint(0, 0));
-    const QPoint anchorBottomLeft = anchor->mapToGlobal(QPoint(0, anchor->height()));
-    const QSize menuSize = menu->sizeHint().isValid() ? menu->sizeHint() : menu->size();
-
-    int targetX = rightAlign ? (anchorTopLeft.x() + anchor->width() - menuSize.width()) : anchorTopLeft.x();
-    int targetY = (menu->pos().y() < anchorTopLeft.y()) ? (anchorTopLeft.y() - menuSize.height() - popupGapPx)
-                                                        : (anchorBottomLeft.y() + popupGapPx);
-
-    QScreen* scr = QGuiApplication::screenAt(anchorBottomLeft);
-    if (!scr) {
-        scr = screen();
-    }
-    if (scr) {
-        const QRect avail = scr->availableGeometry();
-        if (targetY + menuSize.height() > avail.bottom() + 1
-            && anchorTopLeft.y() - menuSize.height() - popupGapPx >= avail.top()) {
-            targetY = anchorTopLeft.y() - menuSize.height() - popupGapPx;
-        }
-        targetX = std::clamp(targetX, avail.left(), std::max(avail.left(), avail.right() + 1 - menuSize.width()));
-        targetY = std::clamp(targetY, avail.top(), std::max(avail.top(), avail.bottom() + 1 - menuSize.height()));
-    }
-
-    const QPoint targetPos(targetX, targetY);
-    if (menu->pos() != targetPos) {
-        QScopedValueRollback<bool> guard(m_adjustingMenuPopup, true);
-        menu->move(targetPos);
+    if (m_newTemplateButton) {
+        m_newTemplateButton->setEnabled(enabled);
     }
 }
 
@@ -2001,21 +1970,34 @@ void ModernWindow::updateFixedButtonMetrics()
     }
 
     int topBarHeight = 0;
-    const auto topBarButtons = {m_vaultMenuButton, m_syncButton, m_syncMenuButton, m_generatorButton, m_appMenuButton};
-    for (auto* btn : topBarButtons) {
+    for (auto* btn : {m_vaultMenuButton, m_generatorButton, m_appMenuButton}) {
         if (btn) {
             btn->ensurePolished();
             topBarHeight = std::max(topBarHeight, btn->sizeHint().height());
         }
     }
+    for (auto* btn : {m_syncButton, m_syncMenuButton}) {
+        if (btn) {
+            btn->ensurePolished();
+            // Account for the 1px top and 1px bottom border owned by m_syncSplitGroup.
+            topBarHeight = std::max(topBarHeight, btn->sizeHint().height() + 2);
+        }
+    }
     if (topBarHeight > 0) {
-        for (auto* btn : topBarButtons) {
+        for (auto* btn : {m_vaultMenuButton, m_generatorButton, m_appMenuButton}) {
             if (btn) {
                 btn->setFixedHeight(topBarHeight);
             }
         }
         if (m_syncSplitGroup) {
             m_syncSplitGroup->setFixedHeight(topBarHeight);
+        }
+        const int innerSyncHeight = std::max(1, topBarHeight - 2);
+        if (m_syncButton) {
+            m_syncButton->setFixedHeight(innerSyncHeight);
+        }
+        if (m_syncMenuButton) {
+            m_syncMenuButton->setFixedHeight(innerSyncHeight);
         }
         if (m_appMenuButton) {
             m_appMenuButton->setFixedWidth(std::max(topBarHeight, 32));
@@ -2025,13 +2007,14 @@ void ModernWindow::updateFixedButtonMetrics()
     if (m_newEntryButton && m_newTemplateButton) {
         m_newEntryButton->ensurePolished();
         m_newTemplateButton->ensurePolished();
-        const int splitHeight =
+        const int innerSplitHeight =
             std::max(m_newEntryButton->sizeHint().height(), m_newTemplateButton->sizeHint().height());
-        if (splitHeight > 0) {
-            m_newEntryButton->setFixedHeight(splitHeight);
-            m_newTemplateButton->setFixedHeight(splitHeight);
+        if (innerSplitHeight > 0) {
+            m_newEntryButton->setFixedHeight(innerSplitHeight);
+            m_newTemplateButton->setFixedHeight(innerSplitHeight);
             if (m_newEntrySplitGroup) {
-                m_newEntrySplitGroup->setFixedHeight(splitHeight);
+                // Account for the 1px top and 1px bottom border owned by m_newEntrySplitGroup.
+                m_newEntrySplitGroup->setFixedHeight(innerSplitHeight + 2);
             }
         }
     }
@@ -3318,6 +3301,7 @@ QWidget* ModernWindow::createVaultPage()
 
     m_newEntrySplitGroup = new QFrame(listPane);
     m_newEntrySplitGroup->setObjectName(QStringLiteral("newEntrySplitGroup"));
+    m_newEntrySplitGroup->setAttribute(Qt::WA_Hover, true);
     auto* splitLayout = new QHBoxLayout(m_newEntrySplitGroup);
     splitLayout->setContentsMargins(0, 0, 0, 0);
     splitLayout->setSpacing(0);
@@ -3325,6 +3309,11 @@ QWidget* ModernWindow::createVaultPage()
     m_newEntryButton = new QPushButton(tr("+ New"), m_newEntrySplitGroup);
     m_newEntryButton->setObjectName(QStringLiteral("newEntryButton"));
     m_newEntryButton->setProperty("role", QStringLiteral("splitPrimaryLeft"));
+
+    auto* newEntryDivider = new QFrame(m_newEntrySplitGroup);
+    newEntryDivider->setObjectName(QStringLiteral("newEntrySplitDivider"));
+    newEntryDivider->setFixedWidth(1);
+    newEntryDivider->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 
     m_newTemplateButton = new QPushButton(QString(), m_newEntrySplitGroup);
     m_newTemplateButton->setObjectName(QStringLiteral("newTemplateButton"));
@@ -3335,9 +3324,10 @@ QWidget* ModernWindow::createVaultPage()
     m_newTemplateButton->setToolTip(tr("New entry from template"));
     m_newTemplateButton->setAccessibleName(tr("New entry from template"));
     buildNewTemplateMenu();
-    m_newTemplateButton->setMenu(m_newTemplateMenu);
+    ModernTheme::attachButtonMenu(m_newTemplateButton, m_newTemplateMenu, m_newEntrySplitGroup, false);
 
     splitLayout->addWidget(m_newEntryButton);
+    splitLayout->addWidget(newEntryDivider);
     splitLayout->addWidget(m_newTemplateButton);
     listHeader->addWidget(m_newEntrySplitGroup);
     listLayout->addLayout(listHeader);
@@ -4551,14 +4541,16 @@ void ModernWindow::syncWithRemote(const QString& profileName)
             m_activeSyncStage.clear();
         });
 
+        if (m_syncSplitGroup) {
+            m_syncSplitGroup->setEnabled(false);
+        }
         m_syncButton->setEnabled(false);
         m_syncMenuButton->setEnabled(false);
         if (m_saveAction) {
             m_saveAction->setEnabled(false);
         }
         m_newGroupButton->setEnabled(false);
-        m_newEntryButton->setEnabled(false);
-        m_newTemplateButton->setEnabled(false);
+        setNewEntrySplitEnabled(false);
         updateSyncUi();
         showSyncBanner(
             QStringLiteral("syncing"), tr("Syncing '%1'…").arg(targetProfile), tr("Preparing…"), true, false);
@@ -4609,8 +4601,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     if (m_session.isUnlocked()) {
         const bool editable = m_session.canEdit() && !m_session.isBusy();
         m_newGroupButton->setEnabled(editable);
-        m_newEntryButton->setEnabled(editable);
-        m_newTemplateButton->setEnabled(editable);
+        setNewEntrySplitEnabled(editable);
         m_customIconCache.clear();
         m_resolvedIconCache.clear();
         m_session.invalidateSnapshot();
@@ -4722,6 +4713,9 @@ void ModernWindow::updateSyncButtonsEnabled()
     // A click during an automatic sync starts another one after it
     const bool enabled =
         m_session.isUnlocked() && m_session.canEdit() && !m_session.isBusy() && (!m_syncing || m_autoSyncing);
+    if (m_syncSplitGroup) {
+        m_syncSplitGroup->setEnabled(enabled);
+    }
     m_syncButton->setEnabled(enabled);
     m_syncMenuButton->setEnabled(enabled);
 }
@@ -5053,14 +5047,16 @@ void ModernWindow::mergeFromDatabase()
     bool merged = false;
     {
         QScopedValueRollback<bool> syncGuard(m_syncing, true);
+        if (m_syncSplitGroup) {
+            m_syncSplitGroup->setEnabled(false);
+        }
         m_syncButton->setEnabled(false);
         m_syncMenuButton->setEnabled(false);
         if (m_saveAction) {
             m_saveAction->setEnabled(false);
         }
         m_newGroupButton->setEnabled(false);
-        m_newEntryButton->setEnabled(false);
-        m_newTemplateButton->setEnabled(false);
+        setNewEntrySplitEnabled(false);
 
         const auto shareDb = m_session.legacyDatabase();
         const bool sharingPaused = KeeShare::instance()->setSharingEnabled(shareDb, false);
@@ -5077,8 +5073,7 @@ void ModernWindow::mergeFromDatabase()
         const bool editable = m_session.canEdit() && !m_session.isBusy();
         updateSyncButtonsEnabled();
         m_newGroupButton->setEnabled(editable);
-        m_newEntryButton->setEnabled(editable);
-        m_newTemplateButton->setEnabled(editable);
+        setNewEntrySplitEnabled(editable);
         m_customIconCache.clear();
         m_resolvedIconCache.clear();
         m_session.invalidateSnapshot();
@@ -5287,10 +5282,12 @@ void ModernWindow::updateSyncUi()
         m_syncButton->setToolTip(safeTooltip);
     }
     const bool stateChanged = m_syncButton->property("syncState").toString() != stateStr;
-    for (auto* button : {m_syncButton, m_syncMenuButton}) {
-        if (button->property("syncState").toString() != stateStr) {
-            button->setProperty("syncState", stateStr);
-            repolishWidget(button);
+    for (QWidget* widget : {static_cast<QWidget*>(m_syncSplitGroup),
+                            static_cast<QWidget*>(m_syncButton),
+                            static_cast<QWidget*>(m_syncMenuButton)}) {
+        if (widget && widget->property("syncState").toString() != stateStr) {
+            widget->setProperty("syncState", stateStr);
+            repolishWidget(widget);
         }
     }
     if (stateChanged || m_syncButton->icon().isNull()) {
@@ -6344,8 +6341,7 @@ void ModernWindow::updateSession(bool unlocked)
     const bool canEdit = unlocked && m_session.canEdit() && !m_session.isBusy();
     updateSyncButtonsEnabled();
     m_newGroupButton->setEnabled(canEdit);
-    m_newEntryButton->setEnabled(canEdit);
-    m_newTemplateButton->setEnabled(canEdit);
+    setNewEntrySplitEnabled(canEdit);
     if (m_saveAsAction) {
         m_saveAsAction->setEnabled(unlocked && m_session.canEdit() && !m_session.isBusy());
     }
@@ -6972,7 +6968,6 @@ void ModernWindow::updateDetail()
         moveBtn->setIcon(icons()->icon(QStringLiteral("folder")));
         moveBtn->setEnabled(editable && !anyRecycled);
         auto* moveMenu = new QMenu(moveBtn);
-        ModernTheme::configureMenu(moveMenu);
         if (editable && !anyRecycled) {
             connect(moveMenu, &QMenu::aboutToShow, this, [this, moveMenu, selectedIds, commonGroupId] {
                 if (moveMenu->isEmpty()) {
@@ -6980,7 +6975,7 @@ void ModernWindow::updateDetail()
                 }
             });
         }
-        moveBtn->setMenu(moveMenu);
+        ModernTheme::attachButtonMenu(moveBtn, moveMenu, moveBtn, false);
         actionRow->addWidget(moveBtn);
 
         if (allRecycled) {
@@ -7101,9 +7096,8 @@ void ModernWindow::updateDetail()
                                                    : tr("Auto-Type is disabled for this entry or group"));
             auto* autoTypeMenu = new QMenu(autoTypeButton);
             autoTypeMenu->setObjectName(QStringLiteral("detailAutoTypeMenu"));
-            ModernTheme::configureMenu(autoTypeMenu);
             populateAutoTypeMenu(autoTypeMenu, id, details);
-            autoTypeButton->setMenu(autoTypeMenu);
+            ModernTheme::attachButtonMenu(autoTypeButton, autoTypeMenu, autoTypeButton, false);
             header->addWidget(autoTypeButton, 0, Qt::AlignTop);
         }
 
@@ -7193,7 +7187,7 @@ void ModernWindow::updateDetail()
             moreMenu->addAction(icons()->icon(permanent ? QStringLiteral("trash") : QStringLiteral("entry-delete")),
                                 permanent ? tr("Delete permanently…") : tr("Move to Recycle Bin"));
         connect(deleteAction, &QAction::triggered, this, [this, id] { deleteOrRecycleEntry(id); });
-        moreButton->setMenu(moreMenu);
+        ModernTheme::attachButtonMenu(moreButton, moreMenu, moreButton, true);
         header->addWidget(moreButton, 0, Qt::AlignTop);
         layout->addLayout(header);
 
@@ -11310,10 +11304,6 @@ void ModernWindow::changeEvent(QEvent* event)
 
 bool ModernWindow::eventFilter(QObject* obj, QEvent* event)
 {
-    if (event && (event->type() == QEvent::Move || event->type() == QEvent::Show)
-        && (obj == m_vaultMenu || obj == m_syncMenu || obj == m_appMenu)) {
-        positionTopBarMenu(qobject_cast<QMenu*>(obj));
-    }
     if (m_quickFilterScroll && obj == m_quickFilterScroll->viewport() && event && event->type() == QEvent::Wheel) {
         auto* wheel = static_cast<QWheelEvent*>(event);
         if (auto* hbar = m_quickFilterScroll->horizontalScrollBar()) {
