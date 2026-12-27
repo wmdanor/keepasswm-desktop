@@ -513,6 +513,7 @@ class TestModernRealApp : public QObject
 
 private slots:
     void initTestCase();
+    void testKeepasswmCoreRuntimeIntegration();
     void testUnlockSearchCopyAndLockIpc();
     void testCreateEditSaveAndReopenPersistence();
     void testSingleInstanceForwardingAndInterfaceModes();
@@ -543,6 +544,30 @@ void TestModernRealApp::initTestCase()
              "xdotool is required for real-app E2E tests.");
     QVERIFY2(!QStandardPaths::findExecutable(QStringLiteral("xclip")).isEmpty(),
              "xclip is required for real-app E2E tests.");
+}
+
+void TestModernRealApp::testKeepasswmCoreRuntimeIntegration()
+{
+    IsolatedProfile profile;
+    QVERIFY(profile.init(QStringLiteral("CoreRuntime"), QStringLiteral("[GUI]\nInterface=modern\n")));
+    const auto env = profile.buildEnv();
+    const QString expectedCoreLine = QStringLiteral("Core: 0.1.0 (abi 1, ping ok)");
+
+    const auto cliRes = runCommand(m_cliBin, {QStringLiteral("--debug-info")}, env);
+    QVERIFY2(
+        cliRes.started && cliRes.finished && cliRes.exitCode == 0,
+        qPrintable(
+            QStringLiteral("keepassxc-cli --debug-info failed (rc=%1): %2").arg(cliRes.exitCode).arg(cliRes.stdErr)));
+    QVERIFY2(
+        cliRes.stdOut.contains(expectedCoreLine),
+        qPrintable(QStringLiteral("keepassxc-cli --debug-info missing expected core line:\n%1").arg(cliRes.stdOut)));
+
+    const auto appRes = runCommand(m_keepassxcBin, {QStringLiteral("--debug-info")}, env);
+    QVERIFY2(appRes.started && appRes.finished && appRes.exitCode == 0,
+             qPrintable(
+                 QStringLiteral("keepassxc --debug-info failed (rc=%1): %2").arg(appRes.exitCode).arg(appRes.stdErr)));
+    QVERIFY2(appRes.stdOut.contains(expectedCoreLine),
+             qPrintable(QStringLiteral("keepassxc --debug-info missing expected core line:\n%1").arg(appRes.stdOut)));
 }
 
 void TestModernRealApp::testUnlockSearchCopyAndLockIpc()

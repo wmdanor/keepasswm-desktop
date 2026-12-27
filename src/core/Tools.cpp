@@ -27,6 +27,7 @@
 #include "git-info.h"
 
 #include "core/Clock.h"
+#include "core/KeepasswmCore.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -63,6 +64,7 @@ namespace Tools
         }
 
         debugInfo.append(QObject::tr("Distribution: %1").arg(KEEPASSXC_DIST_TYPE).append("\n"));
+        debugInfo.append(QObject::tr("Core: %1").arg(KeepasswmCore::diagnosticSummary()).append("\n"));
 
         // Qt related debugging information.
         debugInfo.append("\n");

@@ -101,6 +101,21 @@ jobs:
           restore-keys: |
             ccache-modern-ui-${{ runner.os }}-
 
+      - name: Fetch pinned keepasswm-core & setup Rust toolchain
+        run: ./scripts/dev/build-core.sh toolchain
+
+      - name: Cache keepasswm-core Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "build/keepasswm-core/src -> ../target"
+          key: desktop-ci-${{ runner.os }}-${{ hashFiles('scripts/dev/keepasswm-core.env') }}
+          cache-workspace-crates: true
+          cache-directories: |
+            build/keepasswm-core/lib
+
+      - name: Build static keepasswm_core library
+        run: ./scripts/dev/build-core.sh static
+
       - name: Configure CMake (with unit & GUI tests)
         run: ./scripts/dev/configure.sh -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKPXC_FEATURE_DOCS=OFF
 

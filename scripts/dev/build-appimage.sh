@@ -348,6 +348,11 @@ mixed = sorted(n for n in os.listdir(usr_lib) if re.match(r"lib(krb5|k5crypto|gs
 if mixed:
     sys.exit(f"ERROR: Kerberos libraries must come from the host, but these were bundled: {', '.join(mixed)}")
 
+# keepasswm_core must be statically linked into the binaries (zero extra shared-library files in the AppImage).
+core_sos = sorted(n for n in os.listdir(usr_lib) if "keepasswm_core" in n)
+if core_sos:
+    sys.exit(f"ERROR: keepasswm_core must be statically linked, but shared libraries were bundled: {', '.join(core_sos)}")
+
 print(f"Bundled {len([n for n in os.listdir(usr_lib) if '.so' in n])} shared libraries into usr/lib/.")
 PY
 
@@ -469,8 +474,35 @@ print(f"OK [update info]: {update_info}")
 PY
 fi
 
-echo "Smoke testing CLI via APPIMAGE_EXTRACT_AND_RUN=1..."
+echo "Smoke testing CLI & Rust core FFI via APPIMAGE_EXTRACT_AND_RUN=1..."
 APPIMAGE_EXTRACT_AND_RUN=1 "$OUTPUT" cli --version
+cli_debug_info="$(APPIMAGE_EXTRACT_AND_RUN=1 "$OUTPUT" cli --debug-info)"
+if ! grep -Fq "Core: 0.1.0 (abi 1, ping ok)" <<<"$cli_debug_info"; then
+    echo "ERROR: AppImage CLI --debug-info did not report live Rust keepasswm_core self-check:" >&2
+    printf '%s\n' "$cli_debug_info" >&2
+    exit 1
+fi
+echo "OK [cli rust core]: AppImage CLI executed kpwm_core_version + core.ping."
+
+echo "Smoke testing GUI binary Rust core FFI (--debug-info) via APPIMAGE_EXTRACT_AND_RUN=1..."
+CORE_SMOKE_DIR="$WORK_DIR/core-smoke"
+mkdir -p "$CORE_SMOKE_DIR/home" "$CORE_SMOKE_DIR/cfg" "$CORE_SMOKE_DIR/run" "$CORE_SMOKE_DIR/tmp"
+chmod 700 "$CORE_SMOKE_DIR/run"
+gui_debug_info="$(
+    APPIMAGE_EXTRACT_AND_RUN=1 \
+        QT_QPA_PLATFORM=offscreen \
+        HOME="$CORE_SMOKE_DIR/home" \
+        XDG_CONFIG_HOME="$CORE_SMOKE_DIR/cfg" \
+        XDG_RUNTIME_DIR="$CORE_SMOKE_DIR/run" \
+        TMPDIR="$CORE_SMOKE_DIR/tmp" \
+        "$OUTPUT" --debug-info
+)"
+if ! grep -Fq "Core: 0.1.0 (abi 1, ping ok)" <<<"$gui_debug_info"; then
+    echo "ERROR: AppImage GUI --debug-info did not report live Rust keepasswm_core self-check:" >&2
+    printf '%s\n' "$gui_debug_info" >&2
+    exit 1
+fi
+echo "OK [gui rust core]: AppImage GUI executed kpwm_core_version + core.ping."
 
 if [[ "$SKIP_GUI_SMOKE" -eq 0 ]] && command -v xvfb-run >/dev/null 2>&1; then
     echo "Smoke testing Modern GUI launch under Xvfb..."

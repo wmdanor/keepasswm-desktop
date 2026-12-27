@@ -132,6 +132,21 @@ jobs:
             ccache-modern-release-${{ runner.os }}-
             ccache-modern-ui-${{ runner.os }}-
 
+      - name: Fetch pinned keepasswm-core & setup Rust toolchain
+        run: ./scripts/dev/build-core.sh toolchain
+
+      - name: Cache keepasswm-core Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "build/keepasswm-core/src -> ../target"
+          key: desktop-appimage-${{ runner.os }}-${{ hashFiles('scripts/dev/keepasswm-core.env') }}
+          cache-workspace-crates: true
+          cache-directories: |
+            build/keepasswm-core/lib
+
+      - name: Build static keepasswm_core library
+        run: ./scripts/dev/build-core.sh static
+
       - name: Configure & build AppImage target
         env:
           BUILD_CHANNEL: ${{ steps.meta.outputs.channel }}
@@ -143,6 +158,7 @@ jobs:
           cmake -S . -B build-appimage -G Ninja \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
+            -DKEEPASSWM_CORE_ROOT="${PWD}/build/keepasswm-core" \
             -DKPXC_FEATURE_DOCS=OFF \
             -DWITH_TESTS=OFF \
             -DWITH_GUI_TESTS=OFF \
