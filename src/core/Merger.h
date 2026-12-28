@@ -32,6 +32,7 @@ public:
     void setForcedMergeMode(Group::MergeMode mode);
     void resetForcedMergeMode();
     void setSkipDatabaseCustomData(bool state);
+    void setSyncMerge(bool state);
 
     class Change
     {
@@ -75,7 +76,10 @@ public:
     using ChangeList = QList<Change>;
 
     ChangeList merge(bool dryRun = false);
+    [[nodiscard]] bool hasError() const;
+    [[nodiscard]] const QString& lastError() const;
     static QByteArray entryContentDigest(const Entry* entry);
+    static quint64 entryContentSize(const Entry* entry);
 
 private:
     struct MergeContext
@@ -88,16 +92,44 @@ private:
         QPointer<Group> m_targetGroup;
     };
 
-    ChangeList mergeGroup(const MergeContext& context);
+    struct PlacedHistoryItem
+    {
+        qint64 assignedTime = 0;
+        QByteArray digest;
+        const Entry* sourceEntry = nullptr;
+    };
+
+    bool validateHistoryBounds(const MergeContext& context);
+    bool planMergedHistory(const Entry* sourceEntry,
+                           const Entry* targetEntry,
+                           Group::MergeMode mergeMethod,
+                           int maxItems,
+                           int maxSize,
+                           const QByteArray& precomputedTargetDigest,
+                           quint64 precomputedTargetSize,
+                           const QByteArray& precomputedSourceDigest,
+                           quint64 precomputedSourceSize,
+                           bool targetIsLocalSide,
+                           QList<PlacedHistoryItem>& keptOut,
+                           bool& changedOut);
+    ChangeList mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QSet<QUuid>& addedEntries);
+    ChangeList normalizeTargetOnlyHistories(const MergeContext& context,
+                                            const QSet<QUuid>& resolvedEntries,
+                                            const QSet<QUuid>& addedEntries);
     ChangeList mergeDeletions(const MergeContext& context);
     ChangeList mergeMetadata(const MergeContext& context);
+    QPair<int, int> effectiveHistoryLimits(const MergeContext& context) const;
+    bool usesSymmetricHistoryLimits(const MergeContext& context) const;
     bool mergeHistory(const Entry* sourceEntry,
                       Entry* targetEntry,
                       Group::MergeMode mergeMethod,
                       int maxItems,
                       int maxSize,
                       const QByteArray& precomputedTargetDigest = {},
-                      const QByteArray& precomputedSourceDigest = {});
+                      quint64 precomputedTargetSize = 0,
+                      const QByteArray& precomputedSourceDigest = {},
+                      quint64 precomputedSourceSize = 0,
+                      bool targetIsLocalSide = true);
     void moveEntry(Entry* entry, Group* targetGroup);
     void moveGroup(Group* group, Group* targetGroup);
     // remove an entry without a trace in the deletedObjects - needed for elimination of cloned entries
@@ -115,7 +147,9 @@ private:
     MergeContext m_context;
     Group::MergeMode m_mode;
     bool m_skipCustomData = false;
+    bool m_syncMerge = false;
     bool m_dryRun = false;
+    QString m_lastError;
 };
 
 #endif // KEEPASSXC_MERGER_H

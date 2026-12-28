@@ -29,6 +29,7 @@ namespace Ui
 }
 
 class Database;
+class QLabel;
 
 class MergeDialog : public QDialog
 {
@@ -45,6 +46,8 @@ public:
      */
     explicit MergeDialog(const Merger::ChangeList& changes, QWidget* parent = nullptr);
     ~MergeDialog() override;
+
+    [[nodiscard]] QString errorMessage() const;
 
 signals:
     // Signal will be emitted when a normal merge operation has been performed.
@@ -74,6 +77,8 @@ private:
 
     QScopedPointer<Ui::MergeDialog> m_ui;
     QScopedPointer<QMenu> m_headerContextMenu;
+    QLabel* m_errorLabel = nullptr;
+    QString m_errorMessage;
 
     Merger::ChangeList m_changes;
     QSharedPointer<Database> m_sourceDatabase;

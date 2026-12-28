@@ -544,6 +544,12 @@ namespace ClassicBridge
         Merger merger(db.data(), newDb.data());
         merger.setSkipDatabaseCustomData(true);
         merger.merge();
+        if (merger.hasError()) {
+            MessageBox::warning(parent,
+                                QObject::tr("Import failed"),
+                                QObject::tr("Unable to import database: %1").arg(merger.lastError()));
+            return {};
+        }
         newDb->rootGroup()->setName(db->rootGroup()->name());
         newDb->rootGroup()->setNotes(db->rootGroup()->notes());
         newDb->markAsModified();
@@ -863,11 +869,21 @@ namespace ClassicBridge
 
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
+            localToRemote.setSyncMerge(true);
+            remoteToLocal.setSyncMerge(true);
             if (db->rootGroup()->mergeMode() == Group::Synchronize) {
                 localToRemote.setForcedMergeMode(Group::Synchronize);
             }
             const auto remoteChanges = localToRemote.merge();
+            if (localToRemote.hasError()) {
+                result.errorMessage = QObject::tr("Sync merge failed: %1").arg(localToRemote.lastError());
+                return result;
+            }
             const auto localChanges = remoteToLocal.merge();
+            if (remoteToLocal.hasError()) {
+                result.errorMessage = QObject::tr("Sync merge failed: %1").arg(remoteToLocal.lastError());
+                return result;
+            }
             const bool remoteChanged = !remoteChanges.isEmpty();
             const bool localChanged = !localChanges.isEmpty();
             result.localChanged |= localChanged;
@@ -1037,8 +1053,15 @@ namespace ClassicBridge
         });
 
         const int mergeRc = mergeDialog->exec();
+        const QString mergeError = mergeDialog ? mergeDialog->errorMessage() : QString();
         if (mergeDialog) {
             mergeDialog->close();
+        }
+        if (!mergeError.isEmpty()) {
+            if (message) {
+                *message = QObject::tr("Unable to merge databases: %1").arg(mergeError);
+            }
+            return false;
         }
         if (!db->isInitialized() || (mergeRc != QDialog::Accepted && !mergeCompleted)) {
             return false;

@@ -20,6 +20,7 @@
 
 #include "core/Database.h"
 
+#include <QLabel>
 #include <QPushButton>
 #include <QShortcut>
 
@@ -127,6 +128,12 @@ void MergeDialog::setupChangeTable()
     Q_ASSERT(m_ui);
     Q_ASSERT(m_ui->changeTable);
 
+    m_errorLabel = new QLabel(this);
+    m_errorLabel->setTextFormat(Qt::PlainText);
+    m_errorLabel->setWordWrap(true);
+    m_errorLabel->hide();
+    m_ui->verticalLayout->insertWidget(0, m_errorLabel);
+
     m_ui->changeTable->verticalHeader()->setVisible(false);
     m_ui->changeTable->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeMode::Interactive);
     m_ui->changeTable->horizontalHeader()->setContextMenuPolicy(Qt::ActionsContextMenu);
@@ -149,6 +156,11 @@ void MergeDialog::setupChangeTable()
     }
 }
 
+QString MergeDialog::errorMessage() const
+{
+    return m_errorMessage;
+}
+
 void MergeDialog::updateChangeTable()
 {
     Q_ASSERT(m_ui);
@@ -156,9 +168,30 @@ void MergeDialog::updateChangeTable()
     Q_ASSERT(m_sourceDatabase.get());
     Q_ASSERT(m_targetDatabase.get());
 
-    m_changes = Merger(m_sourceDatabase.data(), m_targetDatabase.get()).merge(true);
+    Merger merger(m_sourceDatabase.data(), m_targetDatabase.get());
+    m_changes = merger.merge(true);
+    m_errorMessage = merger.hasError() ? merger.lastError() : QString();
 
     m_ui->changeTable->clear();
+
+    if (!m_errorMessage.isEmpty()) {
+        m_ui->changeTable->setRowCount(0);
+        m_ui->changeTable->setColumnCount(0);
+        m_ui->changeTable->hide();
+        m_errorLabel->setText(tr("Unable to merge databases: %1").arg(m_errorMessage));
+        m_errorLabel->show();
+        if (auto* okButton = m_ui->buttonBox->button(QDialogButtonBox::Ok)) {
+            okButton->setEnabled(false);
+        }
+        return;
+    }
+
+    m_errorLabel->clear();
+    m_errorLabel->hide();
+    m_ui->changeTable->show();
+    if (auto* okButton = m_ui->buttonBox->button(QDialogButtonBox::Ok)) {
+        okButton->setEnabled(true);
+    }
 
     auto allColumns = columns();
     m_ui->changeTable->setColumnCount(allColumns.size());
@@ -182,7 +215,18 @@ void MergeDialog::updateChangeTable()
 
 void MergeDialog::performMerge()
 {
-    auto changes = Merger(m_sourceDatabase.data(), m_targetDatabase.data()).merge();
+    if (!m_errorMessage.isEmpty()) {
+        done(QDialog::Rejected);
+        return;
+    }
+
+    Merger merger(m_sourceDatabase.data(), m_targetDatabase.data());
+    auto changes = merger.merge();
+    if (merger.hasError()) {
+        m_errorMessage = merger.lastError();
+        done(QDialog::Rejected);
+        return;
+    }
     if (changes != m_changes) {
         qWarning("Merge results differed from the expected changes. Expected: %lld, Actual: %lld",
                  m_changes.size(),

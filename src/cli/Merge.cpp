@@ -87,6 +87,10 @@ int Merge::executeWithDatabase(QSharedPointer<Database> database, QSharedPointer
 
     Merger merger(db2.data(), database.data());
     auto changeList = merger.merge();
+    if (merger.hasError()) {
+        err << QObject::tr("Error while merging databases: %1").arg(merger.lastError()) << Qt::endl;
+        return EXIT_FAILURE;
+    }
 
     for (const auto& mergeChange : changeList) {
         out << "\t" << mergeChange.toString() << Qt::endl;

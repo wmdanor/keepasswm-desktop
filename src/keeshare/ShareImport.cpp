@@ -95,6 +95,10 @@ ShareObserver::Result ShareImport::containerInto(const QString& resolvedPath,
     merger.setForcedMergeMode(Group::Synchronize);
     merger.setSkipDatabaseCustomData(true);
     auto changelist = merger.merge();
+    if (merger.hasError()) {
+        qCritical("Error while merging shared database: %s", qPrintable(merger.lastError()));
+        return {reference.path, ShareObserver::Result::Error, merger.lastError()};
+    }
     if (!changelist.isEmpty()) {
         return {reference.path, ShareObserver::Result::Success, ShareImport::tr("Successful import")};
     }
