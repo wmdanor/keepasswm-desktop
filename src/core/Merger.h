@@ -32,6 +32,7 @@ public:
     void setForcedMergeMode(Group::MergeMode mode);
     void resetForcedMergeMode();
     void setSkipDatabaseCustomData(bool state);
+    void setSyncMerge(bool state);
 
     class Change
     {
@@ -118,6 +119,7 @@ private:
     ChangeList mergeDeletions(const MergeContext& context);
     ChangeList mergeMetadata(const MergeContext& context);
     QPair<int, int> effectiveHistoryLimits(const MergeContext& context) const;
+    bool usesSymmetricHistoryLimits(const MergeContext& context) const;
     bool mergeHistory(const Entry* sourceEntry,
                       Entry* targetEntry,
                       Group::MergeMode mergeMethod,
@@ -145,6 +147,7 @@ private:
     MergeContext m_context;
     Group::MergeMode m_mode;
     bool m_skipCustomData = false;
+    bool m_syncMerge = false;
     bool m_dryRun = false;
     QString m_lastError;
 };

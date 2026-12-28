@@ -96,13 +96,15 @@ namespace
         QByteArray normalized;
         normalized.reserve(len);
         bool pendingCr = false;
-        for (qsizetype i = 0; i < len; ++i) {
+        qsizetype i = 0;
+        while (i < len) {
             const unsigned char b = data[i];
             if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') {
+                ++i;
                 continue;
             }
             if (b == 0xEF && len - i > 2 && data[i + 1] == 0xBF && (data[i + 2] == 0xBE || data[i + 2] == 0xBF)) {
-                i += 2;
+                i += 3;
                 continue;
             }
             if (b == '\r') {
@@ -120,6 +122,7 @@ namespace
                 }
                 normalized.append(static_cast<char>(b));
             }
+            ++i;
         }
         if (pendingCr) {
             normalized.append('\n');
@@ -576,6 +579,11 @@ void Merger::setSkipDatabaseCustomData(bool state)
     m_skipCustomData = state;
 }
 
+void Merger::setSyncMerge(bool state)
+{
+    m_syncMerge = state;
+}
+
 bool Merger::hasError() const
 {
     return !m_lastError.isEmpty();
@@ -586,16 +594,20 @@ const QString& Merger::lastError() const
     return m_lastError;
 }
 
+bool Merger::usesSymmetricHistoryLimits(const MergeContext& context) const
+{
+    return m_syncMerge && !m_skipCustomData && context.m_sourceDb && context.m_targetDb
+           && m_context.m_sourceGroup == m_context.m_sourceRootGroup
+           && m_context.m_targetGroup == m_context.m_targetRootGroup;
+}
+
 QPair<int, int> Merger::effectiveHistoryLimits(const MergeContext& context) const
 {
     const auto* targetMeta = context.m_targetDb ? context.m_targetDb->metadata() : nullptr;
     const auto* sourceMeta = context.m_sourceDb ? context.m_sourceDb->metadata() : nullptr;
     const int targetMaxItems = targetMeta ? targetMeta->historyMaxItems() : -1;
     const int targetMaxSize = targetMeta ? targetMeta->historyMaxSize() : -1;
-    const bool isFullDbMerge = !m_skipCustomData && sourceMeta && targetMeta
-                               && m_context.m_sourceGroup == m_context.m_sourceRootGroup
-                               && m_context.m_targetGroup == m_context.m_targetRootGroup;
-    if (!isFullDbMerge) {
+    if (!usesSymmetricHistoryLimits(context) || !sourceMeta || !targetMeta) {
         return {targetMaxItems < 0 ? -1 : targetMaxItems, targetMaxSize < 0 ? -1 : targetMaxSize};
     }
     return {resolveEffectiveHistoryLimit(targetMaxItems, sourceMeta->historyMaxItems()),
@@ -1224,10 +1236,11 @@ bool Merger::planMergedHistory(const Entry* sourceEntry,
 
     // Section 6.3 Step 2: Fast path for history_max_items == 0.
     // Returns before timestamp clamping so MIN_TIME entries succeed with empty history.
-    // Scope truncation of pre-existing history items to Group::Synchronize so non-sync
-    // KeePassXC merge modes retain upstream untouched-entry behavior.
+    // Empty history in Group::Synchronize mode and whenever targetIsLocalSide is false
+    // (a cloned source winner must drop its carried-over history when history is disabled,
+    // matching pre-Step-5 clonedEntry->truncateHistory()).
     if (normMaxItems == 0) {
-        changedOut = (mergeMethod == Group::Synchronize && !targetHistoryItems.isEmpty());
+        changedOut = ((mergeMethod == Group::Synchronize || !targetIsLocalSide) && !targetHistoryItems.isEmpty());
         return true;
     }
 
@@ -1626,8 +1639,8 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
     }
 
     // Persist symmetrically resolved effective history limits (more generous wins, -1 unlimited beats finite)
-    // so synced peers converge on one shared limit pair instead of undoing each other's trimming.
-    if (context.m_sourceGroup == context.m_sourceRootGroup && context.m_targetGroup == context.m_targetRootGroup) {
+    // during sync merges so synced peers converge on one shared limit pair instead of undoing each other's trimming.
+    if (usesSymmetricHistoryLimits(context)) {
         const auto limits = effectiveHistoryLimits(context);
         if (targetMetadata->historyMaxItems() != limits.first) {
             changes << Change(Change::Type::Metadata, tr("Updated history max items"));

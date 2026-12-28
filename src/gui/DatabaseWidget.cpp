@@ -1469,7 +1469,7 @@ void DatabaseWidget::mergeDatabase(bool accepted)
         KeeShare::instance()->setSharingEnabled(m_db, false);
 #endif
 
-        auto* mergeDialog = new MergeDialog(srcDb, m_db, this);
+        QPointer<MergeDialog> mergeDialog = new MergeDialog(srcDb, m_db, this);
         connect(mergeDialog, &MergeDialog::databaseMerged, [this](bool changed) {
             if (changed) {
                 showMessage(tr("Successfully merged the selected database."), MessageWidget::Positive);
@@ -1478,9 +1478,14 @@ void DatabaseWidget::mergeDatabase(bool accepted)
                 showMessage(tr("No changes were made by the merge operation."), MessageWidget::Information);
             }
         });
-        connect(mergeDialog, &MergeDialog::finished, [this](int result) {
+        connect(mergeDialog, &MergeDialog::finished, [this, mergeDialog](int result) {
             if (result == QDialog::Rejected) {
-                showMessage(tr("Merge canceled, no changes were made."), MessageWidget::Information);
+                const QString mergeError = mergeDialog ? mergeDialog->errorMessage() : QString();
+                if (!mergeError.isEmpty()) {
+                    showMessage(tr("Unable to merge databases: %1").arg(mergeError), MessageWidget::Error);
+                } else {
+                    showMessage(tr("Merge canceled, no changes were made."), MessageWidget::Information);
+                }
             }
 #ifdef WITH_XC_KEESHARE
             KeeShare::instance()->setSharingEnabled(m_db, true);
@@ -1527,6 +1532,8 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
     emit updateSyncProgress(50, tr("Syncing..."));
     Merger firstMerge(m_db.data(), otherDb.data());
     Merger secondMerge(otherDb.data(), m_db.data());
+    firstMerge.setSyncMerge(true);
+    secondMerge.setSyncMerge(true);
     auto firstChanges = firstMerge.merge();
     if (firstMerge.hasError()) {
         error = tr("Error while syncing database %1: %2").arg(otherDb->filePath(), firstMerge.lastError());

@@ -333,6 +333,11 @@ void DatabaseTabWidget::importFile()
                 Merger merger(db.data(), newDb.data());
                 merger.setSkipDatabaseCustomData(true);
                 merger.merge();
+                if (merger.hasError()) {
+                    MessageBox::warning(
+                        this, tr("Import failed"), tr("Unable to import database: %1").arg(merger.lastError()));
+                    return;
+                }
                 // Transfer the root group data
                 newDb->rootGroup()->setName(db->rootGroup()->name());
                 newDb->rootGroup()->setNotes(db->rootGroup()->notes());

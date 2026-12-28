@@ -869,6 +869,8 @@ namespace ClassicBridge
 
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
+            localToRemote.setSyncMerge(true);
+            remoteToLocal.setSyncMerge(true);
             if (db->rootGroup()->mergeMode() == Group::Synchronize) {
                 localToRemote.setForcedMergeMode(Group::Synchronize);
             }
@@ -1051,8 +1053,15 @@ namespace ClassicBridge
         });
 
         const int mergeRc = mergeDialog->exec();
+        const QString mergeError = mergeDialog ? mergeDialog->errorMessage() : QString();
         if (mergeDialog) {
             mergeDialog->close();
+        }
+        if (!mergeError.isEmpty()) {
+            if (message) {
+                *message = QObject::tr("Unable to merge databases: %1").arg(mergeError);
+            }
+            return false;
         }
         if (!db->isInitialized() || (mergeRc != QDialog::Accepted && !mergeCompleted)) {
             return false;

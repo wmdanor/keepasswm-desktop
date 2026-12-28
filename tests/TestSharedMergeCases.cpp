@@ -648,6 +648,7 @@ void TestSharedMergeCases::testTwoDeviceCases()
         auto remoteDb = buildDatabase(limitsRemote, remoteEntries, delRemote);
         {
             Merger merger(remoteDb.get(), localDb.get());
+            merger.setSyncMerge(true);
             merger.merge();
             if (merger.hasError()) {
                 diffs.append(QStringLiteral("forward merge error: %1").arg(merger.lastError()));
@@ -663,6 +664,7 @@ void TestSharedMergeCases::testTwoDeviceCases()
         auto remoteDb2 = buildDatabase(limitsRemote, remoteEntries, delRemote);
         {
             Merger merger(localDb2.get(), remoteDb2.get());
+            merger.setSyncMerge(true);
             merger.merge();
             if (merger.hasError()) {
                 diffs.append(QStringLiteral("reverse merge error: %1").arg(merger.lastError()));
@@ -680,6 +682,7 @@ void TestSharedMergeCases::testTwoDeviceCases()
             auto settledA = cloneDatabase(localDb.get());
             const QString beforeA = databaseStateSignature(settledA.get());
             Merger settleA(origA.get(), settledA.get());
+            settleA.setSyncMerge(true);
             settleA.merge();
             if (settleA.hasError()) {
                 diffs.append(QStringLiteral("settleA merge error: %1").arg(settleA.lastError()));
@@ -692,6 +695,7 @@ void TestSharedMergeCases::testTwoDeviceCases()
             auto settledB = cloneDatabase(localDb.get());
             const QString beforeB = databaseStateSignature(settledB.get());
             Merger settleB(origB.get(), settledB.get());
+            settleB.setSyncMerge(true);
             settleB.merge();
             if (settleB.hasError()) {
                 diffs.append(QStringLiteral("settleB merge error: %1").arg(settleB.lastError()));
@@ -770,6 +774,7 @@ void TestSharedMergeCases::testThreeDeviceCases()
                 auto rightSnapshot = cloneDatabase(dbs.at(right).get());
                 {
                     Merger m1(rightSnapshot.get(), dbs.at(left).get());
+                    m1.setSyncMerge(true);
                     m1.merge();
                     if (m1.hasError()) {
                         diffs.append(QStringLiteral("order %1 m1 error: %2").arg(ordName, m1.lastError()));
@@ -778,6 +783,7 @@ void TestSharedMergeCases::testThreeDeviceCases()
                 auto leftSnapshot = cloneDatabase(dbs.at(left).get());
                 {
                     Merger m2(leftSnapshot.get(), dbs.at(right).get());
+                    m2.setSyncMerge(true);
                     m2.merge();
                     if (m2.hasError()) {
                         diffs.append(QStringLiteral("order %1 m2 error: %2").arg(ordName, m2.lastError()));
@@ -1016,6 +1022,7 @@ void TestSharedMergeCases::testMinTimeClampBoundAndOneSidedNormalization()
         auto dbGenerous = makeNestedDb(3, QStringLiteral("older"), 1766700200, {});
 
         Merger mergeIntoTight(dbGenerous.get(), dbTight.get());
+        mergeIntoTight.setSyncMerge(true);
         mergeIntoTight.merge();
         QVERIFY(!mergeIntoTight.hasError());
         QCOMPARE(dbTight->metadata()->historyMaxItems(), 3);
@@ -1120,6 +1127,80 @@ void TestSharedMergeCases::testMinTimeClampBoundAndOneSidedNormalization()
         QVERIFY(m.hasError());
         QVERIFY(changes.isEmpty());
         QCOMPARE(databaseStateSignature(dbLocal.get()), beforeLocal);
+    }
+
+    // 9. M1 regression: in default KeepNewer mode with history disabled (0 / 0), a newer cloned source entry
+    //    must not retain its pre-existing history items in targetDb.
+    {
+        QJsonObject limits;
+        limits.insert(QStringLiteral("history_max_items"), 0);
+        limits.insert(QStringLiteral("history_max_size"), 0);
+
+        QJsonObject histContent;
+        histContent.insert(QStringLiteral("password"), QStringLiteral("oldpw"));
+        QJsonObject histItem;
+        histItem.insert(QStringLiteral("time"), 900);
+        histItem.insert(QStringLiteral("content"), histContent);
+        QJsonArray histArr;
+        histArr.append(histItem);
+
+        auto dbTarget = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("older"), 1000)}}, {});
+        auto dbSource = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("newer"), 2000, histArr)}}, {});
+        dbTarget->rootGroup()->setMergeMode(Group::KeepNewer);
+        dbSource->rootGroup()->setMergeMode(Group::KeepNewer);
+
+        Merger m(dbSource.get(), dbTarget.get());
+        m.merge();
+        QVERIFY(!m.hasError());
+        const Entry* merged = dbTarget->rootGroup()->findEntryByUuid(parseUuidHex(entryId));
+        QVERIFY(merged != nullptr);
+        QCOMPARE(merged->title(), QStringLiteral("newer"));
+        QCOMPARE(merged->historyItems().size(), 0);
+    }
+
+    // 10. L1 regression: non-sync merges (m_syncMerge == false) must not overwrite target history limits in
+    //     either KeepNewer or Synchronize mode.
+    for (Group::MergeMode mode : {Group::KeepNewer, Group::Synchronize}) {
+        QJsonObject targetLimits;
+        targetLimits.insert(QStringLiteral("history_max_items"), 0);
+        targetLimits.insert(QStringLiteral("history_max_size"), 1000);
+        QJsonObject sourceLimits;
+        sourceLimits.insert(QStringLiteral("history_max_items"), -1);
+        sourceLimits.insert(QStringLiteral("history_max_size"), -1);
+
+        auto dbTarget = buildDatabase(targetLimits, {{entryId, makeSide(QStringLiteral("t"), 1000)}}, {});
+        auto dbSource = buildDatabase(sourceLimits, {{entryId, makeSide(QStringLiteral("s"), 2000)}}, {});
+        dbTarget->rootGroup()->setMergeMode(mode);
+        dbSource->rootGroup()->setMergeMode(mode);
+
+        Merger m(dbSource.get(), dbTarget.get());
+        m.merge();
+        QVERIFY(!m.hasError());
+        QCOMPARE(dbTarget->metadata()->historyMaxItems(), 0);
+        QCOMPARE(dbTarget->metadata()->historyMaxSize(), 1000);
+    }
+
+    // 11. L1 regression: explicit sync merges (setSyncMerge(true)) adopt symmetric effective limits even in
+    //     default KeepNewer mode.
+    {
+        QJsonObject targetLimits;
+        targetLimits.insert(QStringLiteral("history_max_items"), 0);
+        targetLimits.insert(QStringLiteral("history_max_size"), 1000);
+        QJsonObject sourceLimits;
+        sourceLimits.insert(QStringLiteral("history_max_items"), -1);
+        sourceLimits.insert(QStringLiteral("history_max_size"), -1);
+
+        auto dbTarget = buildDatabase(targetLimits, {{entryId, makeSide(QStringLiteral("t"), 1000)}}, {});
+        auto dbSource = buildDatabase(sourceLimits, {{entryId, makeSide(QStringLiteral("s"), 2000)}}, {});
+        dbTarget->rootGroup()->setMergeMode(Group::KeepNewer);
+        dbSource->rootGroup()->setMergeMode(Group::KeepNewer);
+
+        Merger m(dbSource.get(), dbTarget.get());
+        m.setSyncMerge(true);
+        m.merge();
+        QVERIFY(!m.hasError());
+        QCOMPARE(dbTarget->metadata()->historyMaxItems(), -1);
+        QCOMPARE(dbTarget->metadata()->historyMaxSize(), -1);
     }
 }
 

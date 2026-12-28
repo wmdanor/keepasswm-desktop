@@ -1799,6 +1799,76 @@ void TestCli::testMerge()
     execCmd(mergeCmd, {"merge", "-q", sourceFile.fileName(), sourceFile.fileName()});
     QCOMPARE(m_stderr->readAll(), QByteArray());
     QCOMPARE(m_stdout->readAll(), QByteArray());
+
+    // Aborted merge (MIN_TIME conflict) must fail closed with non-zero exit code, stderr message, and untouched target.
+    {
+        const QDateTime minTime = QDateTime::fromSecsSinceEpoch(-62135596800LL, Qt::UTC);
+        const QDateTime newerTime = QDateTime::fromSecsSinceEpoch(1766700200LL, Qt::UTC);
+        const QUuid conflictUuid = QUuid::createUuid();
+        const QUuid unrelatedUuid = QUuid::createUuid();
+
+        auto makeDbWithEntries =
+            [&](const QString& conflictPassword, const QString& unrelatedPassword, const QDateTime& unrelatedTime) {
+                auto testDb = readDatabase();
+                testDb->metadata()->setHistoryMaxItems(2);
+                testDb->metadata()->setHistoryMaxSize(-1);
+
+                auto* conflictEntry = new Entry();
+                conflictEntry->setUpdateTimeinfo(false);
+                conflictEntry->setUuid(conflictUuid);
+                conflictEntry->setTitle(QStringLiteral("MinTimeEntry"));
+                conflictEntry->setPassword(conflictPassword);
+                TimeInfo conflictTimeInfo = conflictEntry->timeInfo();
+                conflictTimeInfo.setLastModificationTime(minTime);
+                conflictEntry->setTimeInfo(conflictTimeInfo);
+                conflictEntry->setGroup(testDb->rootGroup());
+
+                auto* unrelatedEntry = new Entry();
+                unrelatedEntry->setUpdateTimeinfo(false);
+                unrelatedEntry->setUuid(unrelatedUuid);
+                unrelatedEntry->setTitle(QStringLiteral("UnrelatedEntry"));
+                unrelatedEntry->setPassword(unrelatedPassword);
+                TimeInfo unrelatedTimeInfo = unrelatedEntry->timeInfo();
+                unrelatedTimeInfo.setLastModificationTime(unrelatedTime);
+                unrelatedEntry->setTimeInfo(unrelatedTimeInfo);
+                unrelatedEntry->setGroup(testDb->rootGroup());
+
+                return testDb;
+            };
+
+        auto targetDb = makeDbWithEntries(QStringLiteral("pw-target"),
+                                          QStringLiteral("old-unrelated"),
+                                          QDateTime::fromSecsSinceEpoch(1766700100LL, Qt::UTC));
+        auto sourceDb = makeDbWithEntries(QStringLiteral("pw-source"), QStringLiteral("new-unrelated"), newerTime);
+
+        TemporaryFile badTargetFile;
+        badTargetFile.open();
+        badTargetFile.close();
+        TemporaryFile badSourceFile;
+        badSourceFile.open();
+        badSourceFile.close();
+        QVERIFY(targetDb->saveAs(badTargetFile.fileName()));
+        QVERIFY(sourceDb->saveAs(badSourceFile.fileName()));
+
+        QFile beforeFile(badTargetFile.fileName());
+        QVERIFY(beforeFile.open(QIODevice::ReadOnly));
+        const QByteArray targetBytesBefore = beforeFile.readAll();
+        beforeFile.close();
+
+        setInput("a");
+        const int rc = execCmd(mergeCmd, {"merge", "-s", badTargetFile.fileName(), badSourceFile.fileName()});
+        m_stderr->readLine(); // Skip password prompt
+        const QByteArray errOut = m_stderr->readAll();
+        const QByteArray stdOut = m_stdout->readAll();
+        QCOMPARE(rc, EXIT_FAILURE);
+        QVERIFY2(errOut.contains("Error while merging databases"), qPrintable(errOut));
+        QVERIFY2(!stdOut.contains("not modified"), qPrintable(stdOut));
+
+        QFile afterFile(badTargetFile.fileName());
+        QVERIFY(afterFile.open(QIODevice::ReadOnly));
+        QCOMPARE(afterFile.readAll(), targetBytesBefore);
+        afterFile.close();
+    }
 }
 
 void TestCli::testMergeWithKeys()
