@@ -91,6 +91,26 @@ private:
         QPointer<Group> m_targetGroup;
     };
 
+    struct PlacedHistoryItem
+    {
+        qint64 assignedTime = 0;
+        QByteArray digest;
+        const Entry* sourceEntry = nullptr;
+    };
+
+    bool validateHistoryBounds(const MergeContext& context);
+    bool planMergedHistory(const Entry* sourceEntry,
+                           const Entry* targetEntry,
+                           Group::MergeMode mergeMethod,
+                           int maxItems,
+                           int maxSize,
+                           const QByteArray& precomputedTargetDigest,
+                           quint64 precomputedTargetSize,
+                           const QByteArray& precomputedSourceDigest,
+                           quint64 precomputedSourceSize,
+                           bool targetIsLocalSide,
+                           QList<PlacedHistoryItem>& keptOut,
+                           bool& changedOut);
     ChangeList mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QSet<QUuid>& addedEntries);
     ChangeList normalizeTargetOnlyHistories(const MergeContext& context,
                                             const QSet<QUuid>& resolvedEntries,

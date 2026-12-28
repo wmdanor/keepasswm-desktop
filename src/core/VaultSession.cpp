@@ -4497,6 +4497,12 @@ VaultSession::ReloadStatus VaultSession::reload(bool mergeLocalChanges, QString*
     if (mergeLocalChanges) {
         Merger merger(m_database.data(), newDb.data());
         merger.merge();
+        if (merger.hasError()) {
+            if (m_database) {
+                m_database->markAsModified();
+            }
+            return ReloadStatus::Error;
+        }
     }
 
     m_database = std::move(newDb);

@@ -1527,7 +1527,17 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
     emit updateSyncProgress(50, tr("Syncing..."));
     Merger firstMerge(m_db.data(), otherDb.data());
     Merger secondMerge(otherDb.data(), m_db.data());
-    auto changeList = firstMerge.merge() + secondMerge.merge();
+    auto firstChanges = firstMerge.merge();
+    if (firstMerge.hasError()) {
+        error = tr("Error while syncing database %1: %2").arg(otherDb->filePath(), firstMerge.lastError());
+        return false;
+    }
+    auto secondChanges = secondMerge.merge();
+    if (secondMerge.hasError()) {
+        error = tr("Error while syncing database %1: %2").arg(m_db->filePath(), secondMerge.lastError());
+        return false;
+    }
+    auto changeList = firstChanges + secondChanges;
 
     if (!changeList.isEmpty()) {
         // Save synced databases

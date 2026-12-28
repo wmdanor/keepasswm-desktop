@@ -1023,6 +1023,104 @@ void TestSharedMergeCases::testMinTimeClampBoundAndOneSidedNormalization()
         QVERIFY(merged != nullptr);
         QCOMPARE(merged->historyItems().size(), 3);
     }
+
+    // 6. Multi-entry atomic abort: earlier valid entry edit and deletion must NOT mutate targetDb when a later
+    //    entry hits a MIN_TIME bound error.
+    {
+        QJsonObject limits;
+        limits.insert(QStringLiteral("history_max_items"), 2);
+        limits.insert(QStringLiteral("history_max_size"), -1);
+
+        const QString okId = QStringLiteral("11111111111111111111111111111111");
+        const QString delId = QStringLiteral("22222222222222222222222222222222");
+        const QString badId = QStringLiteral("33333333333333333333333333333333");
+
+        QJsonObject delObj;
+        delObj.insert(QStringLiteral("id"), delId);
+        delObj.insert(QStringLiteral("time"), 1766700500);
+        QJsonArray delRemote;
+        delRemote.append(delObj);
+
+        auto dbLocal = buildDatabase(limits,
+                                     {{okId, makeSide(QStringLiteral("old-ok"), 1766700100)},
+                                      {delId, makeSide(QStringLiteral("would-be-deleted"), 1766700100)},
+                                      {badId, makeSide(QStringLiteral("epoch-local"), minTime)}},
+                                     {});
+        auto dbRemote = buildDatabase(limits,
+                                      {{okId, makeSide(QStringLiteral("new-ok"), 1766700200)},
+                                       {badId, makeSide(QStringLiteral("epoch-remote"), minTime)}},
+                                      delRemote);
+        const QString beforeLocal = databaseStateSignature(dbLocal.get());
+
+        Merger m(dbRemote.get(), dbLocal.get());
+        const auto changes = m.merge();
+        QVERIFY(m.hasError());
+        QVERIFY(changes.isEmpty());
+        QCOMPARE(databaseStateSignature(dbLocal.get()), beforeLocal);
+    }
+
+    // 7. Source-only (added) entry with MIN_TIME history clamp violation must fail in BOTH dryRun and real merge
+    //    without mutating targetDb.
+    {
+        QJsonObject limits;
+        limits.insert(QStringLiteral("history_max_items"), 2);
+        limits.insert(QStringLiteral("history_max_size"), -1);
+
+        const QString okId = QStringLiteral("11111111111111111111111111111111");
+        const QString addedBadId = QStringLiteral("44444444444444444444444444444444");
+
+        QJsonObject histContent;
+        histContent.insert(QStringLiteral("title"), QStringLiteral("hist-at-min"));
+        QJsonObject histItem;
+        histItem.insert(QStringLiteral("time"), minTime);
+        histItem.insert(QStringLiteral("content"), histContent);
+        QJsonArray histArr;
+        histArr.append(histItem);
+
+        auto dbLocal = buildDatabase(limits, {{okId, makeSide(QStringLiteral("old-ok"), 1766700100)}}, {});
+        auto dbRemote = buildDatabase(limits,
+                                      {{okId, makeSide(QStringLiteral("new-ok"), 1766700200)},
+                                       {addedBadId, makeSide(QStringLiteral("cur-at-min"), minTime, histArr)}},
+                                      {});
+        const QString beforeLocal = databaseStateSignature(dbLocal.get());
+
+        Merger dryMerger(dbRemote.get(), dbLocal.get());
+        const auto dryChanges = dryMerger.merge(/*dryRun=*/true);
+        QVERIFY(dryMerger.hasError());
+        QVERIFY(dryChanges.isEmpty());
+        QCOMPARE(databaseStateSignature(dbLocal.get()), beforeLocal);
+
+        Merger realMerger(dbRemote.get(), dbLocal.get());
+        const auto realChanges = realMerger.merge(/*dryRun=*/false);
+        QVERIFY(realMerger.hasError());
+        QVERIFY(realChanges.isEmpty());
+        QCOMPARE(databaseStateSignature(dbLocal.get()), beforeLocal);
+    }
+
+    // 8. Standalone history item with timestamp strictly below MIN_TIME must be rejected without mutation.
+    {
+        QJsonObject limits;
+        limits.insert(QStringLiteral("history_max_items"), 2);
+        limits.insert(QStringLiteral("history_max_size"), -1);
+
+        QJsonObject histContent;
+        histContent.insert(QStringLiteral("title"), QStringLiteral("before-min"));
+        QJsonObject histItem;
+        histItem.insert(QStringLiteral("time"), minTime - 10);
+        histItem.insert(QStringLiteral("content"), histContent);
+        QJsonArray histArr;
+        histArr.append(histItem);
+
+        auto dbLocal = buildDatabase(limits, {{entryId, makeSide(QStringLiteral("cur"), 1766700100, histArr)}}, {});
+        auto dbRemote = buildDatabase(limits, {}, {});
+        const QString beforeLocal = databaseStateSignature(dbLocal.get());
+
+        Merger m(dbRemote.get(), dbLocal.get());
+        const auto changes = m.merge();
+        QVERIFY(m.hasError());
+        QVERIFY(changes.isEmpty());
+        QCOMPARE(databaseStateSignature(dbLocal.get()), beforeLocal);
+    }
 }
 
 QTEST_GUILESS_MAIN(TestSharedMergeCases)

@@ -74,17 +74,17 @@ namespace
     QByteArray normalizeCanonicalUtf8(const QString& text)
     {
         QByteArray utf8 = text.toUtf8();
-        const int len = utf8.size();
+        const qsizetype len = utf8.size();
         const auto* data = reinterpret_cast<const unsigned char*>(utf8.constData());
 
         bool needsNormalization = false;
-        for (int i = 0; i < len; ++i) {
+        for (qsizetype i = 0; i < len; ++i) {
             const unsigned char b = data[i];
             if (b < 0x20 && b != '\t' && b != '\n') {
                 needsNormalization = true;
                 break;
             }
-            if (b == 0xEF && i + 2 < len && data[i + 1] == 0xBF && (data[i + 2] == 0xBE || data[i + 2] == 0xBF)) {
+            if (b == 0xEF && len - i > 2 && data[i + 1] == 0xBF && (data[i + 2] == 0xBE || data[i + 2] == 0xBF)) {
                 needsNormalization = true;
                 break;
             }
@@ -96,12 +96,12 @@ namespace
         QByteArray normalized;
         normalized.reserve(len);
         bool pendingCr = false;
-        for (int i = 0; i < len; ++i) {
+        for (qsizetype i = 0; i < len; ++i) {
             const unsigned char b = data[i];
             if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') {
                 continue;
             }
-            if (b == 0xEF && i + 2 < len && data[i + 1] == 0xBF && (data[i + 2] == 0xBE || data[i + 2] == 0xBF)) {
+            if (b == 0xEF && len - i > 2 && data[i + 1] == 0xBF && (data[i + 2] == 0xBE || data[i + 2] == 0xBF)) {
                 i += 2;
                 continue;
             }
@@ -602,10 +602,192 @@ QPair<int, int> Merger::effectiveHistoryLimits(const MergeContext& context) cons
             resolveEffectiveHistoryLimit(targetMaxSize, sourceMeta->historyMaxSize())};
 }
 
+bool Merger::validateHistoryBounds(const MergeContext& context)
+{
+    if (!context.m_sourceGroup || !context.m_targetGroup || !context.m_targetRootGroup) {
+        return true;
+    }
+    const auto limits = effectiveHistoryLimits(context);
+    if (limits.first == 0) {
+        // Section 6.3 Step 2 fast path returns before timestamp clamping.
+        return true;
+    }
+
+    const Group::MergeMode rootMergeMode = (m_mode == Group::Default) ? context.m_targetGroup->mergeMode() : m_mode;
+
+    QHash<QUuid, qint64> mergedDeletionSecs;
+    if (rootMergeMode == Group::Synchronize && context.m_targetDb && context.m_sourceDb) {
+        auto recordDeletions = [&mergedDeletionSecs](const QList<DeletedObject>& list) {
+            for (const auto& obj : list) {
+                const QDateTime dt = Clock::serialized(obj.deletionTime);
+                if (!dt.isValid()) {
+                    continue;
+                }
+                const qint64 sec = dt.toUTC().toSecsSinceEpoch();
+                auto it = mergedDeletionSecs.find(obj.uuid);
+                if (it == mergedDeletionSecs.end() || sec > it.value()) {
+                    mergedDeletionSecs.insert(obj.uuid, sec);
+                }
+            }
+        };
+        recordDeletions(context.m_targetDb->deletedObjects());
+        recordDeletions(context.m_sourceDb->deletedObjects());
+    }
+
+    auto willBeDeleted = [&](const Entry* entry) {
+        if (rootMergeMode != Group::Synchronize || !entry) {
+            return false;
+        }
+        auto it = mergedDeletionSecs.constFind(entry->uuid());
+        if (it == mergedDeletionSecs.constEnd()) {
+            return false;
+        }
+        const QDateTime dt = Clock::serialized(entry->timeInfo().lastModificationTime());
+        return dt.isValid() && dt.toUTC().toSecsSinceEpoch() < it.value();
+    };
+
+    // Fast mathematical bound: an entry with at most N history candidates can only hit KpwmMinTime
+    // if its current timestamp or at least one candidate timestamp is <= KpwmMinTime + N.
+    auto entryNeedsExactCheck = [](const Entry* a, const Entry* b) {
+        const qint64 maxCandidates =
+            static_cast<qint64>((a ? a->historyItems().size() : 0) + (b ? b->historyItems().size() : 0) + 1);
+        const qint64 safeThreshold = KpwmMinTime + maxCandidates;
+        auto hasNearMinTime = [safeThreshold](const Entry* e) {
+            if (!e) {
+                return false;
+            }
+            const QDateTime curDt = Clock::serialized(e->timeInfo().lastModificationTime());
+            if (curDt.isValid() && curDt.toUTC().toSecsSinceEpoch() <= safeThreshold) {
+                return true;
+            }
+            for (const Entry* h : e->historyItems()) {
+                const QDateTime hDt = Clock::serialized(h->timeInfo().lastModificationTime());
+                if (hDt.isValid() && hDt.toUTC().toSecsSinceEpoch() <= safeThreshold) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        return hasNearMinTime(a) || hasNearMinTime(b);
+    };
+
+    QSet<QUuid> sourceUuids;
+    const QList<Entry*> sourceEntries = context.m_sourceGroup->entriesRecursive(false);
+    for (const Entry* sourceEntry : sourceEntries) {
+        if (!sourceEntry) {
+            continue;
+        }
+        sourceUuids.insert(sourceEntry->uuid());
+        const Entry* targetEntry = context.m_targetRootGroup->findEntryByUuid(sourceEntry->uuid());
+        if (targetEntry) {
+            if (!entryNeedsExactCheck(sourceEntry, targetEntry)) {
+                continue;
+            }
+            int comparison = compare(targetEntry->timeInfo().lastModificationTime(),
+                                     sourceEntry->timeInfo().lastModificationTime(),
+                                     CompareItemIgnoreMilliseconds);
+            const EntryCanonicalFingerprint targetFp =
+                computeEntryCanonicalFingerprint(targetEntry, /*computeDigest=*/true);
+            const EntryCanonicalFingerprint sourceFp =
+                computeEntryCanonicalFingerprint(sourceEntry, /*computeDigest=*/true);
+            if (comparison == 0) {
+                comparison = compareBytesUnsigned(targetFp.digest, sourceFp.digest);
+            }
+            Group::MergeMode entryMergeMode = m_mode;
+            if (entryMergeMode == Group::Default && targetEntry->group()) {
+                entryMergeMode = targetEntry->group()->mergeMode();
+            }
+            QList<PlacedHistoryItem> kept;
+            bool changed = false;
+            const bool ok = (comparison < 0) ? planMergedHistory(targetEntry,
+                                                                 sourceEntry,
+                                                                 entryMergeMode,
+                                                                 limits.first,
+                                                                 limits.second,
+                                                                 sourceFp.digest,
+                                                                 sourceFp.size,
+                                                                 targetFp.digest,
+                                                                 targetFp.size,
+                                                                 /*targetIsLocalSide=*/false,
+                                                                 kept,
+                                                                 changed)
+                                             : planMergedHistory(sourceEntry,
+                                                                 targetEntry,
+                                                                 entryMergeMode,
+                                                                 limits.first,
+                                                                 limits.second,
+                                                                 targetFp.digest,
+                                                                 targetFp.size,
+                                                                 sourceFp.digest,
+                                                                 sourceFp.size,
+                                                                 /*targetIsLocalSide=*/true,
+                                                                 kept,
+                                                                 changed);
+            if (!ok) {
+                return false;
+            }
+        } else if (rootMergeMode == Group::Synchronize && !sourceEntry->historyItems().isEmpty()
+                   && !willBeDeleted(sourceEntry) && entryNeedsExactCheck(sourceEntry, nullptr)) {
+            QList<PlacedHistoryItem> kept;
+            bool changed = false;
+            if (!planMergedHistory(nullptr,
+                                   sourceEntry,
+                                   rootMergeMode,
+                                   limits.first,
+                                   limits.second,
+                                   {},
+                                   0,
+                                   {},
+                                   0,
+                                   /*targetIsLocalSide=*/false,
+                                   kept,
+                                   changed)) {
+                return false;
+            }
+        }
+    }
+
+    if (rootMergeMode == Group::Synchronize) {
+        const QList<Entry*> targetEntries = context.m_targetGroup->entriesRecursive(false);
+        for (const Entry* entry : targetEntries) {
+            if (!entry || sourceUuids.contains(entry->uuid()) || entry->historyItems().isEmpty() || willBeDeleted(entry)
+                || !entryNeedsExactCheck(entry, nullptr)) {
+                continue;
+            }
+            QList<PlacedHistoryItem> kept;
+            bool changed = false;
+            if (!planMergedHistory(nullptr,
+                                   entry,
+                                   rootMergeMode,
+                                   limits.first,
+                                   limits.second,
+                                   {},
+                                   0,
+                                   {},
+                                   0,
+                                   /*targetIsLocalSide=*/true,
+                                   kept,
+                                   changed)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 Merger::ChangeList Merger::merge(bool dryRun)
 {
     m_dryRun = dryRun;
     m_lastError.clear();
+
+    // Pre-validate MIN_TIME history bounds read-only before mutating any entry, deletion,
+    // or metadata so a bound failure always leaves targetDb completely untouched.
+    if (!validateHistoryBounds(m_context)) {
+        m_dryRun = false;
+        return {};
+    }
+
     // Order of merge steps is important - it is possible that we
     // create some items before deleting them afterwards
     ChangeList changes;
@@ -726,8 +908,11 @@ Merger::ChangeList Merger::normalizeTargetOnlyHistories(const MergeContext& cont
                                                         const QSet<QUuid>& addedEntries)
 {
     ChangeList changes;
+    if (!context.m_targetGroup) {
+        return changes;
+    }
     Group::MergeMode mergeMode = m_mode == Group::Default ? context.m_targetGroup->mergeMode() : m_mode;
-    if (mergeMode != Group::Synchronize || !context.m_targetGroup) {
+    if (mergeMode != Group::Synchronize) {
         return changes;
     }
 
@@ -1014,44 +1199,35 @@ Merger::resolveEntryConflict(const MergeContext& context, const Entry* sourceEnt
     return resolveEntryConflict_MergeHistories(context, sourceEntry, targetEntry, mergeMode);
 }
 
-bool Merger::mergeHistory(const Entry* sourceEntry,
-                          Entry* targetEntry,
-                          Group::MergeMode mergeMethod,
-                          int maxItems,
-                          int maxSize,
-                          const QByteArray& precomputedTargetDigest,
-                          quint64 precomputedTargetSize,
-                          const QByteArray& precomputedSourceDigest,
-                          quint64 precomputedSourceSize,
-                          bool targetIsLocalSide)
+bool Merger::planMergedHistory(const Entry* sourceEntry,
+                               const Entry* targetEntry,
+                               Group::MergeMode mergeMethod,
+                               int maxItems,
+                               int maxSize,
+                               const QByteArray& precomputedTargetDigest,
+                               quint64 precomputedTargetSize,
+                               const QByteArray& precomputedSourceDigest,
+                               quint64 precomputedSourceSize,
+                               bool targetIsLocalSide,
+                               QList<PlacedHistoryItem>& keptOut,
+                               bool& changedOut)
 {
+    keptOut.clear();
+    changedOut = false;
     if (!targetEntry) {
-        return false;
+        return true;
     }
 
     const int normMaxItems = maxItems < 0 ? -1 : maxItems;
     const int normMaxSize = maxSize < 0 ? -1 : maxSize;
-    const auto targetHistoryItems = targetEntry->historyItems();
+    const auto& targetHistoryItems = targetEntry->historyItems();
 
     // Section 6.3 Step 2: Fast path for history_max_items == 0.
     // Returns before timestamp clamping so MIN_TIME entries succeed with empty history.
     // Scope truncation of pre-existing history items to Group::Synchronize so non-sync
     // KeePassXC merge modes retain upstream untouched-entry behavior.
     if (normMaxItems == 0) {
-        if (mergeMethod != Group::Synchronize || targetHistoryItems.isEmpty()) {
-            return false;
-        }
-        if (!m_dryRun) {
-            const TimeInfo timeInfo = targetEntry->timeInfo();
-            const bool blockedSignals = targetEntry->blockSignals(true);
-            const bool updateTimeInfo = targetEntry->canUpdateTimeinfo();
-            targetEntry->setUpdateTimeinfo(false);
-            targetEntry->removeHistoryItems(targetHistoryItems);
-            targetEntry->blockSignals(blockedSignals);
-            targetEntry->setUpdateTimeinfo(updateTimeInfo);
-            Q_ASSERT(timeInfo == targetEntry->timeInfo());
-            Q_UNUSED(timeInfo);
-        }
+        changedOut = (mergeMethod == Group::Synchronize && !targetHistoryItems.isEmpty());
         return true;
     }
 
@@ -1091,6 +1267,10 @@ bool Merger::mergeHistory(const Entry* sourceEntry,
                                int historyIndex) -> bool {
         const QDateTime itemTimeDt = Clock::serialized(item->timeInfo().lastModificationTime());
         qint64 effectiveSec = itemTimeDt.isValid() ? itemTimeDt.toUTC().toSecsSinceEpoch() : 0;
+        if (effectiveSec < KpwmMinTime) {
+            m_lastError = tr("History timestamp is below MIN_TIME.");
+            return false;
+        }
         if (hasWinnerTime && effectiveSec >= winnerTimeSec) {
             if (winnerTimeSec <= KpwmMinTime) {
                 m_lastError = tr("Cannot clamp history timestamp strictly below MIN_TIME.");
@@ -1137,7 +1317,7 @@ bool Merger::mergeHistory(const Entry* sourceEntry,
     }
 
     if (sourceEntry) {
-        const auto sourceHistoryItems = sourceEntry->historyItems();
+        const auto& sourceHistoryItems = sourceEntry->historyItems();
         for (int i = 0; i < sourceHistoryItems.size(); ++i) {
             const Entry* historyItem = sourceHistoryItems.at(i);
             const EntryCanonicalFingerprint fp = computeEntryCanonicalFingerprint(historyItem, /*computeDigest=*/true);
@@ -1173,20 +1353,13 @@ bool Merger::mergeHistory(const Entry* sourceEntry,
     };
     std::priority_queue<HistoryCandidate, std::vector<HistoryCandidate>, HeapLess> heap;
 
-    struct PlacedHistoryItem
-    {
-        qint64 assignedTime = 0;
-        QByteArray digest;
-        const Entry* sourceEntry = nullptr;
-    };
-    std::vector<PlacedHistoryItem> kept;
     quint64 usedSize = 0;
     bool hasCursorTime = false;
     qint64 cursorTime = 0;
     bool slotsExhausted = false;
     size_t candIdx = 0;
 
-    while (normMaxItems == -1 || static_cast<int>(kept.size()) < normMaxItems) {
+    while (normMaxItems == -1 || keptOut.size() < normMaxItems) {
         if (heap.empty()) {
             if (candIdx >= sortedCandidates.size()) {
                 break;
@@ -1221,7 +1394,7 @@ bool Merger::mergeHistory(const Entry* sourceEntry,
             m_lastError = tr("History timestamp placement exhausted MIN_TIME bound.");
             return false;
         }
-        kept.push_back({cursorTime, cand.digest, cand.entry});
+        keptOut.append({cursorTime, cand.digest, cand.entry});
         usedSize += cand.size;
         if (cursorTime <= KpwmMinTime) {
             slotsExhausted = true;
@@ -1229,26 +1402,61 @@ bool Merger::mergeHistory(const Entry* sourceEntry,
             --cursorTime;
         }
     }
-    std::reverse(kept.begin(), kept.end());
+    std::reverse(keptOut.begin(), keptOut.end());
 
-    bool changed = (static_cast<int>(kept.size()) != targetHistoryItems.size());
-    if (!changed) {
+    changedOut = (keptOut.size() != targetHistoryItems.size());
+    if (!changedOut) {
         for (int i = 0; i < targetHistoryItems.size(); ++i) {
-            if (targetHistorySecs.at(i) != kept[static_cast<size_t>(i)].assignedTime
-                || targetHistoryDigests.at(i) != kept[static_cast<size_t>(i)].digest) {
-                changed = true;
+            if (targetHistorySecs.at(i) != keptOut.at(i).assignedTime
+                || targetHistoryDigests.at(i) != keptOut.at(i).digest) {
+                changedOut = true;
                 break;
             }
         }
+    }
+    return true;
+}
+
+bool Merger::mergeHistory(const Entry* sourceEntry,
+                          Entry* targetEntry,
+                          Group::MergeMode mergeMethod,
+                          int maxItems,
+                          int maxSize,
+                          const QByteArray& precomputedTargetDigest,
+                          quint64 precomputedTargetSize,
+                          const QByteArray& precomputedSourceDigest,
+                          quint64 precomputedSourceSize,
+                          bool targetIsLocalSide)
+{
+    if (!targetEntry) {
+        return false;
+    }
+
+    QList<PlacedHistoryItem> kept;
+    bool changed = false;
+    if (!planMergedHistory(sourceEntry,
+                           targetEntry,
+                           mergeMethod,
+                           maxItems,
+                           maxSize,
+                           precomputedTargetDigest,
+                           precomputedTargetSize,
+                           precomputedSourceDigest,
+                           precomputedSourceSize,
+                           targetIsLocalSide,
+                           kept,
+                           changed)) {
+        return false;
     }
     if (!changed) {
         return false;
     }
     if (!m_dryRun) {
+        const auto targetHistoryItems = targetEntry->historyItems();
         // Clone kept items before removing targetHistoryItems because kept items may reference them.
         std::vector<std::unique_ptr<Entry>> clonedKept;
-        clonedKept.reserve(kept.size());
-        for (const PlacedHistoryItem& item : kept) {
+        clonedKept.reserve(static_cast<size_t>(kept.size()));
+        for (const PlacedHistoryItem& item : asConst(kept)) {
             std::unique_ptr<Entry> copy(item.sourceEntry->clone(Entry::CloneNoFlags));
             const QDateTime origDt = Clock::serialized(copy->timeInfo().lastModificationTime());
             const qint64 origSec = origDt.isValid() ? origDt.toUTC().toSecsSinceEpoch() : 0;
