@@ -376,7 +376,9 @@ void EntryEditorWidget::initUi(const QString& heading,
     titleBlock->setSpacing(2);
     titleBlock->addWidget(makeLabel(heading, headerPanel, QStringLiteral("entryTitle")));
     if (!subtitle.isEmpty()) {
-        titleBlock->addWidget(makeLabel(subtitle, headerPanel, QStringLiteral("infoText")));
+        auto* subtitleLabel = makeLabel(subtitle, headerPanel, QStringLiteral("infoText"));
+        subtitleLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        titleBlock->addWidget(subtitleLabel);
     }
     headerLayout->addLayout(titleBlock, 1);
 
@@ -436,6 +438,8 @@ void EntryEditorWidget::initUi(const QString& heading,
 
     m_groupCombo = new QComboBox(topFormHost);
     m_groupCombo->setObjectName(QStringLiteral("editorGroupCombo"));
+    m_groupCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_groupCombo->setMinimumContentsLength(12);
     QHash<QUuid, QString> pathById;
     for (const auto& group : groups) {
         if (group.isRecycleBin || group.isRecycled) {
@@ -463,6 +467,8 @@ void EntryEditorWidget::initUi(const QString& heading,
 
     m_templateCombo = new QComboBox(topFormHost);
     m_templateCombo->setObjectName(QStringLiteral("editorTemplateCombo"));
+    m_templateCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_templateCombo->setMinimumContentsLength(12);
     m_templateCombo->addItem(tr("Login (Default)"), QString());
     for (const auto& tmpl : m_templates) {
         m_templateCombo->addItem(tmpl.name, tmpl.id);
@@ -540,6 +546,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     auto* secretRow = new QHBoxLayout;
     m_totpSecret = new QLineEdit(m_totpDrawer);
     m_totpSecret->setObjectName(QStringLiteral("editorTotpSecret"));
+    m_totpSecret->setMinimumWidth(60);
     m_totpSecret->setEchoMode(QLineEdit::Password);
     m_totpSecret->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     m_totpSecret->setPlaceholderText(tr("Base32 secret or otpauth:// URI"));
@@ -566,28 +573,41 @@ void EntryEditorWidget::initUi(const QString& heading,
     totpForm->addRow(makeLabel(tr("Format"), m_totpDrawer, QStringLiteral("fieldLabel")), m_totpType);
 
     m_totpCustomGroup = new QWidget(m_totpDrawer);
-    auto* customRow = new QHBoxLayout(m_totpCustomGroup);
-    customRow->setContentsMargins(0, 0, 0, 0);
-    m_totpDigits = new QSpinBox(m_totpCustomGroup);
+    auto* customFlow = new FlowLayout(8, 6, m_totpCustomGroup);
+    customFlow->setContentsMargins(0, 0, 0, 0);
+
+    auto* digitsGroup = new QWidget(m_totpCustomGroup);
+    auto* digitsRow = new QHBoxLayout(digitsGroup);
+    digitsRow->setContentsMargins(0, 0, 0, 0);
+    digitsRow->setSpacing(6);
+    m_totpDigits = new QSpinBox(digitsGroup);
     m_totpDigits->setObjectName(QStringLiteral("editorTotpDigits"));
     m_totpDigits->setRange(1, 10);
     m_totpDigits->setValue(totp.configured ? static_cast<int>(totp.digits) : 6);
-    m_totpStep = new QSpinBox(m_totpCustomGroup);
+    digitsRow->addWidget(new QLabel(tr("Digits"), digitsGroup));
+    digitsRow->addWidget(m_totpDigits);
+
+    auto* periodGroup = new QWidget(m_totpCustomGroup);
+    auto* periodRow = new QHBoxLayout(periodGroup);
+    periodRow->setContentsMargins(0, 0, 0, 0);
+    periodRow->setSpacing(6);
+    m_totpStep = new QSpinBox(periodGroup);
     m_totpStep->setObjectName(QStringLiteral("editorTotpStep"));
     m_totpStep->setRange(1, 86400);
     m_totpStep->setValue(totp.configured ? static_cast<int>(totp.step) : 30);
     m_totpStep->setSuffix(tr(" s"));
+    periodRow->addWidget(new QLabel(tr("Period"), periodGroup));
+    periodRow->addWidget(m_totpStep);
+
     m_totpAlgorithm = new QComboBox(m_totpCustomGroup);
     m_totpAlgorithm->setObjectName(QStringLiteral("editorTotpAlgorithm"));
     m_totpAlgorithm->addItem(QStringLiteral("SHA-1"), 0);
     m_totpAlgorithm->addItem(QStringLiteral("SHA-256"), 1);
     m_totpAlgorithm->addItem(QStringLiteral("SHA-512"), 2);
-    customRow->addWidget(new QLabel(tr("Digits"), m_totpCustomGroup));
-    customRow->addWidget(m_totpDigits);
-    customRow->addWidget(new QLabel(tr("Period"), m_totpCustomGroup));
-    customRow->addWidget(m_totpStep);
-    customRow->addWidget(m_totpAlgorithm);
-    customRow->addStretch();
+
+    customFlow->addWidget(digitsGroup);
+    customFlow->addWidget(periodGroup);
+    customFlow->addWidget(m_totpAlgorithm);
     totpForm->addRow(makeLabel(tr("Custom"), m_totpDrawer, QStringLiteral("fieldLabel")), m_totpCustomGroup);
 
     m_totpUriHint =
@@ -652,15 +672,20 @@ void EntryEditorWidget::initUi(const QString& heading,
     bottomForm->addRow(makeLabel(tr("Tags"), bottomFormHost, QStringLiteral("fieldLabel")), tagsContainer);
 
     auto* expiryContainer = new QWidget(bottomFormHost);
-    auto* expiryRow = new QHBoxLayout(expiryContainer);
-    expiryRow->setContentsMargins(0, 0, 0, 0);
-    expiryRow->setSpacing(6);
+    auto* expiryFlow = new FlowLayout(6, 6, expiryContainer);
+    expiryFlow->setContentsMargins(0, 0, 0, 0);
+    expiryFlow->setSingleRowMode(FlowLayout::SingleRowMode::StretchFirst);
 
-    m_expiresCheck = new QCheckBox(tr("Expires"), expiryContainer);
+    auto* expiryDateHost = new QWidget(expiryContainer);
+    auto* expiryDateRow = new QHBoxLayout(expiryDateHost);
+    expiryDateRow->setContentsMargins(0, 0, 0, 0);
+    expiryDateRow->setSpacing(6);
+
+    m_expiresCheck = new QCheckBox(tr("Expires"), expiryDateHost);
     m_expiresCheck->setObjectName(QStringLiteral("editorExpiresCheck"));
     m_expiresCheck->setChecked(initialExpires);
 
-    m_expiryDateTime = new QDateTimeEdit(expiryContainer);
+    m_expiryDateTime = new QDateTimeEdit(expiryDateHost);
     m_expiryDateTime->setObjectName(QStringLiteral("editorExpiryDateTime"));
     m_expiryDateTime->setCalendarPopup(true);
     m_expiryDateTime->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm"));
@@ -669,21 +694,30 @@ void EntryEditorWidget::initUi(const QString& heading,
                                       : Clock::currentDateTime().addDays(90));
     m_expiryDateTime->setEnabled(initialExpires);
 
-    auto* preset30 = new QPushButton(tr("+30d"), expiryContainer);
+    expiryDateRow->addWidget(m_expiresCheck);
+    expiryDateRow->addWidget(m_expiryDateTime, 1);
+
+    auto* expiryPresetsHost = new QWidget(expiryContainer);
+    auto* expiryPresetsRow = new QHBoxLayout(expiryPresetsHost);
+    expiryPresetsRow->setContentsMargins(0, 0, 0, 0);
+    expiryPresetsRow->setSpacing(6);
+
+    auto* preset30 = new QPushButton(tr("+30d"), expiryPresetsHost);
     preset30->setObjectName(QStringLiteral("editorExpiryPreset30d"));
     preset30->setProperty("role", QStringLiteral("subtleAction"));
-    auto* preset90 = new QPushButton(tr("+90d"), expiryContainer);
+    auto* preset90 = new QPushButton(tr("+90d"), expiryPresetsHost);
     preset90->setObjectName(QStringLiteral("editorExpiryPreset90d"));
     preset90->setProperty("role", QStringLiteral("subtleAction"));
-    auto* preset1y = new QPushButton(tr("+1y"), expiryContainer);
+    auto* preset1y = new QPushButton(tr("+1y"), expiryPresetsHost);
     preset1y->setObjectName(QStringLiteral("editorExpiryPreset1y"));
     preset1y->setProperty("role", QStringLiteral("subtleAction"));
 
-    expiryRow->addWidget(m_expiresCheck);
-    expiryRow->addWidget(m_expiryDateTime, 1);
-    expiryRow->addWidget(preset30);
-    expiryRow->addWidget(preset90);
-    expiryRow->addWidget(preset1y);
+    expiryPresetsRow->addWidget(preset30);
+    expiryPresetsRow->addWidget(preset90);
+    expiryPresetsRow->addWidget(preset1y);
+
+    expiryFlow->addWidget(expiryDateHost);
+    expiryFlow->addWidget(expiryPresetsHost);
     bottomForm->addRow(makeLabel(tr("Expiration"), bottomFormHost, QStringLiteral("fieldLabel")), expiryContainer);
 
     connect(m_expiresCheck, &QCheckBox::toggled, this, [this](bool checked) {
@@ -820,8 +854,11 @@ void EntryEditorWidget::initUi(const QString& heading,
     assocInputRow->setSpacing(6);
     m_autoTypeWindowCombo = new QComboBox(m_autoTypeAssocContainer);
     m_autoTypeWindowCombo->setObjectName(QStringLiteral("editorAutoTypeWindowCombo"));
+    m_autoTypeWindowCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_autoTypeWindowCombo->setMinimumContentsLength(8);
     m_autoTypeWindowCombo->setEditable(true);
     if (m_autoTypeWindowCombo->lineEdit()) {
+        m_autoTypeWindowCombo->lineEdit()->setMinimumWidth(60);
         m_autoTypeWindowCombo->lineEdit()->setPlaceholderText(tr("Window title pattern (e.g. *GitHub*)"));
     }
     if (autoType()->isAvailable() && autoType()->hasWindowAccess()) {
@@ -829,28 +866,33 @@ void EntryEditorWidget::initUi(const QString& heading,
         m_autoTypeWindowCombo->setCurrentIndex(-1);
     }
     m_autoTypeWindowCombo->setEnabled(initialAutoTypeEnabled);
-    assocInputRow->addWidget(m_autoTypeWindowCombo, 2);
+    assocInputRow->addWidget(m_autoTypeWindowCombo, 1);
 
     m_autoTypeAssocSequenceEdit = new QLineEdit(m_autoTypeAssocContainer);
     m_autoTypeAssocSequenceEdit->setObjectName(QStringLiteral("editorAutoTypeAssocSequenceEdit"));
+    m_autoTypeAssocSequenceEdit->setMinimumWidth(60);
     m_autoTypeAssocSequenceEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     m_autoTypeAssocSequenceEdit->setPlaceholderText(tr("Optional custom sequence"));
     m_autoTypeAssocSequenceEdit->setEnabled(initialAutoTypeEnabled);
-    assocInputRow->addWidget(m_autoTypeAssocSequenceEdit, 2);
+    assocInputRow->addWidget(m_autoTypeAssocSequenceEdit, 1);
+    assocLayout->addLayout(assocInputRow);
 
+    auto* assocButtonsRow = new QHBoxLayout;
+    assocButtonsRow->setSpacing(6);
     m_autoTypeAddAssoc = new QPushButton(tr("Add"), m_autoTypeAssocContainer);
     m_autoTypeAddAssoc->setObjectName(QStringLiteral("editorAutoTypeAddAssoc"));
     m_autoTypeAddAssoc->setProperty("role", QStringLiteral("subtleAction"));
     m_autoTypeAddAssoc->setEnabled(initialAutoTypeEnabled);
-    assocInputRow->addWidget(m_autoTypeAddAssoc);
+    assocButtonsRow->addWidget(m_autoTypeAddAssoc);
 
     m_autoTypeRemoveAssoc = new QPushButton(tr("Remove"), m_autoTypeAssocContainer);
     m_autoTypeRemoveAssoc->setObjectName(QStringLiteral("editorAutoTypeRemoveAssoc"));
     m_autoTypeRemoveAssoc->setProperty("role", QStringLiteral("subtleAction"));
     m_autoTypeRemoveAssoc->setEnabled(false);
-    assocInputRow->addWidget(m_autoTypeRemoveAssoc);
+    assocButtonsRow->addWidget(m_autoTypeRemoveAssoc);
+    assocButtonsRow->addStretch();
 
-    assocLayout->addLayout(assocInputRow);
+    assocLayout->addLayout(assocButtonsRow);
     autoTypeCardLayout->addWidget(m_autoTypeAssocContainer);
     rebuildAutoTypeAssociationsUi();
     body->addWidget(autoTypeCard);
@@ -1065,6 +1107,8 @@ void EntryEditorWidget::initUi(const QString& heading,
         m_sshAttachmentRadio->setObjectName(QStringLiteral("editorSshAttachmentRadio"));
         m_sshAttachmentCombo = new QComboBox(m_sshContainer);
         m_sshAttachmentCombo->setObjectName(QStringLiteral("editorSshAttachmentCombo"));
+        m_sshAttachmentCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        m_sshAttachmentCombo->setMinimumContentsLength(10);
         sourceForm->addRow(m_sshAttachmentRadio, m_sshAttachmentCombo);
 
         m_sshFileRadio = new QRadioButton(tr("External file"), m_sshContainer);
@@ -1075,6 +1119,7 @@ void EntryEditorWidget::initUi(const QString& heading,
         fileRow->setSpacing(6);
         m_sshFileEdit = new QLineEdit(m_sshFileRowHost);
         m_sshFileEdit->setObjectName(QStringLiteral("editorSshFileEdit"));
+        m_sshFileEdit->setMinimumWidth(60);
         m_sshFileEdit->setPlaceholderText(tr("~/.ssh/id_ed25519"));
         fileRow->addWidget(m_sshFileEdit, 1);
         m_sshBrowseButton = new QPushButton(tr("Browse…"), m_sshFileRowHost);
@@ -1875,6 +1920,7 @@ void EntryEditorWidget::rebuildAttachmentsUi()
         const QString metaText = isStaged ? tr("%1 (%2 · staged)").arg(key, locale.formattedDataSize(sizeBytes))
                                           : tr("%1 (%2)").arg(key, locale.formattedDataSize(sizeBytes));
         auto* titleLbl = makeLabel(metaText, rowHost, QStringLiteral("fieldValue"));
+        titleLbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         row->addWidget(titleLbl, 1);
 
         auto* removeBtn = new QPushButton(tr("Remove"), rowHost);
@@ -2274,6 +2320,7 @@ QWidget* EntryEditorWidget::createLinksCard(QWidget* parent)
     inputRow->setSpacing(6);
     m_linkInput = new QLineEdit(card);
     m_linkInput->setObjectName(QStringLiteral("editorLinkInput"));
+    m_linkInput->setMinimumWidth(60);
     m_linkInput->setPlaceholderText(tr("https://example.com or androidapp://com.example.app"));
     m_linkInput->setAccessibleName(tr("Website or app to add"));
     inputRow->addWidget(m_linkInput, 1);
@@ -2328,6 +2375,7 @@ void EntryEditorWidget::rebuildLinksUi()
         // A read-only input, because a label can't wrap long URLs and would widen the whole editor
         auto* value = new QLineEdit(link.value, row);
         value->setObjectName(QStringLiteral("editorLinkValue"));
+        value->setMinimumWidth(60);
         value->setReadOnly(true);
         value->setCursorPosition(0);
         value->setAccessibleName(kind->text());
@@ -2522,6 +2570,7 @@ QWidget* EntryEditorWidget::buildSshKeyPanel(QWidget* parent)
                                panel,
                                QStringLiteral("infoText"));
     m_sshKeyStatus->setObjectName(QStringLiteral("editorSshKeyStatus"));
+    m_sshKeyStatus->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     layout->addWidget(m_sshKeyStatus);
 
     // Responsive wrapping action buttons
@@ -2564,6 +2613,8 @@ QWidget* EntryEditorWidget::buildSshKeyPanel(QWidget* parent)
 
     m_sshGenType = new QComboBox(m_sshGenDrawer);
     m_sshGenType->setObjectName(QStringLiteral("editorSshGenType"));
+    m_sshGenType->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_sshGenType->setMinimumContentsLength(10);
     m_sshGenType->addItem(tr("Ed25519 (Recommended)"), QStringLiteral("ed25519"));
     m_sshGenType->addItem(tr("RSA 4096-bit"), QStringLiteral("rsa-4096"));
     m_sshGenType->addItem(tr("RSA 3072-bit"), QStringLiteral("rsa-3072"));

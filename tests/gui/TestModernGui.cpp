@@ -462,6 +462,7 @@ private slots:
     void testContinuousAutoSyncRearmsAfterBusyAndReplaysWake();
     void testSftpSyncPermanentDeletionNoResurrectionAndNoBounce();
     void testSftpSyncRemoteNewRecycleBinAdoptionAndNoBounce();
+    void testCompactEntryEditorLayoutNoOverflow();
 
 private:
     bool startSshServer();
@@ -13912,6 +13913,253 @@ void TestModernGui::testSftpSyncRemoteNewRecycleBinAdoptionAndNoBounce()
     QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
     QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
 #endif
+}
+
+void TestModernGui::testCompactEntryEditorLayoutNoOverflow()
+{
+    const auto oldTheme = config()->get(Config::GUI_ApplicationTheme);
+    const auto restoreTheme = qScopeGuard([&] {
+        config()->set(Config::GUI_ApplicationTheme, oldTheme);
+        kpxcApp->applyTheme();
+    });
+
+    const auto dbPath = m_dir.filePath(QStringLiteral("compact-editor-layout.kdbx"));
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
+        auto db = QSharedPointer<Database>::create();
+        QVERIFY(db->setKey(key));
+        db->rootGroup()->setName(QStringLiteral("Root Vault"));
+
+        auto* g1 = new Group();
+        g1->setUuid(QUuid::createUuid());
+        g1->setName(QStringLiteral("Work"));
+        g1->setParent(db->rootGroup());
+
+        auto* g2 = new Group();
+        g2->setUuid(QUuid::createUuid());
+        g2->setName(QStringLiteral("Production Infrastructure Services"));
+        g2->setParent(g1);
+
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Compact Layout Entry"));
+        entry->setUsername(QStringLiteral("operator@example.com"));
+        entry->setPassword(QStringLiteral("v9!K2#mQ7@pL4$xR8zT1wB5^yH3&cJ6*"));
+        entry->setUrl(QStringLiteral("https://console.example.com/admin/dashboard"));
+        entry->setNotes(QStringLiteral("Notes for compact viewport layout regression test."));
+        entry->setTags(QStringLiteral("work, dev, infra, 2fa"));
+        entry->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
+        entry->attributes()->set(QStringLiteral("Recovery PIN"), QStringLiteral("482910"), true);
+        entry->attributes()->set(QStringLiteral("Region"), QStringLiteral("eu-west-1"), false);
+        entry->attributes()->set(QStringLiteral("KP2A_URL_1"), QStringLiteral("https://auth.example.com/login"));
+        entry->attributes()->set(QStringLiteral("AndroidApp1"), QStringLiteral("androidapp://com.example.console"));
+        entry->attachments()->set(QStringLiteral("very_long_unbroken_recovery_certificate_filename_without_spaces.pem"),
+                                  QByteArrayLiteral("demo-cert"));
+        entry->setGroup(g2);
+
+        QString saveError;
+        QVERIFY2(db->saveAs(dbPath, Database::Atomic, {}, &saveError), qPrintable(saveError));
+    }
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+
+    for (const QString& theme : {QStringLiteral("light"), QStringLiteral("dark")}) {
+        config()->set(Config::GUI_ApplicationTheme, theme);
+        kpxcApp->applyTheme();
+
+        m_window->resize(1180, 740);
+        m_window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
+        m_window->openDatabase(dbPath, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+
+        auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+        QVERIFY(entries);
+        QTRY_VERIFY(entries->count() >= 1);
+        entries->setCurrentRow(0);
+        QApplication::processEvents();
+
+        auto* editBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+        QVERIFY(editBtn);
+        editBtn->click();
+
+        EntryEditorWidget* editor = nullptr;
+        QTRY_VERIFY((editor = m_window->findChild<EntryEditorWidget*>()) != nullptr);
+        auto* detailScroll = editor->findChild<QScrollArea*>(QStringLiteral("detailScroll"));
+        QVERIFY(detailScroll && detailScroll->widget() && detailScroll->viewport());
+
+        const auto assertNoOverflow = [&](const QString& stage) {
+            QApplication::processEvents();
+            QTest::qWait(40);
+            QApplication::processEvents();
+
+            const int contentW = detailScroll->widget()->width();
+            const int viewportW = detailScroll->viewport()->width();
+            QVERIFY2(viewportW > 0, qPrintable(QStringLiteral("[%1/%2] invalid viewport width").arg(theme, stage)));
+            QVERIFY2(contentW <= viewportW + 2,
+                     qPrintable(QStringLiteral("[%1/%2] detailScroll overflow: content=%3px > viewport=%4px")
+                                    .arg(theme, stage)
+                                    .arg(contentW)
+                                    .arg(viewportW)));
+            if (auto* hbar = detailScroll->horizontalScrollBar()) {
+                QVERIFY2(!hbar->isVisible(),
+                         qPrintable(QStringLiteral("[%1/%2] unexpected horizontal scrollbar").arg(theme, stage)));
+            }
+
+            const auto checkControls = [&](const auto& widgets) {
+                for (auto* w : widgets) {
+                    if (!w || !w->isVisible()) {
+                        continue;
+                    }
+                    if (qobject_cast<QLineEdit*>(w->parentWidget()) || qobject_cast<QScrollBar*>(w->parentWidget())) {
+                        continue;
+                    }
+                    const QString name =
+                        w->objectName().isEmpty() ? QString::fromLatin1(w->metaObject()->className()) : w->objectName();
+                    QVERIFY2(w->width() >= 10 && w->height() >= 10,
+                             qPrintable(QStringLiteral("[%1/%2] crushed control '%3' (%4x%5)")
+                                            .arg(theme, stage, name)
+                                            .arg(w->width())
+                                            .arg(w->height())));
+                    const QWidget* clipHost = editor;
+                    for (const QWidget* p = w->parentWidget(); p && p != editor; p = p->parentWidget()) {
+                        if (const auto* area = qobject_cast<const QAbstractScrollArea*>(p); area && area->viewport()) {
+                            clipHost = area->viewport();
+                            break;
+                        }
+                    }
+                    const QPoint pos = w->mapTo(clipHost, QPoint(0, 0));
+                    const int rightEdge = pos.x() + w->width();
+                    QVERIFY2(pos.x() >= -2 && rightEdge <= clipHost->width() + 2,
+                             qPrintable(QStringLiteral("[%1/%2] control '%3' clipped (x=%4..%5, host=%6)")
+                                            .arg(theme, stage, name)
+                                            .arg(pos.x())
+                                            .arg(rightEdge)
+                                            .arg(clipHost->width())));
+                }
+            };
+            checkControls(editor->findChildren<QPushButton*>());
+            checkControls(editor->findChildren<QLineEdit*>());
+            checkControls(editor->findChildren<QComboBox*>());
+            checkControls(editor->findChildren<QDateTimeEdit*>());
+            checkControls(editor->findChildren<QSpinBox*>());
+        };
+
+        auto* expiryDate = editor->findChild<QDateTimeEdit*>(QStringLiteral("editorExpiryDateTime"));
+        auto* preset30 = editor->findChild<QPushButton*>(QStringLiteral("editorExpiryPreset30d"));
+        auto* preset1y = editor->findChild<QPushButton*>(QStringLiteral("editorExpiryPreset1y"));
+        auto* genToggle = editor->findChild<QPushButton*>(QStringLiteral("editorGenerateToggle"));
+        auto* autoTypeToggle = editor->findChild<QPushButton*>(QStringLiteral("editorAutoTypeAssocToggle"));
+        auto* replaceTotp = editor->findChild<QCheckBox*>(QStringLiteral("editorReplaceTotp"));
+        auto* totpType = editor->findChild<QComboBox*>(QStringLiteral("editorTotpType"));
+        QVERIFY(expiryDate && preset30 && preset1y && genToggle && autoTypeToggle && replaceTotp && totpType);
+
+        // 1. Standard 1180x740: zero overflow and Expiration stays cleanly on one row
+        assertNoOverflow(QStringLiteral("1180x740-closed"));
+        {
+            const QPoint datePos = expiryDate->mapTo(detailScroll->widget(), QPoint(0, 0));
+            const QPoint p30Pos = preset30->mapTo(detailScroll->widget(), QPoint(0, 0));
+            QVERIFY2(
+                std::abs(datePos.y() - p30Pos.y()) <= 8,
+                qPrintable(QStringLiteral("[%1] Expiration should sit on one row at 1180x740 (date y=%2, +30d y=%3)")
+                               .arg(theme)
+                               .arg(datePos.y())
+                               .arg(p30Pos.y())));
+        }
+
+        // 2. Compact 960x640 without generator: zero overflow and Expiration presets wrap cleanly without overlap
+        m_window->resize(960, 640);
+        assertNoOverflow(QStringLiteral("960x640-closed"));
+        {
+            const QRect dateRect(expiryDate->mapTo(detailScroll->widget(), QPoint(0, 0)), expiryDate->size());
+            const QRect p30Rect(preset30->mapTo(detailScroll->widget(), QPoint(0, 0)), preset30->size());
+            const QRect p1yRect(preset1y->mapTo(detailScroll->widget(), QPoint(0, 0)), preset1y->size());
+            QVERIFY2(!dateRect.intersects(p30Rect) && !dateRect.intersects(p1yRect),
+                     qPrintable(QStringLiteral("[%1] Expiration controls overlap at 960x640").arg(theme)));
+            QVERIFY2(
+                p30Rect.top() >= dateRect.bottom(),
+                qPrintable(
+                    QStringLiteral("[%1] Expiration presets should wrap cleanly below date at 960x640").arg(theme)));
+        }
+
+        // 3. Compact 960x640 with inline password generator open (Password mode)
+        genToggle->click();
+        assertNoOverflow(QStringLiteral("960x640-generator-password"));
+        {
+            auto* genPanel = editor->findChild<PasswordGeneratorPanel*>(QStringLiteral("editorPasswordGenerator"));
+            QVERIFY(genPanel && genPanel->isVisible());
+            auto* useBtn = genPanel->findChild<QPushButton*>(QStringLiteral("generatorUsePassword"));
+            QVERIFY(useBtn && useBtn->isVisible());
+            // Ensure Password mode does not inflate vertically to match hidden Passphrase page height
+            QCheckBox* excludeCheck = nullptr;
+            QCheckBox* symbolsCheck = nullptr;
+            for (auto* cb : genPanel->findChildren<QCheckBox*>()) {
+                if (cb->text().contains(QStringLiteral("look-alikes"))) {
+                    excludeCheck = cb;
+                } else if (cb->text() == QStringLiteral("Symbols")) {
+                    symbolsCheck = cb;
+                }
+            }
+            QVERIFY(excludeCheck && symbolsCheck);
+            const int gap = excludeCheck->mapTo(genPanel, QPoint(0, 0)).y()
+                            - (symbolsCheck->mapTo(genPanel, QPoint(0, 0)).y() + symbolsCheck->height());
+            QVERIFY2(
+                gap >= 0 && gap <= 24,
+                qPrintable(QStringLiteral("[%1] Unexpected vertical gap (%2px) in Password mode").arg(theme).arg(gap)));
+            const int actionGap = useBtn->mapTo(genPanel, QPoint(0, 0)).y()
+                                  - (excludeCheck->mapTo(genPanel, QPoint(0, 0)).y() + excludeCheck->height());
+            QVERIFY2(actionGap >= 0 && actionGap <= 32,
+                     qPrintable(QStringLiteral("[%1] Unexpected blank space (%2px) above inline generator actions")
+                                    .arg(theme)
+                                    .arg(actionGap)));
+        }
+
+        // 4. Compact 960x640 with inline generator switched to Passphrase mode
+        if (auto* passphraseRadio = editor->findChild<QRadioButton*>(QStringLiteral("generatorPassphraseMode"))) {
+            passphraseRadio->click();
+            assertNoOverflow(QStringLiteral("960x640-generator-passphrase"));
+        }
+
+        // 5. Compact 960x640 with Auto-Type Window Associations and custom TOTP expanded
+        autoTypeToggle->click();
+        replaceTotp->click();
+        totpType->setCurrentIndex(2);
+        assertNoOverflow(QStringLiteral("960x640-expanded-sections"));
+
+        // 6. Narrower splitter drag (~360px detail pane)
+        if (auto* splitter = m_window->findChild<QSplitter*>()) {
+            const auto origSizes = splitter->sizes();
+            if (origSizes.size() >= 3) {
+                const int total = origSizes.at(0) + origSizes.at(1) + origSizes.at(2);
+                const int detailW = std::min(360, std::max(320, total - 500));
+                const int navW = std::max(180, (total - detailW) / 2);
+                const int listW = total - detailW - navW;
+                splitter->setSizes({navW, listW, detailW});
+                assertNoOverflow(QStringLiteral("960x640-narrow-splitter"));
+                splitter->setSizes(origSizes);
+            }
+        }
+
+        // 7. Return to 1180x740 with generator still open
+        m_window->resize(1180, 740);
+        assertNoOverflow(QStringLiteral("1180x740-expanded"));
+
+        // Cancel cleanly and lock before testing next theme
+        auto* cancelBtn = editor->findChild<QPushButton*>(QStringLiteral("editorCancel"));
+        QVERIFY(cancelBtn);
+        handleNextMessageBox([](QMessageBox* box) {
+            if (auto* discard = box->button(QMessageBox::Discard)) {
+                discard->click();
+            } else {
+                box->accept();
+            }
+        });
+        cancelBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+        lockWindow();
+    }
 }
 
 #include "TestModernGui.moc"
