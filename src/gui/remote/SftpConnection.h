@@ -18,6 +18,8 @@
 #ifndef KEEPASSXC_SFTPCONNECTION_H
 #define KEEPASSXC_SFTPCONNECTION_H
 
+#include "core/ContinuousSyncPolicy.h"
+
 #include <QCoreApplication>
 #include <QSharedPointer>
 
@@ -73,6 +75,14 @@ public:
     bool isFileMissing() const;
     /// Why open() failed: the user has to confirm the server first
     bool needsConfirmation() const;
+    /// Why open() failed: the server refused public-key authentication
+    bool isAuthFailed() const;
+
+    /// Fetches the remote file's size and modification time via sftp_stat without downloading its contents.
+    bool stat(ContinuousSyncPolicy::RemoteFileStat* outStat, QString* error);
+
+    /// Remote (size, mtime) captured during the most recent stat(), download(), or replace() on this connection.
+    ContinuousSyncPolicy::RemoteFileStat lastRemoteStat() const;
 
     bool download(const QString& localPath, QString* error);
 
@@ -83,6 +93,9 @@ public:
 
     // Used for testing only. The default is ~/.ssh/known_hosts, which ssh uses as well.
     static void setKnownHostsFile(const QString& path);
+    // Process-wide monotonic counters used by tests to verify light sftp_stat checks skip downloads.
+    static quint64 statCount();
+    static quint64 downloadCount();
 
 private:
     struct Private;

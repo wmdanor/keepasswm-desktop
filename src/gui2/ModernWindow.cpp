@@ -146,6 +146,9 @@
 #include <QWheelEvent>
 #include <QWidgetAction>
 #include <QWindow>
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(QT_NO_DBUS)
+#include <QDBusConnection>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -157,15 +160,38 @@ namespace
     constexpr int SessionBusyRetryMs = 50;
     constexpr int AutoSaveListPollMs = 10;
     constexpr int AutoSaveListWaitMs = 500;
-    // Automatic sync: after unlocking, after a save, while waiting for the user to finish something, and otherwise
-    constexpr int AutoSyncUnlockMs = 1000;
-    constexpr int AutoSyncSaveMs = 3000;
-    constexpr int AutoSyncWaitMs = 5000;
-    constexpr int AutoSyncIntervalMs = 5 * 60 * 1000;
-    // An unreachable server is tried again sooner at first. Other errors are not, because servers block an address
-    // that fails to sign in too often.
-    constexpr int AutoSyncRetryMs = 30 * 1000;
+    constexpr int WakeWatchIntervalMs = 10 * 1000;
     constexpr const char* EntryUuidMimeType = "application/x-keepassxc-entry-uuid";
+
+    ContinuousSyncPolicy::SyncOutcome toPolicyOutcome(const ClassicBridge::RemoteSyncResult& result)
+    {
+        if (result.success) {
+            return result.statUnchanged ? ContinuousSyncPolicy::SyncOutcome::SuccessStatUnchanged
+                                        : ContinuousSyncPolicy::SyncOutcome::SuccessFullSync;
+        }
+        switch (result.problem) {
+        case ClassicBridge::SyncProblem::Postponed:
+            return ContinuousSyncPolicy::SyncOutcome::Postponed;
+        case ClassicBridge::SyncProblem::ServerUnreachable:
+            return ContinuousSyncPolicy::SyncOutcome::ServerUnreachable;
+        case ClassicBridge::SyncProblem::AuthFailed:
+            return ContinuousSyncPolicy::SyncOutcome::AuthFailed;
+        case ClassicBridge::SyncProblem::NeedsUser:
+            return ContinuousSyncPolicy::SyncOutcome::NeedsUser;
+        case ClassicBridge::SyncProblem::ServerFileMissing:
+            return ContinuousSyncPolicy::SyncOutcome::ServerFileMissing;
+        case ClassicBridge::SyncProblem::ConcurrentChange:
+            return ContinuousSyncPolicy::SyncOutcome::ConcurrentChange;
+        case ClassicBridge::SyncProblem::None:
+            return ContinuousSyncPolicy::SyncOutcome::OtherError;
+        }
+        return ContinuousSyncPolicy::SyncOutcome::OtherError;
+    }
+
+    int clampAutoSyncDelayMs(qint64 delayMs)
+    {
+        return static_cast<int>(std::clamp<qint64>(delayMs, 0, INT_MAX));
+    }
 
     void repolishWidget(QWidget* widget)
     {
@@ -1075,21 +1101,59 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_syncAgeTimer.setInterval(30000);
     connect(&m_syncAgeTimer, &QTimer::timeout, this, &ModernWindow::updateSyncUi);
 
+    m_autoSyncClock.start();
     m_autoSyncTimer.setObjectName(QStringLiteral("autoSyncTimer"));
     m_autoSyncTimer.setParent(this);
     m_autoSyncTimer.setSingleShot(true);
     connect(&m_autoSyncTimer, &QTimer::timeout, this, &ModernWindow::runAutoSync);
+
+    m_wakeWatchTimer.setObjectName(QStringLiteral("wakeWatchTimer"));
+    m_wakeWatchTimer.setParent(this);
+    m_wakeWatchTimer.setInterval(WakeWatchIntervalMs);
+    connect(&m_wakeWatchTimer, &QTimer::timeout, this, &ModernWindow::checkWakeSleepGap);
+
     // Not every system reports this. Then the next attempt finds the server.
     if (QNetworkInformation::loadBackendByFeatures(QNetworkInformation::Feature::Reachability)) {
         connect(QNetworkInformation::instance(),
                 &QNetworkInformation::reachabilityChanged,
                 this,
                 [this](QNetworkInformation::Reachability reachability) {
-                    if (reachability >= QNetworkInformation::Reachability::Local) {
-                        scheduleAutoSyncAfterChange();
+                    if (reachability >= QNetworkInformation::Reachability::Local && m_autoSync == AutoSync::On
+                        && m_session.isUnlocked() && !m_locking) {
+                        if (m_syncing) {
+                            if (!m_pendingWakeEvent) {
+                                m_pendingWakeEvent = ContinuousSyncPolicy::TriggerEvent::NetworkOnline;
+                            }
+                            return;
+                        }
+                        applyAutoSyncDecision(
+                            ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
+                                                          mainSyncTargetKind(),
+                                                          ContinuousSyncPolicy::TriggerEvent::NetworkOnline,
+                                                          isLocalSyncDirty(m_mainSyncTarget),
+                                                          monotonicNowMs(),
+                                                          m_autoSyncPolicyConfig));
                     }
                 });
     }
+    if (qGuiApp) {
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive) {
+                handleWindowActivated();
+            }
+        });
+    }
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(QT_NO_DBUS)
+    auto systemBus = QDBusConnection::systemBus();
+    if (systemBus.isConnected()) {
+        systemBus.connect(QStringLiteral("org.freedesktop.login1"),
+                          QStringLiteral("/org/freedesktop/login1"),
+                          QStringLiteral("org.freedesktop.login1.Manager"),
+                          QStringLiteral("PrepareForSleep"),
+                          this,
+                          SLOT(onSystemPrepareForSleep(bool)));
+    }
+#endif
 
     m_syncBannerTimer.setSingleShot(true);
     connect(&m_syncBannerTimer, &QTimer::timeout, this, &ModernWindow::hideSyncBanner);
@@ -4166,10 +4230,12 @@ bool ModernWindow::unlockWithCredentials(const QString& password,
 
 void ModernWindow::lock()
 {
+    QScopedValueRollback<bool> lockingGuard(m_locking, true);
     m_externalMutationTimer.stop();
     m_searchDebounceTimer.stop();
     m_syncAgeTimer.stop();
     m_autoSyncTimer.stop();
+    m_wakeWatchTimer.stop();
     m_queuedSyncProfile.clear();
     m_rootPopCandidate = nullptr;
     m_activeTemplateId.clear();
@@ -4231,12 +4297,14 @@ void ModernWindow::lock()
 // Ends the current session before another database takes its place. Applies the same cleanup as lock().
 void ModernWindow::closeCurrentDatabase()
 {
+    QScopedValueRollback<bool> lockingGuard(m_locking, true);
     m_password->clear();
     clipboard()->clearCopiedText();
     m_externalMutationTimer.stop();
     m_searchDebounceTimer.stop();
     m_syncAgeTimer.stop();
     m_autoSyncTimer.stop();
+    m_wakeWatchTimer.stop();
     m_queuedSyncProfile.clear();
     clearSyncRuntimeState();
     hideSyncBanner();
@@ -4607,6 +4675,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
 
     updateSyncButtonsEnabled();
     if (!isSessionValid()) {
+        flushPendingWakeEvent();
         hideSyncBanner();
         updateSyncUi();
         return;
@@ -4625,7 +4694,6 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     }
 
     m_lastSyncProblem = result.problem;
-    m_unreachableCount = 0;
     if (result.success) {
         recordSync(targetProfile, result, fileBefore);
         const auto record = m_syncRecord.profiles.value(targetProfile);
@@ -4666,8 +4734,30 @@ void ModernWindow::syncWithRemote(const QString& profileName)
 
     // Another target may have been synced, or the sync may have brought other settings for the main one
     updateSyncTargets();
-    scheduleAutoSync(result.problem == ClassicBridge::SyncProblem::ConcurrentChange ? AutoSyncWaitMs
-                                                                                    : AutoSyncIntervalMs);
+    if (m_autoSync == AutoSync::On && targetProfile == m_mainSyncTarget && !result.canceled) {
+        const auto decision = ContinuousSyncPolicy::onCheckFinished(m_autoSyncPolicyState,
+                                                                    mainSyncTargetKind(),
+                                                                    toPolicyOutcome(result),
+                                                                    isLocalSyncDirty(m_mainSyncTarget),
+                                                                    result.remoteStat,
+                                                                    monotonicNowMs(),
+                                                                    m_autoSyncPolicyConfig);
+        applyAutoSyncDecision(decision, /*replaceExisting=*/true);
+    } else if (m_autoSync == AutoSync::On) {
+        if (result.problem == ClassicBridge::SyncProblem::ConcurrentChange
+            && !m_autoSyncPolicyState.hasRefusedOrUserError && m_autoSyncPolicyState.unreachableFailures == 0) {
+            scheduleAutoSync(clampAutoSyncDelayMs(m_autoSyncPolicyConfig.concurrentChangeRetryMs));
+        } else if (!m_autoSyncTimer.isActive()) {
+            const bool isSftp = (mainSyncTargetKind() == ContinuousSyncPolicy::TargetKind::Sftp);
+            const qint64 fallbackDelay =
+                (m_autoSyncPolicyState.hasRefusedOrUserError || (isSftp && !m_autoSyncPolicyState.lastRemoteStat.valid))
+                    ? m_autoSyncPolicyConfig.fullCheckIntervalMs
+                    : (isSftp ? m_autoSyncPolicyConfig.lightCheckIntervalMs
+                              : m_autoSyncPolicyConfig.customCommandIntervalMs);
+            scheduleAutoSync(clampAutoSyncDelayMs(fallbackDelay));
+        }
+    }
+    flushPendingWakeEvent();
     updateSaveAction();
 }
 
@@ -4735,14 +4825,18 @@ void ModernWindow::updateSyncTargets()
     const auto db = m_session.legacyDatabase();
     const auto targets = ClassicBridge::remoteSyncTargets(db);
     const auto previousApprovals = m_remoteSyncApprovals;
+    const QString previousMain = m_mainSyncTarget;
+    const QString previousMainApproval = previousApprovals.value(previousMain);
 
     m_remoteSyncProfiles.clear();
     m_remoteSyncCanDownload.clear();
+    m_remoteSyncIsSftp.clear();
     m_remoteSyncApprovals.clear();
     m_remoteSyncProfiles.reserve(targets.size());
     for (const auto& target : targets) {
         m_remoteSyncProfiles.append(target.name);
         m_remoteSyncCanDownload.insert(target.name, target.canDownload);
+        m_remoteSyncIsSftp.insert(target.name, target.useSftp);
         m_remoteSyncApprovals.insert(target.name, target.approval);
         if (!target.canDownload) {
             m_observedServerSha256.remove(target.name);
@@ -4770,12 +4864,19 @@ void ModernWindow::updateSyncTargets()
     }
 
     m_mainSyncTarget = RemoteSyncState::mainTarget(m_syncRecord, m_remoteSyncProfiles);
+    if (m_mainSyncTarget != previousMain || m_remoteSyncApprovals.value(m_mainSyncTarget) != previousMainApproval) {
+        m_autoSyncPolicyState = {};
+    }
     if (m_syncRecord.autoSyncApproval.isEmpty() || m_remoteSyncProfiles.isEmpty()) {
         m_autoSync = AutoSync::Off;
     } else if (m_syncRecord.autoSyncApproval == m_remoteSyncApprovals.value(m_mainSyncTarget)) {
         m_autoSync = AutoSync::On;
     } else {
         m_autoSync = AutoSync::Paused;
+    }
+    if (m_autoSync != AutoSync::On) {
+        m_autoSyncTimer.stop();
+        m_wakeWatchTimer.stop();
     }
 }
 
@@ -4795,7 +4896,7 @@ QString ModernWindow::displayedSyncTarget() const
 
 QString ModernWindow::activeDisplaySyncTarget() const
 {
-    if (m_syncing && !m_activeSyncProfile.isEmpty()) {
+    if (m_syncing && !m_quietLightCheck && !m_activeSyncProfile.isEmpty()) {
         return m_activeSyncProfile;
     }
     if (m_autoSync == AutoSync::Paused) {
@@ -4818,8 +4919,8 @@ RemoteSyncState::TargetStatusResult ModernWindow::evaluateSyncStatus(const QStri
         input.observedServerSha256 = m_observedServerSha256.value(profileName);
     }
     input.hasUnsavedChanges = m_session.hasChanges();
-    input.isSyncing =
-        !forTargetRow && m_syncing && (m_activeSyncProfile.isEmpty() || m_activeSyncProfile == profileName);
+    input.isSyncing = !forTargetRow && m_syncing && !m_quietLightCheck
+                      && (m_activeSyncProfile.isEmpty() || m_activeSyncProfile == profileName);
     input.needsApproval = (m_autoSync == AutoSync::Paused)
                           && (profileName == m_mainSyncTarget || (!forTargetRow && m_mainSyncTarget.isEmpty()));
 
@@ -4860,28 +4961,154 @@ void ModernWindow::clearSyncRuntimeState()
     m_lastSyncProblem = ClassicBridge::SyncProblem::None;
     m_observedServerSha256.clear();
     m_lastSyncChanges.clear();
+    m_autoSyncPolicyState = {};
+    m_pendingWakeEvent.reset();
+    m_quietLightCheck = false;
+    m_lastWakeCheckMonoMs = -1;
+    m_lastWakeCheckWallMs = 0;
     if (m_syncMenu) {
         m_syncMenu->clear();
     }
 }
 
-// Starts the next automatic sync after this time, or earlier if one is already due earlier
-void ModernWindow::scheduleAutoSync(int delayMs)
+ContinuousSyncPolicy::TargetKind ModernWindow::mainSyncTargetKind() const
 {
-    if (m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+    return m_remoteSyncIsSftp.value(m_mainSyncTarget, false) ? ContinuousSyncPolicy::TargetKind::Sftp
+                                                             : ContinuousSyncPolicy::TargetKind::CustomCommand;
+}
+
+bool ModernWindow::isLocalSyncDirty(const QString& profileName) const
+{
+    if (m_session.hasChanges()) {
+        return true;
+    }
+    const auto rec = m_syncRecord.profiles.value(profileName);
+    if (rec.syncedFileSha256.isEmpty() || m_currentDbFileSha256.isEmpty()) {
+        return true;
+    }
+    return m_currentDbFileSha256 != rec.syncedFileSha256;
+}
+
+qint64 ModernWindow::monotonicNowMs() const
+{
+    return m_autoSyncClock.isValid() ? m_autoSyncClock.elapsed() : 0;
+}
+
+// Starts the next automatic sync after this time, or earlier if one is already due earlier (unless replaceExisting)
+void ModernWindow::scheduleAutoSync(int delayMs, bool replaceExisting)
+{
+    if (m_locking || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
         m_autoSyncTimer.stop();
-    } else if (!m_autoSyncTimer.isActive() || m_autoSyncTimer.remainingTime() > delayMs) {
-        m_autoSyncTimer.start(delayMs);
+        m_wakeWatchTimer.stop();
+        return;
+    }
+    if (!m_wakeWatchTimer.isActive()) {
+        m_lastWakeCheckMonoMs = monotonicNowMs();
+        m_lastWakeCheckWallMs = Clock::currentDateTimeUtc().toMSecsSinceEpoch();
+        m_wakeWatchTimer.start();
+    }
+    const int clampedDelay = std::max(0, delayMs);
+    if (replaceExisting || !m_autoSyncTimer.isActive() || m_autoSyncTimer.remainingTime() > clampedDelay) {
+        m_autoSyncTimer.start(clampedDelay);
+    }
+}
+
+void ModernWindow::applyAutoSyncDecision(const ContinuousSyncPolicy::ScheduleDecision& decision, bool replaceExisting)
+{
+    if (m_locking || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+        m_autoSyncTimer.stop();
+        m_wakeWatchTimer.stop();
+        return;
+    }
+    if (decision.shouldSchedule) {
+        scheduleAutoSync(clampAutoSyncDelayMs(decision.delayMs), replaceExisting);
     }
 }
 
 void ModernWindow::scheduleAutoSyncAfterChange()
 {
-    // Many saves or network changes must not become many refused attempts to sign in
-    const bool refused = !m_lastSyncError.isEmpty()
-                         && m_lastSyncProblem != ClassicBridge::SyncProblem::ServerUnreachable
-                         && m_lastSyncProblem != ClassicBridge::SyncProblem::ConcurrentChange;
-    scheduleAutoSync(refused ? AutoSyncIntervalMs : AutoSyncSaveMs);
+    if (m_locking || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+        return;
+    }
+    applyAutoSyncDecision(ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
+                                                        mainSyncTargetKind(),
+                                                        ContinuousSyncPolicy::TriggerEvent::LocalSave,
+                                                        isLocalSyncDirty(m_mainSyncTarget),
+                                                        monotonicNowMs(),
+                                                        m_autoSyncPolicyConfig));
+}
+
+void ModernWindow::handleWindowActivated()
+{
+    if (m_locking || m_syncing || m_autoSync != AutoSync::On || !m_session.isUnlocked() || !isVisible()
+        || isMinimized()) {
+        return;
+    }
+    applyAutoSyncDecision(ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
+                                                        mainSyncTargetKind(),
+                                                        ContinuousSyncPolicy::TriggerEvent::WindowFocus,
+                                                        isLocalSyncDirty(m_mainSyncTarget),
+                                                        monotonicNowMs(),
+                                                        m_autoSyncPolicyConfig));
+}
+
+void ModernWindow::onSystemPrepareForSleep(bool beforeSleep)
+{
+    if (!beforeSleep) {
+        handleSystemWake();
+    }
+}
+
+void ModernWindow::handleSystemWake()
+{
+    m_lastWakeCheckMonoMs = monotonicNowMs();
+    m_lastWakeCheckWallMs = Clock::currentDateTimeUtc().toMSecsSinceEpoch();
+    if (m_locking || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+        return;
+    }
+    if (m_syncing) {
+        m_pendingWakeEvent = ContinuousSyncPolicy::TriggerEvent::SystemWake;
+        return;
+    }
+    applyAutoSyncDecision(ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
+                                                        mainSyncTargetKind(),
+                                                        ContinuousSyncPolicy::TriggerEvent::SystemWake,
+                                                        isLocalSyncDirty(m_mainSyncTarget),
+                                                        monotonicNowMs(),
+                                                        m_autoSyncPolicyConfig));
+}
+
+void ModernWindow::flushPendingWakeEvent()
+{
+    const auto pending = std::exchange(m_pendingWakeEvent, std::nullopt);
+    if (!pending || m_locking || m_syncing || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+        return;
+    }
+    const bool hadUnreachable = m_autoSyncPolicyState.unreachableFailures > 0;
+    applyAutoSyncDecision(ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
+                                                        mainSyncTargetKind(),
+                                                        *pending,
+                                                        isLocalSyncDirty(m_mainSyncTarget),
+                                                        monotonicNowMs(),
+                                                        m_autoSyncPolicyConfig),
+                          /*replaceExisting=*/hadUnreachable);
+}
+
+void ModernWindow::checkWakeSleepGap()
+{
+    if (m_locking || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+        m_wakeWatchTimer.stop();
+        return;
+    }
+    const qint64 nowMono = monotonicNowMs();
+    const qint64 nowWall = Clock::currentDateTimeUtc().toMSecsSinceEpoch();
+    const bool woke = ContinuousSyncPolicy::detectSleepGap(
+        m_lastWakeCheckMonoMs, m_lastWakeCheckWallMs, nowMono, nowWall, WakeWatchIntervalMs, m_autoSyncPolicyConfig);
+    m_lastWakeCheckMonoMs = nowMono;
+    m_lastWakeCheckWallMs = nowWall;
+    if (woke) {
+        handleSystemWake();
+    }
 }
 
 // True while a change of the database would get in the way of something the user is doing
@@ -4902,11 +5129,16 @@ bool ModernWindow::isUserOccupied() const
 // A sync that nobody asked for right now: it changes nothing but the Sync button, unless the server has something new
 void ModernWindow::runAutoSync()
 {
-    if (!m_session.isUnlocked()) {
+    if (m_locking || !m_session.isUnlocked()) {
         return;
     }
-    if (m_session.isBusy() || m_syncing || !m_session.canEdit() || m_session.filePath().isEmpty() || isUserOccupied()) {
-        m_autoSyncTimer.start(AutoSyncWaitMs);
+    if (m_syncing) {
+        scheduleAutoSync(clampAutoSyncDelayMs(m_autoSyncPolicyConfig.userBusyDeferMs));
+        return;
+    }
+    if (m_session.isBusy() || !m_session.canEdit() || m_session.filePath().isEmpty() || isUserOccupied()) {
+        m_autoSyncPolicyState.deferredWhileBusy = true;
+        scheduleAutoSync(clampAutoSyncDelayMs(m_autoSyncPolicyConfig.userBusyDeferMs), /*replaceExisting=*/true);
         return;
     }
     updateSyncTargets();
@@ -4920,7 +5152,7 @@ void ModernWindow::runAutoSync()
     const auto db = m_session.legacyDatabase();
     // Automatic sync was allowed for this file only
     const auto isSessionValid = [this, db, path = m_session.filePath()] {
-        return m_session.isUnlocked() && m_session.legacyDatabase() == db && m_session.filePath() == path;
+        return !m_locking && m_session.isUnlocked() && m_session.legacyDatabase() == db && m_session.filePath() == path;
     };
     bool sharingPaused = false;
     const auto resumeSharing = [&sharingPaused, db] {
@@ -4934,10 +5166,21 @@ void ModernWindow::runAutoSync()
     };
     QDateTime entryTimeBefore;
 
+    const qint64 startedMs = monotonicNowMs();
+    const auto targetKind = mainSyncTargetKind();
+    const bool localDirtyBefore = isLocalSyncDirty(target);
+    const auto checkKind = ContinuousSyncPolicy::decideCheckKind(
+        targetKind, m_autoSyncPolicyState, localDirtyBefore, startedMs, m_autoSyncPolicyConfig);
+
     const auto lastSync = m_syncRecord.profiles.value(target);
     ClassicBridge::AutomaticSync automatic;
     automatic.localSha256 = lastSync.syncedFileSha256;
     automatic.serverSha256 = lastSync.serverFileSha256;
+    automatic.allowStatSkip = (checkKind == ContinuousSyncPolicy::CheckKind::LightStat);
+    automatic.cachedRemoteStat = m_autoSyncPolicyState.lastRemoteStat;
+    automatic.lastFullSyncMs = m_autoSyncPolicyState.lastFullSyncMs;
+    automatic.nowMs = startedMs;
+    automatic.policyConfig = m_autoSyncPolicyConfig;
     automatic.mayMerge = [&] {
         if (!isSessionValid() || m_session.isBusy() || isUserOccupied()) {
             return false;
@@ -4952,9 +5195,12 @@ void ModernWindow::runAutoSync()
     {
         QScopedValueRollback<bool> syncGuard(m_syncing, true);
         QScopedValueRollback<bool> autoGuard(m_autoSyncing, true);
+        QScopedValueRollback<bool> quietGuard(m_quietLightCheck, automatic.allowStatSkip);
         m_activeSyncProfile = target;
         m_activeSyncStage = tr("Syncing…");
-        updateSyncUi();
+        if (!m_quietLightCheck) {
+            updateSyncUi();
+        }
         result = ClassicBridge::syncWithRemote(
             this,
             db,
@@ -4975,7 +5221,13 @@ void ModernWindow::runAutoSync()
                 }
                 return saved;
             },
-            {},
+            [this](const QString& stage) {
+                if (m_quietLightCheck) {
+                    m_quietLightCheck = false;
+                }
+                m_activeSyncStage = stage;
+                updateSyncUi();
+            },
             isSessionValid,
             automatic);
         resumeSharing();
@@ -4997,21 +5249,23 @@ void ModernWindow::runAutoSync()
         }
     });
     if (!isSessionValid()) {
+        flushPendingWakeEvent();
         updateSyncUi();
         return;
     }
 
     refreshCurrentDbFileHash(false);
-    int nextMs = AutoSyncIntervalMs;
+    const qint64 finishedMs = monotonicNowMs();
     if (result.problem == ClassicBridge::SyncProblem::Postponed) {
-        nextMs = AutoSyncWaitMs;
         if (!result.serverSha256.isEmpty()) {
             m_observedServerSha256.insert(target, result.serverSha256);
             if (m_lastSyncErrorProfile.isEmpty() || m_lastSyncErrorProfile == target) {
                 m_lastSyncError.clear();
                 m_lastSyncErrorProfile.clear();
                 m_lastSyncProblem = ClassicBridge::SyncProblem::None;
-                m_unreachableCount = 0;
+                m_autoSyncPolicyState.unreachableFailures = 0;
+                m_autoSyncPolicyState.authFailures = 0;
+                m_autoSyncPolicyState.hasRefusedOrUserError = false;
             }
         }
     } else {
@@ -5019,28 +5273,47 @@ void ModernWindow::runAutoSync()
         m_lastSyncErrorProfile = result.success ? QString() : target;
         m_lastSyncProblem = result.problem;
         if (result.success) {
-            recordSync(target, result, fileBefore);
-            if (m_session.hasChanges()
-                || m_currentDbFileSha256 != m_syncRecord.profiles.value(target).syncedFileSha256) {
-                nextMs = AutoSyncSaveMs;
+            if (result.statUnchanged) {
+                // Keep quiet light checks in memory without rewriting config every 20 seconds or
+                // disturbing the last-sync change summary.
+                auto record = m_syncRecord.profiles.value(target);
+                record.lastSyncEpochSec = Clock::currentDateTimeUtc().toSecsSinceEpoch();
+                if (record.syncedFileSha256.isEmpty()) {
+                    record.syncedFileSha256 = fileBefore;
+                }
+                if (record.serverFileSha256.isEmpty()) {
+                    record.serverFileSha256 = result.serverSha256;
+                }
+                m_syncRecord.profiles.insert(target, record);
+                if (!result.serverSha256.isEmpty()) {
+                    m_observedServerSha256.insert(target, result.serverSha256);
+                }
+                if (!m_syncAgeTimer.isActive()) {
+                    m_syncAgeTimer.start();
+                }
+            } else {
+                recordSync(target, result, fileBefore);
             }
         } else if (result.problem == ClassicBridge::SyncProblem::ServerFileMissing) {
             m_observedServerSha256.remove(target);
         } else if (!result.serverSha256.isEmpty()) {
             m_observedServerSha256.insert(target, result.serverSha256);
         }
-        if (result.problem == ClassicBridge::SyncProblem::ServerUnreachable) {
-            nextMs = std::min(AutoSyncRetryMs << std::min(m_unreachableCount++, 8), AutoSyncIntervalMs);
-        } else if (result.problem == ClassicBridge::SyncProblem::ConcurrentChange) {
-            m_unreachableCount = 0;
-            nextMs = AutoSyncWaitMs;
-        } else {
-            m_unreachableCount = 0;
-        }
     }
     updateSyncTargets();
-    scheduleAutoSync(nextMs);
+    if (m_autoSync == AutoSync::On && target == m_mainSyncTarget) {
+        const auto decision = ContinuousSyncPolicy::onCheckFinished(m_autoSyncPolicyState,
+                                                                    mainSyncTargetKind(),
+                                                                    toPolicyOutcome(result),
+                                                                    isLocalSyncDirty(target),
+                                                                    result.remoteStat,
+                                                                    finishedMs,
+                                                                    m_autoSyncPolicyConfig);
+        applyAutoSyncDecision(decision, /*replaceExisting=*/true);
+    }
+    flushPendingWakeEvent();
     updateSaveAction();
+    updateSyncUi();
 }
 
 void ModernWindow::mergeFromDatabase()
@@ -5090,6 +5363,7 @@ void ModernWindow::mergeFromDatabase()
         if (merged && changed && config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
             save();
         }
+        flushPendingWakeEvent();
     }
 
     if (merged && !message.isEmpty()) {
@@ -5105,6 +5379,7 @@ void ModernWindow::refreshRemoteSyncContext()
     if (!m_session.isUnlocked()) {
         m_remoteSyncProfiles.clear();
         m_remoteSyncCanDownload.clear();
+        m_remoteSyncIsSftp.clear();
         m_remoteSyncApprovals.clear();
         m_syncRecord = {};
         m_syncContextDbKey.clear();
@@ -5112,6 +5387,7 @@ void ModernWindow::refreshRemoteSyncContext()
         clearSyncRuntimeState();
         m_syncAgeTimer.stop();
         m_autoSyncTimer.stop();
+        m_wakeWatchTimer.stop();
         updateSyncTargets();
         updateSyncUi();
         return;
@@ -5125,9 +5401,13 @@ void ModernWindow::refreshRemoteSyncContext()
 
     m_syncRecord = RemoteSyncState::loadForDatabase(m_session.filePath());
     updateSyncTargets();
-    m_unreachableCount = 0;
-    scheduleAutoSync(AutoSyncUnlockMs);
     refreshCurrentDbFileHash();
+    applyAutoSyncDecision(ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
+                                                        mainSyncTargetKind(),
+                                                        ContinuousSyncPolicy::TriggerEvent::Unlock,
+                                                        isLocalSyncDirty(m_mainSyncTarget),
+                                                        monotonicNowMs(),
+                                                        m_autoSyncPolicyConfig));
     if (!m_remoteSyncProfiles.isEmpty()) {
         if (!m_syncAgeTimer.isActive()) {
             m_syncAgeTimer.start();
@@ -8955,6 +9235,14 @@ void ModernWindow::cancelEdit(bool force)
     if (pendingReload && m_session.isUnlocked() && !m_reloading) {
         QTimer::singleShot(0, this, [this, triggeredBySave] { handleDatabaseFileChanged(triggeredBySave); });
     }
+    if (!m_locking && !m_syncing && m_session.isUnlocked() && m_autoSync == AutoSync::On) {
+        applyAutoSyncDecision(ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
+                                                            mainSyncTargetKind(),
+                                                            ContinuousSyncPolicy::TriggerEvent::EditingFinished,
+                                                            isLocalSyncDirty(m_mainSyncTarget),
+                                                            monotonicNowMs(),
+                                                            m_autoSyncPolicyConfig));
+    }
 }
 
 void ModernWindow::duplicateEntry(const QUuid& id)
@@ -11301,6 +11589,8 @@ void ModernWindow::changeEvent(QEvent* event)
         if (config()->get(Config::Security_LockDatabaseMinimize).toBool() && m_session.isUnlocked()) {
             lock();
         }
+    } else if (event->type() == QEvent::ActivationChange && isActiveWindow()) {
+        handleWindowActivated();
     }
 }
 
