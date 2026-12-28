@@ -19,6 +19,7 @@
 #define KEEPASSXC_CLASSICBRIDGE_H
 
 #include "config-keepassx.h"
+#include "core/ContinuousSyncPolicy.h"
 
 #include <QList>
 #include <QSharedPointer>
@@ -50,6 +51,8 @@ namespace ClassicBridge
         ConcurrentChange,
         /// Only a sync started by the user can continue, because it has to ask something
         NeedsUser,
+        /// The server refused SSH authentication
+        AuthFailed,
         /// A merge would have disturbed the user, so nothing was changed. Try again later.
         Postponed
     };
@@ -83,6 +86,7 @@ namespace ClassicBridge
     {
         QString name;
         bool canDownload = false;
+        bool useSftp = false;
         QString approval;
     };
 
@@ -94,12 +98,16 @@ namespace ClassicBridge
         bool remoteChanged = false;
         bool downloaded = false;
         bool uploaded = false;
+        /// True when a lightweight sftp_stat check verified the remote file was unchanged and skipped download.
+        bool statUnchanged = false;
         QString errorMessage;
         SyncProblem problem = SyncProblem::None;
         /// The database file, if this sync saved it
         QString savedLocalSha256;
         /// The file that this sync saw or left on the server. Empty if unknown or upload-only.
         QString serverSha256;
+        /// Remote SFTP (size, mtime) observed on a successful SFTP check/sync.
+        ContinuousSyncPolicy::RemoteFileStat remoteStat;
         /// Safe in-memory list of entries/groups added, changed, or deleted during this sync.
         QList<SyncChange> changes;
     };
@@ -112,6 +120,12 @@ namespace ClassicBridge
         /// Files of the last sync. If both are still the same, there is nothing to merge.
         QString localSha256;
         QString serverSha256;
+        /// When true for an SFTP target, probe via sftp_stat first and skip download if unchanged.
+        bool allowStatSkip = false;
+        ContinuousSyncPolicy::RemoteFileStat cachedRemoteStat;
+        qint64 lastFullSyncMs = -1;
+        qint64 nowMs = 0;
+        ContinuousSyncPolicy::Config policyConfig;
     };
 
     QDialog* createApplicationSettingsDialog(QWidget* parent,

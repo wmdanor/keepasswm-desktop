@@ -593,6 +593,7 @@ namespace ClassicBridge
                 RemoteTargetInfo info;
                 info.name = item->name;
                 info.canDownload = item->useSftp || !item->downloadCommand.isEmpty();
+                info.useSftp = item->useSftp;
                 info.approval = RemoteSyncState::approvalFor(*item, db);
                 targets.append(info);
             }
@@ -747,7 +748,11 @@ namespace ClassicBridge
             }
         });
 
-        progress(QObject::tr("Downloading…"));
+        const bool tryLightStat = params->useSftp && automatic && automatic->allowStatSkip
+                                  && automatic->cachedRemoteStat.valid && localUnchanged();
+        if (!tryLightStat) {
+            progress(QObject::tr("Downloading…"));
+        }
         if (sessionEnded()) {
             return result;
         }
@@ -766,6 +771,8 @@ namespace ClassicBridge
                 result.problem = SyncProblem::ServerFileMissing;
             } else if (sftp->needsConfirmation()) {
                 result.problem = SyncProblem::NeedsUser;
+            } else if (sftp->isAuthFailed()) {
+                result.problem = SyncProblem::AuthFailed;
             }
         };
         if (params->useSftp) {
@@ -786,8 +793,40 @@ namespace ClassicBridge
                 noteSftpProblem();
                 return result;
             }
+            if (tryLightStat) {
+                ContinuousSyncPolicy::RemoteFileStat currentStat;
+                if (!sftp->stat(&currentStat, &result.errorMessage)) {
+                    if (sessionEnded()) {
+                        return result;
+                    }
+                    noteSftpProblem();
+                    return result;
+                }
+                if (sessionEnded()) {
+                    return result;
+                }
+                if (ContinuousSyncPolicy::shouldSkipDownload(automatic->cachedRemoteStat,
+                                                             currentStat,
+                                                             !localUnchanged(),
+                                                             automatic->lastFullSyncMs,
+                                                             automatic->nowMs,
+                                                             automatic->policyConfig)) {
+                    result.remoteStat = currentStat;
+                    result.statUnchanged = true;
+                    result.serverSha256 = automatic->serverSha256;
+                    result.success = true;
+                    return result;
+                }
+                progress(QObject::tr("Downloading…"));
+                if (sessionEnded()) {
+                    return result;
+                }
+            }
             remotePath = nextSftpFile();
             if (!sftp->download(remotePath, &result.errorMessage)) {
+                if (sessionEnded()) {
+                    return result;
+                }
                 noteSftpProblem();
                 return result;
             }
@@ -822,6 +861,11 @@ namespace ClassicBridge
             result.serverSha256 = downloadedSha256;
 
             if (localUnchanged() && downloadedSha256 == automatic->serverSha256) {
+#ifdef KPXC_FEATURE_SSHAGENT
+                if (sftp) {
+                    result.remoteStat = sftp->lastRemoteStat();
+                }
+#endif
                 result.success = true;
                 return result;
             }
@@ -923,6 +967,11 @@ namespace ClassicBridge
                 // The server already has everything, or this target only downloads
                 MergeShadowCheck::recordSyncResult(shadowResult);
                 result.serverSha256 = downloadedSha256;
+#ifdef KPXC_FEATURE_SSHAGENT
+                if (sftp) {
+                    result.remoteStat = sftp->lastRemoteStat();
+                }
+#endif
                 result.remoteChanged = false;
                 result.success = true;
                 return result;
@@ -944,6 +993,9 @@ namespace ClassicBridge
                 const auto replaced = sftp->replace(
                     remotePath, QByteArray::fromHex(downloadedSha256.toLatin1()), currentPath, &result.errorMessage);
                 if (replaced == SftpConnection::ReplaceResult::Failed) {
+                    if (sessionEnded()) {
+                        return result;
+                    }
                     noteSftpProblem();
                     return result;
                 }
@@ -981,6 +1033,11 @@ namespace ClassicBridge
                                        db.data(),
                                        result.changes);
                 result.serverSha256 = RemoteSyncState::computeFileSha256(remotePath);
+#ifdef KPXC_FEATURE_SSHAGENT
+                if (sftp) {
+                    result.remoteStat = sftp->lastRemoteStat();
+                }
+#endif
                 result.remoteChanged = true;
                 result.success = true;
                 return result;

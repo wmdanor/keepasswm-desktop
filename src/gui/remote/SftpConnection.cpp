@@ -111,6 +111,27 @@ namespace
         return std::all_of(
             id.cbegin(), id.cend(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
     }
+
+    ContinuousSyncPolicy::RemoteFileStat extractRemoteStat(const sftp_attributes_struct* attributes)
+    {
+        ContinuousSyncPolicy::RemoteFileStat st;
+        if (!attributes || !(attributes->flags & SSH_FILEXFER_ATTR_SIZE)) {
+            return st;
+        }
+        if (attributes->flags & SSH_FILEXFER_ATTR_MODIFYTIME) {
+            st.valid = true;
+            st.size = attributes->size;
+            st.mtimeSec = static_cast<qint64>(attributes->mtime64);
+        } else if (attributes->flags & SSH_FILEXFER_ATTR_ACMODTIME) {
+            st.valid = true;
+            st.size = attributes->size;
+            st.mtimeSec = static_cast<qint64>(attributes->mtime);
+        }
+        return st;
+    }
+
+    std::atomic<quint64> s_statCount{0};
+    std::atomic<quint64> s_downloadCount{0};
 } // namespace
 
 struct SftpConnection::Private
@@ -131,6 +152,8 @@ struct SftpConnection::Private
     bool unreachable = false;
     bool fileMissing = false;
     bool needsConfirmation = false;
+    bool authFailed = false;
+    ContinuousSyncPolicy::RemoteFileStat lastRemoteStat;
 };
 
 QString SftpConnection::s_knownHostsFile;
@@ -138,6 +161,16 @@ QString SftpConnection::s_knownHostsFile;
 void SftpConnection::setKnownHostsFile(const QString& path)
 {
     s_knownHostsFile = path;
+}
+
+quint64 SftpConnection::statCount()
+{
+    return s_statCount.load(std::memory_order_relaxed);
+}
+
+quint64 SftpConnection::downloadCount()
+{
+    return s_downloadCount.load(std::memory_order_relaxed);
 }
 
 QList<Entry*> SftpConnection::keyEntries(const QSharedPointer<Database>& db)
@@ -233,7 +266,7 @@ bool SftpConnection::run(const std::function<bool(QString*)>& task, QString* err
         }
     });
     if (d->connected) {
-        timer.start(1000);
+        timer.start(100);
     }
 
     auto future = QtConcurrent::run([&] {
@@ -277,6 +310,52 @@ bool SftpConnection::isFileMissing() const
 bool SftpConnection::needsConfirmation() const
 {
     return d->needsConfirmation;
+}
+
+bool SftpConnection::isAuthFailed() const
+{
+    return d->authFailed;
+}
+
+ContinuousSyncPolicy::RemoteFileStat SftpConnection::lastRemoteStat() const
+{
+    return d->lastRemoteStat;
+}
+
+bool SftpConnection::stat(ContinuousSyncPolicy::RemoteFileStat* outStat, QString* error)
+{
+    if (outStat) {
+        *outStat = {};
+    }
+    if (!d->sftp) {
+        if (error) {
+            *error = tr("The SFTP connection is not open.");
+        }
+        return false;
+    }
+    QString localError;
+    QString* errTarget = error ? error : &localError;
+    return run(
+        [&](QString* taskError) {
+            d->fileMissing = false;
+            s_statCount.fetch_add(1, std::memory_order_relaxed);
+            const AttributesPtr attributes(sftp_stat(d->sftp, d->path.constData()));
+            if (!attributes) {
+                if (sftp_get_error(d->sftp) == SSH_FX_NO_SUCH_FILE) {
+                    d->fileMissing = true;
+                }
+                *taskError = sftpError(tr("Could not check %1 on %2.").arg(QString::fromUtf8(d->path), d->host));
+                return false;
+            }
+            ++d->progress;
+            const auto st = extractRemoteStat(attributes.get());
+            d->lastRemoteStat = st;
+            if (outStat) {
+                *outStat = st;
+            }
+            return true;
+        },
+        errTarget);
 }
 
 bool SftpConnection::open(QWidget* parent,
@@ -432,10 +511,14 @@ bool SftpConnection::open(QWidget* parent,
         [&](QString* taskError) {
             const auto signedIn = ssh_userauth_publickey(d->session, nullptr, key.get());
             if (signedIn == SSH_AUTH_PARTIAL) {
+                d->authFailed = true;
                 *taskError = tr("%1 asks for more than an SSH key, which is not supported.").arg(d->host);
                 return false;
             }
             if (signedIn != SSH_AUTH_SUCCESS) {
+                if (signedIn == SSH_AUTH_DENIED) {
+                    d->authFailed = true;
+                }
                 *taskError =
                     tr("%1 did not accept the SSH key for the user \"%2\".").arg(d->host, QString::fromUtf8(d->user));
                 return false;
@@ -499,12 +582,14 @@ bool SftpConnection::fetch(const QString& localPath, QString* error)
         *error = sftpError(action);
         return false;
     }
+    s_downloadCount.fetch_add(1, std::memory_order_relaxed);
     const auto tooLarge = tr("The database on %1 is larger than 1 GiB.").arg(d->host);
     const AttributesPtr attributes(sftp_fstat(remoteFile.get()));
     if (attributes && (attributes->flags & SSH_FILEXFER_ATTR_SIZE) && attributes->size > MaxDatabaseSize) {
         *error = tooLarge;
         return false;
     }
+    d->lastRemoteStat = extractRemoteStat(attributes.get());
     QFile localFile(localPath);
     if (!localFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         *error = QStringLiteral("%1 %2").arg(action, localFile.errorString());
@@ -663,6 +748,8 @@ SftpConnection::ReplaceResult SftpConnection::replace(const QString& localPath,
                 sftp_unlink(d->sftp, uploadPath.constData());
                 return false;
             }
+            const AttributesPtr replacedAttr(sftp_stat(d->sftp, d->path.constData()));
+            d->lastRemoteStat = extractRemoteStat(replacedAttr.get());
             result = ReplaceResult::Replaced;
             return true;
         },

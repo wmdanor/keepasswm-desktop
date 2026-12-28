@@ -19,6 +19,7 @@
 #define KEEPASSXC_MODERNWINDOW_H
 
 #include <QDeadlineTimer>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QMainWindow>
 #include <QPixmap>
@@ -29,6 +30,7 @@
 
 #include "ClassicBridge.h"
 #include "config-keepassx.h"
+#include "core/ContinuousSyncPolicy.h"
 #include "core/VaultSession.h"
 #include "gui/DatabaseIcons.h"
 #include "gui/remote/RemoteSyncState.h"
@@ -78,6 +80,7 @@ class QuickUnlockDialog;
 class ModernWindow : public QMainWindow
 {
     Q_OBJECT
+    friend class TestModernGui;
 
 public:
     explicit ModernWindow(bool allowScreenCapture);
@@ -97,6 +100,9 @@ protected:
     void changeEvent(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+
+private slots:
+    void onSystemPrepareForSleep(bool beforeSleep);
 
 private:
     QWidget* createUnlockPage();
@@ -203,7 +209,14 @@ private:
     QString remoteSyncNote(const QString& profileName, const RemoteSyncState::ProfileRecord& record) const;
     void clearSyncRuntimeState();
     void scheduleAutoSync(int delayMs);
+    void applyAutoSyncDecision(const ContinuousSyncPolicy::ScheduleDecision& decision);
     void scheduleAutoSyncAfterChange();
+    void handleWindowActivated();
+    void handleSystemWake();
+    void checkWakeSleepGap();
+    ContinuousSyncPolicy::TargetKind mainSyncTargetKind() const;
+    bool isLocalSyncDirty(const QString& profileName) const;
+    qint64 monotonicNowMs() const;
     void runAutoSync();
     bool isUserOccupied() const;
     void mergeFromDatabase();
@@ -459,6 +472,7 @@ private:
     QMenu* m_exportMenu = nullptr;
     QStringList m_remoteSyncProfiles;
     QMap<QString, bool> m_remoteSyncCanDownload;
+    QMap<QString, bool> m_remoteSyncIsSftp;
     QMap<QString, QString> m_remoteSyncApprovals;
     RemoteSyncState::DatabaseRecord m_syncRecord;
     QString m_syncContextDbKey;
@@ -486,7 +500,14 @@ private:
     };
     AutoSync m_autoSync = AutoSync::Off;
     bool m_autoSyncing = false;
-    int m_unreachableCount = 0;
+    bool m_quietLightCheck = false;
+    bool m_locking = false;
+    ContinuousSyncPolicy::Config m_autoSyncPolicyConfig;
+    ContinuousSyncPolicy::State m_autoSyncPolicyState;
+    QElapsedTimer m_autoSyncClock;
+    QTimer m_wakeWatchTimer;
+    qint64 m_lastWakeCheckMonoMs = -1;
+    qint64 m_lastWakeCheckWallMs = 0;
     QString m_mainSyncTarget;
     // Requested by the user during an automatic sync
     QString m_queuedSyncProfile;
