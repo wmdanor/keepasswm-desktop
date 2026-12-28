@@ -912,18 +912,15 @@ namespace ClassicBridge
             QSet<QUuid> remoteNewerEntries;
             collectEntryNewerSides(db->rootGroup(), remoteDb->rootGroup(), localNewerEntries, remoteNewerEntries);
 
-            const auto shadowSyncMode = (db->rootGroup()->mergeMode() == Group::Synchronize)
-                                            ? MergeShadowCheck::SyncMode::Synchronize
-                                            : MergeShadowCheck::SyncMode::KeepNewer;
-            const auto shadowPre = MergeShadowCheck::capturePreMerge(db.data(), remoteDb.data(), shadowSyncMode);
+            const auto shadowPre =
+                MergeShadowCheck::capturePreMerge(db.data(), remoteDb.data(), MergeShadowCheck::SyncMode::Synchronize);
 
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
             localToRemote.setSyncMerge(true);
             remoteToLocal.setSyncMerge(true);
-            if (db->rootGroup()->mergeMode() == Group::Synchronize) {
-                localToRemote.setForcedMergeMode(Group::Synchronize);
-            }
+            localToRemote.setForcedMergeMode(Group::Synchronize);
+            remoteToLocal.setForcedMergeMode(Group::Synchronize);
             const auto remoteChanges = localToRemote.merge();
             if (localToRemote.hasError()) {
                 result.errorMessage = QObject::tr("Sync merge failed: %1").arg(localToRemote.lastError());

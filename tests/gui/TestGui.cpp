@@ -34,6 +34,7 @@
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QTableWidget>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QToolBar>
 
@@ -505,6 +506,54 @@ void TestGui::testRemoteSyncErrorDetail()
     prepareAndTriggerRemoteSync();
     QTRY_COMPARE(dbSyncSpy.count(), 1);
     QVERIFY(dbSyncSpy.at(0).at(1).toString().contains("NAS share not connected"));
+}
+
+void TestGui::testRemoteSyncAppliesRemotePermanentDeletion()
+{
+    QCOMPARE(m_db->rootGroup()->mergeMode(), Group::KeepNewer);
+
+    auto* doomedEntry = new Entry();
+    const QUuid doomedUuid = QUuid::createUuid();
+    doomedEntry->setUuid(doomedUuid);
+    doomedEntry->setTitle(QStringLiteral("Deleted On Remote"));
+    doomedEntry->setPassword(QStringLiteral("secret"));
+    doomedEntry->setGroup(m_db->rootGroup());
+    const QDateTime entryModTime = doomedEntry->timeInfo().lastModificationTime().toUTC();
+
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString serverPath = tempDir.filePath(QStringLiteral("classic-sync-server.kdbx"));
+    QString err;
+    QVERIFY2(m_db->save(Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(m_dbFilePath, serverPath));
+
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_db->key(), &err), qPrintable(err));
+        Entry* remoteEntry = serverDb.rootGroup()->findEntryByUuid(doomedUuid);
+        QVERIFY(remoteEntry != nullptr);
+        delete remoteEntry;
+        serverDb.setDeletedObjects({{doomedUuid, entryModTime.addSecs(60)}});
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    RemoteHandler::setRemoteProcessFunc([serverPath](QObject* parent) {
+        return QScopedPointer<RemoteProcess>(new MockRemoteProcess(parent, serverPath));
+    });
+    QSignalSpy dbSyncSpy(m_dbWidget.data(), &DatabaseWidget::databaseSyncCompleted);
+    prepareAndTriggerRemoteSync();
+    QTRY_COMPARE(dbSyncSpy.count(), 1);
+
+    m_db = m_tabWidget->currentDatabaseWidget()->database();
+    QVERIFY(m_db->rootGroup()->findEntryByUuid(doomedUuid) == nullptr);
+    bool hasTombstone = false;
+    for (const auto& del : m_db->deletedObjects()) {
+        if (del.uuid == doomedUuid) {
+            hasTombstone = true;
+            break;
+        }
+    }
+    QVERIFY(hasTombstone);
 }
 
 void TestGui::testOpenRemoteDatabase()

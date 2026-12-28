@@ -820,6 +820,40 @@ Merger::ChangeList Merger::merge(bool dryRun)
         return {};
     }
 
+    // Cancel transient Added + Deleted pairs for the same UUID within one merge pass
+    // (e.g. an entry cloned from sourceDb in mergeGroup() and immediately erased by
+    // targetDb's newer tombstone in mergeDeletions()), so net-unchanged targets do not
+    // report spurious changes or trigger unnecessary re-uploads.
+    if (!m_dryRun) {
+        QSet<QUuid> addedUuids;
+        QSet<QUuid> deletedUuids;
+        for (const auto& change : asConst(changes)) {
+            const QUuid uuid = change.uuid();
+            if (uuid.isNull()) {
+                continue;
+            }
+            if (change.type() == Change::Type::Added) {
+                addedUuids.insert(uuid);
+            } else if (change.type() == Change::Type::Deleted) {
+                deletedUuids.insert(uuid);
+            }
+        }
+        const QSet<QUuid> transientUuids = addedUuids & deletedUuids;
+        if (!transientUuids.isEmpty()) {
+            ChangeList filtered;
+            filtered.reserve(changes.size());
+            for (const auto& change : asConst(changes)) {
+                const QUuid uuid = change.uuid();
+                if (!uuid.isNull() && transientUuids.contains(uuid)
+                    && (change.type() == Change::Type::Added || change.type() == Change::Type::Deleted)) {
+                    continue;
+                }
+                filtered.append(change);
+            }
+            changes = std::move(filtered);
+        }
+    }
+
     // At this point we have a list of changes we may want to show the user
     if (!changes.isEmpty() && !dryRun) {
         m_context.m_targetDb->markAsModified();
@@ -847,13 +881,28 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
         } else {
             resolvedEntries.insert(sourceEntry->uuid());
             // Entry is already present in the database. Update it.
-            const bool locationChanged =
-                targetEntry->timeInfo().locationChanged() < sourceEntry->timeInfo().locationChanged();
-            if (locationChanged && targetEntry->group() != context.m_targetGroup) {
-                changes << Change(
-                    Change::Type::Moved, *sourceEntry, tr("Previous location: %1").arg(targetEntry->group()->name()));
+            const bool locationChanged = compare(targetEntry->timeInfo().locationChanged(),
+                                                 sourceEntry->timeInfo().locationChanged(),
+                                                 CompareItemIgnoreMilliseconds)
+                                         < 0;
+            if (locationChanged) {
+                if (targetEntry->group() != context.m_targetGroup) {
+                    changes << Change(Change::Type::Moved,
+                                      *sourceEntry,
+                                      tr("Previous location: %1").arg(targetEntry->group()->name()));
+                    if (!m_dryRun) {
+                        moveEntry(targetEntry, context.m_targetGroup);
+                    }
+                }
                 if (!m_dryRun) {
-                    moveEntry(targetEntry, context.m_targetGroup);
+                    const bool oldUpdate = targetEntry->canUpdateTimeinfo();
+                    const bool oldBlocked = targetEntry->blockSignals(true);
+                    targetEntry->setUpdateTimeinfo(false);
+                    TimeInfo timeinfo = targetEntry->timeInfo();
+                    timeinfo.setLocationChanged(sourceEntry->timeInfo().locationChanged());
+                    targetEntry->setTimeInfo(timeinfo);
+                    targetEntry->blockSignals(oldBlocked);
+                    targetEntry->setUpdateTimeinfo(oldUpdate);
                 }
             }
             changes << resolveEntryConflict(context, sourceEntry, targetEntry);
@@ -883,16 +932,28 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
                 targetChildGroup->setTimeInfo(timeinfo);
             }
         } else {
-            bool locationChanged =
-                targetChildGroup->timeInfo().locationChanged() < sourceChildGroup->timeInfo().locationChanged();
-            if (locationChanged && targetChildGroup->parent() != context.m_targetGroup) {
-                changes << Change(
-                    Change::Type::Moved, *sourceChildGroup, tr("Previous location: %1").arg(targetChildGroup->name()));
+            const bool locationChanged = compare(targetChildGroup->timeInfo().locationChanged(),
+                                                 sourceChildGroup->timeInfo().locationChanged(),
+                                                 CompareItemIgnoreMilliseconds)
+                                         < 0;
+            if (locationChanged) {
+                if (targetChildGroup->parent() != context.m_targetGroup) {
+                    changes << Change(Change::Type::Moved,
+                                      *sourceChildGroup,
+                                      tr("Previous location: %1").arg(targetChildGroup->name()));
+                    if (!m_dryRun) {
+                        moveGroup(targetChildGroup, context.m_targetGroup);
+                    }
+                }
                 if (!m_dryRun) {
-                    moveGroup(targetChildGroup, context.m_targetGroup);
+                    const bool oldUpdate = targetChildGroup->canUpdateTimeinfo();
+                    const bool oldBlocked = targetChildGroup->blockSignals(true);
+                    targetChildGroup->setUpdateTimeinfo(false);
                     TimeInfo timeinfo = targetChildGroup->timeInfo();
                     timeinfo.setLocationChanged(sourceChildGroup->timeInfo().locationChanged());
                     targetChildGroup->setTimeInfo(timeinfo);
+                    targetChildGroup->blockSignals(oldBlocked);
+                    targetChildGroup->setUpdateTimeinfo(oldUpdate);
                 }
             }
             changes << resolveGroupConflict(context, sourceChildGroup, targetChildGroup);
@@ -1652,6 +1713,82 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
             changes << Change(Change::Type::Metadata, tr("Updated history max size"));
             if (!m_dryRun) {
                 targetMetadata->setHistoryMaxSize(limits.second);
+            }
+        }
+    }
+
+    // Merge Recycle Bin metadata symmetrically (latest recycleBinChanged wins, ignoring milliseconds,
+    // with deterministic RFC-4122 UUID and enabled tie-breaks so both merge directions converge).
+    // Groups and deletions have already been merged by mergeGroup() and mergeDeletions(), so a newly
+    // cloned Recycle Bin group is already present in targetRootGroup when looked up by UUID.
+    if (context.m_targetRootGroup) {
+        const Group* sourceBin = sourceMetadata->recycleBin();
+        const Group* targetBin = targetMetadata->recycleBin();
+        const QUuid sourceBinUuid = sourceBin ? sourceBin->uuid() : QUuid();
+        const QUuid targetBinUuid = targetBin ? targetBin->uuid() : QUuid();
+        const bool sourceEnabled = sourceMetadata->recycleBinEnabled();
+        const bool targetEnabled = targetMetadata->recycleBinEnabled();
+        const QDateTime sourceChanged = sourceMetadata->recycleBinChanged();
+        const QDateTime targetChanged = targetMetadata->recycleBinChanged();
+
+        int binCmp = compare(targetChanged, sourceChanged, CompareItemIgnoreMilliseconds);
+        if (binCmp == 0) {
+            binCmp = compareBytesUnsigned(targetBinUuid.toRfc4122(), sourceBinUuid.toRfc4122());
+        }
+        if (binCmp == 0 && targetEnabled != sourceEnabled) {
+            binCmp = targetEnabled ? 1 : -1;
+        }
+
+        const bool adoptSource = (binCmp < 0);
+        const bool desiredEnabled = adoptSource ? sourceEnabled : targetEnabled;
+        const QDateTime desiredChanged = (adoptSource ? sourceChanged : targetChanged).toUTC();
+        const QUuid prefBinUuid = adoptSource ? sourceBinUuid : targetBinUuid;
+        const QUuid altBinUuid = adoptSource ? targetBinUuid : sourceBinUuid;
+
+        Group* desiredBin = nullptr;
+        QUuid desiredBinUuid;
+        if (!prefBinUuid.isNull()) {
+            desiredBin = context.m_targetRootGroup->findGroupByUuid(prefBinUuid);
+            if (desiredBin == context.m_targetRootGroup) {
+                desiredBin = nullptr;
+            }
+            if (desiredBin) {
+                desiredBinUuid = desiredBin->uuid();
+            } else if (m_dryRun && context.m_sourceRootGroup) {
+                const Group* sourcePrefBin = context.m_sourceRootGroup->findGroupByUuid(prefBinUuid);
+                if (sourcePrefBin && sourcePrefBin != context.m_sourceRootGroup) {
+                    desiredBinUuid = prefBinUuid;
+                }
+            }
+            if (desiredBinUuid.isNull() && !altBinUuid.isNull()) {
+                desiredBin = context.m_targetRootGroup->findGroupByUuid(altBinUuid);
+                if (desiredBin == context.m_targetRootGroup) {
+                    desiredBin = nullptr;
+                }
+                if (desiredBin) {
+                    desiredBinUuid = desiredBin->uuid();
+                }
+            }
+        }
+
+        const bool enabledChanged = (targetEnabled != desiredEnabled);
+        const bool binGroupChanged = (targetBinUuid != desiredBinUuid);
+        const bool timestampChanged =
+            desiredChanged.isValid() && compare(targetChanged, desiredChanged, CompareItemIgnoreMilliseconds) != 0;
+
+        if (enabledChanged || binGroupChanged || (!desiredBinUuid.isNull() && timestampChanged)) {
+            changes << Change(Change::Type::Metadata, tr("Updated recycle bin"));
+            if (!m_dryRun) {
+                if (enabledChanged) {
+                    targetMetadata->setRecycleBinEnabled(desiredEnabled);
+                }
+                if (binGroupChanged) {
+                    targetMetadata->setRecycleBin(desiredBin);
+                }
+                // Set recycleBinChanged after setRecycleBin(), which otherwise stamps current wall-clock time.
+                if (desiredChanged.isValid()) {
+                    targetMetadata->setRecycleBinChanged(desiredChanged);
+                }
             }
         }
     }

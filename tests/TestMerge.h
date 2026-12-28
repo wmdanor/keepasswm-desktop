@@ -61,6 +61,9 @@ private slots:
     void testSpecAlreadyDeadlockedVaultSelfHealsWithoutManualIntervention();
     void testSpecMergeHistoryMaxItemsAndDeletedObjectsConvergence();
     void testSpecHistoryRevertAndMaxSizeAndIsoLastModified();
+    void testTransientAddedDeletedCancellation();
+    void testMergeRecycleBinMetadata();
+    void testEntryAndGroupLocationChangedPreservationAndMsSkew();
 
 private:
     Database* createTestDatabase();

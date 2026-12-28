@@ -1531,11 +1531,14 @@ void DatabaseWidget::syncUnlockedDatabase(bool accepted)
 bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, QString& error)
 {
     emit updateSyncProgress(50, tr("Syncing..."));
-    const auto shadowPre = MergeShadowCheck::capturePreMerge(m_db.data(), otherDb.data());
+    const auto shadowPre =
+        MergeShadowCheck::capturePreMerge(m_db.data(), otherDb.data(), MergeShadowCheck::SyncMode::Synchronize);
     Merger firstMerge(m_db.data(), otherDb.data());
     Merger secondMerge(otherDb.data(), m_db.data());
     firstMerge.setSyncMerge(true);
     secondMerge.setSyncMerge(true);
+    firstMerge.setForcedMergeMode(Group::Synchronize);
+    secondMerge.setForcedMergeMode(Group::Synchronize);
     auto firstChanges = firstMerge.merge();
     if (firstMerge.hasError()) {
         error = tr("Error while syncing database %1: %2").arg(otherDb->filePath(), firstMerge.lastError());
