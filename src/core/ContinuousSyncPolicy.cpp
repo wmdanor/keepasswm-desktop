@@ -187,7 +187,7 @@ namespace ContinuousSyncPolicy
 
         case TriggerEvent::LocalSave:
             if (state.hasRefusedOrUserError) {
-                return {true, config.fullCheckIntervalMs};
+                return {false, 0};
             }
             return {true, config.saveDebounceMs};
 

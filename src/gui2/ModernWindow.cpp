@@ -1114,7 +1114,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
                 this,
                 [this](QNetworkInformation::Reachability reachability) {
                     if (reachability >= QNetworkInformation::Reachability::Local && m_autoSync == AutoSync::On
-                        && m_session.isUnlocked() && !m_locking) {
+                        && m_session.isUnlocked() && !m_locking && !m_syncing) {
                         applyAutoSyncDecision(
                             ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
                                                           mainSyncTargetKind(),
@@ -4730,14 +4730,18 @@ void ModernWindow::syncWithRemote(const QString& profileName)
                                                                     result.remoteStat,
                                                                     monotonicNowMs(),
                                                                     m_autoSyncPolicyConfig);
-        applyAutoSyncDecision(decision);
-    } else {
-        const qint64 fallbackDelay = result.problem == ClassicBridge::SyncProblem::ConcurrentChange
-                                         ? m_autoSyncPolicyConfig.concurrentChangeRetryMs
-                                         : (mainSyncTargetKind() == ContinuousSyncPolicy::TargetKind::Sftp
-                                                ? m_autoSyncPolicyConfig.lightCheckIntervalMs
-                                                : m_autoSyncPolicyConfig.customCommandIntervalMs);
-        scheduleAutoSync(static_cast<int>(fallbackDelay));
+        applyAutoSyncDecision(decision, /*replaceExisting=*/true);
+    } else if (m_autoSync == AutoSync::On) {
+        if (result.problem == ClassicBridge::SyncProblem::ConcurrentChange) {
+            scheduleAutoSync(static_cast<int>(m_autoSyncPolicyConfig.concurrentChangeRetryMs));
+        } else if (!m_autoSyncTimer.isActive()) {
+            const qint64 fallbackDelay = m_autoSyncPolicyState.hasRefusedOrUserError
+                                             ? m_autoSyncPolicyConfig.fullCheckIntervalMs
+                                             : (mainSyncTargetKind() == ContinuousSyncPolicy::TargetKind::Sftp
+                                                    ? m_autoSyncPolicyConfig.lightCheckIntervalMs
+                                                    : m_autoSyncPolicyConfig.customCommandIntervalMs);
+            scheduleAutoSync(static_cast<int>(fallbackDelay));
+        }
     }
     updateSaveAction();
 }
@@ -4974,8 +4978,8 @@ qint64 ModernWindow::monotonicNowMs() const
     return m_autoSyncClock.isValid() ? m_autoSyncClock.elapsed() : 0;
 }
 
-// Starts the next automatic sync after this time, or earlier if one is already due earlier
-void ModernWindow::scheduleAutoSync(int delayMs)
+// Starts the next automatic sync after this time, or earlier if one is already due earlier (unless replaceExisting)
+void ModernWindow::scheduleAutoSync(int delayMs, bool replaceExisting)
 {
     if (m_locking || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
         m_autoSyncTimer.stop();
@@ -4988,12 +4992,12 @@ void ModernWindow::scheduleAutoSync(int delayMs)
         m_wakeWatchTimer.start();
     }
     const int clampedDelay = std::max(0, delayMs);
-    if (!m_autoSyncTimer.isActive() || m_autoSyncTimer.remainingTime() > clampedDelay) {
+    if (replaceExisting || !m_autoSyncTimer.isActive() || m_autoSyncTimer.remainingTime() > clampedDelay) {
         m_autoSyncTimer.start(clampedDelay);
     }
 }
 
-void ModernWindow::applyAutoSyncDecision(const ContinuousSyncPolicy::ScheduleDecision& decision)
+void ModernWindow::applyAutoSyncDecision(const ContinuousSyncPolicy::ScheduleDecision& decision, bool replaceExisting)
 {
     if (m_locking || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
         m_autoSyncTimer.stop();
@@ -5001,7 +5005,7 @@ void ModernWindow::applyAutoSyncDecision(const ContinuousSyncPolicy::ScheduleDec
         return;
     }
     if (decision.shouldSchedule) {
-        scheduleAutoSync(static_cast<int>(std::clamp<qint64>(decision.delayMs, 0, INT_MAX)));
+        scheduleAutoSync(static_cast<int>(std::clamp<qint64>(decision.delayMs, 0, INT_MAX)), replaceExisting);
     }
 }
 
@@ -5222,6 +5226,8 @@ void ModernWindow::runAutoSync()
                 m_lastSyncErrorProfile.clear();
                 m_lastSyncProblem = ClassicBridge::SyncProblem::None;
                 m_autoSyncPolicyState.unreachableFailures = 0;
+                m_autoSyncPolicyState.authFailures = 0;
+                m_autoSyncPolicyState.hasRefusedOrUserError = false;
             }
         }
     } else {
@@ -5265,7 +5271,7 @@ void ModernWindow::runAutoSync()
                                                                     result.remoteStat,
                                                                     finishedMs,
                                                                     m_autoSyncPolicyConfig);
-        applyAutoSyncDecision(decision);
+        applyAutoSyncDecision(decision, /*replaceExisting=*/true);
     }
     updateSaveAction();
     updateSyncUi();
@@ -9189,7 +9195,7 @@ void ModernWindow::cancelEdit(bool force)
     if (pendingReload && m_session.isUnlocked() && !m_reloading) {
         QTimer::singleShot(0, this, [this, triggeredBySave] { handleDatabaseFileChanged(triggeredBySave); });
     }
-    if (!m_locking && m_session.isUnlocked() && m_autoSync == AutoSync::On) {
+    if (!m_locking && !m_syncing && m_session.isUnlocked() && m_autoSync == AutoSync::On) {
         applyAutoSyncDecision(ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
                                                             mainSyncTargetKind(),
                                                             ContinuousSyncPolicy::TriggerEvent::EditingFinished,

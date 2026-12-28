@@ -13168,12 +13168,19 @@ void TestModernGui::testContinuousAutoSyncAuthRefusedAndUnreachableBackoff()
     timer->start(0);
     QTRY_VERIFY_WITH_TIMEOUT(!m_window->m_syncing && timer->isActive() && timer->remainingTime() > 500000, 10000);
 
-    // Local save, focus, and wake must NOT hammer refused SSH authentication
+    // Local save, focus, and wake must NOT hammer refused SSH authentication or truncate the 10m backoff to 5m
     auto openDb = GuiFrontendHost::activeHost()->activeDatabase();
     QVERIFY(openDb->save());
     m_window->handleWindowActivated();
     m_window->onSystemPrepareForSleep(false);
-    QVERIFY(timer->isActive() && timer->remainingTime() > 240000);
+    QVERIFY(timer->isActive() && timer->remainingTime() > 500000);
+
+    // Even if a shorter timer was active before a manual sync fails with AuthFailed, the timer is replaced with backoff
+    timer->start(5000);
+    m_window->syncWithRemote(QStringLiteral("Server"));
+    QTRY_VERIFY(!m_window->m_syncing);
+    QVERIFY(timer->isActive() && timer->remainingTime() > 900000);
+    m_window->hideSyncBanner();
 
     // 2. Unreachable server backs off cleanly (30s -> 60s) without dialogs or crashes
     m_sshServer.reset();

@@ -208,8 +208,8 @@ private:
     RemoteSyncState::TargetStatusResult evaluateSyncStatus(const QString& profileName, bool forTargetRow = false) const;
     QString remoteSyncNote(const QString& profileName, const RemoteSyncState::ProfileRecord& record) const;
     void clearSyncRuntimeState();
-    void scheduleAutoSync(int delayMs);
-    void applyAutoSyncDecision(const ContinuousSyncPolicy::ScheduleDecision& decision);
+    void scheduleAutoSync(int delayMs, bool replaceExisting = false);
+    void applyAutoSyncDecision(const ContinuousSyncPolicy::ScheduleDecision& decision, bool replaceExisting = false);
     void scheduleAutoSyncAfterChange();
     void handleWindowActivated();
     void handleSystemWake();

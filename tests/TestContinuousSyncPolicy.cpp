@@ -185,11 +185,8 @@ void TestContinuousSyncPolicy::testAuthRefusedBackoffAndSuppression()
         now += want;
     }
 
-    // Local save, focus, network online, and system wake MUST NOT hammer SSH auth
-    const auto saveDecision = onEvent(state, TargetKind::Sftp, TriggerEvent::LocalSave, true, now + 1000, cfg);
-    QVERIFY(saveDecision.shouldSchedule);
-    QCOMPARE(saveDecision.delayMs, cfg.fullCheckIntervalMs);
-
+    // Local save, focus, network online, and system wake MUST NOT hammer SSH auth or shorten escalated backoff
+    QVERIFY(!onEvent(state, TargetKind::Sftp, TriggerEvent::LocalSave, true, now + 1000, cfg).shouldSchedule);
     QVERIFY(!onEvent(state, TargetKind::Sftp, TriggerEvent::WindowFocus, true, now + 60000, cfg).shouldSchedule);
     QVERIFY(!onEvent(state, TargetKind::Sftp, TriggerEvent::NetworkOnline, true, now + 60000, cfg).shouldSchedule);
     QVERIFY(!onEvent(state, TargetKind::Sftp, TriggerEvent::SystemWake, true, now + 60000, cfg).shouldSchedule);
