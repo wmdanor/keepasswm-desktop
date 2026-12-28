@@ -2628,23 +2628,27 @@ void TestMerge::testMergeRecycleBinMetadata()
         QVERIFY(freshLocalDb->metadata()->recycleBinEnabled());
         QVERIFY(freshLocalDb->metadata()->recycleBinChanged() > remoteDb->metadata()->recycleBinChanged());
 
-        // Bidirectional sync starting with freshLocal -> remote (exactly as ClassicBridge::syncWithRemote does)
+        // Bidirectional sync starting with freshLocal -> remote (exactly as ClassicBridge::syncWithRemote does):
+        // remoteDb must stay completely unchanged (0 changes, timestamp stays T1) and freshLocalDb adopts (BinA, T1).
+        const QDateTime remoteBinChanged = remoteDb->metadata()->recycleBinChanged();
         Merger localToRemote(freshLocalDb.data(), remoteDb.data());
         localToRemote.setSyncMerge(true);
         localToRemote.setForcedMergeMode(Group::Synchronize);
-        localToRemote.merge();
+        QVERIFY(localToRemote.merge().isEmpty());
 
         QVERIFY(remoteDb->metadata()->recycleBin() != nullptr);
         QCOMPARE(remoteDb->metadata()->recycleBin()->uuid(), remoteBinUuid);
+        QCOMPARE(Clock::serialized(remoteDb->metadata()->recycleBinChanged()), Clock::serialized(remoteBinChanged));
         QVERIFY(remoteDb->rootGroup()->findEntryByUuid(entry1Uuid)->isRecycled());
 
         Merger remoteToLocal(remoteDb.data(), freshLocalDb.data());
         remoteToLocal.setSyncMerge(true);
         remoteToLocal.setForcedMergeMode(Group::Synchronize);
-        remoteToLocal.merge();
+        QVERIFY(!remoteToLocal.merge().isEmpty());
 
         QVERIFY(freshLocalDb->metadata()->recycleBin() != nullptr);
         QCOMPARE(freshLocalDb->metadata()->recycleBin()->uuid(), remoteBinUuid);
+        QCOMPARE(Clock::serialized(freshLocalDb->metadata()->recycleBinChanged()), Clock::serialized(remoteBinChanged));
         const Entry* localEntry1 = freshLocalDb->rootGroup()->findEntryByUuid(entry1Uuid);
         QVERIFY(localEntry1 != nullptr);
         QVERIFY(localEntry1->isRecycled());
@@ -2659,6 +2663,25 @@ void TestMerge::testMergeRecycleBinMetadata()
         settle2.setSyncMerge(true);
         settle2.setForcedMergeMode(Group::Synchronize);
         QVERIFY(settle2.merge().isEmpty());
+    }
+
+    // 10. Crafted sourceDb with recycleBin == sourceRootGroup whose UUID collides with a non-root
+    //     subgroup in targetDb must NOT designate that subgroup as the target Recycle Bin.
+    {
+        QScopedPointer<Database> targetDb(createTestDatabase());
+        const QUuid group1Uuid = targetDb->rootGroup()->findChildByName("group1")->uuid();
+        QScopedPointer<Database> craftedSource(new Database());
+        craftedSource->rootGroup()->setUuid(group1Uuid);
+        const QDateTime later = m_clock->advanceSecond(30);
+        craftedSource->metadata()->setRecycleBin(craftedSource->rootGroup());
+        craftedSource->metadata()->setRecycleBinChanged(later);
+
+        Merger merger(craftedSource.data(), targetDb.data());
+        merger.setSyncMerge(true);
+        merger.setForcedMergeMode(Group::Synchronize);
+        merger.merge();
+        QVERIFY(targetDb->metadata()->recycleBin() == nullptr);
+        QVERIFY(!targetDb->rootGroup()->findGroupByUuid(group1Uuid)->isRecycled());
     }
 }
 
@@ -2877,6 +2900,83 @@ void TestMerge::testEntryAndGroupLocationChangedPreservationAndMsSkew()
         QCOMPARE(Clock::serialized(tgtEntry->timeInfo().locationChanged()), Clock::serialized(nextSecEarlyMs));
         QCOMPARE(tgtSub->parentGroup()->uuid(), group2Uuid);
         QCOMPARE(Clock::serialized(tgtSub->timeInfo().locationChanged()), Clock::serialized(nextSecEarlyMs));
+    }
+
+    // 4. Concurrent recycle on B (T2) vs content edit on A (T3 > T2) in Synchronize mode:
+    //    Pass 1 (A -> B, matching ClassicBridge localToRemote from editor) MUST preserve B's newer
+    //    locationChanged == T2 on the winning clone so Pass 2 (B -> A) moves A into the Recycle Bin too
+    //    (no permanent split-brain live vs recycled divergence).
+    {
+        QScopedPointer<Database> dbA(createTestDatabase());
+        const QUuid entry1Uuid = dbA->rootGroup()->findEntryByPath("entry1")->uuid();
+        QScopedPointer<Database> dbB(new Database());
+        auto* oldRoot =
+            dbB->setRootGroup(dbA->rootGroup()->clone(Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        delete oldRoot;
+        for (Group* g : dbB->rootGroup()->groupsRecursive(true)) {
+            if (const Group* orig = dbA->rootGroup()->findGroupByUuid(g->uuid())) {
+                g->setUpdateTimeinfo(false);
+                g->setTimeInfo(orig->timeInfo());
+                g->setUpdateTimeinfo(true);
+            }
+        }
+        for (Entry* e : dbB->rootGroup()->entriesRecursive(false)) {
+            if (const Entry* orig = dbA->rootGroup()->findEntryByUuid(e->uuid())) {
+                e->setUpdateTimeinfo(false);
+                e->setTimeInfo(orig->timeInfo());
+                e->setUpdateTimeinfo(true);
+            }
+        }
+        dbB->metadata()->setRecycleBinChanged(dbA->metadata()->recycleBinChanged());
+
+        // B recycles entry1 at T2 (without editing fields)
+        const QDateTime t2 = m_clock->advanceSecond(20);
+        dbB->recycleEntry(dbB->rootGroup()->findEntryByUuid(entry1Uuid));
+        const QUuid binUuid = dbB->metadata()->recycleBin()->uuid();
+        QVERIFY(dbB->rootGroup()->findEntryByUuid(entry1Uuid)->isRecycled());
+
+        // A edits entry1 at T3 > T2 (still in group1, older locationChanged == T0)
+        m_clock->advanceSecond(20);
+        Entry* entryA = dbA->rootGroup()->findEntryByUuid(entry1Uuid);
+        entryA->beginUpdate();
+        entryA->setPassword(QStringLiteral("edited-while-recycled"));
+        entryA->endUpdate();
+
+        // Pass 1: A -> B (editor -> recycler)
+        Merger aToB(dbA.data(), dbB.data());
+        aToB.setSyncMerge(true);
+        aToB.setForcedMergeMode(Group::Synchronize);
+        QVERIFY(!aToB.merge().isEmpty());
+        const Entry* afterPass1B = dbB->rootGroup()->findEntryByUuid(entry1Uuid);
+        QVERIFY(afterPass1B != nullptr);
+        QCOMPARE(afterPass1B->password(), QStringLiteral("edited-while-recycled"));
+        QVERIFY(afterPass1B->isRecycled());
+        QCOMPARE(Clock::serialized(afterPass1B->timeInfo().locationChanged()), Clock::serialized(t2));
+        QCOMPARE(afterPass1B->timeInfo().locationChanged().timeSpec(), Qt::UTC);
+
+        // Pass 2: B -> A (recycler -> editor)
+        Merger bToA(dbB.data(), dbA.data());
+        bToA.setSyncMerge(true);
+        bToA.setForcedMergeMode(Group::Synchronize);
+        QVERIFY(!bToA.merge().isEmpty());
+        const Entry* afterPass2A = dbA->rootGroup()->findEntryByUuid(entry1Uuid);
+        QVERIFY(afterPass2A != nullptr);
+        QCOMPARE(afterPass2A->password(), QStringLiteral("edited-while-recycled"));
+        QVERIFY(dbA->metadata()->recycleBin() != nullptr);
+        QCOMPARE(dbA->metadata()->recycleBin()->uuid(), binUuid);
+        QVERIFY(afterPass2A->isRecycled());
+        QCOMPARE(Clock::serialized(afterPass2A->timeInfo().locationChanged()), Clock::serialized(t2));
+
+        // Follow-up sync in both directions settles with 0 changes
+        Merger settle1(dbA.data(), dbB.data());
+        settle1.setSyncMerge(true);
+        settle1.setForcedMergeMode(Group::Synchronize);
+        QVERIFY(settle1.merge().isEmpty());
+
+        Merger settle2(dbB.data(), dbA.data());
+        settle2.setSyncMerge(true);
+        settle2.setForcedMergeMode(Group::Synchronize);
+        QVERIFY(settle2.merge().isEmpty());
     }
 }
 

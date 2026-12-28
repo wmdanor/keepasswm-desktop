@@ -178,6 +178,22 @@ namespace
         entry->setUpdateTimeinfo(oldUpdate);
     }
 
+    template <typename Item> void setItemLocationChangedUtc(Item* item, const QDateTime& locationChanged)
+    {
+        const QDateTime locUtc = locationChanged.toUTC();
+        if (!item || !locUtc.isValid()) {
+            return;
+        }
+        const bool oldUpdate = item->canUpdateTimeinfo();
+        const bool oldBlocked = item->blockSignals(true);
+        item->setUpdateTimeinfo(false);
+        TimeInfo ti = item->timeInfo();
+        ti.setLocationChanged(locUtc);
+        item->setTimeInfo(ti);
+        item->blockSignals(oldBlocked);
+        item->setUpdateTimeinfo(oldUpdate);
+    }
+
     struct EntryCanonicalFingerprint
     {
         QByteArray digest;
@@ -446,6 +462,7 @@ Merger::Change::Change(Type type, const Group& group, QString details)
     , m_group{group.fullPath()}
     , m_uuid{group.uuid()}
     , m_details{std::move(details)}
+    , m_isGroup{true}
 {
 }
 Merger::Change::Change(Type type, const Entry& entry, QString details)
@@ -466,7 +483,7 @@ Merger::Change::Change(QString details)
 bool Merger::Change::operator==(const Merger::Change& other) const
 {
     return m_type == other.m_type && m_group == other.m_group && m_title == other.m_title && m_uuid == other.m_uuid
-           && m_details == other.m_details;
+           && m_details == other.m_details && m_isGroup == other.m_isGroup;
 }
 
 bool Merger::Change::operator!=(const Merger::Change& other) const
@@ -493,6 +510,10 @@ const QUuid& Merger::Change::uuid() const
 const QString& Merger::Change::details() const
 {
     return m_details;
+}
+bool Merger::Change::isGroup() const
+{
+    return m_isGroup;
 }
 
 QString Merger::Change::typeString() const
@@ -820,31 +841,33 @@ Merger::ChangeList Merger::merge(bool dryRun)
         return {};
     }
 
-    // Cancel transient Added + Deleted pairs for the same UUID within one merge pass
+    // Cancel transient Added + Deleted pairs for the same (isGroup, UUID) within one merge pass
     // (e.g. an entry cloned from sourceDb in mergeGroup() and immediately erased by
     // targetDb's newer tombstone in mergeDeletions()), so net-unchanged targets do not
     // report spurious changes or trigger unnecessary re-uploads.
     if (!m_dryRun) {
-        QSet<QUuid> addedUuids;
-        QSet<QUuid> deletedUuids;
+        using ItemKey = QPair<bool, QUuid>;
+        QSet<ItemKey> addedItems;
+        QSet<ItemKey> deletedItems;
         for (const auto& change : asConst(changes)) {
             const QUuid uuid = change.uuid();
             if (uuid.isNull()) {
                 continue;
             }
+            const ItemKey key{change.isGroup(), uuid};
             if (change.type() == Change::Type::Added) {
-                addedUuids.insert(uuid);
+                addedItems.insert(key);
             } else if (change.type() == Change::Type::Deleted) {
-                deletedUuids.insert(uuid);
+                deletedItems.insert(key);
             }
         }
-        const QSet<QUuid> transientUuids = addedUuids & deletedUuids;
-        if (!transientUuids.isEmpty()) {
+        const QSet<ItemKey> transientItems = addedItems & deletedItems;
+        if (!transientItems.isEmpty()) {
             ChangeList filtered;
             filtered.reserve(changes.size());
             for (const auto& change : asConst(changes)) {
                 const QUuid uuid = change.uuid();
-                if (!uuid.isNull() && transientUuids.contains(uuid)
+                if (!uuid.isNull() && transientItems.contains(ItemKey{change.isGroup(), uuid})
                     && (change.type() == Change::Type::Added || change.type() == Change::Type::Deleted)) {
                     continue;
                 }
@@ -897,17 +920,7 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
                     changes << Change(Change::Type::Metadata, tr("Updated entry location timestamp"));
                 }
                 if (!m_dryRun) {
-                    const QDateTime srcLocUtc = sourceEntry->timeInfo().locationChanged().toUTC();
-                    if (srcLocUtc.isValid()) {
-                        const bool oldUpdate = targetEntry->canUpdateTimeinfo();
-                        const bool oldBlocked = targetEntry->blockSignals(true);
-                        targetEntry->setUpdateTimeinfo(false);
-                        TimeInfo timeinfo = targetEntry->timeInfo();
-                        timeinfo.setLocationChanged(srcLocUtc);
-                        targetEntry->setTimeInfo(timeinfo);
-                        targetEntry->blockSignals(oldBlocked);
-                        targetEntry->setUpdateTimeinfo(oldUpdate);
-                    }
+                    setItemLocationChangedUtc(targetEntry, sourceEntry->timeInfo().locationChanged());
                 }
             }
             changes << resolveEntryConflict(context, sourceEntry, targetEntry);
@@ -932,12 +945,7 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
             groupCreated = true;
             if (!m_dryRun) {
                 moveGroup(targetChildGroup, context.m_targetGroup);
-                const QDateTime srcLocUtc = sourceChildGroup->timeInfo().locationChanged().toUTC();
-                if (srcLocUtc.isValid()) {
-                    TimeInfo timeinfo = targetChildGroup->timeInfo();
-                    timeinfo.setLocationChanged(srcLocUtc);
-                    targetChildGroup->setTimeInfo(timeinfo);
-                }
+                setItemLocationChangedUtc(targetChildGroup, sourceChildGroup->timeInfo().locationChanged());
             }
         } else {
             const bool locationChanged = compare(targetChildGroup->timeInfo().locationChanged(),
@@ -956,17 +964,7 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
                     changes << Change(Change::Type::Metadata, tr("Updated group location timestamp"));
                 }
                 if (!m_dryRun) {
-                    const QDateTime srcLocUtc = sourceChildGroup->timeInfo().locationChanged().toUTC();
-                    if (srcLocUtc.isValid()) {
-                        const bool oldUpdate = targetChildGroup->canUpdateTimeinfo();
-                        const bool oldBlocked = targetChildGroup->blockSignals(true);
-                        targetChildGroup->setUpdateTimeinfo(false);
-                        TimeInfo timeinfo = targetChildGroup->timeInfo();
-                        timeinfo.setLocationChanged(srcLocUtc);
-                        targetChildGroup->setTimeInfo(timeinfo);
-                        targetChildGroup->blockSignals(oldBlocked);
-                        targetChildGroup->setUpdateTimeinfo(oldUpdate);
-                    }
+                    setItemLocationChangedUtc(targetChildGroup, sourceChildGroup->timeInfo().locationChanged());
                 }
             }
             changes << resolveGroupConflict(context, sourceChildGroup, targetChildGroup);
@@ -1242,6 +1240,20 @@ Merger::ChangeList Merger::resolveEntryConflict_MergeHistories(const MergeContex
                           *targetEntry,
                           tr("%1 (Add local modifications to new entry)").arg(differences.join(", ")));
         if (!m_dryRun) {
+            // In Synchronize mode, preserve the newer locationChanged timestamp across content conflicts
+            // so a concurrent move/recycle on target is not clobbered by source's older locationChanged.
+            // Always normalize non-UTC KDBX3 locationChanged values to UTC on the cloned winner.
+            QDateTime desiredLoc = clonedEntry->timeInfo().locationChanged();
+            if (mergeMethod == Group::Synchronize
+                && compare(desiredLoc, targetEntry->timeInfo().locationChanged(), CompareItemIgnoreMilliseconds) < 0) {
+                desiredLoc = targetEntry->timeInfo().locationChanged();
+            }
+            const QDateTime desiredLocUtc = desiredLoc.toUTC();
+            if (desiredLocUtc.isValid()
+                && (desiredLocUtc != clonedEntry->timeInfo().locationChanged()
+                    || clonedEntry->timeInfo().locationChanged().timeSpec() != Qt::UTC)) {
+                setItemLocationChangedUtc(clonedEntry.get(), desiredLocUtc);
+            }
             eraseEntry(targetEntry);
             moveEntry(clonedEntry.release(), currentGroup);
         }
@@ -1738,7 +1750,7 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
         && context.m_targetGroup == context.m_targetRootGroup) {
         const Group* sourceBin = sourceMetadata->recycleBin();
         const Group* targetBin = targetMetadata->recycleBin();
-        const QUuid sourceBinUuid = sourceBin ? sourceBin->uuid() : QUuid();
+        const QUuid sourceBinUuid = (sourceBin && sourceBin != context.m_sourceRootGroup) ? sourceBin->uuid() : QUuid();
         const QUuid targetBinUuid = targetBin ? targetBin->uuid() : QUuid();
         const bool sourceEnabled = sourceMetadata->recycleBinEnabled();
         const bool targetEnabled = targetMetadata->recycleBinEnabled();
@@ -1755,7 +1767,8 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
 
         const bool adoptSource = (binCmp < 0);
         const bool desiredEnabled = adoptSource ? sourceEnabled : targetEnabled;
-        const QDateTime desiredChanged = (adoptSource ? sourceChanged : targetChanged).toUTC();
+        QDateTime desiredChanged = (adoptSource ? sourceChanged : targetChanged).toUTC();
+        const QDateTime altChanged = (adoptSource ? targetChanged : sourceChanged).toUTC();
         const QUuid prefBinUuid = adoptSource ? sourceBinUuid : targetBinUuid;
         const QUuid altBinUuid = adoptSource ? targetBinUuid : sourceBinUuid;
 
@@ -1813,8 +1826,13 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
         // When Recycle Bin remains enabled and the preferred side has no live Recycle Bin (e.g. a
         // freshly created DB initialized with recycleBin == nullptr and a newer timestamp, or a
         // deleted bin), preserve the alternate side's live Recycle Bin so recycled entries stay recycled.
+        // When falling back from an unset (null) bin, keep the live bin's own recycleBinChanged timestamp
+        // so an empty DB does not spuriously bump and re-upload an existing vault's metadata.
         if (desiredBinUuid.isNull() && desiredEnabled && !altBinUuid.isNull()) {
             resolveBinCandidate(altBinUuid, desiredBin, desiredBinUuid);
+            if (!desiredBinUuid.isNull() && prefBinUuid.isNull()) {
+                desiredChanged = altChanged;
+            }
         }
 
         const bool enabledChanged = (targetEnabled != desiredEnabled);
