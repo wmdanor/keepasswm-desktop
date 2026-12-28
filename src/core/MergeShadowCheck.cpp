@@ -21,6 +21,7 @@
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Entry.h"
+#include "core/EntryAttachments.h"
 #include "core/Group.h"
 #include "core/Merger.h"
 #include "core/Metadata.h"
@@ -33,7 +34,6 @@
 #include <QJsonValue>
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -46,21 +46,14 @@ namespace MergeShadowCheck
             if (!value.isDouble()) {
                 return false;
             }
-            const double d = value.toDouble();
-            if (!std::isfinite(d) || std::trunc(d) != d) {
+            // Qt 6 returns defaultValue when a JSON number is fractional or outside qint64 range.
+            // Probing with two distinct sentinels rejects non-integers and overflow without float equality.
+            const qint64 withZero = value.toInteger(0);
+            const qint64 withOne = value.toInteger(1);
+            if (withZero != withOne) {
                 return false;
             }
-            if (d < -9223372036854775808.0 || d > 9223372036854775808.0) {
-                return false;
-            }
-            const qint64 integer = value.toInteger();
-            if (static_cast<double>(integer) != d) {
-                return false;
-            }
-            if (d > 0.0 && integer < 0) {
-                return false;
-            }
-            out = integer;
+            out = withZero;
             return true;
         }
 
@@ -177,10 +170,67 @@ namespace MergeShadowCheck
             }
         }
 
+        void collectLiveEntryIds(const Database* db, QSet<QString>& out)
+        {
+            out.clear();
+            if (!db || !db->rootGroup()) {
+                return;
+            }
+            for (const Entry* entry : db->rootGroup()->entriesRecursive(false)) {
+                if (entry && !entry->uuid().isNull()) {
+                    out.insert(formatUuidHex(entry->uuid()));
+                }
+            }
+        }
+
+        // Sums raw attachment bytes in O(1) per QByteArray without hashing to enforce the GUI-thread cap.
+        bool exceedsAttachmentBudget(const Database* db,
+                                     const QSet<QString>* idFilter,
+                                     quint64 maxBytes,
+                                     quint64& runningTotal)
+        {
+            if (!db || !db->rootGroup()) {
+                return false;
+            }
+            auto addEntryAttachments = [maxBytes, &runningTotal](const Entry* entry) -> bool {
+                if (!entry || !entry->attachments()) {
+                    return false;
+                }
+                const auto* atts = entry->attachments();
+                for (const QString& key : atts->keys()) {
+                    const quint64 bytes = static_cast<quint64>(atts->value(key).size());
+                    if (bytes > maxBytes - runningTotal) {
+                        return true;
+                    }
+                    runningTotal += bytes;
+                }
+                return false;
+            };
+            for (const Entry* entry : db->rootGroup()->entriesRecursive(false)) {
+                if (!entry || entry->uuid().isNull()) {
+                    continue;
+                }
+                if (idFilter && !idFilter->contains(formatUuidHex(entry->uuid()))) {
+                    continue;
+                }
+                if (addEntryAttachments(entry)) {
+                    return true;
+                }
+                for (const Entry* h : entry->historyItems()) {
+                    if (addEntryAttachments(h)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         void extractSideState(const Database* db,
                               const QSet<QString>& excludedGroupIds,
                               QMap<QString, SideEntryMeta>& entriesOut,
-                              QMap<QString, qint64>& deletedOut)
+                              QMap<QString, qint64>& deletedOut,
+                              const QSet<QString>* idFilter = nullptr,
+                              bool includeDeleted = true)
         {
             entriesOut.clear();
             deletedOut.clear();
@@ -194,6 +244,9 @@ namespace MergeShadowCheck
                     continue;
                 }
                 const QString id = formatUuidHex(entry->uuid());
+                if (idFilter && !idFilter->contains(id)) {
+                    continue;
+                }
                 SideEntryMeta side;
                 side.current = extractRevisionMeta(entry);
                 const auto& histItems = entry->historyItems();
@@ -205,6 +258,10 @@ namespace MergeShadowCheck
                     side.history.append(extractRevisionMeta(h));
                 }
                 entriesOut.insert(id, std::move(side));
+            }
+
+            if (!includeDeleted) {
+                return;
             }
 
             for (const auto& del : db->deletedObjects()) {
@@ -219,6 +276,63 @@ namespace MergeShadowCheck
                 auto it = deletedOut.find(id);
                 if (it == deletedOut.end() || sec > it.value()) {
                     deletedOut.insert(id, sec);
+                }
+            }
+        }
+
+        // Resolves entries that are both live and tombstoned on the same side before sending to Rust
+        // (rules/merge.md Section 7 item 6 forbids SameSideLiveAndDeleted). Matches C++ Merger::mergeDeletions:
+        // max(edit_time) >= max(deletion_time) keeps live entries (and their histories) and drops tombstones;
+        // max(edit_time) < max(deletion_time) drops live entries and keeps tombstones.
+        void resolveSameSideContradictions(QMap<QString, SideEntryMeta>& localEntries,
+                                           QMap<QString, SideEntryMeta>& remoteEntries,
+                                           QMap<QString, qint64>& localDeleted,
+                                           QMap<QString, qint64>& remoteDeleted)
+        {
+            QSet<QString> contradictedIds;
+            for (auto it = localEntries.constBegin(); it != localEntries.constEnd(); ++it) {
+                if (localDeleted.contains(it.key())) {
+                    contradictedIds.insert(it.key());
+                }
+            }
+            for (auto it = remoteEntries.constBegin(); it != remoteEntries.constEnd(); ++it) {
+                if (remoteDeleted.contains(it.key())) {
+                    contradictedIds.insert(it.key());
+                }
+            }
+
+            for (const QString& id : contradictedIds) {
+                bool hasDel = false;
+                qint64 maxDel = 0;
+                if (const auto it = localDeleted.constFind(id); it != localDeleted.constEnd()) {
+                    maxDel = it.value();
+                    hasDel = true;
+                }
+                if (const auto it = remoteDeleted.constFind(id); it != remoteDeleted.constEnd()) {
+                    maxDel = hasDel ? std::max(maxDel, it.value()) : it.value();
+                    hasDel = true;
+                }
+
+                bool hasEdit = false;
+                qint64 maxEdit = 0;
+                if (const auto it = localEntries.constFind(id); it != localEntries.constEnd()) {
+                    maxEdit = it.value().current.time;
+                    hasEdit = true;
+                }
+                if (const auto it = remoteEntries.constFind(id); it != remoteEntries.constEnd()) {
+                    maxEdit = hasEdit ? std::max(maxEdit, it.value().current.time) : it.value().current.time;
+                    hasEdit = true;
+                }
+
+                if (!hasDel || !hasEdit) {
+                    continue;
+                }
+                if (maxEdit >= maxDel) {
+                    localDeleted.remove(id);
+                    remoteDeleted.remove(id);
+                } else {
+                    localEntries.remove(id);
+                    remoteEntries.remove(id);
                 }
             }
         }
@@ -340,47 +454,13 @@ namespace MergeShadowCheck
             return true;
         }
 
-        bool parseAndVerifyBatchOutput(const QJsonObject& output,
-                                       const PreMergeSnapshot& pre,
-                                       const QStringList& batchIds,
-                                       HistoryLimits& limitsOut,
-                                       QList<PlannedEntry>& entriesOut,
-                                       QMap<QString, qint64>& deletedOut,
-                                       bool& localChangedOut,
-                                       bool& remoteChangedOut,
-                                       quint64& losingTrimmedOut)
+        // Validates output.entries (strict ascending 32-hex IDs, no duplicates, verified source refs).
+        bool parseAndVerifyEntries(const QJsonArray& entriesArr,
+                                   const PreMergeSnapshot& pre,
+                                   const QSet<QString>& expectedIds,
+                                   QSet<QString>& seenIds,
+                                   QList<PlannedEntry>& entriesOut)
         {
-            const QJsonValue limitsVal = output.value(QStringLiteral("effective_limits"));
-            const QJsonValue entriesVal = output.value(QStringLiteral("entries"));
-            const QJsonValue deletedVal = output.value(QStringLiteral("deleted"));
-            const QJsonValue localChangedVal = output.value(QStringLiteral("local_changed"));
-            const QJsonValue remoteChangedVal = output.value(QStringLiteral("remote_changed"));
-            const QJsonValue trimmedVal = output.value(QStringLiteral("losing_edits_trimmed"));
-
-            if (!limitsVal.isObject() || !entriesVal.isArray() || !deletedVal.isArray() || !localChangedVal.isBool()
-                || !remoteChangedVal.isBool() || !parseExactUint64(trimmedVal, losingTrimmedOut)) {
-                return false;
-            }
-
-            const QJsonObject limitsObj = limitsVal.toObject();
-            if (!parseExactInt64(limitsObj.value(QStringLiteral("history_max_items")), limitsOut.maxItems)
-                || !parseExactInt64(limitsObj.value(QStringLiteral("history_max_size")), limitsOut.maxSize)
-                || limitsOut.maxItems < -1 || limitsOut.maxSize < -1) {
-                return false;
-            }
-
-            localChangedOut = localChangedVal.toBool();
-            remoteChangedOut = remoteChangedVal.toBool();
-
-            QSet<QString> expectedIds;
-            expectedIds.reserve(batchIds.size());
-            for (const QString& id : batchIds) {
-                expectedIds.insert(id);
-            }
-            QSet<QString> seenIds;
-            seenIds.reserve(batchIds.size());
-
-            const QJsonArray entriesArr = entriesVal.toArray();
             entriesOut.reserve(entriesArr.size());
             QString prevEntryId;
             for (const QJsonValue& ev : entriesArr) {
@@ -436,8 +516,15 @@ namespace MergeShadowCheck
                 }
                 entriesOut.append(std::move(planned));
             }
+            return true;
+        }
 
-            const QJsonArray deletedArr = deletedVal.toArray();
+        // Validates output.deleted (strict ascending 32-hex IDs, disjoint from output.entries).
+        bool parseAndVerifyDeleted(const QJsonArray& deletedArr,
+                                   const QSet<QString>& expectedIds,
+                                   QSet<QString>& seenIds,
+                                   QMap<QString, qint64>& deletedOut)
+        {
             QString prevDelId;
             for (const QJsonValue& dv : deletedArr) {
                 if (!dv.isObject()) {
@@ -460,7 +547,59 @@ namespace MergeShadowCheck
                 seenIds.insert(id);
                 deletedOut.insert(id, delTime);
             }
+            return true;
+        }
 
+        // Performs Host App Verification (rules/merge.md Section 7) on a single merge.plan response batch.
+        bool parseAndVerifyBatchOutput(const QJsonObject& output,
+                                       const PreMergeSnapshot& pre,
+                                       const QStringList& batchIds,
+                                       HistoryLimits& limitsOut,
+                                       QList<PlannedEntry>& entriesOut,
+                                       QMap<QString, qint64>& deletedOut,
+                                       bool& localChangedOut,
+                                       bool& remoteChangedOut,
+                                       quint64& losingTrimmedOut)
+        {
+            // 1. Validate required top-level output fields and exact integer types.
+            const QJsonValue limitsVal = output.value(QStringLiteral("effective_limits"));
+            const QJsonValue entriesVal = output.value(QStringLiteral("entries"));
+            const QJsonValue deletedVal = output.value(QStringLiteral("deleted"));
+            const QJsonValue localChangedVal = output.value(QStringLiteral("local_changed"));
+            const QJsonValue remoteChangedVal = output.value(QStringLiteral("remote_changed"));
+            const QJsonValue trimmedVal = output.value(QStringLiteral("losing_edits_trimmed"));
+
+            if (!limitsVal.isObject() || !entriesVal.isArray() || !deletedVal.isArray() || !localChangedVal.isBool()
+                || !remoteChangedVal.isBool() || !parseExactUint64(trimmedVal, losingTrimmedOut)) {
+                return false;
+            }
+
+            // 2. Validate normalized effective history limits (>= -1).
+            const QJsonObject limitsObj = limitsVal.toObject();
+            if (!parseExactInt64(limitsObj.value(QStringLiteral("history_max_items")), limitsOut.maxItems)
+                || !parseExactInt64(limitsObj.value(QStringLiteral("history_max_size")), limitsOut.maxSize)
+                || limitsOut.maxItems < -1 || limitsOut.maxSize < -1) {
+                return false;
+            }
+
+            localChangedOut = localChangedVal.toBool();
+            remoteChangedOut = remoteChangedVal.toBool();
+
+            // 3. Verify entries and deletions partition batchIds exhaustively with no duplicates.
+            QSet<QString> expectedIds;
+            expectedIds.reserve(batchIds.size());
+            for (const QString& id : batchIds) {
+                expectedIds.insert(id);
+            }
+            QSet<QString> seenIds;
+            seenIds.reserve(batchIds.size());
+
+            if (!parseAndVerifyEntries(entriesVal.toArray(), pre, expectedIds, seenIds, entriesOut)) {
+                return false;
+            }
+            if (!parseAndVerifyDeleted(deletedVal.toArray(), expectedIds, seenIds, deletedOut)) {
+                return false;
+            }
             return seenIds.size() == expectedIds.size();
         }
 
@@ -531,9 +670,18 @@ namespace MergeShadowCheck
 
             QMap<QString, SideEntryMeta> postEntries;
             QMap<QString, qint64> postDeleted;
-            extractSideState(postDb, excludedGroups, postEntries, postDeleted);
+            QSet<QString> comparedIds;
+            const QSet<QString>* idFilter = nullptr;
+            if (!pre.synchronizeMode) {
+                // In KeepNewer mode, pre.localEntries and pre.remoteEntries contain only the both-sides-live subset.
+                for (auto it = pre.localEntries.constBegin(); it != pre.localEntries.constEnd(); ++it) {
+                    comparedIds.insert(it.key());
+                }
+                idFilter = &comparedIds;
+            }
+            extractSideState(postDb, excludedGroups, postEntries, postDeleted, idFilter, pre.synchronizeMode);
 
-            if (postDeleted != plan.deleted) {
+            if (pre.synchronizeMode && postDeleted != plan.deleted) {
                 bumpCategory(categoriesOut, CategoryDeletionMismatch);
             }
 
@@ -550,6 +698,7 @@ namespace MergeShadowCheck
                 allLiveIds.insert(it.key());
             }
 
+            QSet<QString> skipHistoryIds;
             for (const QString& id : allLiveIds) {
                 const auto planIt = plannedById.constFind(id);
                 const auto postIt = postEntries.constFind(id);
@@ -579,6 +728,25 @@ namespace MergeShadowCheck
                     bumpCategory(categoriesOut, CategoryWinnerMismatch);
                 }
 
+                // In KeepNewer mode with history_max_items == 0, Merger::planMergedHistory keeps existing history
+                // on the winning side (and on both sides when current time and digest tie). Skip history/change checks
+                // only for those entries while still verifying winner selection above.
+                if (!pre.synchronizeMode && plan.effectiveLimits.maxItems == 0) {
+                    const auto preLocalIt = pre.localEntries.constFind(id);
+                    const auto preRemoteIt = pre.remoteEntries.constFind(id);
+                    const auto& preSideIt = isLocalSide ? preLocalIt : preRemoteIt;
+                    if (preLocalIt != pre.localEntries.constEnd() && preRemoteIt != pre.remoteEntries.constEnd()
+                        && !preSideIt.value().history.isEmpty()) {
+                        const bool tiedForWinner =
+                            (preLocalIt.value().current.time == preRemoteIt.value().current.time
+                             && preLocalIt.value().current.digestHex == preRemoteIt.value().current.digestHex);
+                        if (pe.current.source.isLocal == isLocalSide || tiedForWinner) {
+                            skipHistoryIds.insert(id);
+                            continue;
+                        }
+                    }
+                }
+
                 bool historyMatches = (actual.history.size() == pe.history.size());
                 if (historyMatches) {
                     for (int i = 0; i < actual.history.size(); ++i) {
@@ -596,20 +764,57 @@ namespace MergeShadowCheck
                 }
             }
 
-            const bool actualChanged =
-                isLocalSide ? sideStateChanged(pre.localEntries, pre.localDeleted, postEntries, postDeleted)
-                            : sideStateChanged(pre.remoteEntries, pre.remoteDeleted, postEntries, postDeleted);
-            const bool plannedChanged = isLocalSide ? plan.localChanged : plan.remoteChanged;
-            if (actualChanged != plannedChanged) {
-                bumpCategory(categoriesOut, CategoryChangesMismatch);
+            if (skipHistoryIds.isEmpty()) {
+                const bool actualChanged =
+                    isLocalSide ? sideStateChanged(pre.localEntries, pre.localDeleted, postEntries, postDeleted)
+                                : sideStateChanged(pre.remoteEntries, pre.remoteDeleted, postEntries, postDeleted);
+                const bool plannedChanged = isLocalSide ? plan.localChanged : plan.remoteChanged;
+                if (actualChanged != plannedChanged) {
+                    bumpCategory(categoriesOut, CategoryChangesMismatch);
+                }
             }
         }
     } // namespace
 
-    PreMergeSnapshot capturePreMerge(const Database* localDb, const Database* remoteDb)
+    PreMergeSnapshot
+    capturePreMerge(const Database* localDb, const Database* remoteDb, SyncMode mode, quint64 maxTotalAttachmentBytes)
     {
         PreMergeSnapshot snap;
         if (!localDb || !remoteDb || !localDb->rootGroup() || !remoteDb->rootGroup()) {
+            snap.valid = false;
+            return snap;
+        }
+
+        if (mode == SyncMode::Synchronize) {
+            snap.synchronizeMode = true;
+        } else if (mode == SyncMode::KeepNewer) {
+            snap.synchronizeMode = false;
+        } else {
+            snap.synchronizeMode = (localDb->rootGroup()->mergeMode() == Group::Synchronize
+                                    && remoteDb->rootGroup()->mergeMode() == Group::Synchronize);
+        }
+
+        QSet<QString> bothLiveIds;
+        const QSet<QString>* idFilter = nullptr;
+        if (!snap.synchronizeMode) {
+            // In KeepNewer mode, C++ Merger skips mergeDeletions() and normalizeTargetOnlyHistories(),
+            // so only entries live on both sides enter conflict resolution consistently on both passes.
+            QSet<QString> localIds;
+            QSet<QString> remoteIds;
+            collectLiveEntryIds(localDb, localIds);
+            collectLiveEntryIds(remoteDb, remoteIds);
+            for (const QString& id : localIds) {
+                if (remoteIds.contains(id)) {
+                    bothLiveIds.insert(id);
+                }
+            }
+            idFilter = &bothLiveIds;
+        }
+
+        quint64 totalAttachmentBytes = 0;
+        if (exceedsAttachmentBudget(localDb, idFilter, maxTotalAttachmentBytes, totalAttachmentBytes)
+            || exceedsAttachmentBudget(remoteDb, idFilter, maxTotalAttachmentBytes, totalAttachmentBytes)) {
+            snap.skipped = true;
             snap.valid = false;
             return snap;
         }
@@ -618,8 +823,13 @@ namespace MergeShadowCheck
         snap.remoteLimits = extractLimits(remoteDb);
         collectLiveGroupIds(localDb->rootGroup(), snap.liveGroupIds);
         collectLiveGroupIds(remoteDb->rootGroup(), snap.liveGroupIds);
-        extractSideState(localDb, snap.liveGroupIds, snap.localEntries, snap.localDeleted);
-        extractSideState(remoteDb, snap.liveGroupIds, snap.remoteEntries, snap.remoteDeleted);
+        extractSideState(
+            localDb, snap.liveGroupIds, snap.localEntries, snap.localDeleted, idFilter, snap.synchronizeMode);
+        extractSideState(
+            remoteDb, snap.liveGroupIds, snap.remoteEntries, snap.remoteDeleted, idFilter, snap.synchronizeMode);
+        if (snap.synchronizeMode) {
+            resolveSameSideContradictions(snap.localEntries, snap.remoteEntries, snap.localDeleted, snap.remoteDeleted);
+        }
         snap.valid = true;
         return snap;
     }
@@ -811,6 +1021,10 @@ namespace MergeShadowCheck
     runShadowCheck(const PreMergeSnapshot& pre, const Database* postLocal, const Database* postRemote)
     {
         ShadowComparisonResult res;
+        if (pre.skipped) {
+            res.skipped = true;
+            return res;
+        }
         const MergePlanResult plan = planMerge(pre);
         res.rustElapsedUs = plan.rustElapsedUs;
         if (!plan.ok()) {
@@ -906,7 +1120,7 @@ namespace MergeShadowCheck
 
     void recordSyncResult(const ShadowComparisonResult& result)
     {
-        if (!config()) {
+        if (result.skipped || !config()) {
             return;
         }
 
@@ -920,7 +1134,7 @@ namespace MergeShadowCheck
                 if (!isAllowedCategory(it.key()) || it.value() == 0) {
                     continue;
                 }
-                filteredCats.insert(it.key(), it.value());
+                filteredCats.insert(it.key(), saturatingAddJsonSafe(0, it.value()));
                 stats.categoryCounts.insert(it.key(),
                                             saturatingAddJsonSafe(stats.categoryCounts.value(it.key(), 0), it.value()));
             }

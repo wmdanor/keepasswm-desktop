@@ -1547,7 +1547,7 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
         return false;
     }
     // Step 8 side-by-side shadow check: C++ Merger stays authoritative; Rust plan is only compared.
-    MergeShadowCheck::recordSyncResult(MergeShadowCheck::runShadowCheck(shadowPre, m_db.data(), otherDb.data()));
+    const auto shadowResult = MergeShadowCheck::runShadowCheck(shadowPre, m_db.data(), otherDb.data());
     auto changeList = firstChanges + secondChanges;
 
     if (!changeList.isEmpty()) {
@@ -1561,6 +1561,7 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
             return false;
         }
     }
+    MergeShadowCheck::recordSyncResult(shadowResult);
     return true;
 }
 

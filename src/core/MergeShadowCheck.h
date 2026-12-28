@@ -33,6 +33,15 @@ class Database;
 namespace MergeShadowCheck
 {
     inline constexpr int MaxRecentDiffs = 20;
+    // Skip shadow hashing when total raw pre-merge attachment bytes exceed this cap to avoid blocking the GUI thread.
+    inline constexpr quint64 MaxTotalAttachmentBytes = 8ULL * 1024ULL * 1024ULL;
+
+    enum class SyncMode
+    {
+        Auto,
+        KeepNewer,
+        Synchronize
+    };
 
     // Non-sensitive mismatch category keys (fixed allowlist persisted locally; never IDs, titles, or digests).
     inline constexpr const char* CategoryCoreError = "core_error";
@@ -88,6 +97,10 @@ namespace MergeShadowCheck
         QMap<QString, qint64> localDeleted;
         QMap<QString, qint64> remoteDeleted;
         QSet<QString> liveGroupIds;
+        // True when both sync passes run in Group::Synchronize; false when running in Group::KeepNewer.
+        bool synchronizeMode = true;
+        // True when capture was skipped (e.g. attachment size cap exceeded).
+        bool skipped = false;
         bool valid = false;
     };
 
@@ -134,6 +147,7 @@ namespace MergeShadowCheck
     {
         bool matched = false;
         bool coreError = false;
+        bool skipped = false;
         quint64 losingEditsTrimmed = 0;
         QMap<QString, quint64> categoryCounts;
         qint64 rustElapsedUs = 0;
@@ -159,8 +173,16 @@ namespace MergeShadowCheck
      * Never copies titles, usernames, passwords, notes, URLs, or attachments — only opaque
      * entry UUIDs, UTC whole-second timestamps, canonical kpwm-entry-digest-v1 digests,
      * canonical kpwm-entry-size-v1 byte sizes, normalized history limits, and entry tombstones.
+     *
+     * In Group::KeepNewer mode, only both-sides-live entries and history limits are captured
+     * because C++ Merger skips mergeDeletions() and normalizeTargetOnlyHistories().
+     * In Group::Synchronize mode, same-side live+tombstone contradictions are resolved per Rule 7
+     * before calling Rust merge.plan. Skips hashing when total attachment bytes exceed the cap.
      */
-    PreMergeSnapshot capturePreMerge(const Database* localDb, const Database* remoteDb);
+    PreMergeSnapshot capturePreMerge(const Database* localDb,
+                                     const Database* remoteDb,
+                                     SyncMode mode = SyncMode::Auto,
+                                     quint64 maxTotalAttachmentBytes = MaxTotalAttachmentBytes);
 
     /**
      * Serializes a merge.plan v1 input object for the given sorted subset of IDs.

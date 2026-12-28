@@ -163,6 +163,24 @@ namespace
         return e;
     }
 
+    std::unique_ptr<Database> createDefaultModeDb(int maxItems, int maxSize)
+    {
+        auto db = std::make_unique<Database>();
+        db->rootGroup()->setUpdateTimeinfo(false);
+        db->rootGroup()->setUuid(FIXED_ROOT_UUID);
+        db->rootGroup()->setName(QStringLiteral("Root"));
+        TimeInfo rootTi;
+        rootTi.setCreationTime(FIXED_ROOT_TIME);
+        rootTi.setLastModificationTime(FIXED_ROOT_TIME);
+        rootTi.setLastAccessTime(FIXED_ROOT_TIME);
+        rootTi.setLocationChanged(FIXED_ROOT_TIME);
+        db->rootGroup()->setTimeInfo(rootTi);
+
+        db->metadata()->setHistoryMaxItems(maxItems);
+        db->metadata()->setHistoryMaxSize(maxSize);
+        return db;
+    }
+
     QString formatCategories(const QMap<QString, quint64>& cats)
     {
         QStringList parts;
@@ -181,6 +199,9 @@ private slots:
     void initTestCase();
     void cleanupTestCase();
     void testDifferential3000Scenarios();
+    void testDefaultKeepNewerModeMatchesActiveBehavior();
+    void testSameSideLiveAndDeletedContradiction();
+    void testAttachmentBudgetSkipsAndStrictInt64Parsing();
     void testBatchingAcrossMaxInputBytes();
     void testShadowStatsPersistenceAndPrivacy();
     void testPerformanceBenchmark1000x10();
@@ -369,6 +390,292 @@ void TestMergeDifferential::testDifferential3000Scenarios()
     QVERIFY(deleteVsEditCases > 200);
     QVERIFY(groupTombstoneCases > 50);
     QVERIFY(totalLosingTrimmed > 100);
+}
+
+void TestMergeDifferential::testDefaultKeepNewerModeMatchesActiveBehavior()
+{
+    constexpr qint64 BaseTime = 1766700000;
+    auto runKeepNewerSync = [](Database* localDb, Database* remoteDb, MergeShadowCheck::ShadowComparisonResult& out) {
+        out = {};
+        const auto pre = MergeShadowCheck::capturePreMerge(localDb, remoteDb);
+        QVERIFY(pre.valid);
+        QVERIFY(!pre.synchronizeMode);
+        Merger localToRemote(localDb, remoteDb);
+        Merger remoteToLocal(remoteDb, localDb);
+        localToRemote.setSyncMerge(true);
+        remoteToLocal.setSyncMerge(true);
+        localToRemote.merge();
+        QVERIFY2(!localToRemote.hasError(), qPrintable(localToRemote.lastError()));
+        remoteToLocal.merge();
+        QVERIFY2(!remoteToLocal.hasError(), qPrintable(remoteToLocal.lastError()));
+        out = MergeShadowCheck::runShadowCheck(pre, localDb, remoteDb);
+    };
+
+    // 1. Plain edit on one side (live on both sides) matches.
+    {
+        auto localDb = createDefaultModeDb(10, -1);
+        auto remoteDb = createDefaultModeDb(10, -1);
+        const QUuid uuid = deterministicEntryUuid(1);
+        buildVariantEntry(uuid, 0, BaseTime)->setGroup(localDb->rootGroup());
+        buildVariantEntry(uuid, 1, BaseTime + 10)->setGroup(remoteDb->rootGroup());
+        MergeShadowCheck::ShadowComparisonResult res;
+        runKeepNewerSync(localDb.get(), remoteDb.get(), res);
+        QVERIFY2(res.matched, qPrintable(formatCategories(res.categoryCounts)));
+    }
+
+    // 2. Deleted locally, still live on server -> Sync 1 leaves live=true and tombstone=true on local;
+    //    Syncs 2 and 3 must stay matched with zero core_error/deletion_mismatch/changes_mismatch.
+    {
+        auto localDb = createDefaultModeDb(10, -1);
+        auto remoteDb = createDefaultModeDb(10, -1);
+        const QUuid uuid = deterministicEntryUuid(2);
+        localDb->addDeletedObject({uuid, QDateTime::fromSecsSinceEpoch(BaseTime + 20, Qt::UTC)});
+        buildVariantEntry(uuid, 2, BaseTime + 10)->setGroup(remoteDb->rootGroup());
+        for (int syncNum = 1; syncNum <= 3; ++syncNum) {
+            MergeShadowCheck::ShadowComparisonResult res;
+            runKeepNewerSync(localDb.get(), remoteDb.get(), res);
+            QVERIFY2(!res.coreError && res.matched,
+                     qPrintable(QStringLiteral("Sync %1: %2").arg(syncNum).arg(formatCategories(res.categoryCounts))));
+            QVERIFY(localDb->rootGroup()->findEntryByUuid(uuid) != nullptr);
+            QCOMPARE(localDb->deletedObjects().size(), 1);
+        }
+    }
+
+    // 3. Old tombstone on one side only across repeated syncs must stay matched.
+    {
+        auto localDb = createDefaultModeDb(10, -1);
+        auto remoteDb = createDefaultModeDb(10, -1);
+        localDb->addDeletedObject({deterministicEntryUuid(3), QDateTime::fromSecsSinceEpoch(BaseTime, Qt::UTC)});
+        for (int syncNum = 1; syncNum <= 2; ++syncNum) {
+            MergeShadowCheck::ShadowComparisonResult res;
+            runKeepNewerSync(localDb.get(), remoteDb.get(), res);
+            QVERIFY2(res.matched,
+                     qPrintable(QStringLiteral("Sync %1: %2").arg(syncNum).arg(formatCategories(res.categoryCounts))));
+        }
+    }
+
+    // 4. One-sided entry over history_max_items (both local-only and remote-only) must match.
+    {
+        auto localDb = createDefaultModeDb(1, -1);
+        auto remoteDb = createDefaultModeDb(1, -1);
+        const QUuid localOnlyUuid = deterministicEntryUuid(4);
+        const QUuid remoteOnlyUuid = deterministicEntryUuid(5);
+        Entry* l = buildVariantEntry(localOnlyUuid, 0, BaseTime + 50);
+        for (int i = 0; i < 3; ++i) {
+            l->addHistoryItem(buildVariantEntry(localOnlyUuid, i + 1, BaseTime + i * 10));
+        }
+        l->setGroup(localDb->rootGroup());
+        Entry* r = buildVariantEntry(remoteOnlyUuid, 2, BaseTime + 50);
+        for (int i = 0; i < 3; ++i) {
+            r->addHistoryItem(buildVariantEntry(remoteOnlyUuid, i + 3, BaseTime + i * 10));
+        }
+        r->setGroup(remoteDb->rootGroup());
+
+        MergeShadowCheck::ShadowComparisonResult res;
+        runKeepNewerSync(localDb.get(), remoteDb.get(), res);
+        QVERIFY2(res.matched, qPrintable(formatCategories(res.categoryCounts)));
+    }
+
+    // 5. Both-sides-live entry with history_max_items == 0:
+    //    (a) strict winner keeps its existing history on the winning side while loser gets empty history.
+    //    (b) exact (time, digest) tie keeps existing history on both sides.
+    {
+        auto localDb = createDefaultModeDb(0, -1);
+        auto remoteDb = createDefaultModeDb(0, -1);
+        const QUuid uuid = deterministicEntryUuid(6);
+        Entry* l = buildVariantEntry(uuid, 0, BaseTime + 20);
+        l->addHistoryItem(buildVariantEntry(uuid, 1, BaseTime));
+        l->setGroup(localDb->rootGroup());
+        Entry* r = buildVariantEntry(uuid, 2, BaseTime + 10);
+        r->addHistoryItem(buildVariantEntry(uuid, 3, BaseTime + 1));
+        r->setGroup(remoteDb->rootGroup());
+
+        MergeShadowCheck::ShadowComparisonResult res;
+        runKeepNewerSync(localDb.get(), remoteDb.get(), res);
+        QVERIFY2(res.matched, qPrintable(formatCategories(res.categoryCounts)));
+        QCOMPARE(localDb->rootGroup()->findEntryByUuid(uuid)->historyItems().size(), 1);
+        QCOMPARE(remoteDb->rootGroup()->findEntryByUuid(uuid)->historyItems().size(), 0);
+    }
+    {
+        auto localDb = createDefaultModeDb(0, -1);
+        auto remoteDb = createDefaultModeDb(0, -1);
+        const QUuid uuid = deterministicEntryUuid(7);
+        Entry* l = buildVariantEntry(uuid, 0, BaseTime + 20);
+        l->addHistoryItem(buildVariantEntry(uuid, 1, BaseTime));
+        l->setGroup(localDb->rootGroup());
+        Entry* r = buildVariantEntry(uuid, 0, BaseTime + 20);
+        r->addHistoryItem(buildVariantEntry(uuid, 2, BaseTime + 1));
+        r->setGroup(remoteDb->rootGroup());
+
+        MergeShadowCheck::ShadowComparisonResult res;
+        runKeepNewerSync(localDb.get(), remoteDb.get(), res);
+        QVERIFY2(res.matched, qPrintable(formatCategories(res.categoryCounts)));
+        QCOMPARE(localDb->rootGroup()->findEntryByUuid(uuid)->historyItems().size(), 1);
+        QCOMPARE(remoteDb->rootGroup()->findEntryByUuid(uuid)->historyItems().size(), 1);
+    }
+}
+
+void TestMergeDifferential::testSameSideLiveAndDeletedContradiction()
+{
+    constexpr qint64 BaseTime = 1766700000;
+    const QUuid uuid = deterministicEntryUuid(50);
+
+    auto runSyncCase = [&](const QString& label,
+                           std::unique_ptr<Database> localDb,
+                           std::unique_ptr<Database> remoteDb,
+                           bool expectLive) {
+        const auto pre = MergeShadowCheck::capturePreMerge(localDb.get(), remoteDb.get());
+        QVERIFY2(pre.valid && pre.synchronizeMode, qPrintable(label));
+
+        Merger localToRemote(localDb.get(), remoteDb.get());
+        Merger remoteToLocal(remoteDb.get(), localDb.get());
+        localToRemote.setSyncMerge(true);
+        remoteToLocal.setSyncMerge(true);
+        localToRemote.setForcedMergeMode(Group::Synchronize);
+        remoteToLocal.setForcedMergeMode(Group::Synchronize);
+        localToRemote.merge();
+        QVERIFY2(!localToRemote.hasError(), qPrintable(localToRemote.lastError()));
+        remoteToLocal.merge();
+        QVERIFY2(!remoteToLocal.hasError(), qPrintable(remoteToLocal.lastError()));
+
+        const auto res = MergeShadowCheck::runShadowCheck(pre, localDb.get(), remoteDb.get());
+        QVERIFY2(!res.coreError && res.matched,
+                 qPrintable(QStringLiteral("%1: %2").arg(label, formatCategories(res.categoryCounts))));
+        QCOMPARE(localDb->rootGroup()->findEntryByUuid(uuid) != nullptr, expectLive);
+        QCOMPARE(remoteDb->rootGroup()->findEntryByUuid(uuid) != nullptr, expectLive);
+    };
+
+    // 1. Same-side edit_time > deletion_time -> live survives, tombstone dropped.
+    {
+        auto localDb = createEmptySyncDb(10, -1);
+        auto remoteDb = createEmptySyncDb(10, -1);
+        buildVariantEntry(uuid, 0, BaseTime + 100)->setGroup(localDb->rootGroup());
+        localDb->addDeletedObject({uuid, QDateTime::fromSecsSinceEpoch(BaseTime + 90, Qt::UTC)});
+        runSyncCase(QStringLiteral("edit_after_delete"), std::move(localDb), std::move(remoteDb), true);
+    }
+
+    // 2. Same-side edit_time == deletion_time (same-second tie) -> live survives, tombstone dropped.
+    {
+        auto localDb = createEmptySyncDb(10, -1);
+        auto remoteDb = createEmptySyncDb(10, -1);
+        buildVariantEntry(uuid, 0, BaseTime + 100)->setGroup(localDb->rootGroup());
+        localDb->addDeletedObject({uuid, QDateTime::fromSecsSinceEpoch(BaseTime + 100, Qt::UTC)});
+        runSyncCase(QStringLiteral("edit_equals_delete"), std::move(localDb), std::move(remoteDb), true);
+    }
+
+    // 3. Same-side edit_time < deletion_time (no remote entry) -> entry erased, tombstone kept.
+    {
+        auto localDb = createEmptySyncDb(10, -1);
+        auto remoteDb = createEmptySyncDb(10, -1);
+        buildVariantEntry(uuid, 0, BaseTime + 100)->setGroup(localDb->rootGroup());
+        localDb->addDeletedObject({uuid, QDateTime::fromSecsSinceEpoch(BaseTime + 110, Qt::UTC)});
+        runSyncCase(QStringLiteral("edit_before_delete"), std::move(localDb), std::move(remoteDb), false);
+    }
+
+    // 4. Same-side edit_time < local deletion_time, but remote has newer live edit -> both histories preserved.
+    {
+        auto localDb = createEmptySyncDb(10, -1);
+        auto remoteDb = createEmptySyncDb(10, -1);
+        buildVariantEntry(uuid, 0, BaseTime + 100)->setGroup(localDb->rootGroup());
+        localDb->addDeletedObject({uuid, QDateTime::fromSecsSinceEpoch(BaseTime + 110, Qt::UTC)});
+        buildVariantEntry(uuid, 1, BaseTime + 120)->setGroup(remoteDb->rootGroup());
+        const auto pre = MergeShadowCheck::capturePreMerge(localDb.get(), remoteDb.get());
+        QVERIFY(pre.valid && pre.synchronizeMode);
+        Merger localToRemote(localDb.get(), remoteDb.get());
+        Merger remoteToLocal(remoteDb.get(), localDb.get());
+        localToRemote.setSyncMerge(true);
+        remoteToLocal.setSyncMerge(true);
+        localToRemote.setForcedMergeMode(Group::Synchronize);
+        remoteToLocal.setForcedMergeMode(Group::Synchronize);
+        localToRemote.merge();
+        remoteToLocal.merge();
+        const auto res = MergeShadowCheck::runShadowCheck(pre, localDb.get(), remoteDb.get());
+        QVERIFY2(!res.coreError && res.matched, qPrintable(formatCategories(res.categoryCounts)));
+        QCOMPARE(localDb->rootGroup()->findEntryByUuid(uuid)->historyItems().size(), 1);
+        QCOMPARE(remoteDb->rootGroup()->findEntryByUuid(uuid)->historyItems().size(), 1);
+    }
+
+    // 5. Same-side edit_time > local deletion_time, but remote has newer tombstone -> deleted at remote.del.
+    {
+        auto localDb = createEmptySyncDb(10, -1);
+        auto remoteDb = createEmptySyncDb(10, -1);
+        buildVariantEntry(uuid, 0, BaseTime + 100)->setGroup(localDb->rootGroup());
+        localDb->addDeletedObject({uuid, QDateTime::fromSecsSinceEpoch(BaseTime + 90, Qt::UTC)});
+        remoteDb->addDeletedObject({uuid, QDateTime::fromSecsSinceEpoch(BaseTime + 120, Qt::UTC)});
+        runSyncCase(QStringLiteral("remote_newer_delete"), std::move(localDb), std::move(remoteDb), false);
+    }
+
+    // 6. Direct planMerge with an un-normalized same-side contradiction must still be rejected by Rust.
+    {
+        MergeShadowCheck::PreMergeSnapshot raw;
+        raw.valid = true;
+        raw.synchronizeMode = true;
+        const QString idHex = QString::fromLatin1(uuid.toRfc4122().toHex());
+        MergeShadowCheck::SideEntryMeta side;
+        side.current.time = BaseTime + 100;
+        side.current.digestHex = QString(64, QLatin1Char('a'));
+        side.current.size = 10;
+        raw.localEntries.insert(idHex, side);
+        raw.localDeleted.insert(idHex, BaseTime + 90);
+        const auto rejected = MergeShadowCheck::planMerge(raw);
+        QVERIFY(!rejected.ok());
+        QCOMPARE(rejected.status, KeepasswmCore::Status::BadInput);
+    }
+}
+
+void TestMergeDifferential::testAttachmentBudgetSkipsAndStrictInt64Parsing()
+{
+    // 1. Attachment budget skip prevents hashing and does not record fake syncs/errors.
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        Config::createConfigFromFile(tempDir.filePath(QStringLiteral("keepassxc.ini")),
+                                     tempDir.filePath(QStringLiteral("keepassxc-local.ini")));
+        const auto cleanup = qScopeGuard([] { MergeShadowCheck::clearStats(); });
+        MergeShadowCheck::clearStats();
+
+        auto localDb = createEmptySyncDb(10, -1);
+        auto remoteDb = createEmptySyncDb(10, -1);
+        Entry* e = buildVariantEntry(deterministicEntryUuid(90), 4, 1766700000);
+        e->attachments()->set(QStringLiteral("big.bin"), QByteArray(256, 'B'));
+        e->setGroup(localDb->rootGroup());
+
+        const auto pre = MergeShadowCheck::capturePreMerge(
+            localDb.get(), remoteDb.get(), MergeShadowCheck::SyncMode::Auto, /*maxTotalAttachmentBytes=*/100);
+        QVERIFY(pre.skipped);
+        QVERIFY(!pre.valid);
+
+        const auto res = MergeShadowCheck::runShadowCheck(pre, localDb.get(), remoteDb.get());
+        QVERIFY(res.skipped);
+        MergeShadowCheck::recordSyncResult(res);
+        const auto stats = MergeShadowCheck::loadStats();
+        QCOMPARE(stats.syncsChecked, quint64(0));
+        QCOMPARE(stats.differences, quint64(0));
+    }
+
+    // 2. Strict int64 JSON parsing rejects fractional, out-of-range, negative, and non-numeric values.
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        Config::createConfigFromFile(tempDir.filePath(QStringLiteral("keepassxc.ini")),
+                                     tempDir.filePath(QStringLiteral("keepassxc-local.ini")));
+        const auto cleanup = qScopeGuard([] { MergeShadowCheck::clearStats(); });
+
+        const QStringList badSyncsValues = {
+            QStringLiteral("{\"syncsChecked\":1.5}"),
+            QStringLiteral("{\"syncsChecked\":9223372036854775808}"),
+            QStringLiteral("{\"syncsChecked\":1e30}"),
+            QStringLiteral("{\"syncsChecked\":-1}"),
+            QStringLiteral("{\"syncsChecked\":\"5\"}"),
+            QStringLiteral("{\"syncsChecked\":true}"),
+        };
+        for (const QString& json : badSyncsValues) {
+            config()->set(Config::GUI_MergeShadowCheckStats, json);
+            QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(0));
+        }
+        config()->set(Config::GUI_MergeShadowCheckStats, QStringLiteral("{\"syncsChecked\":42}"));
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(42));
+    }
 }
 
 void TestMergeDifferential::testBatchingAcrossMaxInputBytes()
