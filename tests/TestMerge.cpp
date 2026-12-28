@@ -2609,6 +2609,57 @@ void TestMerge::testMergeRecycleBinMetadata()
         QVERIFY(localDb->metadata()->recycleBin() != nullptr);
         QVERIFY(!localDb->metadata()->recycleBinChanged().isValid());
     }
+
+    // 9. Fresh/empty DB (recycleBin == nullptr, recycleBinEnabled == true, newer T2) synced against
+    //    an existing DB with a populated Recycle Bin (BinA, true, T1 < T2) must preserve BinA on BOTH
+    //    sides so recycled entries never lose isRecycled() == true.
+    {
+        QScopedPointer<Database> remoteDb(createTestDatabase());
+        const QUuid entry1Uuid = remoteDb->rootGroup()->findEntryByPath("entry1")->uuid();
+        m_clock->advanceSecond(10);
+        remoteDb->recycleEntry(remoteDb->rootGroup()->findEntryByUuid(entry1Uuid));
+        const QUuid remoteBinUuid = remoteDb->metadata()->recycleBin()->uuid();
+        QVERIFY(remoteDb->rootGroup()->findEntryByUuid(entry1Uuid)->isRecycled());
+
+        // Create a brand-new local DB AFTER remoteDb created its Recycle Bin (Metadata::init() gives T2 > T1)
+        m_clock->advanceSecond(60);
+        QScopedPointer<Database> freshLocalDb(new Database());
+        QVERIFY(freshLocalDb->metadata()->recycleBin() == nullptr);
+        QVERIFY(freshLocalDb->metadata()->recycleBinEnabled());
+        QVERIFY(freshLocalDb->metadata()->recycleBinChanged() > remoteDb->metadata()->recycleBinChanged());
+
+        // Bidirectional sync starting with freshLocal -> remote (exactly as ClassicBridge::syncWithRemote does)
+        Merger localToRemote(freshLocalDb.data(), remoteDb.data());
+        localToRemote.setSyncMerge(true);
+        localToRemote.setForcedMergeMode(Group::Synchronize);
+        localToRemote.merge();
+
+        QVERIFY(remoteDb->metadata()->recycleBin() != nullptr);
+        QCOMPARE(remoteDb->metadata()->recycleBin()->uuid(), remoteBinUuid);
+        QVERIFY(remoteDb->rootGroup()->findEntryByUuid(entry1Uuid)->isRecycled());
+
+        Merger remoteToLocal(remoteDb.data(), freshLocalDb.data());
+        remoteToLocal.setSyncMerge(true);
+        remoteToLocal.setForcedMergeMode(Group::Synchronize);
+        remoteToLocal.merge();
+
+        QVERIFY(freshLocalDb->metadata()->recycleBin() != nullptr);
+        QCOMPARE(freshLocalDb->metadata()->recycleBin()->uuid(), remoteBinUuid);
+        const Entry* localEntry1 = freshLocalDb->rootGroup()->findEntryByUuid(entry1Uuid);
+        QVERIFY(localEntry1 != nullptr);
+        QVERIFY(localEntry1->isRecycled());
+
+        // Follow-up sync in both directions settles with 0 changes
+        Merger settle1(freshLocalDb.data(), remoteDb.data());
+        settle1.setSyncMerge(true);
+        settle1.setForcedMergeMode(Group::Synchronize);
+        QVERIFY(settle1.merge().isEmpty());
+
+        Merger settle2(remoteDb.data(), freshLocalDb.data());
+        settle2.setSyncMerge(true);
+        settle2.setForcedMergeMode(Group::Synchronize);
+        QVERIFY(settle2.merge().isEmpty());
+    }
 }
 
 void TestMerge::testEntryAndGroupLocationChangedPreservationAndMsSkew()

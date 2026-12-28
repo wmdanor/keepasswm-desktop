@@ -897,14 +897,17 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
                     changes << Change(Change::Type::Metadata, tr("Updated entry location timestamp"));
                 }
                 if (!m_dryRun) {
-                    const bool oldUpdate = targetEntry->canUpdateTimeinfo();
-                    const bool oldBlocked = targetEntry->blockSignals(true);
-                    targetEntry->setUpdateTimeinfo(false);
-                    TimeInfo timeinfo = targetEntry->timeInfo();
-                    timeinfo.setLocationChanged(sourceEntry->timeInfo().locationChanged());
-                    targetEntry->setTimeInfo(timeinfo);
-                    targetEntry->blockSignals(oldBlocked);
-                    targetEntry->setUpdateTimeinfo(oldUpdate);
+                    const QDateTime srcLocUtc = sourceEntry->timeInfo().locationChanged().toUTC();
+                    if (srcLocUtc.isValid()) {
+                        const bool oldUpdate = targetEntry->canUpdateTimeinfo();
+                        const bool oldBlocked = targetEntry->blockSignals(true);
+                        targetEntry->setUpdateTimeinfo(false);
+                        TimeInfo timeinfo = targetEntry->timeInfo();
+                        timeinfo.setLocationChanged(srcLocUtc);
+                        targetEntry->setTimeInfo(timeinfo);
+                        targetEntry->blockSignals(oldBlocked);
+                        targetEntry->setUpdateTimeinfo(oldUpdate);
+                    }
                 }
             }
             changes << resolveEntryConflict(context, sourceEntry, targetEntry);
@@ -929,16 +932,19 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
             groupCreated = true;
             if (!m_dryRun) {
                 moveGroup(targetChildGroup, context.m_targetGroup);
-                TimeInfo timeinfo = targetChildGroup->timeInfo();
-                timeinfo.setLocationChanged(sourceChildGroup->timeInfo().locationChanged());
-                targetChildGroup->setTimeInfo(timeinfo);
+                const QDateTime srcLocUtc = sourceChildGroup->timeInfo().locationChanged().toUTC();
+                if (srcLocUtc.isValid()) {
+                    TimeInfo timeinfo = targetChildGroup->timeInfo();
+                    timeinfo.setLocationChanged(srcLocUtc);
+                    targetChildGroup->setTimeInfo(timeinfo);
+                }
             }
         } else {
             const bool locationChanged = compare(targetChildGroup->timeInfo().locationChanged(),
                                                  sourceChildGroup->timeInfo().locationChanged(),
                                                  CompareItemIgnoreMilliseconds)
                                          < 0;
-            if (locationChanged) {
+            if (locationChanged && targetChildGroup != context.m_targetRootGroup) {
                 if (targetChildGroup->parent() != context.m_targetGroup) {
                     changes << Change(Change::Type::Moved,
                                       *sourceChildGroup,
@@ -950,14 +956,17 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
                     changes << Change(Change::Type::Metadata, tr("Updated group location timestamp"));
                 }
                 if (!m_dryRun) {
-                    const bool oldUpdate = targetChildGroup->canUpdateTimeinfo();
-                    const bool oldBlocked = targetChildGroup->blockSignals(true);
-                    targetChildGroup->setUpdateTimeinfo(false);
-                    TimeInfo timeinfo = targetChildGroup->timeInfo();
-                    timeinfo.setLocationChanged(sourceChildGroup->timeInfo().locationChanged());
-                    targetChildGroup->setTimeInfo(timeinfo);
-                    targetChildGroup->blockSignals(oldBlocked);
-                    targetChildGroup->setUpdateTimeinfo(oldUpdate);
+                    const QDateTime srcLocUtc = sourceChildGroup->timeInfo().locationChanged().toUTC();
+                    if (srcLocUtc.isValid()) {
+                        const bool oldUpdate = targetChildGroup->canUpdateTimeinfo();
+                        const bool oldBlocked = targetChildGroup->blockSignals(true);
+                        targetChildGroup->setUpdateTimeinfo(false);
+                        TimeInfo timeinfo = targetChildGroup->timeInfo();
+                        timeinfo.setLocationChanged(srcLocUtc);
+                        targetChildGroup->setTimeInfo(timeinfo);
+                        targetChildGroup->blockSignals(oldBlocked);
+                        targetChildGroup->setUpdateTimeinfo(oldUpdate);
+                    }
                 }
             }
             changes << resolveGroupConflict(context, sourceChildGroup, targetChildGroup);
@@ -1721,11 +1730,12 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
         }
     }
 
-    // Merge Recycle Bin metadata symmetrically (latest recycleBinChanged wins, ignoring milliseconds,
-    // with deterministic RFC-4122 UUID and enabled tie-breaks so both merge directions converge).
-    // Groups and deletions have already been merged by mergeGroup() and mergeDeletions(), so a newly
-    // cloned Recycle Bin group is already present in targetRootGroup when looked up by UUID.
-    if (context.m_targetRootGroup) {
+    // Merge Recycle Bin metadata symmetrically on full-database merges (latest recycleBinChanged wins,
+    // ignoring milliseconds, with deterministic RFC-4122 UUID and enabled tie-breaks so both merge
+    // directions converge). Groups and deletions have already been merged by mergeGroup() and
+    // mergeDeletions(), so a newly cloned Recycle Bin group is already present in targetRootGroup.
+    if (context.m_targetRootGroup && context.m_sourceGroup == context.m_sourceRootGroup
+        && context.m_targetGroup == context.m_targetRootGroup) {
         const Group* sourceBin = sourceMetadata->recycleBin();
         const Group* targetBin = targetMetadata->recycleBin();
         const QUuid sourceBinUuid = sourceBin ? sourceBin->uuid() : QUuid();
@@ -1749,48 +1759,62 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
         const QUuid prefBinUuid = adoptSource ? sourceBinUuid : targetBinUuid;
         const QUuid altBinUuid = adoptSource ? targetBinUuid : sourceBinUuid;
 
+        const Group::MergeMode mergeMode =
+            (m_mode == Group::Default && context.m_targetGroup) ? context.m_targetGroup->mergeMode() : m_mode;
+        auto isTombstonedEmptyGroup = [&](const Group* group) {
+            if (!group || mergeMode != Group::Synchronize || !group->entriesRecursive(false).isEmpty()
+                || !group->groupsRecursive(false).isEmpty()) {
+                return false;
+            }
+            const auto checkDeletedList = [&](const QList<DeletedObject>& deletedList) {
+                for (const auto& del : deletedList) {
+                    if (del.uuid == group->uuid()
+                        && compare(group->timeInfo().lastModificationTime(),
+                                   del.deletionTime,
+                                   CompareItemIgnoreMilliseconds)
+                               <= 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            return checkDeletedList(context.m_targetDb->deletedObjects())
+                   || checkDeletedList(context.m_sourceDb->deletedObjects());
+        };
+
+        auto resolveBinCandidate = [&](const QUuid& candidateUuid, Group*& outGroup, QUuid& outUuid) {
+            outGroup = nullptr;
+            outUuid = QUuid();
+            if (candidateUuid.isNull()) {
+                return;
+            }
+            Group* found = context.m_targetRootGroup->findGroupByUuid(candidateUuid);
+            if (found == context.m_targetRootGroup) {
+                found = nullptr;
+            }
+            if (found) {
+                if (!m_dryRun || !isTombstonedEmptyGroup(found)) {
+                    outGroup = found;
+                    outUuid = found->uuid();
+                }
+                return;
+            }
+            if (m_dryRun && context.m_sourceRootGroup) {
+                const Group* sourceFound = context.m_sourceRootGroup->findGroupByUuid(candidateUuid);
+                if (sourceFound && sourceFound != context.m_sourceRootGroup && !isTombstonedEmptyGroup(sourceFound)) {
+                    outUuid = candidateUuid;
+                }
+            }
+        };
+
         Group* desiredBin = nullptr;
         QUuid desiredBinUuid;
-        if (!prefBinUuid.isNull()) {
-            desiredBin = context.m_targetRootGroup->findGroupByUuid(prefBinUuid);
-            if (desiredBin == context.m_targetRootGroup) {
-                desiredBin = nullptr;
-            }
-            if (desiredBin) {
-                desiredBinUuid = desiredBin->uuid();
-            } else if (m_dryRun && context.m_sourceRootGroup) {
-                const Group* sourcePrefBin = context.m_sourceRootGroup->findGroupByUuid(prefBinUuid);
-                if (sourcePrefBin && sourcePrefBin != context.m_sourceRootGroup) {
-                    bool erasedByTargetTombstone = false;
-                    const Group::MergeMode mergeMode =
-                        m_mode == Group::Default ? context.m_targetGroup->mergeMode() : m_mode;
-                    if (mergeMode == Group::Synchronize && sourcePrefBin->entriesRecursive(false).isEmpty()
-                        && sourcePrefBin->groupsRecursive(false).isEmpty()) {
-                        for (const auto& del : context.m_targetDb->deletedObjects()) {
-                            if (del.uuid == prefBinUuid
-                                && compare(sourcePrefBin->timeInfo().lastModificationTime(),
-                                           del.deletionTime,
-                                           CompareItemIgnoreMilliseconds)
-                                       <= 0) {
-                                erasedByTargetTombstone = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!erasedByTargetTombstone) {
-                        desiredBinUuid = prefBinUuid;
-                    }
-                }
-            }
-            if (desiredBinUuid.isNull() && !altBinUuid.isNull()) {
-                desiredBin = context.m_targetRootGroup->findGroupByUuid(altBinUuid);
-                if (desiredBin == context.m_targetRootGroup) {
-                    desiredBin = nullptr;
-                }
-                if (desiredBin) {
-                    desiredBinUuid = desiredBin->uuid();
-                }
-            }
+        resolveBinCandidate(prefBinUuid, desiredBin, desiredBinUuid);
+        // When Recycle Bin remains enabled and the preferred side has no live Recycle Bin (e.g. a
+        // freshly created DB initialized with recycleBin == nullptr and a newer timestamp, or a
+        // deleted bin), preserve the alternate side's live Recycle Bin so recycled entries stay recycled.
+        if (desiredBinUuid.isNull() && desiredEnabled && !altBinUuid.isNull()) {
+            resolveBinCandidate(altBinUuid, desiredBin, desiredBinUuid);
         }
 
         const bool enabledChanged = (targetEnabled != desiredEnabled);

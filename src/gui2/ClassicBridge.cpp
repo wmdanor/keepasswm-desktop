@@ -906,8 +906,9 @@ namespace ClassicBridge
                 bin && bin != db->rootGroup() && !bin->uuid().isNull()) {
                 recycleBinUuids.insert(bin->uuid());
             }
-            if (const auto* bin = remoteDb->metadata()->recycleBin();
-                bin && bin != remoteDb->rootGroup() && !bin->uuid().isNull()) {
+            if (const auto* bin = remoteDb->metadata()->recycleBin(); bin && bin != remoteDb->rootGroup()
+                                                                      && !bin->uuid().isNull()
+                                                                      && bin->uuid() != db->rootGroup()->uuid()) {
                 recycleBinUuids.insert(bin->uuid());
             }
             QSet<QUuid> localNewerEntries;
