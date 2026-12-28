@@ -122,6 +122,8 @@ public:
         GUI_ModernSplitterState,
         GUI_ModernEntrySortOrder,
         GUI_RemoteSyncState,
+        GUI_MergeShadowCheckStats,
+        GUI_MergeLosingEditsTrimmed,
         GUI_GroupSplitterState,
         GUI_AutoTypeSelectDialogSize,
         GUI_CheckForUpdatesNextCheck,

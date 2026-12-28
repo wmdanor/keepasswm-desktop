@@ -25,6 +25,7 @@
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Group.h"
+#include "core/MergeShadowCheck.h"
 #include "core/Merger.h"
 #include "core/Metadata.h"
 #include "crypto/Random.h"
@@ -867,6 +868,8 @@ namespace ClassicBridge
             QSet<QUuid> remoteNewerEntries;
             collectEntryNewerSides(db->rootGroup(), remoteDb->rootGroup(), localNewerEntries, remoteNewerEntries);
 
+            const auto shadowPre = MergeShadowCheck::capturePreMerge(db.data(), remoteDb.data());
+
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
             localToRemote.setSyncMerge(true);
@@ -884,6 +887,8 @@ namespace ClassicBridge
                 result.errorMessage = QObject::tr("Sync merge failed: %1").arg(remoteToLocal.lastError());
                 return result;
             }
+            // Step 8 side-by-side shadow check: C++ Merger stays authoritative; Rust plan is only compared.
+            MergeShadowCheck::recordSyncResult(MergeShadowCheck::runShadowCheck(shadowPre, db.data(), remoteDb.data()));
             const bool remoteChanged = !remoteChanges.isEmpty();
             const bool localChanged = !localChanges.isEmpty();
             result.localChanged |= localChanged;

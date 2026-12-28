@@ -44,6 +44,7 @@
 #include "core/EntryAttributes.h"
 #include "core/Group.h"
 #include "core/InactivityTimer.h"
+#include "core/MergeShadowCheck.h"
 #include "core/Metadata.h"
 #include "core/Tools.h"
 #include "gui/Application.h"
@@ -1575,6 +1576,25 @@ void ModernWindow::rebuildSyncMenu()
         noteLabel->setTextFormat(Qt::PlainText);
         noteLabel->setWordWrap(true);
         cardLayout->addWidget(noteLabel);
+
+        const auto mergeStats = MergeShadowCheck::loadStats();
+        auto* mergeCheckLabel = new QLabel(MergeShadowCheck::formatMergeCheckLine(mergeStats), card);
+        mergeCheckLabel->setObjectName(QStringLiteral("syncCardMergeCheck"));
+        mergeCheckLabel->setTextFormat(Qt::PlainText);
+        mergeCheckLabel->setWordWrap(true);
+        if (mergeStats.differences > 0) {
+            mergeCheckLabel->setProperty("hasDiffs", true);
+        }
+        cardLayout->addWidget(mergeCheckLabel);
+
+        const QString trimmedLine = MergeShadowCheck::formatTrimmedEditsLine(mergeStats.losingEditsTrimmed);
+        if (!trimmedLine.isEmpty()) {
+            auto* trimmedLabel = new QLabel(trimmedLine, card);
+            trimmedLabel->setObjectName(QStringLiteral("syncCardTrimmedEdits"));
+            trimmedLabel->setTextFormat(Qt::PlainText);
+            trimmedLabel->setWordWrap(true);
+            cardLayout->addWidget(trimmedLabel);
+        }
 
         const auto lastChanges = m_lastSyncChanges.value(displayProfile);
         if (!lastChanges.items.isEmpty() && displayRec.lastSyncEpochSec > 0

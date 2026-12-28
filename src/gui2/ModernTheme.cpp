@@ -1811,6 +1811,18 @@ namespace ModernTheme
                 color: %5;
                 font-size: 8pt;
             }
+            QLabel#syncCardMergeCheck {
+                color: %5;
+                font-size: 8pt;
+            }
+            QLabel#syncCardMergeCheck[hasDiffs="true"] {
+                color: %9;
+                font-weight: 600;
+            }
+            QLabel#syncCardTrimmedEdits {
+                color: %9;
+                font-size: 8pt;
+            }
             QFrame#syncCardChangesDivider {
                 background: %2;
                 border: none;

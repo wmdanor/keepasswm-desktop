@@ -18,6 +18,7 @@
 #include "core/KeepasswmCore.h"
 #include "core/Tools.h"
 
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTest>
@@ -37,6 +38,7 @@ private slots:
     void testPingRejectsOversizedMessage();
     void testRawCallRejectsMalformedAndInvalidInputs();
     void testRawCallRejectsUnknownOpAndBadRules();
+    void testMergePlanBasicAndValidation();
     void testJsonCallValidation();
     void testRawCAbiBoundary();
     void testDiagnosticSummaryAndToolsDebugInfo();
@@ -53,13 +55,18 @@ void TestKeepasswmCore::testVersionAndOperations()
     QVERIFY(!res.info.operations.isEmpty());
 
     bool foundPing = false;
+    bool foundMergePlan = false;
     for (const auto& op : res.info.operations) {
         if (op.op == QStringLiteral("core.ping")) {
             foundPing = true;
             QVERIFY(op.rules.contains(1u));
+        } else if (op.op == QStringLiteral("merge.plan")) {
+            foundMergePlan = true;
+            QVERIFY(op.rules.contains(1u));
         }
     }
     QVERIFY2(foundPing, "keepasswm_core version operations did not advertise core.ping v1");
+    QVERIFY2(foundMergePlan, "keepasswm_core version operations did not advertise merge.plan v1");
 }
 
 void TestKeepasswmCore::testCorePingRoundTrip()
@@ -114,6 +121,7 @@ void TestKeepasswmCore::testRawCallRejectsMalformedAndInvalidInputs()
         QByteArrayLiteral("{\"op\":\"core.ping\",\"rules\":1,\"input\":{\"message\":123}}"),
         QByteArrayLiteral("{\"op\":\"core.ping\",\"rules\":1,\"input\":{}}"),
         QByteArrayLiteral("{\"op\":\"core.ping\",\"rules\":1,\"input\":{\"message\":\"hi\"}} trailing"),
+        QByteArrayLiteral("{\"op\":\"merge.plan\",\"rules\":1,\"input\":{}}"),
         QByteArray("\xFF\xFE\xFD", 3),
     };
 
@@ -129,7 +137,8 @@ void TestKeepasswmCore::testRawCallRejectsUnknownOpAndBadRules()
 {
     const QList<QByteArray> unknownCases = {
         QByteArrayLiteral("{\"op\":\"unknown.op\",\"rules\":1,\"input\":{}}"),
-        QByteArrayLiteral("{\"op\":\"merge.plan\",\"rules\":1,\"input\":{}}"),
+        QByteArrayLiteral("{\"op\":\"merge.plan\",\"rules\":0,\"input\":{}}"),
+        QByteArrayLiteral("{\"op\":\"merge.plan\",\"rules\":2,\"input\":{}}"),
         QByteArrayLiteral("{\"op\":\"core.ping\",\"rules\":0,\"input\":{\"message\":\"hi\"}}"),
         QByteArrayLiteral("{\"op\":\"core.ping\",\"rules\":2,\"input\":{\"message\":\"hi\"}}"),
     };
@@ -139,6 +148,121 @@ void TestKeepasswmCore::testRawCallRejectsUnknownOpAndBadRules()
         QVERIFY(!res.ok());
         QCOMPARE(res.status, KeepasswmCore::Status::UnknownOp);
         QVERIFY(res.responseUtf8.isEmpty());
+    }
+}
+
+void TestKeepasswmCore::testMergePlanBasicAndValidation()
+{
+    const QString entryId = QStringLiteral("00112233445566778899aabbccddeeff");
+    const QString digestA = QString(64, QLatin1Char('a'));
+    const QString digestB = QString(64, QLatin1Char('b'));
+
+    auto makeValidInput = [&](qint64 maxItemsLocal, qint64 maxItemsRemote, qint64 timeLocal, qint64 timeRemote) {
+        QJsonObject limitsLocal;
+        limitsLocal.insert(QStringLiteral("history_max_items"), maxItemsLocal);
+        limitsLocal.insert(QStringLiteral("history_max_size"), -1);
+        QJsonObject limitsRemote;
+        limitsRemote.insert(QStringLiteral("history_max_items"), maxItemsRemote);
+        limitsRemote.insert(QStringLiteral("history_max_size"), -1);
+
+        QJsonObject localCur;
+        localCur.insert(QStringLiteral("time"), timeLocal);
+        localCur.insert(QStringLiteral("digest"), digestA);
+        localCur.insert(QStringLiteral("size"), 100);
+        QJsonObject localSide;
+        localSide.insert(QStringLiteral("current"), localCur);
+        localSide.insert(QStringLiteral("history"), QJsonArray());
+
+        QJsonObject remoteCur;
+        remoteCur.insert(QStringLiteral("time"), timeRemote);
+        remoteCur.insert(QStringLiteral("digest"), digestB);
+        remoteCur.insert(QStringLiteral("size"), 110);
+        QJsonObject remoteSide;
+        remoteSide.insert(QStringLiteral("current"), remoteCur);
+        remoteSide.insert(QStringLiteral("history"), QJsonArray());
+
+        QJsonObject entry;
+        entry.insert(QStringLiteral("id"), entryId);
+        entry.insert(QStringLiteral("local"), localSide);
+        entry.insert(QStringLiteral("remote"), remoteSide);
+
+        QJsonArray entries;
+        entries.append(entry);
+
+        QJsonObject input;
+        input.insert(QStringLiteral("limits_local"), limitsLocal);
+        input.insert(QStringLiteral("limits_remote"), limitsRemote);
+        input.insert(QStringLiteral("entries"), entries);
+        input.insert(QStringLiteral("deleted_local"), QJsonArray());
+        input.insert(QStringLiteral("deleted_remote"), QJsonArray());
+        return input;
+    };
+
+    // 1. Valid call: same-second tie breaks by higher unsigned digest (digestB > digestA), loser shifts to t-1.
+    {
+        const QJsonObject input = makeValidInput(5, 10, 1766700000, 1766700000);
+        const auto res =
+            KeepasswmCore::callJson(QStringLiteral("merge.plan"), KeepasswmCore::MergePlanRulesVersion, input);
+        QVERIFY2(res.ok(), qPrintable(res.errorMessage));
+        QCOMPARE(res.output.value(QStringLiteral("effective_limits"))
+                     .toObject()
+                     .value(QStringLiteral("history_max_items"))
+                     .toInteger(),
+                 10);
+        QCOMPARE(res.output.value(QStringLiteral("local_changed")).toBool(), true);
+        QCOMPARE(res.output.value(QStringLiteral("remote_changed")).toBool(), true);
+        QCOMPARE(res.output.value(QStringLiteral("losing_edits_trimmed")).toInteger(), 0);
+        const QJsonArray outEntries = res.output.value(QStringLiteral("entries")).toArray();
+        QCOMPARE(outEntries.size(), 1);
+        const QJsonObject e0 = outEntries.at(0).toObject();
+        QCOMPARE(e0.value(QStringLiteral("current")).toObject().value(QStringLiteral("digest")).toString(), digestB);
+        const QJsonArray hist = e0.value(QStringLiteral("history")).toArray();
+        QCOMPARE(hist.size(), 1);
+        QCOMPARE(hist.at(0).toObject().value(QStringLiteral("digest")).toString(), digestA);
+        QCOMPARE(hist.at(0).toObject().value(QStringLiteral("time")).toInteger(), 1766699999);
+    }
+
+    // 2. history_max_items == 0 trims losing edit and increments losing_edits_trimmed.
+    {
+        const QJsonObject input = makeValidInput(0, 0, 1766700000, 1766700005);
+        const auto res =
+            KeepasswmCore::callJson(QStringLiteral("merge.plan"), KeepasswmCore::MergePlanRulesVersion, input);
+        QVERIFY2(res.ok(), qPrintable(res.errorMessage));
+        QCOMPARE(res.output.value(QStringLiteral("losing_edits_trimmed")).toInteger(), 1);
+        QVERIFY(res.output.value(QStringLiteral("entries"))
+                    .toArray()
+                    .at(0)
+                    .toObject()
+                    .value(QStringLiteral("history"))
+                    .toArray()
+                    .isEmpty());
+    }
+
+    // 3. MIN_TIME clamp failure returns BAD_INPUT.
+    {
+        constexpr qint64 minTime = -62135596800LL;
+        const QJsonObject input = makeValidInput(1, 1, minTime, minTime);
+        const auto res =
+            KeepasswmCore::callJson(QStringLiteral("merge.plan"), KeepasswmCore::MergePlanRulesVersion, input);
+        QVERIFY(!res.ok());
+        QCOMPARE(res.status, KeepasswmCore::Status::BadInput);
+    }
+
+    // 4. Invalid history limit (< -1) returns BAD_INPUT.
+    {
+        const QJsonObject input = makeValidInput(-2, 10, 1766700000, 1766700005);
+        const auto res =
+            KeepasswmCore::callJson(QStringLiteral("merge.plan"), KeepasswmCore::MergePlanRulesVersion, input);
+        QVERIFY(!res.ok());
+        QCOMPARE(res.status, KeepasswmCore::Status::BadInput);
+    }
+
+    // 5. Unknown rules version returns UNKNOWN_OP.
+    {
+        const QJsonObject input = makeValidInput(5, 5, 1766700000, 1766700005);
+        const auto res = KeepasswmCore::callJson(QStringLiteral("merge.plan"), 99, input);
+        QVERIFY(!res.ok());
+        QCOMPARE(res.status, KeepasswmCore::Status::UnknownOp);
     }
 }
 

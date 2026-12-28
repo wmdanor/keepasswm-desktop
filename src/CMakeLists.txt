@@ -36,6 +36,7 @@ set(core_SOURCES
         core/HibpOffline.cpp
         core/InactivityTimer.cpp
         core/KeepasswmCore.cpp
+        core/MergeShadowCheck.cpp
         core/Merger.cpp
         core/Metadata.cpp
         core/ModifiableObject.cpp
