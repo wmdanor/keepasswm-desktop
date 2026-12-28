@@ -28,6 +28,7 @@
 #include "core/Database.h"
 #include "core/EntryAttributes.h"
 #include "core/Group.h"
+#include "core/MergeShadowCheck.h"
 #include "core/Merger.h"
 #include "core/Metadata.h"
 #include "core/Tools.h"
@@ -454,6 +455,7 @@ private slots:
     void testTopBarAndMenuCleanup();
     void testTopBarAndDynamicButtonsNeverShiftLayout();
     void testSplitButtonsMenusScrollbarsAndMessageBoxPolish();
+    void testSyncPopoverMergeShadowCheckDisplayAndPrivacy();
 
 private:
     bool startSshServer();
@@ -12754,6 +12756,228 @@ void TestModernGui::testSplitButtonsMenusScrollbarsAndMessageBoxPolish()
     verifyButtonNotClipped(continueBtn, "continue-default");
     verifyButtonNotClipped(cancelBtn, "continue-default");
     msgBox.hide();
+}
+
+void TestModernGui::testSyncPopoverMergeShadowCheckDisplayAndPrivacy()
+{
+    const auto cleanup = qScopeGuard([] {
+        config()->remove(Config::GUI_RemoteSyncState);
+        MergeShadowCheck::clearStats();
+    });
+    config()->remove(Config::GUI_RemoteSyncState);
+    MergeShadowCheck::clearStats();
+
+    auto* clock = new MockClock(2026, 12, 27, 12, 0, 0);
+    MockClock::setup(clock);
+    const ClockResetGuard clockReset;
+
+    const QString localPath = m_dir.filePath(QStringLiteral("shadow-check-local.kdbx"));
+    const QString serverPath = m_dir.filePath(QStringLiteral("shadow-check-server.kdbx"));
+    const QUuid entryUuid = QUuid::createUuid();
+    const QString entryUuidHex = QString::fromLatin1(entryUuid.toRfc4122().toHex());
+    QString entryDigestHex;
+
+    // 1. Create synced local + server DBs with a secret entry title and password.
+    {
+        auto db = QSharedPointer<Database>::create();
+        QVERIFY(db->setKey(m_key));
+        db->metadata()->setHistoryMaxItems(10);
+        auto* entry = new Entry;
+        entry->setUuid(entryUuid);
+        entry->setTitle(QStringLiteral("TopSecretBankVault"));
+        entry->setUsername(QStringLiteral("secret-alice"));
+        entry->setPassword(QStringLiteral("UltraSecretPass!999"));
+        entry->setGroup(db->rootGroup());
+        entryDigestHex = QString::fromLatin1(Merger::entryContentDigest(entry).toHex());
+        addSyncTarget(db, serverPath, false);
+        QString err;
+        QVERIFY2(db->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+        QVERIFY(QFile::copy(localPath, serverPath));
+    }
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* syncMenu = m_window->findChild<QMenu*>(QStringLiteral("syncMenu"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && syncMenu && pages);
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    // Before any sync: Sync Details popover shows "Merge check: 0 syncs, 0 differences" and no trimmed edits note.
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* mergeCheckLabel = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardMergeCheck"));
+    QVERIFY(mergeCheckLabel != nullptr);
+    QCOMPARE(mergeCheckLabel->textFormat(), Qt::PlainText);
+    QVERIFY(mergeCheckLabel->wordWrap());
+    QCOMPARE(mergeCheckLabel->text(), QStringLiteral("Merge check: 0 syncs, 0 differences"));
+    QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardTrimmedEdits")) == nullptr);
+    // Top-bar sync button never includes merge check diagnostics.
+    QVERIFY(!syncButton->text().contains(QStringLiteral("Merge check")));
+
+    // 2. Edit server copy and run a real sync -> Merge check updates to 1 sync, 0 differences.
+    clock->advanceSecond(30);
+    {
+        Database serverDb;
+        QString err;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        auto* e = serverDb.rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(e != nullptr);
+        e->setUsername(QStringLiteral("server-updated-user"));
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    GuiFrontendHost::activeHost()->activeDatabase()->rootGroup()->setMergeMode(Group::Synchronize);
+    triggerSyncPopoverAction(m_window.get());
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    mergeCheckLabel = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardMergeCheck"));
+    QVERIFY(mergeCheckLabel != nullptr);
+    QCOMPARE(mergeCheckLabel->text(), QStringLiteral("Merge check: 1 sync, 0 differences"));
+    QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardTrimmedEdits")) == nullptr);
+
+    // Privacy check: persisted local stats MUST NEVER contain entry title, password, UUID, or digest.
+    const QString statsJson = config()->get(Config::GUI_MergeShadowCheckStats).toString();
+    QVERIFY(!statsJson.isEmpty());
+    QVERIFY(!statsJson.contains(QStringLiteral("TopSecretBankVault")));
+    QVERIFY(!statsJson.contains(QStringLiteral("UltraSecretPass!999")));
+    QVERIFY(!statsJson.contains(entryUuidHex));
+    QVERIFY(!statsJson.contains(entryDigestHex));
+    QVERIFY(!statsJson.contains(localPath));
+    QVERIFY(!mergeCheckLabel->text().contains(QStringLiteral("TopSecretBankVault")));
+    QVERIFY(!mergeCheckLabel->text().contains(entryUuidHex));
+    QVERIFY(!mergeCheckLabel->text().contains(entryDigestHex));
+
+    // 3. Configure history_max_items = 0 on both sides with concurrent conflicting edits so losing_edits_trimmed = 1.
+    clock->advanceSecond(30);
+    {
+        auto activeDb = GuiFrontendHost::activeHost()->activeDatabase();
+        QVERIFY(activeDb);
+        activeDb->metadata()->setHistoryMaxItems(0);
+        auto* localEntry = activeDb->rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(localEntry != nullptr);
+        localEntry->setPassword(QStringLiteral("LocalEditLoser!1"));
+        QString err;
+        QVERIFY2(activeDb->save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    clock->advanceSecond(10);
+    {
+        Database serverDb;
+        QString err;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        serverDb.metadata()->setHistoryMaxItems(0);
+        auto* serverEntry = serverDb.rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(serverEntry != nullptr);
+        serverEntry->setPassword(QStringLiteral("ServerEditWinner!2"));
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    GuiFrontendHost::activeHost()->activeDatabase()->rootGroup()->setMergeMode(Group::Synchronize);
+    triggerSyncPopoverAction(m_window.get());
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    mergeCheckLabel = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardMergeCheck"));
+    auto* trimmedLabel = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardTrimmedEdits"));
+    QVERIFY(mergeCheckLabel != nullptr);
+    QVERIFY(trimmedLabel != nullptr);
+    QCOMPARE(mergeCheckLabel->text(), QStringLiteral("Merge check: 2 syncs, 0 differences"));
+    QCOMPARE(trimmedLabel->textFormat(), Qt::PlainText);
+    QVERIFY(trimmedLabel->wordWrap());
+    QCOMPARE(trimmedLabel->text(), QStringLiteral("Trimmed losing edits: 1"));
+    QCOMPARE(config()->get(Config::GUI_MergeLosingEditsTrimmed).toLongLong(), 1LL);
+
+    // Verify zero shadow-check or trimmed-edits keys were written into the .kdbx database itself.
+    {
+        Database reloaded;
+        QString err;
+        QVERIFY2(reloaded.open(localPath, m_key, &err), qPrintable(err));
+        for (const QString& key : reloaded.metadata()->customData()->keys()) {
+            QVERIFY(!key.contains(QStringLiteral("MergeShadow"), Qt::CaseInsensitive));
+            QVERIFY(!key.contains(QStringLiteral("LosingEdits"), Qt::CaseInsensitive));
+        }
+    }
+
+    // 4. Failed sync (save failure) must NOT increment "Merge check: N syncs".
+    clock->advanceSecond(30);
+    {
+        Database serverDb;
+        QString err;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        auto* serverEntry = serverDb.rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(serverEntry != nullptr);
+        serverEntry->setUsername(QStringLiteral("server-user-before-failed-save"));
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    {
+        auto activeDb = GuiFrontendHost::activeHost()->activeDatabase();
+        QVERIFY(activeDb);
+        // Reset to default KeepNewer mode (do NOT call setMergeMode(Group::Synchronize)) as shipped apps run.
+        activeDb->rootGroup()->setMergeMode(Group::Default);
+        const auto failResult =
+            ClassicBridge::syncWithRemote(m_window.get(), activeDb, QStringLiteral("Server"), [](QString* err) {
+                if (err) {
+                    *err = QStringLiteral("simulated save failure");
+                }
+                return false;
+            });
+        QVERIFY(!failResult.success);
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
+        QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+    }
+
+    // 5. Default-mode (KeepNewer) sync with an unshared tombstone and a one-sided entry over history limit
+    //    must still report 0 differences and advance syncsChecked by 1.
+    clock->advanceSecond(30);
+    {
+        Database serverDb;
+        QString err;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        serverDb.metadata()->setHistoryMaxItems(1);
+        serverDb.addDeletedObject({QUuid::createUuid(), QDateTime::fromSecsSinceEpoch(1766700000, Qt::UTC)});
+        auto* oneSided = new Entry();
+        oneSided->setUpdateTimeinfo(false);
+        oneSided->setUuid(QUuid::createUuid());
+        oneSided->setTitle(QStringLiteral("RemoteOnlyOverflow"));
+        const QDateTime curDt = QDateTime::fromSecsSinceEpoch(1766700050, Qt::UTC);
+        TimeInfo ti;
+        ti.setCreationTime(curDt);
+        ti.setLastModificationTime(curDt);
+        ti.setLastAccessTime(curDt);
+        ti.setLocationChanged(curDt);
+        oneSided->setTimeInfo(ti);
+        for (int i = 0; i < 3; ++i) {
+            auto* h = new Entry();
+            h->setUpdateTimeinfo(false);
+            h->setUuid(oneSided->uuid());
+            h->setTitle(QStringLiteral("Old-%1").arg(i));
+            const QDateTime hDt = QDateTime::fromSecsSinceEpoch(1766700010 + i * 10, Qt::UTC);
+            TimeInfo hti;
+            hti.setCreationTime(hDt);
+            hti.setLastModificationTime(hDt);
+            hti.setLastAccessTime(hDt);
+            hti.setLocationChanged(hDt);
+            h->setTimeInfo(hti);
+            oneSided->addHistoryItem(h);
+        }
+        oneSided->setGroup(serverDb.rootGroup());
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    {
+        auto activeDb = GuiFrontendHost::activeHost()->activeDatabase();
+        QVERIFY(activeDb);
+        QCOMPARE(activeDb->rootGroup()->mergeMode(), Group::KeepNewer);
+        activeDb->metadata()->setHistoryMaxItems(1);
+        const auto okResult = ClassicBridge::syncWithRemote(
+            m_window.get(), activeDb, QStringLiteral("Server"), [&activeDb](QString* err) {
+                return activeDb->save(Database::Atomic, {}, err);
+            });
+        QVERIFY2(okResult.success, qPrintable(okResult.errorMessage));
+    }
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    mergeCheckLabel = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardMergeCheck"));
+    QVERIFY(mergeCheckLabel != nullptr);
+    QCOMPARE(mergeCheckLabel->text(), QStringLiteral("Merge check: 3 syncs, 0 differences"));
 }
 
 #include "TestModernGui.moc"

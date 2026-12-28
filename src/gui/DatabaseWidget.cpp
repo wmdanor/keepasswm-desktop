@@ -35,6 +35,7 @@
 #include "core/AsyncTask.h"
 #include "core/DatabaseSave.h"
 #include "core/EntrySearcher.h"
+#include "core/MergeShadowCheck.h"
 #include "core/Merger.h"
 #include "core/Tools.h"
 #include "gui/Clipboard.h"
@@ -1530,6 +1531,7 @@ void DatabaseWidget::syncUnlockedDatabase(bool accepted)
 bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, QString& error)
 {
     emit updateSyncProgress(50, tr("Syncing..."));
+    const auto shadowPre = MergeShadowCheck::capturePreMerge(m_db.data(), otherDb.data());
     Merger firstMerge(m_db.data(), otherDb.data());
     Merger secondMerge(otherDb.data(), m_db.data());
     firstMerge.setSyncMerge(true);
@@ -1544,6 +1546,8 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
         error = tr("Error while syncing database %1: %2").arg(m_db->filePath(), secondMerge.lastError());
         return false;
     }
+    // Step 8 side-by-side shadow check: C++ Merger stays authoritative; Rust plan is only compared.
+    const auto shadowResult = MergeShadowCheck::runShadowCheck(shadowPre, m_db.data(), otherDb.data());
     auto changeList = firstChanges + secondChanges;
 
     if (!changeList.isEmpty()) {
@@ -1557,6 +1561,7 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
             return false;
         }
     }
+    MergeShadowCheck::recordSyncResult(shadowResult);
     return true;
 }
 

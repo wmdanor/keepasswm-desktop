@@ -29,6 +29,7 @@ namespace KeepasswmCore
 {
     constexpr quint32 ExpectedAbiVersion = 1;
     constexpr quint32 CorePingRulesVersion = 1;
+    constexpr quint32 MergePlanRulesVersion = 1;
     constexpr size_t MaxInputBytes = KPWM_MAX_INPUT_BYTES;
 
     enum class Status : kpwm_status_t

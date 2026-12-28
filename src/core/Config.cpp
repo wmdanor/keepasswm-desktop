@@ -146,6 +146,8 @@ static const QHash<Config::ConfigKey, ConfigDirective> configStrings = {
     {Config::GUI_ModernSplitterState, {QS("GUI/ModernSplitterState"), Local, {}}},
     {Config::GUI_ModernEntrySortOrder, {QS("GUI/ModernEntrySortOrder"), Roaming, QS("TitleAsc")}},
     {Config::GUI_RemoteSyncState, {QS("GUI/RemoteSyncState"), Local, {}}},
+    {Config::GUI_MergeShadowCheckStats, {QS("GUI/MergeShadowCheckStats"), Local, {}}},
+    {Config::GUI_MergeLosingEditsTrimmed, {QS("GUI/MergeLosingEditsTrimmed"), Local, 0}},
     {Config::GUI_GroupSplitterState, {QS("GUI/GroupSplitterState"), Local, {}}},
     {Config::GUI_PreviewSplitterState, {QS("GUI/PreviewSplitterState"), Local, {}}},
     {Config::GUI_AutoTypeSelectDialogSize, {QS("GUI/AutoTypeSelectDialogSize"), Local, QSize(600, 250)}},

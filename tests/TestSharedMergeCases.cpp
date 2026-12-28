@@ -24,6 +24,7 @@
 #include "core/EntryAttributes.h"
 #include "core/Group.h"
 #include "core/KeepasswmCore.h"
+#include "core/MergeShadowCheck.h"
 #include "core/Merger.h"
 #include "core/Metadata.h"
 #include "crypto/Crypto.h"
@@ -646,6 +647,7 @@ void TestSharedMergeCases::testTwoDeviceCases()
         // 1. Forward merge: remote -> local
         auto localDb = buildDatabase(limitsLocal, localEntries, delLocal);
         auto remoteDb = buildDatabase(limitsRemote, remoteEntries, delRemote);
+        const auto shadowPre = MergeShadowCheck::capturePreMerge(localDb.get(), remoteDb.get());
         {
             Merger merger(remoteDb.get(), localDb.get());
             merger.setSyncMerge(true);
@@ -674,6 +676,72 @@ void TestSharedMergeCases::testTwoDeviceCases()
         const QString sigBA = databaseStateSignature(remoteDb2.get());
         if (sigAB != sigBA) {
             diffs.append(QStringLiteral("symmetry mismatch: merge(A,B) != merge(B,A)"));
+        }
+
+        // 2b. Verify Rust merge.plan v1 directly via KeepasswmCore and via MergeShadowCheck against C++ post-merge DBs.
+        {
+            auto stripSideContent = [](const QJsonValue& sideVal) -> QJsonValue {
+                if (!sideVal.isObject()) {
+                    return QJsonValue::Null;
+                }
+                const QJsonObject side = sideVal.toObject();
+                auto stripRev = [](const QJsonObject& rev) {
+                    QJsonObject out;
+                    out.insert(QStringLiteral("time"), rev.value(QStringLiteral("time")));
+                    out.insert(QStringLiteral("digest"), rev.value(QStringLiteral("digest")));
+                    out.insert(QStringLiteral("size"), rev.value(QStringLiteral("size")));
+                    return out;
+                };
+                QJsonObject outSide;
+                outSide.insert(QStringLiteral("current"), stripRev(side.value(QStringLiteral("current")).toObject()));
+                QJsonArray histOut;
+                for (const QJsonValue& hv : side.value(QStringLiteral("history")).toArray()) {
+                    histOut.append(stripRev(hv.toObject()));
+                }
+                outSide.insert(QStringLiteral("history"), histOut);
+                return outSide;
+            };
+
+            QJsonArray rustEntries;
+            for (const QJsonValue& ev : entriesArr) {
+                const QJsonObject eo = ev.toObject();
+                QJsonObject re;
+                re.insert(QStringLiteral("id"), eo.value(QStringLiteral("id")));
+                re.insert(QStringLiteral("local"), stripSideContent(eo.value(QStringLiteral("local"))));
+                re.insert(QStringLiteral("remote"), stripSideContent(eo.value(QStringLiteral("remote"))));
+                rustEntries.append(re);
+            }
+            QJsonObject rustInput;
+            rustInput.insert(QStringLiteral("limits_local"), limitsLocal);
+            rustInput.insert(QStringLiteral("limits_remote"), limitsRemote);
+            rustInput.insert(QStringLiteral("entries"), rustEntries);
+            rustInput.insert(QStringLiteral("deleted_local"), delLocal);
+            rustInput.insert(QStringLiteral("deleted_remote"), delRemote);
+
+            const auto rustRes =
+                KeepasswmCore::callJson(QStringLiteral("merge.plan"), KeepasswmCore::MergePlanRulesVersion, rustInput);
+            if (!rustRes.ok()) {
+                diffs.append(QStringLiteral("Rust merge.plan failed with status %1")
+                                 .arg(KeepasswmCore::statusName(rustRes.status)));
+            } else if (rustRes.output != expected) {
+                diffs.append(QStringLiteral("Rust merge.plan output differed from shared case expected output"));
+            }
+
+            const auto shadowRes = MergeShadowCheck::runShadowCheck(shadowPre, localDb.get(), remoteDb2.get());
+            if (!shadowRes.matched) {
+                QStringList cats;
+                for (auto it = shadowRes.categoryCounts.constBegin(); it != shadowRes.categoryCounts.constEnd(); ++it) {
+                    cats.append(QStringLiteral("%1=%2").arg(it.key()).arg(it.value()));
+                }
+                diffs.append(QStringLiteral("MergeShadowCheck mismatch: %1").arg(cats.join(QStringLiteral(", "))));
+            }
+            const quint64 expectedTrimmed =
+                static_cast<quint64>(expected.value(QStringLiteral("losing_edits_trimmed")).toInteger(0));
+            if (shadowRes.losingEditsTrimmed != expectedTrimmed) {
+                diffs.append(QStringLiteral("losing_edits_trimmed mismatch: expected %1, actual %2")
+                                 .arg(expectedTrimmed)
+                                 .arg(shadowRes.losingEditsTrimmed));
+            }
         }
 
         // 3. Settles: merging result again with A or B changes nothing.
@@ -851,11 +919,11 @@ void TestSharedMergeCases::testBadInputCases()
         QCOMPARE(request.value(QStringLiteral("rules")).toInteger(), 1);
         QVERIFY(request.value(QStringLiteral("input")).isObject());
 
-        // Step 1 keepasswm-core does not implement merge.plan yet (returns UnknownOp until Step 6).
+        // Step 7 keepasswm-core implements merge.plan v1 and rejects invalid inputs with BAD_INPUT.
         const QByteArray payload = QJsonDocument(request).toJson(QJsonDocument::Compact);
         const auto res = KeepasswmCore::callRaw(payload);
         QVERIFY(!res.ok());
-        QCOMPARE(res.status, KeepasswmCore::Status::UnknownOp);
+        QCOMPARE(res.status, KeepasswmCore::Status::BadInput);
     }
 
     QVERIFY(checked >= 1);
