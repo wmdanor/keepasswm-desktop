@@ -893,6 +893,8 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
                     if (!m_dryRun) {
                         moveEntry(targetEntry, context.m_targetGroup);
                     }
+                } else {
+                    changes << Change(Change::Type::Metadata, tr("Updated entry location timestamp"));
                 }
                 if (!m_dryRun) {
                     const bool oldUpdate = targetEntry->canUpdateTimeinfo();
@@ -944,6 +946,8 @@ Merger::mergeGroup(const MergeContext& context, QSet<QUuid>& resolvedEntries, QS
                     if (!m_dryRun) {
                         moveGroup(targetChildGroup, context.m_targetGroup);
                     }
+                } else {
+                    changes << Change(Change::Type::Metadata, tr("Updated group location timestamp"));
                 }
                 if (!m_dryRun) {
                     const bool oldUpdate = targetChildGroup->canUpdateTimeinfo();
@@ -1757,7 +1761,25 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
             } else if (m_dryRun && context.m_sourceRootGroup) {
                 const Group* sourcePrefBin = context.m_sourceRootGroup->findGroupByUuid(prefBinUuid);
                 if (sourcePrefBin && sourcePrefBin != context.m_sourceRootGroup) {
-                    desiredBinUuid = prefBinUuid;
+                    bool erasedByTargetTombstone = false;
+                    const Group::MergeMode mergeMode =
+                        m_mode == Group::Default ? context.m_targetGroup->mergeMode() : m_mode;
+                    if (mergeMode == Group::Synchronize && sourcePrefBin->entriesRecursive(false).isEmpty()
+                        && sourcePrefBin->groupsRecursive(false).isEmpty()) {
+                        for (const auto& del : context.m_targetDb->deletedObjects()) {
+                            if (del.uuid == prefBinUuid
+                                && compare(sourcePrefBin->timeInfo().lastModificationTime(),
+                                           del.deletionTime,
+                                           CompareItemIgnoreMilliseconds)
+                                       <= 0) {
+                                erasedByTargetTombstone = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!erasedByTargetTombstone) {
+                        desiredBinUuid = prefBinUuid;
+                    }
                 }
             }
             if (desiredBinUuid.isNull() && !altBinUuid.isNull()) {
@@ -1776,14 +1798,20 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
         const bool timestampChanged =
             desiredChanged.isValid() && compare(targetChanged, desiredChanged, CompareItemIgnoreMilliseconds) != 0;
 
-        if (enabledChanged || binGroupChanged || (!desiredBinUuid.isNull() && timestampChanged)) {
+        if (enabledChanged || binGroupChanged || ((!desiredBinUuid.isNull() || !desiredEnabled) && timestampChanged)) {
             changes << Change(Change::Type::Metadata, tr("Updated recycle bin"));
             if (!m_dryRun) {
                 if (enabledChanged) {
                     targetMetadata->setRecycleBinEnabled(desiredEnabled);
                 }
                 if (binGroupChanged) {
+                    if (!desiredChanged.isValid()) {
+                        targetMetadata->setUpdateDatetime(false);
+                    }
                     targetMetadata->setRecycleBin(desiredBin);
+                    if (!desiredChanged.isValid()) {
+                        targetMetadata->setUpdateDatetime(true);
+                    }
                 }
                 // Set recycleBinChanged after setRecycleBin(), which otherwise stamps current wall-clock time.
                 if (desiredChanged.isValid()) {

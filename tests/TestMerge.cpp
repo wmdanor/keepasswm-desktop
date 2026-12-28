@@ -1685,6 +1685,13 @@ void TestMerge::testSpecSameSecondConvergenceAndHistoryBackups()
             clonedGroup->setTimeInfo(origGroup->timeInfo());
         }
     }
+    for (Entry* clonedEntry : dbStatsCopy->rootGroup()->entriesRecursive(false)) {
+        if (const Entry* origEntry = dbA2->rootGroup()->findEntryByUuid(clonedEntry->uuid())) {
+            clonedEntry->setUpdateTimeinfo(false);
+            clonedEntry->setTimeInfo(origEntry->timeInfo());
+            clonedEntry->setUpdateTimeinfo(true);
+        }
+    }
     Entry* statsEntry = dbStatsCopy->rootGroup()->findEntryByUuid(entryUuid);
     QVERIFY(statsEntry != nullptr);
     TimeInfo statsTi = statsEntry->timeInfo();
@@ -2498,6 +2505,110 @@ void TestMerge::testMergeRecycleBinMetadata()
         skipMeta.merge();
         QVERIFY(localDb->metadata()->recycleBin() == nullptr);
     }
+
+    // 5. Malformed remote metadata pointing recycleBin to rootGroup must NEVER make target rootGroup the Recycle Bin.
+    {
+        QScopedPointer<Database> localDb(createTestDatabase());
+        QScopedPointer<Database> remoteDb(
+            createTestDatabaseStructureClone(localDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        const QDateTime later = m_clock->advanceSecond(20);
+        remoteDb->metadata()->setRecycleBin(remoteDb->rootGroup());
+        remoteDb->metadata()->setRecycleBinChanged(later);
+
+        Merger merger(remoteDb.data(), localDb.data());
+        merger.setSyncMerge(true);
+        merger.setForcedMergeMode(Group::Synchronize);
+        merger.merge();
+        QVERIFY(localDb->metadata()->recycleBin() == nullptr);
+        QVERIFY(!localDb->rootGroup()->isRecycled());
+    }
+
+    // 6. Disabled Recycle Bin 3-way timestamp advancement: (null, false, T2) advances (null, false, T1)
+    //    so an offline device C with (BinC, true, T1.5) cannot re-enable Recycle Bin.
+    {
+        QScopedPointer<Database> dbB(createTestDatabase());
+        QScopedPointer<Database> dbA(
+            createTestDatabaseStructureClone(dbB.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        QScopedPointer<Database> dbC(
+            createTestDatabaseStructureClone(dbB.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+
+        const QDateTime t1 = m_clock->advanceSecond(10);
+        dbB->metadata()->setRecycleBinEnabled(false);
+        dbB->metadata()->setRecycleBin(nullptr);
+        dbB->metadata()->setRecycleBinChanged(t1);
+
+        const QDateTime t1_5 = m_clock->advanceSecond(10);
+        dbC->recycleEntry(dbC->rootGroup()->findEntryByPath("entry1"));
+        dbC->metadata()->setRecycleBinChanged(t1_5);
+
+        const QDateTime t2 = m_clock->advanceSecond(10);
+        dbA->metadata()->setRecycleBinEnabled(false);
+        dbA->metadata()->setRecycleBin(nullptr);
+        dbA->metadata()->setRecycleBinChanged(t2);
+
+        Merger aToB(dbA.data(), dbB.data());
+        aToB.setSyncMerge(true);
+        aToB.setForcedMergeMode(Group::Synchronize);
+        QVERIFY(!aToB.merge().isEmpty());
+        QCOMPARE(Clock::serialized(dbB->metadata()->recycleBinChanged()), Clock::serialized(t2));
+        QVERIFY(!dbB->metadata()->recycleBinEnabled());
+
+        Merger cToB(dbC.data(), dbB.data());
+        cToB.setSyncMerge(true);
+        cToB.setForcedMergeMode(Group::Synchronize);
+        cToB.merge();
+        QVERIFY(!dbB->metadata()->recycleBinEnabled());
+        QVERIFY(dbB->metadata()->recycleBin() == nullptr);
+        QCOMPARE(Clock::serialized(dbB->metadata()->recycleBinChanged()), Clock::serialized(t2));
+    }
+
+    // 7. Tombstoned empty source Recycle Bin: dryRun and real run both ignore the erased source bin.
+    {
+        QScopedPointer<Database> localDb(createTestDatabase());
+        QScopedPointer<Database> remoteDb(
+            createTestDatabaseStructureClone(localDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        const QDateTime binTime = m_clock->advanceSecond(10);
+        remoteDb->recycleEntry(remoteDb->rootGroup()->findEntryByPath("entry1"));
+        const QUuid remoteBinUuid = remoteDb->metadata()->recycleBin()->uuid();
+        // Empty the remote bin and give localDb a newer tombstone for it
+        delete remoteDb->rootGroup()->findEntryByPath("entry1");
+        const QDateTime delTime = m_clock->advanceSecond(20);
+        localDb->setDeletedObjects({{remoteBinUuid, delTime}});
+        remoteDb->metadata()->setRecycleBinChanged(binTime);
+
+        Merger dryMerger(remoteDb.data(), localDb.data());
+        dryMerger.setSyncMerge(true);
+        dryMerger.setForcedMergeMode(Group::Synchronize);
+        const auto dryChanges = dryMerger.merge(/*dryRun=*/true);
+        for (const auto& ch : dryChanges) {
+            QVERIFY(ch.details() != QStringLiteral("Updated recycle bin"));
+        }
+
+        Merger realMerger(remoteDb.data(), localDb.data());
+        realMerger.setSyncMerge(true);
+        realMerger.setForcedMergeMode(Group::Synchronize);
+        realMerger.merge();
+        QVERIFY(localDb->metadata()->recycleBin() == nullptr);
+    }
+
+    // 8. Invalid recycleBinChanged does not get replaced with wall-clock time when adopting a Recycle Bin.
+    {
+        QScopedPointer<Database> localDb(createTestDatabase());
+        QScopedPointer<Database> remoteDb(
+            createTestDatabaseStructureClone(localDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        remoteDb->recycleEntry(remoteDb->rootGroup()->findEntryByPath("entry1"));
+        const QDateTime invalidUtc = QDateTime(QDate(), QTime(), Qt::UTC);
+        QVERIFY(!invalidUtc.isValid());
+        localDb->metadata()->setRecycleBinChanged(invalidUtc);
+        remoteDb->metadata()->setRecycleBinChanged(invalidUtc);
+
+        Merger merger(remoteDb.data(), localDb.data());
+        merger.setSyncMerge(true);
+        merger.setForcedMergeMode(Group::Synchronize);
+        QVERIFY(!merger.merge().isEmpty());
+        QVERIFY(localDb->metadata()->recycleBin() != nullptr);
+        QVERIFY(!localDb->metadata()->recycleBinChanged().isValid());
+    }
 }
 
 void TestMerge::testEntryAndGroupLocationChangedPreservationAndMsSkew()
@@ -2574,32 +2685,66 @@ void TestMerge::testEntryAndGroupLocationChangedPreservationAndMsSkew()
         QCOMPARE(Clock::serialized(dbB->rootGroup()->findEntryByUuid(entry1Uuid)->timeInfo().locationChanged()),
                  Clock::serialized(t2));
 
-        // 2. Same-group locationChanged propagation: A moves entry1 back to group1 at T3 > T2,
-        //    syncs to a DB where entry1 is already in group1 with T0 -> adopts T3 in-place.
-        QScopedPointer<Database> dbSameGroup(exactClone(dbA.data()));
-        {
-            Entry* eSame = dbSameGroup->rootGroup()->findEntryByUuid(entry1Uuid);
-            eSame->setUpdateTimeinfo(false);
-            eSame->setGroup(dbSameGroup->rootGroup()->findGroupByUuid(group1Uuid));
-            TimeInfo ti = eSame->timeInfo();
-            ti.setLocationChanged(t1.addSecs(-5));
-            eSame->setTimeInfo(ti);
-            eSame->setUpdateTimeinfo(true);
-        }
-        const QDateTime t3 = m_clock->advanceSecond(30);
+        // 2. Same-group locationChanged persistence for BOTH entries and groups:
+        //    A has entry1 and subGroup in group1 with newer locationChanged == T3 (moved away & back).
+        //    Target DB already has them in group1 at older T0 -> merge MUST emit non-empty Metadata change,
+        //    mark target modified, persist T3 across KDBX save+reload, and converge with 0 changes on repeat.
+        auto* subGroupA = new Group();
+        const QUuid subGroupUuid = QUuid::createUuid();
+        subGroupA->setUuid(subGroupUuid);
+        subGroupA->setName(QStringLiteral("subGroupPersist"));
+        subGroupA->setParent(dbA->rootGroup()->findGroupByUuid(group1Uuid));
+
         dbA->rootGroup()->findEntryByUuid(entry1Uuid)->setGroup(dbA->rootGroup()->findGroupByUuid(group1Uuid));
-        QCOMPARE(Clock::serialized(dbA->rootGroup()->findEntryByUuid(entry1Uuid)->timeInfo().locationChanged()),
-                 Clock::serialized(t3));
+        QScopedPointer<Database> dbSameGroup(exactClone(dbA.data()));
+        const QDateTime t0 = t1.addSecs(-5);
+        auto pinLoc = [](auto* item, const QDateTime& dt) {
+            item->setUpdateTimeinfo(false);
+            TimeInfo ti = item->timeInfo();
+            ti.setLocationChanged(dt);
+            item->setTimeInfo(ti);
+            item->setUpdateTimeinfo(true);
+        };
+        const QDateTime t3 = m_clock->advanceSecond(30);
+        pinLoc(dbSameGroup->rootGroup()->findEntryByUuid(entry1Uuid), t0);
+        pinLoc(dbSameGroup->rootGroup()->findGroupByUuid(subGroupUuid), t0);
+        pinLoc(dbA->rootGroup()->findEntryByUuid(entry1Uuid), t3);
+        pinLoc(dbA->rootGroup()->findGroupByUuid(subGroupUuid), t3);
+        dbSameGroup->markAsClean();
 
         Merger sameGroupMerge(dbA.data(), dbSameGroup.data());
         sameGroupMerge.setForcedMergeMode(Group::Synchronize);
         const auto sameGroupChanges = sameGroupMerge.merge();
+        QVERIFY(!sameGroupChanges.isEmpty());
+        QVERIFY(dbSameGroup->isModified());
         for (const auto& ch : sameGroupChanges) {
-            QVERIFY(!(ch.uuid() == entry1Uuid && ch.type() == Merger::Change::Type::Moved));
+            QCOMPARE(ch.type(), Merger::Change::Type::Metadata);
         }
-        QCOMPARE(dbSameGroup->rootGroup()->findEntryByUuid(entry1Uuid)->group()->uuid(), group1Uuid);
-        QCOMPARE(Clock::serialized(dbSameGroup->rootGroup()->findEntryByUuid(entry1Uuid)->timeInfo().locationChanged()),
+
+        // Save and reload dbSameGroup through KDBX to prove T3 persists across reload
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("loc-persist-pass")));
+        QVERIFY(dbSameGroup->setKey(key, false, true));
+        QBuffer buf;
+        QVERIFY(buf.open(QIODevice::ReadWrite));
+        KeePass2Writer writer;
+        QVERIFY(writer.writeDatabase(&buf, dbSameGroup.data()));
+        buf.seek(0);
+        Database reloaded;
+        KeePass2Reader reader;
+        QVERIFY(reader.readDatabase(&buf, key, &reloaded));
+
+        QCOMPARE(reloaded.rootGroup()->findEntryByUuid(entry1Uuid)->group()->uuid(), group1Uuid);
+        QCOMPARE(Clock::serialized(reloaded.rootGroup()->findEntryByUuid(entry1Uuid)->timeInfo().locationChanged()),
                  Clock::serialized(t3));
+        QCOMPARE(reloaded.rootGroup()->findGroupByUuid(subGroupUuid)->parentGroup()->uuid(), group1Uuid);
+        QCOMPARE(Clock::serialized(reloaded.rootGroup()->findGroupByUuid(subGroupUuid)->timeInfo().locationChanged()),
+                 Clock::serialized(t3));
+
+        // Repeat merge after reload must be a strict no-op (0 changes)
+        Merger repeatMerge(dbA.data(), &reloaded);
+        repeatMerge.setForcedMergeMode(Group::Synchronize);
+        QVERIFY(repeatMerge.merge().isEmpty());
     }
 
     // 3. Millisecond-insensitive comparison for BOTH entries and groups:

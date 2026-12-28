@@ -902,10 +902,12 @@ namespace ClassicBridge
             collectGroupUuids(db->rootGroup(), groupUuids);
             collectGroupUuids(remoteDb->rootGroup(), groupUuids);
             QSet<QUuid> recycleBinUuids;
-            if (const auto* bin = db->metadata()->recycleBin(); bin && !bin->uuid().isNull()) {
+            if (const auto* bin = db->metadata()->recycleBin();
+                bin && bin != db->rootGroup() && !bin->uuid().isNull()) {
                 recycleBinUuids.insert(bin->uuid());
             }
-            if (const auto* bin = remoteDb->metadata()->recycleBin(); bin && !bin->uuid().isNull()) {
+            if (const auto* bin = remoteDb->metadata()->recycleBin();
+                bin && bin != remoteDb->rootGroup() && !bin->uuid().isNull()) {
                 recycleBinUuids.insert(bin->uuid());
             }
             QSet<QUuid> localNewerEntries;
