@@ -213,6 +213,7 @@ private:
     void scheduleAutoSyncAfterChange();
     void handleWindowActivated();
     void handleSystemWake();
+    void flushPendingWakeEvent();
     void checkWakeSleepGap();
     ContinuousSyncPolicy::TargetKind mainSyncTargetKind() const;
     bool isLocalSyncDirty(const QString& profileName) const;
@@ -504,6 +505,7 @@ private:
     bool m_locking = false;
     ContinuousSyncPolicy::Config m_autoSyncPolicyConfig;
     ContinuousSyncPolicy::State m_autoSyncPolicyState;
+    std::optional<ContinuousSyncPolicy::TriggerEvent> m_pendingWakeEvent;
     QElapsedTimer m_autoSyncClock;
     QTimer m_wakeWatchTimer;
     qint64 m_lastWakeCheckMonoMs = -1;

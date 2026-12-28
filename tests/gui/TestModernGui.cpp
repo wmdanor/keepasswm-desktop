@@ -459,6 +459,7 @@ private slots:
     void testContinuousAutoSyncLightStatSkipsDownloadAndDetectsChange();
     void testContinuousAutoSyncAuthRefusedAndUnreachableBackoff();
     void testContinuousAutoSyncFocusWakeEditingAndSaveThenLock();
+    void testContinuousAutoSyncRearmsAfterBusyAndReplaysWake();
 
 private:
     bool startSshServer();
@@ -13331,6 +13332,191 @@ void TestModernGui::testContinuousAutoSyncFocusWakeEditingAndSaveThenLock()
     m_window->openDatabase(localPath, QStringLiteral("disposable"));
     QTRY_COMPARE(pages->currentIndex(), 1);
     QTRY_VERIFY_WITH_TIMEOUT(entryTitlesInFile(serverPath).contains(QStringLiteral("Saved Right Before Lock")), 10000);
+#endif
+}
+
+void TestModernGui::testContinuousAutoSyncRearmsAfterBusyAndReplaysWake()
+{
+    const auto origPolicyConfig = m_window->m_autoSyncPolicyConfig;
+    const auto cleanup = qScopeGuard([&] {
+        m_window->m_autoSyncPolicyConfig = origPolicyConfig;
+        config()->remove(Config::GUI_RemoteSyncState);
+    });
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    auto* timer = m_window->findChild<QTimer*>(QStringLiteral("autoSyncTimer"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(timer && pages);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("cont-rearm-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("cont-rearm-local.kdbx"));
+    const auto slowFlagPath = m_dir.filePath(QStringLiteral("cont-rearm-slow.flag"));
+    const auto scriptPath = m_dir.filePath(QStringLiteral("cont-rearm-download.sh"));
+    const auto mergeSrcPath = m_dir.filePath(QStringLiteral("cont-rearm-merge.kdbx"));
+
+    QVERIFY(createSyncDatabase(serverPath, QStringLiteral("Seed Server")));
+    QVERIFY(createSyncDatabase(mergeSrcPath, QStringLiteral("Merge Candidate")));
+    auto db = createSyncDatabase(localPath, QStringLiteral("Seed Local"));
+    QVERIFY(db);
+
+    {
+        QFile flagFile(slowFlagPath);
+        QVERIFY(flagFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        flagFile.write("1");
+    }
+    {
+        QFile script(scriptPath);
+        QVERIFY(script.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString body = QStringLiteral("#!/bin/sh\n"
+                                            "if [ -f \"%1\" ]; then rm -f \"%1\"; sleep 1.2; fi\n"
+                                            "cp \"%2\" \"$1\"\n")
+                                 .arg(slowFlagPath, serverPath);
+        QVERIFY(script.write(body.toUtf8()) > 0);
+        script.close();
+        QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    }
+
+    {
+        RemoteParams params;
+        params.name = QStringLiteral("Server");
+        params.downloadTimeoutMsec = 10000;
+        params.uploadTimeoutMsec = 10000;
+        params.downloadCommand = QStringLiteral("\"%1\" {TEMP_DATABASE}").arg(scriptPath);
+        params.uploadCommand = QStringLiteral("cp {TEMP_DATABASE} \"%1\"").arg(serverPath);
+        RemoteSettings settings(db);
+        settings.addRemoteParams(new RemoteParams(params));
+        settings.saveSettings();
+        qDeleteAll(settings.getAllRemoteParams());
+    }
+    QVERIFY(db->save());
+    allowAutomaticSync(localPath);
+
+    m_window->m_autoSyncPolicyConfig.unlockDelayMs = 50;
+    m_window->m_autoSyncPolicyConfig.saveDebounceMs = 50;
+    m_window->m_autoSyncPolicyConfig.userBusyDeferMs = 200;
+    m_window->m_autoSyncPolicyConfig.customCommandIntervalMs = 60000;
+    m_window->m_autoSyncPolicyConfig.wakeSettleMs = 1500;
+
+    // 1. Lock and unlock while an automatic sync is still running; timer fires while m_syncing is true
+    //    and must re-arm so the saved change still uploads once the old sync finishes.
+    int step = 0;
+    int timerFiresDuringSync = 0;
+    bool unlockedDuringOldSync = false;
+    bool savedDuringOldSync = false;
+    bool timerRearmedWhileSyncing = false;
+    const QMetaObject::Connection fireSpy = connect(timer, &QTimer::timeout, this, [&] {
+        if (step == 1 && m_window->m_syncing) {
+            ++timerFiresDuringSync;
+        }
+    });
+    const auto disconnectSpy = qScopeGuard([&] { disconnect(fireSpy); });
+
+    QTimer driver;
+    driver.setInterval(25);
+    connect(&driver, &QTimer::timeout, this, [&] {
+        if (step == 0 && m_window->m_syncing) {
+            step = 1;
+            m_window->lock();
+            if (pages->currentIndex() != 0) {
+                driver.stop();
+                return;
+            }
+            m_window->unlock(QStringLiteral("disposable"));
+            unlockedDuringOldSync = (pages->currentIndex() == 1 && m_window->m_syncing);
+            auto openDb = GuiFrontendHost::activeHost()->activeDatabase();
+            if (openDb) {
+                auto* savedEntry = new Entry;
+                savedEntry->setUuid(QUuid::createUuid());
+                savedEntry->setTitle(QStringLiteral("Saved During Old Sync"));
+                savedEntry->setGroup(openDb->rootGroup());
+                savedDuringOldSync = openDb->save();
+            }
+            timer->start(0);
+        } else if (step == 1 && timerFiresDuringSync > 0) {
+            timerRearmedWhileSyncing = m_window->m_syncing && timer->isActive();
+            step = 2;
+            driver.stop();
+        }
+    });
+    driver.start();
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_VERIFY_WITH_TIMEOUT(step == 2, 10000);
+    QVERIFY(unlockedDuringOldSync);
+    QVERIFY(savedDuringOldSync);
+    QVERIFY(timerFiresDuringSync > 0);
+    QVERIFY(timerRearmedWhileSyncing);
+
+    QTRY_VERIFY_WITH_TIMEOUT(entryTitlesInFile(serverPath).contains(QStringLiteral("Saved During Old Sync")), 10000);
+    QTRY_VERIFY(!m_window->m_syncing);
+    QVERIFY(timer->isActive());
+
+    // 2. Canceled Database > Merge while autoSyncTimer fires must re-arm automatic sync.
+    QVERIFY(addEntryToFile(serverPath, QStringLiteral("Arrived During Merge")));
+    bool sawMergeDialog = false;
+    bool mergeTimerFired = false;
+    bool mergeTimerRearmed = false;
+    handleNextModalDialog([&](QDialog* dlg) {
+        QVERIFY(qobject_cast<MergeDialog*>(dlg) != nullptr);
+        sawMergeDialog = true;
+        QVERIFY(m_window->m_syncing);
+        int localFires = 0;
+        const auto spy = connect(timer, &QTimer::timeout, dlg, [&] { ++localFires; });
+        timer->start(0);
+        QTest::qWait(30);
+        disconnect(spy);
+        mergeTimerFired = (localFires > 0);
+        mergeTimerRearmed = timer->isActive();
+        dlg->reject();
+    });
+    fileDialog()->setNextFileName(mergeSrcPath);
+    m_window->mergeFromDatabase();
+
+    QVERIFY(sawMergeDialog);
+    QVERIFY(mergeTimerFired);
+    QVERIFY(mergeTimerRearmed);
+    QVERIFY(!m_window->m_syncing);
+    QVERIFY(timer->isActive());
+    QTRY_VERIFY_WITH_TIMEOUT(entryTitlesInFile(localPath).contains(QStringLiteral("Arrived During Merge")), 10000);
+    QTRY_VERIFY(!m_window->m_syncing);
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    // 3. System wake arriving during a failing (ServerUnreachable) SFTP sync is replayed when it ends
+    //    and resets unreachable backoff to wakeSettleMs.
+    lockWindow();
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    bool sentWakeDuringSync = false;
+    connect(&server, &QTcpServer::newConnection, &server, [&] {
+        if (auto* socket = server.nextPendingConnection()) {
+            if (!sentWakeDuringSync && m_window->m_syncing) {
+                sentWakeDuringSync = true;
+                m_window->onSystemPrepareForSleep(false);
+            }
+            QTimer::singleShot(150, socket, [socket] {
+                socket->abort();
+                socket->deleteLater();
+            });
+        }
+    });
+    const auto savedPort = m_sshPort;
+    const auto resetPort = qScopeGuard([&] { m_sshPort = savedPort; });
+    m_sshPort = server.serverPort();
+    QVERIFY(OpenSSHKeyGen::generateEd25519(m_sshKey));
+
+    const auto wakeLocalPath = m_dir.filePath(QStringLiteral("cont-wake-local.kdbx"));
+    auto wakeDb = createSyncDatabase(wakeLocalPath, QStringLiteral("Wake Seed"));
+    QVERIFY(wakeDb);
+    addSyncTarget(wakeDb, m_dir.filePath(QStringLiteral("cont-wake-server.kdbx")), true);
+    QVERIFY(wakeDb->save());
+    allowAutomaticSync(wakeLocalPath);
+
+    m_window->m_autoSyncPolicyConfig.unreachableInitialBackoffMs = 30000;
+    m_window->openDatabase(wakeLocalPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY_WITH_TIMEOUT(sentWakeDuringSync && !m_window->m_syncing, 10000);
+    QCOMPARE(m_window->m_lastSyncProblem, ClassicBridge::SyncProblem::ServerUnreachable);
+    QCOMPARE(m_window->m_autoSyncPolicyState.unreachableFailures, 0);
+    QVERIFY(timer->isActive() && timer->remainingTime() <= 2000);
 #endif
 }
 

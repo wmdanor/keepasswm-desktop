@@ -188,6 +188,11 @@ namespace
         return ContinuousSyncPolicy::SyncOutcome::OtherError;
     }
 
+    int clampAutoSyncDelayMs(qint64 delayMs)
+    {
+        return static_cast<int>(std::clamp<qint64>(delayMs, 0, INT_MAX));
+    }
+
     void repolishWidget(QWidget* widget)
     {
         if (!widget || !widget->style()) {
@@ -1114,7 +1119,13 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
                 this,
                 [this](QNetworkInformation::Reachability reachability) {
                     if (reachability >= QNetworkInformation::Reachability::Local && m_autoSync == AutoSync::On
-                        && m_session.isUnlocked() && !m_locking && !m_syncing) {
+                        && m_session.isUnlocked() && !m_locking) {
+                        if (m_syncing) {
+                            if (!m_pendingWakeEvent) {
+                                m_pendingWakeEvent = ContinuousSyncPolicy::TriggerEvent::NetworkOnline;
+                            }
+                            return;
+                        }
                         applyAutoSyncDecision(
                             ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
                                                           mainSyncTargetKind(),
@@ -4664,6 +4675,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
 
     updateSyncButtonsEnabled();
     if (!isSessionValid()) {
+        flushPendingWakeEvent();
         hideSyncBanner();
         updateSyncUi();
         return;
@@ -4732,17 +4744,20 @@ void ModernWindow::syncWithRemote(const QString& profileName)
                                                                     m_autoSyncPolicyConfig);
         applyAutoSyncDecision(decision, /*replaceExisting=*/true);
     } else if (m_autoSync == AutoSync::On) {
-        if (result.problem == ClassicBridge::SyncProblem::ConcurrentChange) {
-            scheduleAutoSync(static_cast<int>(m_autoSyncPolicyConfig.concurrentChangeRetryMs));
+        if (result.problem == ClassicBridge::SyncProblem::ConcurrentChange
+            && !m_autoSyncPolicyState.hasRefusedOrUserError && m_autoSyncPolicyState.unreachableFailures == 0) {
+            scheduleAutoSync(clampAutoSyncDelayMs(m_autoSyncPolicyConfig.concurrentChangeRetryMs));
         } else if (!m_autoSyncTimer.isActive()) {
-            const qint64 fallbackDelay = m_autoSyncPolicyState.hasRefusedOrUserError
-                                             ? m_autoSyncPolicyConfig.fullCheckIntervalMs
-                                             : (mainSyncTargetKind() == ContinuousSyncPolicy::TargetKind::Sftp
-                                                    ? m_autoSyncPolicyConfig.lightCheckIntervalMs
-                                                    : m_autoSyncPolicyConfig.customCommandIntervalMs);
-            scheduleAutoSync(static_cast<int>(fallbackDelay));
+            const bool isSftp = (mainSyncTargetKind() == ContinuousSyncPolicy::TargetKind::Sftp);
+            const qint64 fallbackDelay =
+                (m_autoSyncPolicyState.hasRefusedOrUserError || (isSftp && !m_autoSyncPolicyState.lastRemoteStat.valid))
+                    ? m_autoSyncPolicyConfig.fullCheckIntervalMs
+                    : (isSftp ? m_autoSyncPolicyConfig.lightCheckIntervalMs
+                              : m_autoSyncPolicyConfig.customCommandIntervalMs);
+            scheduleAutoSync(clampAutoSyncDelayMs(fallbackDelay));
         }
     }
+    flushPendingWakeEvent();
     updateSaveAction();
 }
 
@@ -4947,6 +4962,7 @@ void ModernWindow::clearSyncRuntimeState()
     m_observedServerSha256.clear();
     m_lastSyncChanges.clear();
     m_autoSyncPolicyState = {};
+    m_pendingWakeEvent.reset();
     m_quietLightCheck = false;
     m_lastWakeCheckMonoMs = -1;
     m_lastWakeCheckWallMs = 0;
@@ -5005,7 +5021,7 @@ void ModernWindow::applyAutoSyncDecision(const ContinuousSyncPolicy::ScheduleDec
         return;
     }
     if (decision.shouldSchedule) {
-        scheduleAutoSync(static_cast<int>(std::clamp<qint64>(decision.delayMs, 0, INT_MAX)), replaceExisting);
+        scheduleAutoSync(clampAutoSyncDelayMs(decision.delayMs), replaceExisting);
     }
 }
 
@@ -5047,7 +5063,11 @@ void ModernWindow::handleSystemWake()
 {
     m_lastWakeCheckMonoMs = monotonicNowMs();
     m_lastWakeCheckWallMs = Clock::currentDateTimeUtc().toMSecsSinceEpoch();
-    if (m_locking || m_syncing || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+    if (m_locking || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+        return;
+    }
+    if (m_syncing) {
+        m_pendingWakeEvent = ContinuousSyncPolicy::TriggerEvent::SystemWake;
         return;
     }
     applyAutoSyncDecision(ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
@@ -5056,6 +5076,22 @@ void ModernWindow::handleSystemWake()
                                                         isLocalSyncDirty(m_mainSyncTarget),
                                                         monotonicNowMs(),
                                                         m_autoSyncPolicyConfig));
+}
+
+void ModernWindow::flushPendingWakeEvent()
+{
+    const auto pending = std::exchange(m_pendingWakeEvent, std::nullopt);
+    if (!pending || m_locking || m_syncing || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
+        return;
+    }
+    const bool hadUnreachable = m_autoSyncPolicyState.unreachableFailures > 0;
+    applyAutoSyncDecision(ContinuousSyncPolicy::onEvent(m_autoSyncPolicyState,
+                                                        mainSyncTargetKind(),
+                                                        *pending,
+                                                        isLocalSyncDirty(m_mainSyncTarget),
+                                                        monotonicNowMs(),
+                                                        m_autoSyncPolicyConfig),
+                          /*replaceExisting=*/hadUnreachable);
 }
 
 void ModernWindow::checkWakeSleepGap()
@@ -5097,11 +5133,12 @@ void ModernWindow::runAutoSync()
         return;
     }
     if (m_syncing) {
+        scheduleAutoSync(clampAutoSyncDelayMs(m_autoSyncPolicyConfig.userBusyDeferMs));
         return;
     }
     if (m_session.isBusy() || !m_session.canEdit() || m_session.filePath().isEmpty() || isUserOccupied()) {
         m_autoSyncPolicyState.deferredWhileBusy = true;
-        m_autoSyncTimer.start(static_cast<int>(m_autoSyncPolicyConfig.userBusyDeferMs));
+        scheduleAutoSync(clampAutoSyncDelayMs(m_autoSyncPolicyConfig.userBusyDeferMs), /*replaceExisting=*/true);
         return;
     }
     updateSyncTargets();
@@ -5212,6 +5249,7 @@ void ModernWindow::runAutoSync()
         }
     });
     if (!isSessionValid()) {
+        flushPendingWakeEvent();
         updateSyncUi();
         return;
     }
@@ -5273,6 +5311,7 @@ void ModernWindow::runAutoSync()
                                                                     m_autoSyncPolicyConfig);
         applyAutoSyncDecision(decision, /*replaceExisting=*/true);
     }
+    flushPendingWakeEvent();
     updateSaveAction();
     updateSyncUi();
 }
@@ -5324,6 +5363,7 @@ void ModernWindow::mergeFromDatabase()
         if (merged && changed && config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
             save();
         }
+        flushPendingWakeEvent();
     }
 
     if (merged && !message.isEmpty()) {

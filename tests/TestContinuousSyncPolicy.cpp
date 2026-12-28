@@ -73,8 +73,18 @@ void TestContinuousSyncPolicy::testDecideCheckKindAndSkipDownload()
     QVERIFY(!shouldSkipDownload(state.lastRemoteStat, statA, true, state.lastFullSyncMs, 21000, cfg));
 
     // If full sync did not yield a valid stat (e.g. server omitted mtime), next check falls back to FullSync
-    onCheckFinished(state, TargetKind::Sftp, SyncOutcome::SuccessFullSync, false, statInvalid, 30000, cfg);
+    // at fullCheckIntervalMs rather than downloading every 20s.
+    const auto afterInvalidStat =
+        onCheckFinished(state, TargetKind::Sftp, SyncOutcome::SuccessFullSync, false, statInvalid, 30000, cfg);
+    QVERIFY(afterInvalidStat.shouldSchedule);
+    QCOMPARE(afterInvalidStat.delayMs, cfg.fullCheckIntervalMs);
     QCOMPARE(decideCheckKind(TargetKind::Sftp, state, false, 50000, cfg), CheckKind::FullSync);
+
+    // Defensive check: SuccessStatUnchanged without a valid cached stat also schedules at fullCheckIntervalMs
+    const auto afterUnchangedInvalid =
+        onCheckFinished(state, TargetKind::Sftp, SyncOutcome::SuccessStatUnchanged, false, statInvalid, 60000, cfg);
+    QVERIFY(afterUnchangedInvalid.shouldSchedule);
+    QCOMPARE(afterUnchangedInvalid.delayMs, cfg.fullCheckIntervalMs);
 }
 
 void TestContinuousSyncPolicy::testFiveMinuteFullCheckSafetyNet()

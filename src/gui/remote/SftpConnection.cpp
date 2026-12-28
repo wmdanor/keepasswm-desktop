@@ -742,14 +742,16 @@ SftpConnection::ReplaceResult SftpConnection::replace(const QString& localPath,
                 return true;
             }
 
+            // Read the attributes of our unique temp file before renaming it into place: rename preserves
+            // size and mtime, whereas stat'ing d->path afterwards could observe another device's replacement.
+            const AttributesPtr uploadedAttr(sftp_stat(d->sftp, uploadPath.constData()));
             // libssh replaces the old file in one step if the server can, and fails without a change if it cannot
             if (sftp_rename(d->sftp, uploadPath.constData(), d->path.constData()) != SSH_NO_ERROR) {
                 *taskError = sftpError(tr("Could not replace %1 on %2.").arg(QString::fromUtf8(d->path), d->host));
                 sftp_unlink(d->sftp, uploadPath.constData());
                 return false;
             }
-            const AttributesPtr replacedAttr(sftp_stat(d->sftp, d->path.constData()));
-            d->lastRemoteStat = extractRemoteStat(replacedAttr.get());
+            d->lastRemoteStat = extractRemoteStat(uploadedAttr.get());
             result = ReplaceResult::Replaced;
             return true;
         },

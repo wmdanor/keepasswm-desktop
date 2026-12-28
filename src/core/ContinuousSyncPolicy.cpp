@@ -106,8 +106,10 @@ namespace ContinuousSyncPolicy
             if (localDirtyAfter) {
                 return {true, config.saveDebounceMs};
             }
-            return {true,
-                    targetKind == TargetKind::Sftp ? config.lightCheckIntervalMs : config.customCommandIntervalMs};
+            if (targetKind != TargetKind::Sftp) {
+                return {true, config.customCommandIntervalMs};
+            }
+            return {true, state.lastRemoteStat.valid ? config.lightCheckIntervalMs : config.fullCheckIntervalMs};
 
         case SyncOutcome::SuccessStatUnchanged:
             state.lastCheckMs = nowMs;
@@ -121,8 +123,10 @@ namespace ContinuousSyncPolicy
             if (localDirtyAfter) {
                 return {true, config.saveDebounceMs};
             }
-            return {true,
-                    targetKind == TargetKind::Sftp ? config.lightCheckIntervalMs : config.customCommandIntervalMs};
+            if (targetKind != TargetKind::Sftp) {
+                return {true, config.customCommandIntervalMs};
+            }
+            return {true, state.lastRemoteStat.valid ? config.lightCheckIntervalMs : config.fullCheckIntervalMs};
 
         case SyncOutcome::Postponed:
             // Do not overwrite lastRemoteStat with an unmerged remote file stat; otherwise the next
