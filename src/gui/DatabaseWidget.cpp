@@ -2319,6 +2319,13 @@ void DatabaseWidget::reloadDatabaseFile(bool triggeredBySave)
             // Merge the old database into the new one
             Merger merger(m_db.data(), db.data());
             merger.merge();
+            if (merger.hasError()) {
+                m_db->markAsModified();
+                m_blockAutoSave = false;
+                showMessage(tr("Unable to merge database changes: %1").arg(merger.lastError()), MessageWidget::Error);
+                reloadFinish(false);
+                return;
+            }
         }
 
         QUuid groupBeforeReload = m_db->rootGroup()->uuid();

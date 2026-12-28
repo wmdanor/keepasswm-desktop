@@ -544,6 +544,12 @@ namespace ClassicBridge
         Merger merger(db.data(), newDb.data());
         merger.setSkipDatabaseCustomData(true);
         merger.merge();
+        if (merger.hasError()) {
+            MessageBox::warning(parent,
+                                QObject::tr("Import failed"),
+                                QObject::tr("Unable to import database: %1").arg(merger.lastError()));
+            return {};
+        }
         newDb->rootGroup()->setName(db->rootGroup()->name());
         newDb->rootGroup()->setNotes(db->rootGroup()->notes());
         newDb->markAsModified();

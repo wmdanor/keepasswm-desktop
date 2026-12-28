@@ -4498,6 +4498,7 @@ VaultSession::ReloadStatus VaultSession::reload(bool mergeLocalChanges, QString*
         Merger merger(m_database.data(), newDb.data());
         merger.merge();
         if (merger.hasError()) {
+            setError(error, merger.lastError());
             if (m_database) {
                 m_database->markAsModified();
             }
