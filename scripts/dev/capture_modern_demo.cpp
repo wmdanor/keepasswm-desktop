@@ -1198,7 +1198,9 @@ int main(int argc, char* argv[])
                         scroll->ensureWidgetVisible(expiryPreset, 0, 120);
                         pumpUi(60);
                         rec.snap(&window, outDir + QStringLiteral("/modern_04f_in_pane_edit_compact_scroll_light.png"));
-                        scroll->verticalScrollBar()->setValue(0);
+                        if (auto* vbar = scroll->verticalScrollBar()) {
+                            vbar->setValue(0);
+                        }
                         pumpUi(40);
                     }
                 }

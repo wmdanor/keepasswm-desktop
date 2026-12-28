@@ -1071,37 +1071,42 @@ void EntryEditorWidget::initUi(const QString& heading,
         m_sshEnableCheck->setObjectName(QStringLiteral("editorSshEnableCheck"));
         sshLayout->addWidget(m_sshEnableCheck);
 
-        m_sshAddOnOpenCheck = new QCheckBox(tr("Add key to agent when database is opened/unlocked"), m_sshContainer);
+        m_sshAddOnOpenCheck = new QCheckBox(tr("Add key to agent on unlock"), m_sshContainer);
         m_sshAddOnOpenCheck->setObjectName(QStringLiteral("editorSshAddOnOpenCheck"));
+        m_sshAddOnOpenCheck->setToolTip(tr("Add key to agent when database is opened/unlocked"));
         sshLayout->addWidget(m_sshAddOnOpenCheck);
 
-        m_sshRemoveOnCloseCheck =
-            new QCheckBox(tr("Remove key from agent when database is closed/locked"), m_sshContainer);
+        m_sshRemoveOnCloseCheck = new QCheckBox(tr("Remove key from agent on lock"), m_sshContainer);
         m_sshRemoveOnCloseCheck->setObjectName(QStringLiteral("editorSshRemoveOnCloseCheck"));
+        m_sshRemoveOnCloseCheck->setToolTip(tr("Remove key from agent when database is closed/locked"));
         sshLayout->addWidget(m_sshRemoveOnCloseCheck);
 
-        m_sshConfirmCheck = new QCheckBox(tr("Require user confirmation when this key is used"), m_sshContainer);
+        m_sshConfirmCheck = new QCheckBox(tr("Require confirmation on use"), m_sshContainer);
         m_sshConfirmCheck->setObjectName(QStringLiteral("editorSshConfirmCheck"));
+        m_sshConfirmCheck->setToolTip(tr("Require user confirmation when this key is used"));
         sshLayout->addWidget(m_sshConfirmCheck);
 
-        auto* lifetimeRow = new QHBoxLayout;
-        lifetimeRow->setSpacing(8);
-        m_sshLifetimeCheck = new QCheckBox(tr("Remove key from agent after"), m_sshContainer);
+        auto* lifetimeHost = new QWidget(m_sshContainer);
+        auto* lifetimeFlow = new FlowLayout(8, 4, lifetimeHost);
+        lifetimeFlow->setContentsMargins(0, 0, 0, 0);
+        m_sshLifetimeCheck = new QCheckBox(tr("Remove from agent after"), lifetimeHost);
         m_sshLifetimeCheck->setObjectName(QStringLiteral("editorSshLifetimeCheck"));
-        lifetimeRow->addWidget(m_sshLifetimeCheck);
-        m_sshLifetimeSpin = new QSpinBox(m_sshContainer);
+        m_sshLifetimeCheck->setToolTip(tr("Remove key from agent after specified seconds"));
+        lifetimeFlow->addWidget(m_sshLifetimeCheck);
+        m_sshLifetimeSpin = new QSpinBox(lifetimeHost);
         m_sshLifetimeSpin->setObjectName(QStringLiteral("editorSshLifetimeSpin"));
         m_sshLifetimeSpin->setRange(1, 86400);
         m_sshLifetimeSpin->setValue(600);
         m_sshLifetimeSpin->setSuffix(tr(" s"));
-        lifetimeRow->addWidget(m_sshLifetimeSpin);
-        lifetimeRow->addStretch(1);
-        sshLayout->addLayout(lifetimeRow);
+        lifetimeFlow->addWidget(m_sshLifetimeSpin);
+        sshLayout->addWidget(lifetimeHost);
 
         auto* sourceForm = new QFormLayout;
         sourceForm->setContentsMargins(0, 4, 0, 0);
         sourceForm->setHorizontalSpacing(10);
         sourceForm->setVerticalSpacing(6);
+        sourceForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        sourceForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
         m_sshAttachmentRadio = new QRadioButton(tr("Attachment"), m_sshContainer);
         m_sshAttachmentRadio->setObjectName(QStringLiteral("editorSshAttachmentRadio"));
@@ -1109,6 +1114,7 @@ void EntryEditorWidget::initUi(const QString& heading,
         m_sshAttachmentCombo->setObjectName(QStringLiteral("editorSshAttachmentCombo"));
         m_sshAttachmentCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         m_sshAttachmentCombo->setMinimumContentsLength(10);
+        m_sshAttachmentCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         sourceForm->addRow(m_sshAttachmentRadio, m_sshAttachmentCombo);
 
         m_sshFileRadio = new QRadioButton(tr("External file"), m_sshContainer);

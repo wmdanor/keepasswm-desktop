@@ -133,8 +133,10 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     m_numbers = new QCheckBox(QStringLiteral("0-9"), classHost);
     m_numbers->setChecked(defaults.numbers);
     m_symbols = new QCheckBox(tr("Symbols"), classHost);
+    m_symbols->setObjectName(QStringLiteral("generatorSymbols"));
     m_symbols->setChecked(defaults.symbols);
     m_excludeLookAlike = new QCheckBox(tr("Exclude look-alikes"), passwordPage);
+    m_excludeLookAlike->setObjectName(QStringLiteral("generatorExcludeLookAlike"));
     m_excludeLookAlike->setChecked(defaults.excludeLookAlike);
     classRow->addWidget(m_lower);
     classRow->addWidget(m_upper);
@@ -236,7 +238,6 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
                     page->setSizePolicy(policy, policy);
                 }
             }
-            m_optionPages->adjustSize();
             m_optionPages->updateGeometry();
         };
         syncOptionPagePolicies(m_optionPages->currentIndex());

@@ -14090,25 +14090,20 @@ void TestModernGui::testCompactEntryEditorLayoutNoOverflow()
         {
             auto* genPanel = editor->findChild<PasswordGeneratorPanel*>(QStringLiteral("editorPasswordGenerator"));
             QVERIFY(genPanel && genPanel->isVisible());
+            auto* regenBtn = genPanel->findChild<QPushButton*>(QStringLiteral("generatorRegenerate"));
             auto* useBtn = genPanel->findChild<QPushButton*>(QStringLiteral("generatorUsePassword"));
+            QVERIFY(regenBtn && regenBtn->isVisible());
             QVERIFY(useBtn && useBtn->isVisible());
             // Ensure Password mode does not inflate vertically to match hidden Passphrase page height
-            QCheckBox* excludeCheck = nullptr;
-            QCheckBox* symbolsCheck = nullptr;
-            for (auto* cb : genPanel->findChildren<QCheckBox*>()) {
-                if (cb->text().contains(QStringLiteral("look-alikes"))) {
-                    excludeCheck = cb;
-                } else if (cb->text() == QStringLiteral("Symbols")) {
-                    symbolsCheck = cb;
-                }
-            }
+            auto* excludeCheck = genPanel->findChild<QCheckBox*>(QStringLiteral("generatorExcludeLookAlike"));
+            auto* symbolsCheck = genPanel->findChild<QCheckBox*>(QStringLiteral("generatorSymbols"));
             QVERIFY(excludeCheck && symbolsCheck);
             const int gap = excludeCheck->mapTo(genPanel, QPoint(0, 0)).y()
                             - (symbolsCheck->mapTo(genPanel, QPoint(0, 0)).y() + symbolsCheck->height());
             QVERIFY2(
                 gap >= 0 && gap <= 24,
                 qPrintable(QStringLiteral("[%1] Unexpected vertical gap (%2px) in Password mode").arg(theme).arg(gap)));
-            const int actionGap = useBtn->mapTo(genPanel, QPoint(0, 0)).y()
+            const int actionGap = regenBtn->mapTo(genPanel, QPoint(0, 0)).y()
                                   - (excludeCheck->mapTo(genPanel, QPoint(0, 0)).y() + excludeCheck->height());
             QVERIFY2(actionGap >= 0 && actionGap <= 32,
                      qPrintable(QStringLiteral("[%1] Unexpected blank space (%2px) above inline generator actions")
@@ -14117,34 +14112,46 @@ void TestModernGui::testCompactEntryEditorLayoutNoOverflow()
         }
 
         // 4. Compact 960x640 with inline generator switched to Passphrase mode
-        if (auto* passphraseRadio = editor->findChild<QRadioButton*>(QStringLiteral("generatorPassphraseMode"))) {
-            passphraseRadio->click();
-            assertNoOverflow(QStringLiteral("960x640-generator-passphrase"));
-        }
+        auto* passphraseRadio = editor->findChild<QRadioButton*>(QStringLiteral("generatorPassphraseMode"));
+        QVERIFY(passphraseRadio);
+        passphraseRadio->click();
+        assertNoOverflow(QStringLiteral("960x640-generator-passphrase"));
 
-        // 5. Compact 960x640 with Auto-Type Window Associations and custom TOTP expanded
+        // 5. Compact 960x640 with Auto-Type Window Associations, custom TOTP, and SSH Agent expanded
         autoTypeToggle->click();
         replaceTotp->click();
         totpType->setCurrentIndex(2);
+#ifdef KPXC_FEATURE_SSHAGENT
+        auto* sshToggle = editor->findChild<QPushButton*>(QStringLiteral("editorSshToggle"));
+        QVERIFY(sshToggle);
+        sshToggle->click();
+#endif
         assertNoOverflow(QStringLiteral("960x640-expanded-sections"));
 
         // 6. Narrower splitter drag (~360px detail pane)
-        if (auto* splitter = m_window->findChild<QSplitter*>()) {
-            const auto origSizes = splitter->sizes();
-            if (origSizes.size() >= 3) {
-                const int total = origSizes.at(0) + origSizes.at(1) + origSizes.at(2);
-                const int detailW = std::min(360, std::max(320, total - 500));
-                const int navW = std::max(180, (total - detailW) / 2);
-                const int listW = total - detailW - navW;
-                splitter->setSizes({navW, listW, detailW});
-                assertNoOverflow(QStringLiteral("960x640-narrow-splitter"));
-                splitter->setSizes(origSizes);
-            }
-        }
+        auto* splitter = m_window->findChild<QSplitter*>();
+        QVERIFY(splitter);
+        const auto origSizes = splitter->sizes();
+        QVERIFY(origSizes.size() >= 3);
+        const int total = origSizes.at(0) + origSizes.at(1) + origSizes.at(2);
+        const int detailW = std::min(360, std::max(320, total - 500));
+        const int navW = std::max(180, (total - detailW) / 2);
+        const int listW = total - detailW - navW;
+        splitter->setSizes({navW, listW, detailW});
+        assertNoOverflow(QStringLiteral("960x640-narrow-splitter"));
+        splitter->setSizes(origSizes);
 
-        // 7. Return to 1180x740 with generator still open
+        // 7. Return to 1180x740 with expanded sections still open and verify SSH attachment combo expands cleanly
         m_window->resize(1180, 740);
         assertNoOverflow(QStringLiteral("1180x740-expanded"));
+#ifdef KPXC_FEATURE_SSHAGENT
+        auto* sshAttCombo = editor->findChild<QComboBox*>(QStringLiteral("editorSshAttachmentCombo"));
+        QVERIFY(sshAttCombo && sshAttCombo->isVisible());
+        QVERIFY2(sshAttCombo->width() >= 220,
+                 qPrintable(QStringLiteral("[%1] SSH attachment combo should expand on 1180x740 (width=%2)")
+                                .arg(theme)
+                                .arg(sshAttCombo->width())));
+#endif
 
         // Cancel cleanly and lock before testing next theme
         auto* cancelBtn = editor->findChild<QPushButton*>(QStringLiteral("editorCancel"));
