@@ -231,27 +231,24 @@ for path in skills:
 print(f"OK [skills]: validated frontmatter in {len(skills)} repo skills.")
 PY
 
-# 3. Fork-owned workflows must pin third-party actions to immutable 40-char commit SHAs (SEC-011)
-python3 - <<'PY' || fail "Workflow action pinning check failed."
+# 3. All workflows must pin third-party actions to immutable 40-char commit SHAs and enforce PR least privilege
+python3 - <<'PY' || fail "Workflow action pinning & least-privilege check failed."
+import glob
 import re
 import sys
 
-FORK_WORKFLOWS = (
-    ".github/workflows/modern-ui-ci.yml",
-    ".github/workflows/modern-ui-release.yml",
-    ".github/workflows/modern-ui-preview.yml",
-    ".github/workflows/security-audit-gate.yml",
-    ".github/workflows/cross-agent-timeout.yml",
-)
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 errors = []
 checked = 0
-for path in FORK_WORKFLOWS:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
-    except OSError:
-        continue
+workflows = sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")))
+if not workflows:
+    print("ERROR: no workflow files found under .github/workflows/", file=sys.stderr)
+    sys.exit(1)
+
+for path in workflows:
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    lines = text.splitlines()
     for lineno, line in enumerate(lines, 1):
         m = USES_RE.match(line)
         if not m:
@@ -263,11 +260,74 @@ for path in FORK_WORKFLOWS:
         if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
             errors.append(f"{path}:{lineno}: action not pinned to a 40-char commit SHA: {ref}")
 
+    clean_lines = [re.sub(r"(?<!\S)#.*$", "", ln) for ln in lines]
+    clean_text = "\n".join(clean_lines)
+
+    has_pr = bool(
+        re.search(r"(?m)^\s+(?:-\s*)?pull_request\s*(?::|$)", clean_text)
+        or re.search(r"(?m)^on:\s*(?:pull_request\b|\[[^\]]*\bpull_request\b)", clean_text)
+    )
+    if has_pr:
+        if re.search(r"(?m)^\s*permissions\s*:\s*write-all\b", clean_text):
+            errors.append(f"{path}: pull_request workflow must not use permissions: write-all")
+        # Top-level permissions (before `jobs:`) must never grant write on sensitive scopes
+        head_section = clean_text.split("\njobs:", 1)[0]
+        if re.search(r"(?m)^\s*(?:contents|statuses|pull-requests|id-token)\s*:\s*write\b", head_section):
+            errors.append(f"{path}: pull_request workflow must not grant top-level contents/statuses/pull-requests/id-token write")
+        # Job-level write permissions inside a pull_request workflow must explicitly exclude pull_request events
+        if "\njobs:" in clean_text:
+            jobs_section = clean_text.split("\njobs:", 1)[1]
+            job_blocks = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\s*$", jobs_section)
+            for idx in range(1, len(job_blocks), 2):
+                job_name = job_blocks[idx]
+                job_body = job_blocks[idx + 1]
+                if re.search(r"(?m)^\s*(?:contents|statuses|pull-requests|id-token)\s*:\s*write\b", job_body):
+                    if "github.event_name != 'pull_request'" not in job_body:
+                        errors.append(
+                            f"{path}: job '{job_name}' in pull_request workflow grants elevated write permission without excluding pull_request"
+                        )
+
+    has_prt = bool(
+        re.search(r"(?m)^\s+(?:-\s*)?pull_request_target\s*(?::|$)", clean_text)
+        or re.search(r"(?m)^on:\s*(?:pull_request_target\b|\[[^\]]*\bpull_request_target\b)", clean_text)
+    )
+    if has_prt:
+        for idx, ln in enumerate(clean_lines):
+            m = re.match(r"^(\s*)(?:-\s*)?uses:\s*actions/checkout@", ln)
+            if not m:
+                continue
+            step_indent = len(m.group(1))
+            start = idx
+            if not re.match(r"^\s*-\s+", ln):
+                for prev_idx in range(idx - 1, -1, -1):
+                    prev_ln = clean_lines[prev_idx]
+                    if not prev_ln.strip():
+                        continue
+                    prev_indent = len(prev_ln) - len(prev_ln.lstrip())
+                    if prev_indent < step_indent and re.match(r"^\s*-\s+", prev_ln):
+                        start = prev_idx
+                        step_indent = prev_indent
+                        break
+                    if prev_indent < step_indent:
+                        break
+            block = clean_lines[start : idx + 1]
+            for next_ln in clean_lines[idx + 1 :]:
+                if next_ln.strip() and len(next_ln) - len(next_ln.lstrip()) <= step_indent and re.match(r"^\s*-\s+", next_ln):
+                    break
+                if next_ln.strip() and len(next_ln) - len(next_ln.lstrip()) < step_indent:
+                    break
+                block.append(next_ln)
+            block_text = "\n".join(block)
+            if not re.search(r"(?m)^\s*persist-credentials\s*:\s*false(?:\s|$)", block_text):
+                errors.append(f"{path}:{idx + 1}: pull_request_target checkout step must set persist-credentials: false")
+            if not re.search(r"(?m)^\s*ref\s*:\s*modern-ui(?:\s|$)", block_text):
+                errors.append(f"{path}:{idx + 1}: pull_request_target checkout step must pin ref: modern-ui")
+
 if errors:
     for e in errors:
         print(f"ERROR: {e}", file=sys.stderr)
     sys.exit(1)
-print(f"OK [workflows]: {checked} action references pinned to commit SHAs.")
+print(f"OK [workflows]: {len(workflows)} workflows verified ({checked} SHA-pinned actions, least-privilege PR gates).")
 PY
 
 # 4. Verify Ed25519 manifest signer self-test
