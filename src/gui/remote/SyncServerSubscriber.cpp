@@ -623,8 +623,12 @@ void SyncServerSubscriber::onWorkerFinished(quint64 generation, int endReasonInt
     setActiveSocket(SSH_INVALID_SOCKET);
 
     const auto reason = static_cast<EndReason>(endReasonInt);
-    if (reason == EndReason::StopRequested || !m_hasConfig || (m_isSessionValid && !m_isSessionValid())) {
+    if (reason == EndReason::StopRequested || !m_hasConfig) {
         m_state = State::Stopped;
+        return;
+    }
+    if (m_isSessionValid && !m_isSessionValid()) {
+        stop();
         return;
     }
 

@@ -54,14 +54,18 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <pwd.h>
 #include <signal.h>
+#include <thread>
+#include <time.h>
 #include <unistd.h>
 
 class TestSyncServerIntegration : public QObject
@@ -82,6 +86,7 @@ private slots:
     void testKilledTunnelBackoffReconnectAndCatchUp();
     void testDesyncMalformedFrameClosesSession();
     void testSettingsWidgetKeepasswmServerUiAndTestButton();
+    void testStallingTcpConnectDoesNotBusySpinAndAbortsPromptly();
 
 private:
     bool requireServerAndStartSshd(bool regenerateHostKey = false, const QString& customForceCommand = {});
@@ -152,11 +157,13 @@ void TestSyncServerIntegration::initTestCase()
     if (!m_envAvailable && required) {
         QFAIL(qPrintable(QStringLiteral("KEEPASSWM_REQUIRE_SERVER_TEST=1 but %1").arg(m_skipReason)));
     }
+
+    QVERIFY(OpenSSHKeyGen::generateEd25519(m_sshKey));
+    SshSessionBase::setKnownHostsFile(m_dir.filePath(QStringLiteral("known-hosts")));
     if (!m_envAvailable) {
         return;
     }
 
-    QVERIFY(OpenSSHKeyGen::generateEd25519(m_sshKey));
     QTcpServer portProbe;
     QVERIFY(portProbe.listen(QHostAddress::LocalHost));
     m_sshPort = portProbe.serverPort();
@@ -165,12 +172,13 @@ void TestSyncServerIntegration::initTestCase()
     m_vaultDataDir = m_dir.filePath(QStringLiteral("server-vaults"));
     QVERIFY(QDir().mkpath(m_vaultDataDir));
     QFile::setPermissions(m_vaultDataDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-    SshSessionBase::setKnownHostsFile(m_dir.filePath(QStringLiteral("known-hosts")));
 }
 
 void TestSyncServerIntegration::init()
 {
-    if (!m_envAvailable) {
+    const bool needsServer =
+        qstrcmp(QTest::currentTestFunction(), "testStallingTcpConnectDoesNotBusySpinAndAbortsPromptly") != 0;
+    if (needsServer && !m_envAvailable) {
         QSKIP(qPrintable(m_skipReason));
     }
     config()->resetToDefaults();
@@ -181,12 +189,14 @@ void TestSyncServerIntegration::init()
     MessageBox::setNextAnswer(MessageBox::NoButton);
 
     // Clean server vault directory between tests
-    QDir dataDir(m_vaultDataDir);
-    for (const QFileInfo& fi : dataDir.entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot)) {
-        if (fi.isDir()) {
-            QDir(fi.absoluteFilePath()).removeRecursively();
-        } else {
-            QFile::remove(fi.absoluteFilePath());
+    if (!m_vaultDataDir.isEmpty()) {
+        QDir dataDir(m_vaultDataDir);
+        for (const QFileInfo& fi : dataDir.entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot)) {
+            if (fi.isDir()) {
+                QDir(fi.absoluteFilePath()).removeRecursively();
+            } else {
+                QFile::remove(fi.absoluteFilePath());
+            }
         }
     }
     QFile::remove(m_dir.filePath(QStringLiteral("known-hosts")));
@@ -888,6 +898,69 @@ void TestSyncServerIntegration::testSettingsWidgetKeepasswmServerUiAndTestButton
     QVERIFY(saved && saved->usesKeepasswmServer());
     QCOMPARE(saved->sftpPath, QStringLiteral("UiTest.kdbx"));
     qDeleteAll(reloaded.getAllRemoteParams());
+}
+
+void TestSyncServerIntegration::testStallingTcpConnectDoesNotBusySpinAndAbortsPromptly()
+{
+    QTcpServer stallingServer;
+    QVERIFY(stallingServer.listen(QHostAddress::LocalHost, 0));
+    std::unique_ptr<QTcpSocket> acceptedSocket;
+    connect(&stallingServer, &QTcpServer::newConnection, &stallingServer, [&] {
+        // Accept TCP and intentionally withhold the SSH banner to simulate a stalling/tarpitting peer.
+        acceptedSocket.reset(stallingServer.nextPendingConnection());
+    });
+
+    const QString localPath = m_dir.filePath(QStringLiteral("stall-local.kdbx"));
+    auto db = createVault(localPath, QStringLiteral("Initial"));
+    QVERIFY(db);
+    const RemoteParams params = addServerTarget(db, QStringLiteral("Stall.kdbx"));
+    QString keyErr;
+    SshSessionBase::PreparedKey key = SshSessionBase::loadPrivateKey(db, params.sftpKeyEntry, &keyErr);
+    QVERIFY2(key != nullptr, qPrintable(keyErr));
+
+    std::atomic<bool> stopRequested{false};
+    SshSessionBase::BackgroundConnectResult connectResult;
+    qint64 workerCpuMs = 0;
+
+    std::thread worker([&] {
+        ssh_init();
+        ssh_session session = ssh_new();
+        Q_ASSERT(session);
+        timespec cpuStart{};
+        timespec cpuEnd{};
+        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuStart);
+
+        connectResult = SshSessionBase::connectAndAuthenticateBackground(session,
+                                                                         QStringLiteral("127.0.0.1"),
+                                                                         static_cast<int>(stallingServer.serverPort()),
+                                                                         params.sftpUser.toUtf8(),
+                                                                         std::move(key),
+                                                                         stopRequested);
+
+        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuEnd);
+        const qint64 deltaNs =
+            (static_cast<qint64>(cpuEnd.tv_sec - cpuStart.tv_sec) * 1000000000LL) + (cpuEnd.tv_nsec - cpuStart.tv_nsec);
+        workerCpuMs = deltaNs / 1000000LL;
+        ssh_disconnect(session);
+        ssh_free(session);
+    });
+
+    // Wait for TCP accept, then let the non-blocking SSH handshake stall for 450 ms.
+    QTRY_VERIFY_WITH_TIMEOUT(acceptedSocket != nullptr, 3000);
+    QTest::qWait(450);
+
+    QElapsedTimer abortTimer;
+    abortTimer.start();
+    stopRequested.store(true, std::memory_order_seq_cst);
+    worker.join();
+    const qint64 abortMs = abortTimer.elapsed();
+
+    QVERIFY(connectResult.canceled);
+    QVERIFY(!connectResult.ok);
+    QVERIFY2(abortMs < 500, qPrintable(QStringLiteral("Abort took %1 ms").arg(abortMs)));
+    // A busy-spin loop would consume ~450 ms of thread CPU time; proper poll-flag waiting uses only a few ms.
+    QVERIFY2(workerCpuMs < 150,
+             qPrintable(QStringLiteral("Worker consumed %1 ms CPU during 450 ms stall").arg(workerCpuMs)));
 }
 
 #include "TestSyncServerIntegration.moc"

@@ -88,27 +88,38 @@ namespace
         return true;
     }
 
-    bool waitSocketReadableOrWritable(socket_t fd, int timeoutMs)
+    std::mutex s_knownHostsMutex;
+
+    void waitForSessionIo(ssh_session session, int timeoutMs)
     {
-        if (fd == SSH_INVALID_SOCKET) {
-            return false;
+        const socket_t fd = ssh_get_fd(session);
+        const int flags = ssh_get_poll_flags(session);
+        const bool wantRead = (flags & SSH_READ_PENDING) != 0;
+        const bool wantWrite = (flags & SSH_WRITE_PENDING) != 0;
+        if (fd == SSH_INVALID_SOCKET || (!wantRead && !wantWrite)) {
+            QThread::msleep(static_cast<unsigned long>(std::clamp(timeoutMs, 1, 50)));
+            return;
         }
 #ifdef Q_OS_WIN
         fd_set readSet;
         fd_set writeSet;
         FD_ZERO(&readSet);
         FD_ZERO(&writeSet);
-        FD_SET(fd, &readSet);
-        FD_SET(fd, &writeSet);
+        if (wantRead) {
+            FD_SET(fd, &readSet);
+        }
+        if (wantWrite) {
+            FD_SET(fd, &writeSet);
+        }
         timeval tv{};
         tv.tv_sec = timeoutMs / 1000;
         tv.tv_usec = (timeoutMs % 1000) * 1000;
-        return ::select(0, &readSet, &writeSet, nullptr, &tv) >= 0;
+        ::select(0, wantRead ? &readSet : nullptr, wantWrite ? &writeSet : nullptr, nullptr, &tv);
 #else
         pollfd pfd{};
         pfd.fd = fd;
-        pfd.events = POLLIN | POLLOUT;
-        return ::poll(&pfd, 1, timeoutMs) >= 0;
+        pfd.events = static_cast<short>((wantRead ? POLLIN : 0) | (wantWrite ? POLLOUT : 0));
+        ::poll(&pfd, 1, timeoutMs);
 #endif
     }
 
@@ -220,11 +231,13 @@ QString SshSessionBase::s_knownHostsFile;
 
 void SshSessionBase::setKnownHostsFile(const QString& path)
 {
+    std::lock_guard<std::mutex> lock(s_knownHostsMutex);
     s_knownHostsFile = path;
 }
 
 QString SshSessionBase::knownHostsFile()
 {
+    std::lock_guard<std::mutex> lock(s_knownHostsMutex);
     return s_knownHostsFile;
 }
 
@@ -312,7 +325,7 @@ SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
         result.canceled = true;
         return result;
     }
-    if (!configureSessionOptions(session, host, port, user, s_knownHostsFile, &result.errorMessage)) {
+    if (!configureSessionOptions(session, host, port, user, knownHostsFile(), &result.errorMessage)) {
         return result;
     }
 
@@ -333,12 +346,7 @@ SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
                 result.errorMessage = tr("The server %1 stopped answering.").arg(host);
                 return result;
             }
-            const socket_t fd = ssh_get_fd(session);
-            if (fd != SSH_INVALID_SOCKET) {
-                waitSocketReadableOrWritable(fd, 100);
-            } else {
-                QThread::msleep(50);
-            }
+            waitForSessionIo(session, 100);
         }
     }
     if (rc != SSH_OK) {
@@ -597,7 +605,7 @@ bool SshSessionBase::open(QWidget* parent,
         *errTarget = tr("Could not start an SSH connection.");
         return false;
     }
-    if (!configureSessionOptions(d->session, d->host, d->port, d->user, s_knownHostsFile, errTarget)) {
+    if (!configureSessionOptions(d->session, d->host, d->port, d->user, knownHostsFile(), errTarget)) {
         return false;
     }
 
