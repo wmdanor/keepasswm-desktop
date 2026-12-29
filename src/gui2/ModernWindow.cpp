@@ -40,6 +40,7 @@
 #include "core/Config.h"
 #include "core/CustomData.h"
 #include "core/Database.h"
+#include "core/DateFieldUtils.h"
 #include "core/Entry.h"
 #include "core/EntryAttributes.h"
 #include "core/Group.h"
@@ -7674,8 +7675,11 @@ void ModernWindow::updateDetail()
                 pill->setWordWrap(false);
                 badges->addWidget(pill);
             } else if (details.expires && details.expiryTime.isValid()) {
-                auto* pill = label(
-                    tr("Expires %1").arg(QLocale::system().toString(details.expiryTime, QLocale::ShortFormat)), panel);
+                const QDate localExpDate = details.expiryTime.toLocalTime().date();
+                const QString expText = DateFieldUtils::formatDisplayDate(localExpDate).isEmpty()
+                                            ? localExpDate.toString(Qt::ISODate)
+                                            : DateFieldUtils::formatDisplayDate(localExpDate);
+                auto* pill = label(tr("Expires %1").arg(expText), panel);
                 pill->setObjectName(QStringLiteral("viewExpiryPill"));
                 pill->setWordWrap(false);
                 badges->addWidget(pill);
@@ -7721,6 +7725,26 @@ void ModernWindow::updateDetail()
                 rowBox->setContentsMargins(14, 10, 14, 10);
                 rowBox->setSpacing(4);
 
+                QString displayText = field.value;
+                bool fieldExpired = false;
+                bool fieldLegacyUnparsed = false;
+                if (!field.protectedValue && field.hasValue) {
+                    if (field.fieldType == VaultSession::FieldType::YearMonth) {
+                        if (const auto parsed = DateFieldUtils::parseLegacyYearMonth(field.value)) {
+                            displayText = DateFieldUtils::formatDisplayYearMonth(*parsed);
+                            fieldExpired = DateFieldUtils::isYearMonthExpired(*parsed, Clock::currentDateTime().date());
+                        } else {
+                            fieldLegacyUnparsed = true;
+                        }
+                    } else if (field.fieldType == VaultSession::FieldType::Date) {
+                        if (const auto parsed = DateFieldUtils::parseLegacyDate(field.value)) {
+                            displayText = DateFieldUtils::formatDisplayDate(*parsed);
+                        } else {
+                            fieldLegacyUnparsed = true;
+                        }
+                    }
+                }
+
                 auto* labelRow = new QHBoxLayout;
                 labelRow->setSpacing(6);
                 labelRow->addWidget(label(field.label, card, QStringLiteral("fieldLabel")));
@@ -7732,6 +7756,19 @@ void ModernWindow::updateDetail()
                     strength->setWordWrap(false);
                     labelRow->addWidget(strength);
                 }
+                if (fieldExpired) {
+                    auto* expiredPill = label(tr("Expired"), card);
+                    expiredPill->setObjectName(QStringLiteral("viewFieldExpiredPill_%1").arg(field.key));
+                    expiredPill->setProperty("role", QStringLiteral("expiredFieldPill"));
+                    expiredPill->setWordWrap(false);
+                    labelRow->addWidget(expiredPill);
+                } else if (fieldLegacyUnparsed) {
+                    auto* legacyPill = label(tr("Unformatted"), card);
+                    legacyPill->setObjectName(QStringLiteral("viewFieldLegacyPill_%1").arg(field.key));
+                    legacyPill->setProperty("role", QStringLiteral("legacyDatePill"));
+                    legacyPill->setWordWrap(false);
+                    labelRow->addWidget(legacyPill);
+                }
                 labelRow->addStretch();
                 rowBox->addLayout(labelRow);
 
@@ -7741,7 +7778,7 @@ void ModernWindow::updateDetail()
                                            ? QStringLiteral("urlValue")
                                            : QStringLiteral("fieldValue");
                 auto* value = wrapLabel(field.protectedValue ? (field.hasValue ? MaskedPlaceholder : QString())
-                                                             : (field.hasValue ? field.value : tr("Empty")),
+                                                             : (field.hasValue ? displayText : tr("Empty")),
                                         card,
                                         field.hasValue ? valueRole : QStringLiteral("infoText"));
                 value->setTextInteractionFlags(field.protectedValue ? Qt::NoTextInteraction
@@ -8510,8 +8547,11 @@ void ModernWindow::updateDetail()
                                  .arg(locale.toString(details.lastModificationTime, QLocale::ShortFormat),
                                       locale.toString(details.creationTime, QLocale::ShortFormat));
             if (details.expires && details.expiryTime.isValid()) {
-                footer += QStringLiteral(" · ")
-                          + tr("Expires %1").arg(locale.toString(details.expiryTime, QLocale::ShortFormat));
+                const QDate localExpDate = details.expiryTime.toLocalTime().date();
+                const QString expText = DateFieldUtils::formatDisplayDate(localExpDate).isEmpty()
+                                            ? localExpDate.toString(Qt::ISODate)
+                                            : DateFieldUtils::formatDisplayDate(localExpDate);
+                footer += QStringLiteral(" · ") + tr("Expires %1").arg(expText);
             }
             auto* footerLabel = wrapLabel(footer, panel, QStringLiteral("infoText"));
             footerLabel->setContentsMargins(4, 2, 4, 0);
@@ -9142,6 +9182,12 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
 bool ModernWindow::commitEdit()
 {
     if (!m_editor || !m_session.canEdit() || m_session.isBusy()) {
+        return false;
+    }
+
+    QString validationError;
+    if (!m_editor->validate(&validationError)) {
+        m_editor->setError(validationError);
         return false;
     }
 
@@ -10476,6 +10522,7 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
         group.expiryTime.isValid() ? group.expiryTime : QDateTime::currentDateTime().addYears(1), generalTab);
     expiryEdit->setObjectName(QStringLiteral("groupExpiryEdit"));
     expiryEdit->setCalendarPopup(true);
+    expiryEdit->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
     expiryEdit->setEnabled(group.expires);
     connect(expireCheck, &QCheckBox::toggled, expiryEdit, &QWidget::setEnabled);
     expireRow->addWidget(expireCheck);

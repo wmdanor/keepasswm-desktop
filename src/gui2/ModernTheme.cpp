@@ -1183,26 +1183,56 @@ namespace ModernTheme
                 width: 10px;
                 height: 10px;
             }
+            QCalendarWidget {
+                background: %11;
+                border: 1px solid %4;
+                border-radius: 6px;
+            }
             QCalendarWidget QWidget {
                 alternate-background-color: %6;
                 background: %11;
                 color: %3;
+            }
+            QCalendarWidget QWidget#qt_calendar_navigationbar {
+                background: %11;
+                border-bottom: 1px solid %4;
+                padding: 2px;
             }
             QCalendarWidget QAbstractItemView:enabled {
                 background: %6;
                 color: %3;
                 selection-background-color: %7;
                 selection-color: %10;
+                outline: 0;
+            }
+            QCalendarWidget QAbstractItemView:disabled {
+                color: %9;
             }
             QCalendarWidget QToolButton {
                 color: %3;
                 background: transparent;
                 border: 1px solid transparent;
-                border-radius: 5px;
+                border-radius: 6px;
                 padding: 4px 6px;
             }
             QCalendarWidget QToolButton:hover {
                 background: %8;
+            }
+            QCalendarWidget QMenu {
+                background: %11;
+                color: %3;
+                border: 1px solid %4;
+            }
+            QCalendarWidget QMenu::item:selected {
+                background: %7;
+                color: %10;
+            }
+            QCalendarWidget QSpinBox {
+                background: %6;
+                color: %3;
+                border: 1px solid %4;
+                border-radius: 6px;
+                padding: 2px 6px;
             }
             QSpinBox {
                 padding: 4px 22px 4px 8px;
@@ -2024,8 +2054,62 @@ namespace ModernTheme
                                            blend(c.accent, c.cardBg, c.dark ? 0.20 : 0.10).name(),
                                            (c.dark ? c.strengthExcellent : c.accent.darker(115)).name());
 
+        const auto dateFieldsCss = QStringLiteral(R"(
+            QPushButton[role="datePlaceholder"] {
+                background: %1;
+                color: %2;
+                border: 1px solid %3;
+                border-radius: 6px;
+                padding: 5px 8px;
+                text-align: left;
+                font-weight: 400;
+            }
+            QPushButton[role="datePlaceholder"]:hover,
+            QPushButton[role="datePlaceholder"]:focus {
+                background: %4;
+                color: %5;
+                border: 1px solid %6;
+            }
+            QLabel[role="dateLegacyNotice"] {
+                background: %7;
+                color: %8;
+                border: 1px solid %8;
+                border-radius: 6px;
+                padding: 5px 8px;
+                font-size: 8.5pt;
+            }
+            QLabel[role="expiredFieldPill"] {
+                background: %9;
+                color: %10;
+                border: 1px solid %10;
+                border-radius: 6px;
+                padding: 1px 7px;
+                font-size: 8pt;
+                font-weight: 600;
+            }
+            QLabel[role="legacyDatePill"] {
+                background: %7;
+                color: %8;
+                border: 1px solid %8;
+                border-radius: 6px;
+                padding: 1px 7px;
+                font-size: 8pt;
+                font-weight: 600;
+            }
+        )")
+                                       .arg(c.paneBg.name(),
+                                            c.infoText.name(),
+                                            c.cardBorder.name(),
+                                            c.hoverBg.name(),
+                                            c.primaryText.name(),
+                                            c.accent.name(),
+                                            rgbaCss(c.strengthWeak, c.dark ? 0.20 : 0.12),
+                                            c.strengthWeak.name(),
+                                            rgbaCss(c.dangerText, c.dark ? 0.18 : 0.12),
+                                            c.dangerText.name());
+
         return baseCss + menuCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss + syncCss
-               + templateCss + updateCss;
+               + templateCss + updateCss + dateFieldsCss;
     }
 } // namespace ModernTheme
 

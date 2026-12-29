@@ -37,6 +37,7 @@ public:
                                 const QHash<QString, QString>& initialSecrets = {});
     ~CustomFieldsEditor() override;
     QList<VaultSession::CustomFieldEdit> edits() const;
+    bool validate(QString* errorOut = nullptr) const;
     bool orderChanged() const;
     bool isDirty() const;
     void clearSecrets();

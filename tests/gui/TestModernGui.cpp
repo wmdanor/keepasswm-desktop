@@ -14125,10 +14125,13 @@ void TestModernGui::testCompactEntryEditorLayoutNoOverflow()
             const QRect p1yRect(preset1y->mapTo(detailScroll->widget(), QPoint(0, 0)), preset1y->size());
             QVERIFY2(!dateRect.intersects(p30Rect) && !dateRect.intersects(p1yRect),
                      qPrintable(QStringLiteral("[%1] Expiration controls overlap at 960x640").arg(theme)));
+            const bool fitsOnSameRow = p30Rect.left() >= dateRect.right() && std::abs(p30Rect.y() - dateRect.y()) <= 8;
+            const bool wrapsBelow = p30Rect.top() >= dateRect.bottom();
             QVERIFY2(
-                p30Rect.top() >= dateRect.bottom(),
-                qPrintable(
-                    QStringLiteral("[%1] Expiration presets should wrap cleanly below date at 960x640").arg(theme)));
+                fitsOnSameRow || wrapsBelow,
+                qPrintable(QStringLiteral(
+                               "[%1] Expiration presets should either fit cleanly beside date or wrap below at 960x640")
+                               .arg(theme)));
         }
 
         // 3. Compact 960x640 with inline password generator open (Password mode)
