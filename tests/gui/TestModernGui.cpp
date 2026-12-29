@@ -14341,7 +14341,10 @@ void TestModernGui::testQuickUnlockHardwareKeySync()
     QVERIFY(quickHwCombo->isEnabled());
     QCOMPARE(quickHwCombo->currentData().value<YubiKeySlot>(), slotB);
 
-    // Re-detecting hardware keys preserves ON + slotB on both screens.
+    // Re-detecting hardware keys (including after a transient empty scan) preserves ON + slotB on both screens.
+    m_window->applyDetectedHardwareKeys({});
+    QVERIFY(!mainHwCheck->isChecked());
+    QVERIFY(!quickHwCheck->isChecked());
     m_window->applyDetectedHardwareKeys(keys);
     QVERIFY(mainHwCheck->isChecked());
     QCOMPARE(mainHwCombo->currentData().value<YubiKeySlot>(), slotB);
@@ -14489,6 +14492,23 @@ void TestModernGui::testQuickUnlockHardwareKeySync()
     QCOMPARE(quickHwCombo->currentData().value<YubiKeySlot>(), slotB);
     m_window->closeQuickUnlockDialog();
     QTRY_VERIFY(!quickDlg);
+
+    // 7. RememberLastKeyFiles == false never writes LastChallengeResponse to config and clears state on close.
+    config()->set(Config::RememberLastKeyFiles, false);
+    config()->set(Config::LastChallengeResponse, QVariantHash{});
+    m_window->openDatabase(crDbPath);
+    waitForPollIdle();
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(m_window->unlockWithCredentials(QStringLiteral("disposable"), QString(), crKeyB, /*fromQuickDialog=*/true));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(config()->get(Config::LastChallengeResponse).toHash().isEmpty());
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QVERIFY(mainHwCheck->isChecked());
+    QCOMPARE(mainHwCombo->currentData().value<YubiKeySlot>(), slotB);
+    m_window->closeCurrentDatabase();
+    QVERIFY(!m_window->m_rememberedYubiKeySlot.has_value());
+    QVERIFY(!m_window->m_overrideYubiKeySlot.has_value());
 }
 
 void TestModernGui::testAutoTypeQuickDialogStackingAndTransientParent()
@@ -14499,6 +14519,7 @@ void TestModernGui::testAutoTypeQuickDialogStackingAndTransientParent()
         AutoTypeQuickDialog::clearRecentState();
         QApplication::setQuitOnLastWindowClosed(prevQuitOnLastWindowClosed);
         if (m_window) {
+            m_window->setWindowFlag(Qt::WindowStaysOnTopHint, false);
             m_window->showNormal();
             m_window->show();
         }
@@ -14509,6 +14530,9 @@ void TestModernGui::testAutoTypeQuickDialogStackingAndTransientParent()
     QVERIFY(!path.isEmpty());
     m_window->showNormal();
     m_window->show();
+    m_window->raise();
+    m_window->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(m_window.get()));
     m_window->openDatabase(path, QStringLiteral("disposable"));
     auto* pages = m_window->findChild<QStackedWidget*>();
     QVERIFY(pages);
@@ -14520,7 +14544,7 @@ void TestModernGui::testAutoTypeQuickDialogStackingAndTransientParent()
     Entry* sampleEntry = db->rootGroup()->entriesRecursive().first();
     const QList<QPair<Entry*, QString>> matches{{sampleEntry, QStringLiteral("{USERNAME}{TAB}{PASSWORD}{ENTER}")}};
 
-    // 1. Visible, non-minimized main window -> transientParent attached to ModernWindow, search focused,
+    // 1. Visible, active main window -> transientParent attached to ModernWindow, search focused,
     //    and activating Auto-Type clears transientParent + hides dialog BEFORE invoking callback.
     {
         bool callbackInvoked = false;
@@ -14562,6 +14586,33 @@ void TestModernGui::testAutoTypeQuickDialogStackingAndTransientParent()
         QVERIFY(!visibleDuringCallback);
         QCOMPARE(transientDuringCallback, static_cast<QWindow*>(nullptr));
         QTRY_VERIFY(!dlg);
+    }
+
+    // 1b. AlwaysOnTop main window -> transientParent attached even when not active;
+    //     deferred showEvent timer must not steal focus away from an explicitly focused child control.
+    {
+        m_window->setWindowFlag(Qt::WindowStaysOnTopHint, true);
+        m_window->show();
+        QTRY_VERIFY(m_window->isVisible() && m_window->windowHandle() != nullptr);
+
+        QDialog* raw = GuiFrontendHost::activeHost()->createAutoTypeDialog(
+            matches, {db}, {}, QStringLiteral("AlwaysOnTop Target"), QString(), {});
+        QPointer<AutoTypeQuickDialog> dlg = qobject_cast<AutoTypeQuickDialog*>(raw);
+        QVERIFY(dlg != nullptr);
+        QVERIFY(!dlg->testAttribute(Qt::WA_X11BypassTransientForHint));
+        QCOMPARE(dlg->windowHandle()->transientParent(), m_window->windowHandle());
+
+        dlg->show();
+        auto* cancelBtn = dlg->findChild<QPushButton*>(QStringLiteral("autoTypeCancelButton"));
+        QVERIFY(cancelBtn != nullptr);
+        cancelBtn->setFocus(Qt::TabFocusReason);
+        QApplication::processEvents();
+        QCOMPARE(dlg->focusWidget(), static_cast<QWidget*>(cancelBtn));
+
+        dlg->reject();
+        QTRY_VERIFY(!dlg);
+        m_window->setWindowFlag(Qt::WindowStaysOnTopHint, false);
+        m_window->show();
     }
 
     // 2. Hidden main window -> independent top-level (no transientParent), does NOT show ModernWindow.

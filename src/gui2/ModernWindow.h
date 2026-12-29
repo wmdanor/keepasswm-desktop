@@ -394,6 +394,7 @@ private:
     bool m_allowScreenCapture = false;
     int m_trayIconAttempts = 0;
     std::optional<YubiKeySlot> m_rememberedYubiKeySlot;
+    std::optional<YubiKeySlot> m_overrideYubiKeySlot;
     bool m_hardwareKeyUserOverride = false;
     QHash<QUuid, QPixmap> m_customIconCache;
     QHash<QString, QPixmap> m_resolvedIconCache;

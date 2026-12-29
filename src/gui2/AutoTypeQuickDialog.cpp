@@ -915,9 +915,14 @@ void AutoTypeQuickDialog::syncTransientParent()
 {
     const bool ownerVisible = m_transientOwner && m_transientOwner->isVisible() && !m_transientOwner->isMinimized()
                               && m_transientOwner->windowHandle() != nullptr;
-    setAttribute(Qt::WA_X11BypassTransientForHint, !ownerVisible);
-    if (ownerVisible) {
-        // Attach transientParent before mapping so Wayland (KWin) and X11 stack the popup above the visible app window.
+    const bool onWayland = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    const bool attachTransient = ownerVisible
+                                 && (onWayland || m_transientOwner->isActiveWindow()
+                                     || m_transientOwner->windowFlags().testFlag(Qt::WindowStaysOnTopHint));
+    setAttribute(Qt::WA_X11BypassTransientForHint, !attachTransient);
+    if (attachTransient) {
+        // Attach transientParent before mapping so Wayland (KWin) and active/AlwaysOnTop X11 windows
+        // stack the popup above the visible app window without breaking X11 multi-workspace placement.
         winId();
         if (auto* handle = windowHandle()) {
             handle->setTransientParent(m_transientOwner->windowHandle());
@@ -983,12 +988,16 @@ void AutoTypeQuickDialog::showEvent(QShowEvent* event)
     activateWindow();
     focusSearchInput(keepAutoSelect);
     QTimer::singleShot(0, this, [this] {
-        if (isVisible()) {
+        if (!isVisible()) {
+            return;
+        }
+        if (!isActiveWindow()) {
             raise();
             activateWindow();
-            if (!m_searchInput->hasFocus() && !m_entryList->hasFocus()) {
-                focusSearchInput(m_searchAutoSelected);
-            }
+        }
+        QWidget* focused = focusWidget();
+        if (!focused || focused == this) {
+            focusSearchInput(m_searchAutoSelected);
         }
     });
 }

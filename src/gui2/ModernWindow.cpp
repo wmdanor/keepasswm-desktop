@@ -3294,6 +3294,11 @@ QWidget* ModernWindow::createUnlockPage()
     connect(m_useHardwareKey, &QCheckBox::toggled, this, [this](bool checked) {
         m_hardwareKeyUserOverride = true;
         const bool hasValidKey = m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>();
+        if (checked && hasValidKey) {
+            m_overrideYubiKeySlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
+        } else {
+            m_overrideYubiKeySlot.reset();
+        }
         if (m_hardwareKeyCombo) {
             m_hardwareKeyCombo->setEnabled(checked && hasValidKey && !m_path.isEmpty() && !m_session.isUnlocked()
                                            && !m_unlocking);
@@ -3303,6 +3308,7 @@ QWidget* ModernWindow::createUnlockPage()
         if (m_useHardwareKey && m_useHardwareKey->isChecked() && m_hardwareKeyCombo
             && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
             m_hardwareKeyUserOverride = true;
+            m_overrideYubiKeySlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
         }
     });
     connect(m_refreshHardwareKeys, &QPushButton::clicked, this, &ModernWindow::pollHardwareKeys);
@@ -3903,14 +3909,7 @@ void ModernWindow::pollHardwareKeys()
 
 std::optional<YubiKeySlot> ModernWindow::desiredHardwareKeySlot() const
 {
-    if (m_hardwareKeyUserOverride) {
-        if (m_useHardwareKey && m_useHardwareKey->isChecked() && m_hardwareKeyCombo
-            && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
-            return m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
-        }
-        return std::nullopt;
-    }
-    return m_rememberedYubiKeySlot;
+    return m_hardwareKeyUserOverride ? m_overrideYubiKeySlot : m_rememberedYubiKeySlot;
 }
 
 void ModernWindow::onHardwareKeysDetected(bool found)
@@ -4105,6 +4104,7 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
 
     QString effectiveKeyFile = keyFile;
     m_rememberedYubiKeySlot.reset();
+    m_overrideYubiKeySlot.reset();
     m_hardwareKeyUserOverride = false;
     if (config()->get(Config::RememberLastKeyFiles).toBool()) {
         const auto dbKey = QDir::toNativeSeparators(m_path);
@@ -4197,6 +4197,7 @@ bool ModernWindow::unlockWithCredentials(const QString& password,
     } else {
         m_rememberedYubiKeySlot.reset();
     }
+    m_overrideYubiKeySlot.reset();
     m_hardwareKeyUserOverride = false;
     if (fromQuickDialog && m_quickUnlockDialog) {
         m_quickUnlockDialog->setBusy(false);
@@ -4344,6 +4345,7 @@ void ModernWindow::closeCurrentDatabase()
     m_relockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
     m_rememberedYubiKeySlot.reset();
+    m_overrideYubiKeySlot.reset();
     m_hardwareKeyUserOverride = false;
     closeQuickUnlockDialog();
     AutoTypeQuickDialog::clearRecentState();
