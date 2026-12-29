@@ -17,6 +17,7 @@
 
 #include "PasswordGeneratorPanel.h"
 
+#include "FlowLayout.h"
 #include "ModernTheme.h"
 #include "core/Config.h"
 #include "core/Resources.h"
@@ -74,6 +75,7 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
 
     m_preview = new QLineEdit(this);
     m_preview->setObjectName(QStringLiteral("generatorPreview"));
+    m_preview->setMinimumWidth(60);
     m_preview->setReadOnly(true);
     m_preview->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     m_preview->setAccessibleName(tr("Generated password"));
@@ -110,6 +112,7 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     auto* lengthRow = new QHBoxLayout;
     lengthRow->addWidget(new QLabel(tr("Length"), passwordPage));
     m_lengthSlider = new QSlider(Qt::Horizontal, passwordPage);
+    m_lengthSlider->setMinimumWidth(40);
     m_lengthSlider->setRange(8, 128);
     m_lengthSlider->setValue(defaults.length);
     m_lengthSpin = new QSpinBox(passwordPage);
@@ -120,24 +123,28 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     lengthRow->addWidget(m_lengthSpin);
     passwordLayout->addLayout(lengthRow);
 
-    auto* classRow = new QHBoxLayout;
-    m_lower = new QCheckBox(QStringLiteral("a-z"), passwordPage);
+    auto* classHost = new QWidget(passwordPage);
+    auto* classRow = new FlowLayout(10, 4, classHost);
+    classRow->setContentsMargins(0, 0, 0, 0);
+    m_lower = new QCheckBox(QStringLiteral("a-z"), classHost);
     m_lower->setChecked(defaults.lower);
-    m_upper = new QCheckBox(QStringLiteral("A-Z"), passwordPage);
+    m_upper = new QCheckBox(QStringLiteral("A-Z"), classHost);
     m_upper->setChecked(defaults.upper);
-    m_numbers = new QCheckBox(QStringLiteral("0-9"), passwordPage);
+    m_numbers = new QCheckBox(QStringLiteral("0-9"), classHost);
     m_numbers->setChecked(defaults.numbers);
-    m_symbols = new QCheckBox(tr("Symbols"), passwordPage);
+    m_symbols = new QCheckBox(tr("Symbols"), classHost);
+    m_symbols->setObjectName(QStringLiteral("generatorSymbols"));
     m_symbols->setChecked(defaults.symbols);
     m_excludeLookAlike = new QCheckBox(tr("Exclude look-alikes"), passwordPage);
+    m_excludeLookAlike->setObjectName(QStringLiteral("generatorExcludeLookAlike"));
     m_excludeLookAlike->setChecked(defaults.excludeLookAlike);
     classRow->addWidget(m_lower);
     classRow->addWidget(m_upper);
     classRow->addWidget(m_numbers);
     classRow->addWidget(m_symbols);
-    classRow->addStretch();
-    passwordLayout->addLayout(classRow);
+    passwordLayout->addWidget(classHost);
     passwordLayout->addWidget(m_excludeLookAlike);
+    passwordLayout->addStretch(1);
     m_optionPages->addWidget(passwordPage);
 
     const auto passphraseDefaults = VaultSession::defaultPassphraseOptions();
@@ -145,11 +152,14 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     auto* passphrasePage = new QWidget(m_optionPages);
     auto* passphraseForm = new QFormLayout(passphrasePage);
     passphraseForm->setContentsMargins(0, 0, 0, 0);
+    passphraseForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     m_wordCount = new QSpinBox(passphrasePage);
     m_wordCount->setObjectName(QStringLiteral("generatorWordCount"));
     m_wordCount->setRange(4, 20);
     m_wordCount->setValue(passphraseDefaults.wordCount);
     m_separator = new QComboBox(passphrasePage);
+    m_separator->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_separator->setMinimumContentsLength(8);
     m_separator->addItem(tr("Hyphen (-)"), QStringLiteral("-"));
     m_separator->addItem(tr("Space"), QStringLiteral(" "));
     m_separator->addItem(tr("Period (.)"), QStringLiteral("."));
@@ -169,6 +179,8 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
         }
     }
     m_wordCase = new QComboBox(passphrasePage);
+    m_wordCase->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_wordCase->setMinimumContentsLength(8);
     m_wordCase->addItem(tr("lowercase"), 0);
     m_wordCase->addItem(tr("Title Case"), 1);
     m_wordCase->addItem(tr("UPPERCASE"), 2);
@@ -177,10 +189,11 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
         m_wordCase->setCurrentIndex(caseIdx);
     }
 
-    auto* wordListRow = new QHBoxLayout;
-    wordListRow->setSpacing(6);
     m_wordListCombo = new QComboBox(passphrasePage);
     m_wordListCombo->setObjectName(QStringLiteral("generatorWordListCombo"));
+    m_wordListCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_wordListCombo->setMinimumContentsLength(mode == Mode::Inline ? 8 : 18);
+    m_wordListCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_addWordListButton = new QPushButton(tr("Add…"), passphrasePage);
     m_addWordListButton->setObjectName(QStringLiteral("generatorAddWordList"));
     m_addWordListButton->setProperty("role", QStringLiteral("subtleAction"));
@@ -189,18 +202,48 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     m_removeWordListButton->setObjectName(QStringLiteral("generatorRemoveWordList"));
     m_removeWordListButton->setProperty("role", QStringLiteral("subtleAction"));
     m_removeWordListButton->setAutoDefault(false);
-    wordListRow->addWidget(m_wordListCombo, 1);
-    wordListRow->addWidget(m_addWordListButton);
-    wordListRow->addWidget(m_removeWordListButton);
     m_initialWordList = passphraseDefaults.wordList;
 
     passphraseForm->addRow(tr("Words"), m_wordCount);
     passphraseForm->addRow(tr("Separator"), m_separator);
     passphraseForm->addRow(tr("Case"), m_wordCase);
-    passphraseForm->addRow(tr("Word list"), wordListRow);
+    if (mode == Mode::Inline) {
+        auto* wordListHost = new QWidget(passphrasePage);
+        auto* wordListCol = new QVBoxLayout(wordListHost);
+        wordListCol->setContentsMargins(0, 0, 0, 0);
+        wordListCol->setSpacing(6);
+        wordListCol->addWidget(m_wordListCombo);
+        auto* wordListButtons = new QHBoxLayout;
+        wordListButtons->setContentsMargins(0, 0, 0, 0);
+        wordListButtons->setSpacing(6);
+        wordListButtons->addWidget(m_addWordListButton);
+        wordListButtons->addWidget(m_removeWordListButton);
+        wordListButtons->addStretch();
+        wordListCol->addLayout(wordListButtons);
+        passphraseForm->addRow(tr("Word list"), wordListHost);
+    } else {
+        auto* wordListRow = new QHBoxLayout;
+        wordListRow->setSpacing(6);
+        wordListRow->addWidget(m_wordListCombo, 1);
+        wordListRow->addWidget(m_addWordListButton);
+        wordListRow->addWidget(m_removeWordListButton);
+        passphraseForm->addRow(tr("Word list"), wordListRow);
+    }
     m_optionPages->addWidget(passphrasePage);
+    if (mode == Mode::Inline) {
+        const auto syncOptionPagePolicies = [this](int currentIndex) {
+            for (int i = 0; i < m_optionPages->count(); ++i) {
+                if (auto* page = m_optionPages->widget(i)) {
+                    const auto policy = (i == currentIndex) ? QSizePolicy::Preferred : QSizePolicy::Ignored;
+                    page->setSizePolicy(policy, policy);
+                }
+            }
+            m_optionPages->updateGeometry();
+        };
+        syncOptionPagePolicies(m_optionPages->currentIndex());
+        connect(m_optionPages, &QStackedWidget::currentChanged, this, syncOptionPagePolicies);
+    }
 
-    auto* actions = new QHBoxLayout;
     auto* regenerateButton = new QPushButton(tr("Regenerate"), this);
     regenerateButton->setObjectName(QStringLiteral("generatorRegenerate"));
     regenerateButton->setProperty("role", QStringLiteral("subtleAction"));
@@ -211,29 +254,46 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     m_copyButton->setProperty(
         "role", mode == Mode::Standalone ? QStringLiteral("primaryAction") : QStringLiteral("subtleAction"));
     m_copyButton->setIcon(icons()->icon(QStringLiteral("password-copy")));
-    actions->addWidget(regenerateButton);
-    actions->addWidget(m_copyButton);
-    actions->addStretch();
     if (mode == Mode::Inline) {
-        m_useButton = new QPushButton(tr("Use password"), this);
+        auto* actionsHost = new QWidget(this);
+        auto* actionsFlow = new FlowLayout(6, 6, actionsHost);
+        actionsFlow->setContentsMargins(0, 0, 0, 0);
+        actionsFlow->setSingleRowMode(FlowLayout::SingleRowMode::RightAlignLast);
+
+        auto* leftActions = new QWidget(actionsHost);
+        auto* leftRow = new QHBoxLayout(leftActions);
+        leftRow->setContentsMargins(0, 0, 0, 0);
+        leftRow->setSpacing(6);
+        leftRow->addWidget(regenerateButton);
+        leftRow->addWidget(m_copyButton);
+
+        m_useButton = new QPushButton(tr("Use password"), actionsHost);
         m_useButton->setObjectName(QStringLiteral("generatorUsePassword"));
         m_useButton->setProperty("role", QStringLiteral("primaryAction"));
         m_useButton->setIcon(icons()->icon(QStringLiteral("dialog-ok")));
-        actions->addWidget(m_useButton);
+
+        actionsFlow->addWidget(leftActions);
+        actionsFlow->addWidget(m_useButton);
+        layout->addWidget(actionsHost);
+
         connect(m_useButton, &QPushButton::clicked, this, [this] {
             if (!m_preview->text().isEmpty()) {
                 emit passwordAccepted(m_preview->text());
             }
         });
     } else {
+        auto* actions = new QHBoxLayout;
+        actions->addWidget(regenerateButton);
+        actions->addWidget(m_copyButton);
+        actions->addStretch();
         auto* closeButton = new QPushButton(tr("Close"), this);
         closeButton->setObjectName(QStringLiteral("generatorClose"));
         closeButton->setProperty("role", QStringLiteral("subtleAction"));
         closeButton->setIcon(icons()->icon(QStringLiteral("dialog-close")));
         actions->addWidget(closeButton);
+        layout->addLayout(actions);
         connect(closeButton, &QPushButton::clicked, this, &PasswordGeneratorPanel::closeRequested);
     }
-    layout->addLayout(actions);
 
     connect(m_passwordMode, &QRadioButton::toggled, this, [this](bool checked) {
         m_optionPages->setCurrentIndex(checked ? 0 : 1);

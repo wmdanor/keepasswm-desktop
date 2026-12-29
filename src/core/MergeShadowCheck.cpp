@@ -1034,6 +1034,7 @@ namespace MergeShadowCheck
             return res;
         }
 
+        res.planChanged = plan.localChanged || plan.remoteChanged;
         res.losingEditsTrimmed = plan.losingEditsTrimmed;
         comparePlanAgainstPostDatabase(plan, pre, postLocal, /*isLocalSide=*/true, res.categoryCounts);
         if (postRemote) {
@@ -1041,6 +1042,17 @@ namespace MergeShadowCheck
         }
         res.matched = res.categoryCounts.isEmpty();
         return res;
+    }
+
+    bool shouldRecordSyncResult(const ShadowComparisonResult& result, bool mergerChanged)
+    {
+        if (result.skipped) {
+            return false;
+        }
+        if (!result.matched || result.coreError) {
+            return true;
+        }
+        return mergerChanged || result.planChanged || result.losingEditsTrimmed > 0;
     }
 
     Stats loadStats()

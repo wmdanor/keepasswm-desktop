@@ -1186,8 +1186,28 @@ int main(int argc, char* argv[])
             editBtn->click();
         }
         rec.snap(&window, outDir + QStringLiteral("/modern_04_in_pane_edit.png"));
-        // Compact 960x640 editor overflow is tracked in https://github.com/wmdanor/keepasswm-desktop/issues/60.
         maybeAudit(&window, QStringLiteral("light/in_pane_edit/1180x740"), true);
+        if (checkLayout) {
+            window.resize(960, 640);
+            pumpUi(80);
+            rec.snap(&window, outDir + QStringLiteral("/modern_04e_in_pane_edit_compact_light.png"));
+            maybeAudit(&window, QStringLiteral("light/in_pane_edit/960x640"), true);
+            if (auto* editor = window.findChild<EntryEditorWidget*>()) {
+                if (auto* expiryPreset = editor->findChild<QPushButton*>(QStringLiteral("editorExpiryPreset30d"))) {
+                    if (auto* scroll = editor->findChild<QScrollArea*>()) {
+                        scroll->ensureWidgetVisible(expiryPreset, 0, 120);
+                        pumpUi(60);
+                        rec.snap(&window, outDir + QStringLiteral("/modern_04f_in_pane_edit_compact_scroll_light.png"));
+                        if (auto* vbar = scroll->verticalScrollBar()) {
+                            vbar->setValue(0);
+                        }
+                        pumpUi(40);
+                    }
+                }
+            }
+            window.resize(1180, 740);
+            pumpUi(60);
+        }
         rec.record(&window, 10);
 
         // 5. Cancel and open + New entry with inline password generator drawer
@@ -1225,6 +1245,23 @@ int main(int argc, char* argv[])
             }
         }
         rec.snap(&window, outDir + QStringLiteral("/modern_05_new_entry_generator.png"));
+        maybeAudit(&window, QStringLiteral("light/in_pane_edit_generator/1180x740"), true);
+        if (checkLayout) {
+            window.resize(960, 640);
+            pumpUi(80);
+            if (auto* editor = window.findChild<EntryEditorWidget*>()) {
+                if (auto* useBtn = editor->findChild<QPushButton*>(QStringLiteral("generatorUsePassword"))) {
+                    if (auto* scroll = editor->findChild<QScrollArea*>()) {
+                        scroll->ensureWidgetVisible(useBtn, 0, 24);
+                        pumpUi(60);
+                    }
+                }
+            }
+            rec.snap(&window, outDir + QStringLiteral("/modern_05b_new_entry_generator_compact_light.png"));
+            maybeAudit(&window, QStringLiteral("light/in_pane_edit_generator/960x640"), true);
+            window.resize(1180, 740);
+            pumpUi(60);
+        }
         rec.record(&window, 8);
 
         // 6. Regenerate, use password, save entry, duplicate, and lock
@@ -1375,12 +1412,35 @@ int main(int argc, char* argv[])
             editBtn->click();
         }
         pumpUi(80);
+        if (checkLayout) {
+            window.resize(960, 640);
+            pumpUi(80);
+            rec.snap(&window, outDir + QStringLiteral("/modern_08e_edit_compact_dark.png"));
+            maybeAudit(&window, QStringLiteral("dark/in_pane_edit/960x640"), true);
+            window.resize(1180, 740);
+            pumpUi(60);
+        }
         if (auto* genToggle = window.findChild<QPushButton*>(QStringLiteral("editorGenerateToggle"))) {
             genToggle->click();
         }
         rec.snap(&window, outDir + QStringLiteral("/modern_08_edit_dark.png"));
-        // Compact 960x640 editor overflow is tracked in https://github.com/wmdanor/keepasswm-desktop/issues/60.
-        maybeAudit(&window, QStringLiteral("dark/in_pane_edit/1180x740"), true);
+        maybeAudit(&window, QStringLiteral("dark/in_pane_edit_generator/1180x740"), true);
+        if (checkLayout) {
+            window.resize(960, 640);
+            pumpUi(80);
+            if (auto* editor = window.findChild<EntryEditorWidget*>()) {
+                if (auto* useBtn = editor->findChild<QPushButton*>(QStringLiteral("generatorUsePassword"))) {
+                    if (auto* scroll = editor->findChild<QScrollArea*>()) {
+                        scroll->ensureWidgetVisible(useBtn, 0, 24);
+                        pumpUi(60);
+                    }
+                }
+            }
+            rec.snap(&window, outDir + QStringLiteral("/modern_08f_edit_generator_compact_dark.png"));
+            maybeAudit(&window, QStringLiteral("dark/in_pane_edit_generator/960x640"), true);
+            window.resize(1180, 740);
+            pumpUi(60);
+        }
 
         if (auto* appSettingsAct = window.findChild<QAction*>(QStringLiteral("actionApplicationSettings"))) {
             appSettingsAct->trigger();

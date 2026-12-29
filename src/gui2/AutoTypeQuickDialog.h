@@ -53,6 +53,8 @@ public:
                     const QString& windowTitle,
                     const QString& search,
                     MatchCallback onMatchActivated);
+    void setTransientOwner(QWidget* owner);
+    void reject() override;
 
     static void clearRecentState();
     static qint64 recentStateTtlMs();
@@ -85,6 +87,9 @@ private:
     void copyFieldAndClose(int fieldKind);
     void showItemContextMenu(const QPoint& pos);
     void applyTheme();
+    void syncTransientParent();
+    void releaseForTargetWindow();
+    void focusSearchInput(bool selectAll);
     void saveRecentState(const Entry* explicitEntry = nullptr, const QString& explicitSequence = {});
 
     QList<MatchItem> m_directMatches;
@@ -94,6 +99,7 @@ private:
     QString m_preferredSequence;
     QString m_windowTitle;
     MatchCallback m_onMatchActivated;
+    QPointer<QWidget> m_transientOwner;
 
     QVector<MatchItem> m_displayed;
     bool m_autoSwitchedToAll = false;

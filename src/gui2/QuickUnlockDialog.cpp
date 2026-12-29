@@ -269,10 +269,23 @@ QuickUnlockDialog::QuickUnlockDialog(bool allowScreenCapture, QWidget* parent)
     });
     connect(m_useHardwareKeyCheck, &QCheckBox::toggled, this, [this](bool checked) {
         const bool hasValid = m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>();
+        m_hardwareKeyUserOverride = true;
+        if (checked && hasValid) {
+            m_preferredSlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
+        } else {
+            m_preferredSlot.reset();
+        }
         m_hardwareKeyCombo->setEnabled(!m_busy && checked && hasValid);
         updateAuthSummary();
     });
-    connect(m_hardwareKeyCombo, &QComboBox::currentIndexChanged, this, [this] { updateAuthSummary(); });
+    connect(m_hardwareKeyCombo, &QComboBox::currentIndexChanged, this, [this] {
+        if (m_useHardwareKeyCheck && m_useHardwareKeyCheck->isChecked() && m_hardwareKeyCombo
+            && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
+            m_hardwareKeyUserOverride = true;
+            m_preferredSlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
+        }
+        updateAuthSummary();
+    });
     connect(m_refreshHardwareKeysButton, &QPushButton::clicked, this, [this] {
         if (!m_busy) {
             emit refreshHardwareKeysRequested();
@@ -321,14 +334,29 @@ void QuickUnlockDialog::configure(const QString& databasePath,
         m_keyFileInput->setText(keyFile);
     }
 
-    m_preferredSlot = selectedSlot;
-    setHardwareKeys(hardwareKeys, selectedSlot);
+    m_hardwareKeyUserOverride = false;
+    std::optional<YubiKeySlot> effectivePreferredSlot;
+    if (useHardwareKey) {
+        if (selectedSlot) {
+            effectivePreferredSlot = selectedSlot;
+        } else if (!hardwareKeys.isEmpty()) {
+            effectivePreferredSlot = hardwareKeys.firstKey();
+        }
+    } else if (hardwareKeys.isEmpty()) {
+        // Keep a remembered slot pending only until async key detection completes.
+        effectivePreferredSlot = selectedSlot;
+    }
 
-    if (useHardwareKey && m_useHardwareKeyCheck->isEnabled()) {
+    m_preferredSlot = effectivePreferredSlot;
+    setHardwareKeys(hardwareKeys, effectivePreferredSlot);
+
+    const bool hasValid = m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>();
+    const bool shouldCheck = useHardwareKey && hasValid && m_useHardwareKeyCheck->isEnabled();
+    {
         const QSignalBlocker checkBlock(m_useHardwareKeyCheck);
         const QSignalBlocker comboBlock(m_hardwareKeyCombo);
-        m_useHardwareKeyCheck->setChecked(true);
-        m_hardwareKeyCombo->setEnabled(!m_busy);
+        m_useHardwareKeyCheck->setChecked(shouldCheck);
+        m_hardwareKeyCombo->setEnabled(!m_busy && shouldCheck);
     }
 
     clearSensitiveInputs();
@@ -340,17 +368,14 @@ void QuickUnlockDialog::configure(const QString& databasePath,
 void QuickUnlockDialog::setHardwareKeys(const YubiKey::KeyMap& hardwareKeys,
                                         const std::optional<YubiKeySlot>& preferredSlot)
 {
-    if (preferredSlot) {
+    if (!m_hardwareKeyUserOverride) {
         m_preferredSlot = preferredSlot;
     }
 
-    std::optional<YubiKeySlot> activeSlot;
+    std::optional<YubiKeySlot> comboSlot;
     if (m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
-        activeSlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
-    } else {
-        activeSlot = m_preferredSlot;
+        comboSlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
     }
-    const bool wasChecked = m_useHardwareKeyCheck->isChecked();
 
     const QSignalBlocker comboBlock(m_hardwareKeyCombo);
     const QSignalBlocker checkBlock(m_useHardwareKeyCheck);
@@ -366,17 +391,25 @@ void QuickUnlockDialog::setHardwareKeys(const YubiKey::KeyMap& hardwareKeys,
     }
 
     int selectIndex = 0;
+    int previousComboIndex = -1;
     bool matchedPreferred = false;
     for (auto it = hardwareKeys.cbegin(); it != hardwareKeys.cend(); ++it) {
         m_hardwareKeyCombo->addItem(it.value(), QVariant::fromValue(it.key()));
-        if (activeSlot && *activeSlot == it.key()) {
-            selectIndex = m_hardwareKeyCombo->count() - 1;
+        const int idx = m_hardwareKeyCombo->count() - 1;
+        if (m_preferredSlot && *m_preferredSlot == it.key()) {
+            selectIndex = idx;
             matchedPreferred = true;
         }
+        if (comboSlot && *comboSlot == it.key()) {
+            previousComboIndex = idx;
+        }
+    }
+    if (!matchedPreferred && previousComboIndex >= 0) {
+        selectIndex = previousComboIndex;
     }
 
     const bool shouldEnableCheck = !m_busy;
-    const bool shouldCheck = shouldEnableCheck && (wasChecked || matchedPreferred);
+    const bool shouldCheck = shouldEnableCheck && matchedPreferred;
     m_hardwareKeyCombo->setCurrentIndex(selectIndex);
     m_useHardwareKeyCheck->setEnabled(shouldEnableCheck);
     m_useHardwareKeyCheck->setChecked(shouldCheck);

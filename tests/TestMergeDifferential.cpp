@@ -204,6 +204,7 @@ private slots:
     void testAttachmentBudgetSkipsAndStrictInt64Parsing();
     void testBatchingAcrossMaxInputBytes();
     void testShadowStatsPersistenceAndPrivacy();
+    void testShouldRecordSyncResultSkipsIdenticalNoOp();
     void testPerformanceBenchmark1000x10();
 
 private:
@@ -815,6 +816,81 @@ void TestMergeDifferential::testShadowStatsPersistenceAndPrivacy()
     QCOMPARE(recovered.syncsChecked, quint64(0));
     QCOMPARE(recovered.differences, quint64(0));
     QCOMPARE(recovered.losingEditsTrimmed, quint64(3));
+}
+
+void TestMergeDifferential::testShouldRecordSyncResultSkipsIdenticalNoOp()
+{
+    constexpr qint64 BaseTime = 1766700000;
+    const QUuid entryUuid = deterministicEntryUuid(7001);
+
+    // 1. Identical local and remote DBs -> planChanged == false, matched == true -> shouldRecordSyncResult == false.
+    {
+        auto localDb = createEmptySyncDb(10, 6291456);
+        auto remoteDb = createEmptySyncDb(10, 6291456);
+        buildVariantEntry(entryUuid, 1, BaseTime)->setGroup(localDb->rootGroup());
+        buildVariantEntry(entryUuid, 1, BaseTime)->setGroup(remoteDb->rootGroup());
+
+        const auto pre =
+            MergeShadowCheck::capturePreMerge(localDb.get(), remoteDb.get(), MergeShadowCheck::SyncMode::Synchronize);
+        QVERIFY(pre.valid);
+        Merger localToRemote(localDb.get(), remoteDb.get());
+        Merger remoteToLocal(remoteDb.get(), localDb.get());
+        localToRemote.setSyncMerge(true);
+        remoteToLocal.setSyncMerge(true);
+        const auto remoteChanges = localToRemote.merge();
+        const auto localChanges = remoteToLocal.merge();
+        QVERIFY(remoteChanges.isEmpty());
+        QVERIFY(localChanges.isEmpty());
+
+        const auto res = MergeShadowCheck::runShadowCheck(pre, localDb.get(), remoteDb.get());
+        QVERIFY(res.matched);
+        QVERIFY(!res.coreError);
+        QVERIFY(!res.skipped);
+        QVERIFY(!res.planChanged);
+        QCOMPARE(res.losingEditsTrimmed, quint64(0));
+        QVERIFY(!MergeShadowCheck::shouldRecordSyncResult(res, false));
+        // Even if Rust had no entry diff (e.g. group/metadata-only change), mergerChanged == true must still record.
+        QVERIFY(MergeShadowCheck::shouldRecordSyncResult(res, true));
+    }
+
+    // 2. Real change on one side -> planChanged == true -> shouldRecordSyncResult == true.
+    {
+        auto localDb = createEmptySyncDb(10, 6291456);
+        auto remoteDb = createEmptySyncDb(10, 6291456);
+        buildVariantEntry(entryUuid, 1, BaseTime)->setGroup(localDb->rootGroup());
+        buildVariantEntry(entryUuid, 2, BaseTime + 30)->setGroup(remoteDb->rootGroup());
+
+        const auto pre =
+            MergeShadowCheck::capturePreMerge(localDb.get(), remoteDb.get(), MergeShadowCheck::SyncMode::Synchronize);
+        QVERIFY(pre.valid);
+        Merger localToRemote(localDb.get(), remoteDb.get());
+        Merger remoteToLocal(remoteDb.get(), localDb.get());
+        localToRemote.setSyncMerge(true);
+        remoteToLocal.setSyncMerge(true);
+        const auto remoteChanges = localToRemote.merge();
+        const auto localChanges = remoteToLocal.merge();
+        QVERIFY(!localChanges.isEmpty());
+
+        const auto res = MergeShadowCheck::runShadowCheck(pre, localDb.get(), remoteDb.get());
+        QVERIFY(res.matched);
+        QVERIFY(res.planChanged);
+        QVERIFY(MergeShadowCheck::shouldRecordSyncResult(res, !localChanges.isEmpty() || !remoteChanges.isEmpty()));
+    }
+
+    // 3. Mismatch or coreError must ALWAYS be recorded even if C++ Merger claimed no changes; skipped never records.
+    MergeShadowCheck::ShadowComparisonResult mismatchRes;
+    mismatchRes.matched = false;
+    mismatchRes.categoryCounts.insert(QString::fromLatin1(MergeShadowCheck::CategoryChangesMismatch), 1);
+    QVERIFY(MergeShadowCheck::shouldRecordSyncResult(mismatchRes, false));
+
+    MergeShadowCheck::ShadowComparisonResult errorRes;
+    errorRes.matched = false;
+    errorRes.coreError = true;
+    QVERIFY(MergeShadowCheck::shouldRecordSyncResult(errorRes, false));
+
+    MergeShadowCheck::ShadowComparisonResult skippedRes;
+    skippedRes.skipped = true;
+    QVERIFY(!MergeShadowCheck::shouldRecordSyncResult(skippedRes, true));
 }
 
 void TestMergeDifferential::testPerformanceBenchmark1000x10()
