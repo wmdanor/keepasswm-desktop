@@ -1224,7 +1224,11 @@ void DatabaseWidget::syncWithRemote(const RemoteParams* params)
     if (!params) {
         return;
     }
-    if (!params->useSftp && !RemoteSyncState::ensureCustomCommandApproved(this, m_db, *params, true)) {
+    const auto originalDb = m_db;
+    if (!params->useSftp && !RemoteSyncState::ensureCustomCommandApproved(this, originalDb, *params, true)) {
+        return;
+    }
+    if (isLocked() || m_db != originalDb) {
         return;
     }
 

@@ -118,6 +118,12 @@ void TestIconDownloader::testFallbackSkipsPrivateAndIpHosts()
         QStringLiteral("https://127.0.0.1:8443"),
         QStringLiteral("https://134.130.155.184"),
         QStringLiteral("https://[::1]/"),
+        QStringLiteral("https://127.0.0.1./"),
+        QStringLiteral("https://192.168.1.1./"),
+        QStringLiteral("https://100.64.0.1/"),
+        QStringLiteral("https://[fd12:3456::1]/"),
+        QStringLiteral("https://[::ffff:192.168.1.1]/"),
+        QStringLiteral("https://[64:ff9b::192.168.1.1]/"),
         QStringLiteral("https://nas.local"),
         QStringLiteral("https://router.lan"),
         QStringLiteral("https://svc.internal"),
@@ -146,26 +152,42 @@ void TestIconDownloader::testRedirectPolicy()
     const QUrl httpsOrigin(QStringLiteral("https://example.com/favicon.ico"));
     const QUrl httpOrigin(QStringLiteral("http://example.com/favicon.ico"));
     const QUrl privateOrigin(QStringLiteral("https://192.168.1.1/favicon.ico"));
+    const QUrl privateHttpOrigin(QStringLiteral("http://192.168.1.1/favicon.ico"));
 
     QVERIFY(IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://cdn.example.com/icon.png"))));
     QVERIFY(IconDownloader::isAllowedRedirect(httpOrigin, QUrl(QStringLiteral("https://example.com/favicon.ico"))));
     QVERIFY(IconDownloader::isAllowedRedirect(httpOrigin, QUrl(QStringLiteral("http://cdn.example.com/favicon.ico"))));
 
-    // Block unsafe schemes, HTTPS downgrade, and SSRF into private/loopback/local hosts
+    // Block unsafe schemes, HTTPS downgrade, and SSRF into private/loopback/local/CGNAT/ULA/NAT64 hosts
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("file:///etc/passwd"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("qrc:/icons/app.png"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("data:image/png;base64,AAAA"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("http://example.com/favicon.ico"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://127.0.0.1/favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://127.0.0.1./favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://10.0.0.1/favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://172.16.0.1/favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://192.168.1.1/favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://192.168.1.1./favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://100.64.0.1/favicon.ico"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin,
                                                QUrl(QStringLiteral("https://169.254.169.254/latest/meta-data"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[::ffff:127.0.0.1]/icon"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[::ffff:192.168.1.1]/icon"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[fc00::1]/icon"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[fd12:3456::1]/icon"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[fec0::1]/icon"))));
+    QVERIFY(
+        !IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[64:ff9b::192.168.1.1]/icon"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://nas.local/favicon.ico"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://intranet/favicon.ico"))));
 
-    // Same private host redirect allowed; cross-host private redirect blocked
+    // Same private host/port redirect & standard HTTP->HTTPS upgrade allowed; cross-host or cross-port blocked
     QVERIFY(
         IconDownloader::isAllowedRedirect(privateOrigin, QUrl(QStringLiteral("https://192.168.1.1/static/icon.png"))));
+    QVERIFY(
+        IconDownloader::isAllowedRedirect(privateHttpOrigin, QUrl(QStringLiteral("https://192.168.1.1/favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(privateOrigin, QUrl(QStringLiteral("https://192.168.1.1:8080/icon"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(privateOrigin, QUrl(QStringLiteral("https://127.0.0.1/icon.png"))));
 }
 

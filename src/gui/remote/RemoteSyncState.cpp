@@ -297,13 +297,20 @@ namespace RemoteSyncState
         if (!params.downloadCommand.isEmpty()) {
             commandLines << syncTr("Download command: %1").arg(params.downloadCommand.toHtmlEscaped());
         }
+        if (!params.downloadInput.isEmpty()) {
+            commandLines << syncTr("Download input:\n%1").arg(params.downloadInput.toHtmlEscaped());
+        }
         if (!params.uploadCommand.isEmpty()) {
             commandLines << syncTr("Upload command: %1").arg(params.uploadCommand.toHtmlEscaped());
+        }
+        if (!params.uploadInput.isEmpty()) {
+            commandLines << syncTr("Upload input:\n%1").arg(params.uploadInput.toHtmlEscaped());
         }
 
         const QString prompt =
             syncTr("The Remote Sync target \"%1\" runs custom command(s) stored inside the database that have not "
-                   "been approved on this computer:\n\n%2\n\nOnly allow this if you trust the exact command(s) above.")
+                   "been approved on this computer:\n\n%2\n\nOnly allow this if you trust the exact command(s) and "
+                   "input(s) above.")
                 .arg(params.name.toHtmlEscaped(), commandLines.join(QStringLiteral("\n")));
 
         const auto answer = MessageBox::warning(parent,

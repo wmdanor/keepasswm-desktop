@@ -65,6 +65,9 @@ IconDownloader::~IconDownloader()
 bool IconDownloader::isPrivateOrLocalHost(const QString& host)
 {
     QString normalized = host.trimmed().toLower();
+    while (normalized.endsWith(QLatin1Char('.'))) {
+        normalized.chop(1);
+    }
     if (normalized.isEmpty()) {
         return true;
     }
@@ -80,15 +83,62 @@ bool IconDownloader::isPrivateOrLocalHost(const QString& host)
             const quint32 ipv4 = address.toIPv4Address(&converted);
             if (converted) {
                 address = QHostAddress(ipv4);
+            } else if (address.isInSubnet(QHostAddress(QStringLiteral("64:ff9b::")), 96)) {
+                // RFC 6052 well-known NAT64 prefix embeds IPv4 in the final 32 bits
+                const Q_IPV6ADDR raw = address.toIPv6Address();
+                const quint32 embeddedV4 =
+                    (quint32(raw[12]) << 24) | (quint32(raw[13]) << 16) | (quint32(raw[14]) << 8) | quint32(raw[15]);
+                address = QHostAddress(embeddedV4);
             }
         }
-        return !address.isGlobal();
+
+        if (!address.isGlobal() || address.isUniqueLocalUnicast() || address.isSiteLocal()) {
+            return true;
+        }
+
+        if (address.protocol() == QAbstractSocket::IPv4Protocol) {
+            static const QVector<QPair<QHostAddress, int>> nonGlobalV4 = {
+                {QHostAddress(QStringLiteral("0.0.0.0")), 8},
+                {QHostAddress(QStringLiteral("10.0.0.0")), 8},
+                {QHostAddress(QStringLiteral("100.64.0.0")), 10},
+                {QHostAddress(QStringLiteral("127.0.0.0")), 8},
+                {QHostAddress(QStringLiteral("169.254.0.0")), 16},
+                {QHostAddress(QStringLiteral("172.16.0.0")), 12},
+                {QHostAddress(QStringLiteral("192.0.0.0")), 24},
+                {QHostAddress(QStringLiteral("192.0.2.0")), 24},
+                {QHostAddress(QStringLiteral("192.168.0.0")), 16},
+                {QHostAddress(QStringLiteral("198.18.0.0")), 15},
+                {QHostAddress(QStringLiteral("198.51.100.0")), 24},
+                {QHostAddress(QStringLiteral("203.0.113.0")), 24},
+                {QHostAddress(QStringLiteral("224.0.0.0")), 4},
+                {QHostAddress(QStringLiteral("240.0.0.0")), 4},
+            };
+            for (const auto& subnet : nonGlobalV4) {
+                if (address.isInSubnet(subnet.first, subnet.second)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static const QVector<QPair<QHostAddress, int>> nonGlobalV6 = {
+            {QHostAddress(QStringLiteral("::")), 128},
+            {QHostAddress(QStringLiteral("::1")), 128},
+            {QHostAddress(QStringLiteral("64:ff9b:1::")), 48},
+            {QHostAddress(QStringLiteral("fc00::")), 7},
+            {QHostAddress(QStringLiteral("fe80::")), 10},
+            {QHostAddress(QStringLiteral("fec0::")), 10},
+            {QHostAddress(QStringLiteral("ff00::")), 8},
+        };
+        for (const auto& subnet : nonGlobalV6) {
+            if (address.isInSubnet(subnet.first, subnet.second)) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    while (normalized.endsWith(QLatin1Char('.'))) {
-        normalized.chop(1);
-    }
-    if (normalized.isEmpty() || !normalized.contains(QLatin1Char('.'))) {
+    if (!normalized.contains(QLatin1Char('.'))) {
         return true;
     }
 
@@ -133,6 +183,15 @@ bool IconDownloader::isAllowedRedirect(const QUrl& fromUrl, const QUrl& toUrl)
 
     if (isPrivateOrLocalHost(toUrl.host())) {
         if (!isPrivateOrLocalHost(fromUrl.host()) || toUrl.host().compare(fromUrl.host(), Qt::CaseInsensitive) != 0) {
+            return false;
+        }
+        const int fromDefaultPort = (fromScheme == QLatin1String("https")) ? 443 : 80;
+        const int toDefaultPort = (toScheme == QLatin1String("https")) ? 443 : 80;
+        const int fromPort = fromUrl.port(fromDefaultPort);
+        const int toPort = toUrl.port(toDefaultPort);
+        const bool isStandardHttpsUpgrade = (fromScheme == QLatin1String("http") && toScheme == QLatin1String("https")
+                                             && fromPort == 80 && toPort == 443);
+        if (!isStandardHttpsUpgrade && fromPort != toPort) {
             return false;
         }
     }

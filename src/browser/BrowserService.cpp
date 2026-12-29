@@ -1202,13 +1202,16 @@ bool BrowserService::updateEntry(const EntryParameters& entryParameters,
         addEntry(entryParameters, "", "", false, db, authorizedKeys);
         return true;
     }
+    if (!isEntryVisibleToBrowser(entry)) {
+        return false;
+    }
 
     // Check if the entry password is a reference. If so, update the original entry instead
     while (entry->attributes()->isReference(EntryAttributes::PasswordKey)) {
         const QUuid referenceUuid = entry->attributes()->referenceUuid(EntryAttributes::PasswordKey);
         if (!referenceUuid.isNull()) {
             entry = db->rootGroup()->findEntryByUuid(referenceUuid);
-            if (!entry) {
+            if (!entry || !isEntryVisibleToBrowser(entry)) {
                 return false;
             }
         }
@@ -1266,7 +1269,7 @@ bool BrowserService::deleteEntry(const QString& uuid, const StringPairList* auth
     }
 
     auto* entry = db->rootGroup()->findEntryByUuid(Tools::hexToUuid(uuid));
-    if (!entry) {
+    if (!entry || !isEntryVisibleToBrowser(entry)) {
         return false;
     }
 

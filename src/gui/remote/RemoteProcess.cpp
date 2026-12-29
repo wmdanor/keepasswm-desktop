@@ -53,8 +53,9 @@ void RemoteProcess::start(const QString& command)
     }
     if (!cmdList.isEmpty()) {
         const QString program = cmdList.takeFirst();
-#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_WIN)
         auto env = QProcessEnvironment::systemEnvironment();
+#if defined(KPXC_FEATURE_SSHAGENT)
         if (m_forwardSshAgent && sshAgent() && sshAgent()->isEnabled()) {
             const QString sock = sshAgent()->socketPath(true);
             if (!sock.isEmpty()) {
@@ -63,6 +64,11 @@ void RemoteProcess::start(const QString& command)
         } else if (!m_forwardSshAgent) {
             env.remove(QStringLiteral("SSH_AUTH_SOCK"));
         }
+#else
+        if (!m_forwardSshAgent) {
+            env.remove(QStringLiteral("SSH_AUTH_SOCK"));
+        }
+#endif
         m_process->setProcessEnvironment(env);
 #endif
         m_process->start(program, cmdList);

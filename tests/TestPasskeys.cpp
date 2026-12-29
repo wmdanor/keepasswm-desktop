@@ -770,6 +770,8 @@ void TestPasskeys::testClientDataJsonInjectionAndValidation()
     QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com?q=1")));
     QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com#frag")));
     QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://user@example.com")));
+    QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://@example.com")));
+    QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com:")));
     QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(
         false, QStringLiteral(R"(https://evil.example","origin":"https://victim.example)")));
     QVERIFY(passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com:8443")));

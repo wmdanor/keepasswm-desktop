@@ -14067,6 +14067,30 @@ void TestModernGui::testManualCustomCommandRequiresLocalApproval()
     QVERIFY(!tamperedResult.success);
     QVERIFY(tamperedResult.canceled);
     QCOMPARE(commandsRun.load(), runsBeforeTamper);
+
+    // 6. Re-approving and then tampering with downloadInput/uploadInput stdin payload also invalidates approval
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    const auto reapproved = ClassicBridge::syncWithRemote(
+        m_window.get(), db, QStringLiteral("UntrustedCmd"), [](QString*) { return true; });
+    QVERIFY2(reapproved.success, qPrintable(reapproved.errorMessage));
+
+    {
+        RemoteSettings remoteSettings(db);
+        auto all = remoteSettings.getAllRemoteParams();
+        QCOMPARE(all.size(), 1);
+        all.first()->downloadInput = QStringLiteral("!id > /tmp/pwned");
+        remoteSettings.saveSettings();
+        qDeleteAll(all);
+    }
+    QVERIFY(db->save());
+
+    const int runsBeforeInputTamper = commandsRun.load();
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+    const auto inputTampered = ClassicBridge::syncWithRemote(
+        m_window.get(), db, QStringLiteral("UntrustedCmd"), [](QString*) { return true; });
+    QVERIFY(!inputTampered.success);
+    QVERIFY(inputTampered.canceled);
+    QCOMPARE(commandsRun.load(), runsBeforeInputTamper);
 }
 
 #include "TestModernGui.moc"

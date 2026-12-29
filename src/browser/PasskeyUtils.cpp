@@ -53,12 +53,23 @@ namespace
         }
         for (const QChar ch : origin) {
             const ushort c = ch.unicode();
-            if (c <= 0x20 || c >= 0x7F || c == '"' || c == '\\') {
+            if (c <= 0x20 || c >= 0x7F || c == '"' || c == '\\' || c == '@') {
                 return false;
             }
         }
         const QUrl url(origin, QUrl::StrictMode);
         if (!url.isValid() || url.isRelative() || !url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment()) {
+            return false;
+        }
+        const int schemeSep = origin.indexOf(QLatin1String("://"));
+        if (schemeSep < 0) {
+            return false;
+        }
+        const int authStart = schemeSep + 3;
+        const int pathStart = origin.indexOf(QLatin1Char('/'), authStart);
+        const QStringView rawAuthority = (pathStart < 0) ? QStringView(origin).mid(authStart)
+                                                         : QStringView(origin).mid(authStart, pathStart - authStart);
+        if (rawAuthority.endsWith(QLatin1Char(':'))) {
             return false;
         }
         if (outUrl) {
