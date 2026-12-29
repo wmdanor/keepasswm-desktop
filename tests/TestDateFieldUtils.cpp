@@ -1,0 +1,228 @@
+/*
+ *  Copyright (C) 2026 KeePassXC Team <team@keepassxc.org>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 2 or (at your option)
+ *  version 3 of the License.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "core/DateFieldUtils.h"
+
+#include <QTest>
+
+class TestDateFieldUtils : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void testCanonicalYearMonthValidationAndFormatting();
+    void testLegacyYearMonthParsing();
+    void testYearMonthDisplayAndExpiry();
+    void testCanonicalDateValidationAndFormatting();
+    void testLegacyDateParsing();
+    void testMonthChoiceLabels();
+};
+
+QTEST_GUILESS_MAIN(TestDateFieldUtils)
+
+void TestDateFieldUtils::testCanonicalYearMonthValidationAndFormatting()
+{
+    QVERIFY(DateFieldUtils::isCanonicalYearMonth(QStringLiteral("2029-09")));
+    QVERIFY(DateFieldUtils::isCanonicalYearMonth(QStringLiteral("1900-01")));
+    QVERIFY(DateFieldUtils::isCanonicalYearMonth(QStringLiteral("2199-12")));
+
+    // Out-of-bounds years, invalid months, non-canonical formats, whitespace, control chars, non-ASCII digits
+    const QStringList invalid = {
+        QString(),
+        QStringLiteral("   "),
+        QStringLiteral("1899-12"),
+        QStringLiteral("2200-01"),
+        QStringLiteral("2029-00"),
+        QStringLiteral("2029-13"),
+        QStringLiteral("2029-9"),
+        QStringLiteral("29-09"),
+        QStringLiteral("09/29"),
+        QStringLiteral("2029/09"),
+        QStringLiteral("2029-09-01"),
+        QStringLiteral(" 2029-09"),
+        QStringLiteral("2029-09 "),
+        QStringLiteral("2029-09\n"),
+        QStringLiteral("2029-09") + QChar(0),
+        QStringLiteral("\u0662\u0660\u0662\u0669-09"), // Arabic-Indic digits
+        QStringLiteral("abcd-ef"),
+    };
+    for (const auto& s : invalid) {
+        QVERIFY2(!DateFieldUtils::isCanonicalYearMonth(s), qPrintable(s));
+    }
+
+    QCOMPARE(DateFieldUtils::formatCanonicalYearMonth({2029, 9}), QStringLiteral("2029-09"));
+    QCOMPARE(DateFieldUtils::formatCanonicalYearMonth({1900, 1}), QStringLiteral("1900-01"));
+    QCOMPARE(DateFieldUtils::formatCanonicalYearMonth({2199, 12}), QStringLiteral("2199-12"));
+    QVERIFY(DateFieldUtils::formatCanonicalYearMonth({1899, 12}).isEmpty());
+    QVERIFY(DateFieldUtils::formatCanonicalYearMonth({2200, 1}).isEmpty());
+    QVERIFY(DateFieldUtils::formatCanonicalYearMonth({2029, 0}).isEmpty());
+    QVERIFY(DateFieldUtils::formatCanonicalYearMonth({2029, 13}).isEmpty());
+}
+
+void TestDateFieldUtils::testLegacyYearMonthParsing()
+{
+    const auto expectParsed = [](const QString& input, int year, int month) {
+        const auto parsed = DateFieldUtils::parseLegacyYearMonth(input);
+        QVERIFY2(parsed.has_value(), qPrintable(QStringLiteral("Expected parse success for '%1'").arg(input)));
+        QCOMPARE(parsed->year, year);
+        QCOMPARE(parsed->month, month);
+    };
+
+    expectParsed(QStringLiteral("2029-09"), 2029, 9);
+    expectParsed(QStringLiteral(" 2029-09 "), 2029, 9);
+    expectParsed(QStringLiteral("2029/09"), 2029, 9);
+    expectParsed(QStringLiteral("09/29"), 2029, 9);
+    expectParsed(QStringLiteral("01/00"), 2000, 1);
+    expectParsed(QStringLiteral("12/99"), 2099, 12);
+    expectParsed(QStringLiteral("09-29"), 2029, 9);
+    expectParsed(QStringLiteral("09/2029"), 2029, 9);
+    expectParsed(QStringLiteral("09-2029"), 2029, 9);
+    expectParsed(QStringLiteral("09 / 2029"), 2029, 9);
+    expectParsed(QStringLiteral("2024-02-29"), 2024, 2);
+    expectParsed(QStringLiteral("2029-09-15"), 2029, 9);
+
+    const QStringList rejected = {
+        QString(),
+        QStringLiteral("   "),
+        QStringLiteral("00/29"),
+        QStringLiteral("13/29"),
+        QStringLiteral("9/29"),
+        QStringLiteral("2026-02-30"), // invalid calendar day must NOT silently become 2026-02
+        QStringLiteral("2025-02-29"), // non-leap year
+        QStringLiteral("1899-12"),
+        QStringLiteral("2200-01"),
+        QStringLiteral("Sep 2029"),
+        QStringLiteral("Expires next year"),
+        QStringLiteral("09/29\n"),
+        QStringLiteral("2029-09\r"),
+        QStringLiteral("2029-09") + QChar(0x7F),
+    };
+    for (const auto& s : rejected) {
+        QVERIFY2(!DateFieldUtils::parseLegacyYearMonth(s).has_value(),
+                 qPrintable(QStringLiteral("Expected rejection for '%1'").arg(s)));
+    }
+}
+
+void TestDateFieldUtils::testYearMonthDisplayAndExpiry()
+{
+    QCOMPARE(DateFieldUtils::formatDisplayYearMonth({2029, 9}), QStringLiteral("09 / 2029"));
+    QCOMPARE(DateFieldUtils::formatDisplayYearMonthFromRaw(QStringLiteral("2029-09")), QStringLiteral("09 / 2029"));
+    QCOMPARE(DateFieldUtils::formatDisplayYearMonthFromRaw(QStringLiteral("09/28")), QStringLiteral("09 / 2028"));
+    QCOMPARE(DateFieldUtils::formatDisplayYearMonthFromRaw(QStringLiteral("End of decade")),
+             QStringLiteral("End of decade"));
+
+    const QDate refToday(2026, 12, 15);
+    QVERIFY(DateFieldUtils::isYearMonthExpired({2026, 11}, refToday));
+    QVERIFY(DateFieldUtils::isYearMonthExpired({2025, 12}, refToday));
+    // Current month is still valid through the end of the month
+    QVERIFY(!DateFieldUtils::isYearMonthExpired({2026, 12}, refToday));
+    QVERIFY(!DateFieldUtils::isYearMonthExpired({2027, 1}, refToday));
+    QVERIFY(!DateFieldUtils::isYearMonthExpired({0, 0}, refToday));
+}
+
+void TestDateFieldUtils::testCanonicalDateValidationAndFormatting()
+{
+    QVERIFY(DateFieldUtils::isCanonicalDate(QStringLiteral("2026-12-29")));
+    QVERIFY(DateFieldUtils::isCanonicalDate(QStringLiteral("2024-02-29"))); // leap year
+    QVERIFY(DateFieldUtils::isCanonicalDate(QStringLiteral("2000-02-29"))); // century leap year
+    QVERIFY(DateFieldUtils::isCanonicalDate(QStringLiteral("1900-01-01")));
+    QVERIFY(DateFieldUtils::isCanonicalDate(QStringLiteral("2199-12-31")));
+
+    const QStringList invalid = {
+        QString(),
+        QStringLiteral("2026-02-30"),
+        QStringLiteral("2025-02-29"), // non-leap year
+        QStringLiteral("1900-02-29"), // non-leap century year
+        QStringLiteral("2100-02-29"), // non-leap century year
+        QStringLiteral("2026-04-31"),
+        QStringLiteral("2026-13-01"),
+        QStringLiteral("2026-00-10"),
+        QStringLiteral("2026-01-00"),
+        QStringLiteral("1899-12-31"),
+        QStringLiteral("2200-01-01"),
+        QStringLiteral("2026/12/29"),
+        QStringLiteral("03/04/2026"),
+        QStringLiteral("2026-12-29T00:00:00Z"),
+        QStringLiteral(" 2026-12-29"),
+        QStringLiteral("2026-12-29\n"),
+        QStringLiteral("2026-12-29") + QChar(0),
+        QStringLiteral("\uFF12\uFF10\uFF12\uFF16-12-29"), // fullwidth digits
+    };
+    for (const auto& s : invalid) {
+        QVERIFY2(!DateFieldUtils::isCanonicalDate(s), qPrintable(s));
+    }
+
+    QCOMPARE(DateFieldUtils::formatCanonicalDate(QDate(2026, 4, 3)), QStringLiteral("2026-04-03"));
+    QVERIFY(DateFieldUtils::formatCanonicalDate(QDate()).isEmpty());
+    QVERIFY(DateFieldUtils::formatCanonicalDate(QDate(1899, 12, 31)).isEmpty());
+    QVERIFY(DateFieldUtils::formatCanonicalDate(QDate(2200, 1, 1)).isEmpty());
+}
+
+void TestDateFieldUtils::testLegacyDateParsing()
+{
+    const auto expectParsed = [](const QString& input, int y, int m, int d) {
+        const auto parsed = DateFieldUtils::parseLegacyDate(input);
+        QVERIFY2(parsed.has_value(), qPrintable(QStringLiteral("Expected parse success for '%1'").arg(input)));
+        QCOMPARE(*parsed, QDate(y, m, d));
+    };
+
+    expectParsed(QStringLiteral("2026-04-03"), 2026, 4, 3);
+    expectParsed(QStringLiteral(" 2026-04-03 "), 2026, 4, 3);
+    expectParsed(QStringLiteral("2026/04/03"), 2026, 4, 3);
+    expectParsed(QStringLiteral("2024/02/29"), 2024, 2, 29);
+    expectParsed(QStringLiteral("2026-04-03T12:30:00Z"), 2026, 4, 3);
+    expectParsed(QStringLiteral("2026-04-03T12:30:00.250Z"), 2026, 4, 3);
+    expectParsed(QStringLiteral("2026-04-03T12:30:00+02:00"), 2026, 4, 3);
+    expectParsed(QStringLiteral("2026-04-03 12:30:00"), 2026, 4, 3);
+
+    // Ambiguous dates and invalid dates must be preserved (return std::nullopt), NEVER guessed!
+    const QStringList rejected = {
+        QString(),
+        QStringLiteral("   "),
+        QStringLiteral("03/04/2026"),
+        QStringLiteral("04-03-2026"),
+        QStringLiteral("03.04.2026"),
+        QStringLiteral("2026-04"),
+        QStringLiteral("2026-02-30"),
+        QStringLiteral("2025-02-29"),
+        QStringLiteral("2026-04-03Tnot-a-time"),
+        QStringLiteral("2026-04-03 garbage"),
+        QStringLiteral("1899-12-31"),
+        QStringLiteral("2200-01-01"),
+        QStringLiteral("Spring 2026"),
+        QStringLiteral("2026-04-03\n"),
+        QStringLiteral("2026-04-03\t"),
+    };
+    for (const auto& s : rejected) {
+        QVERIFY2(!DateFieldUtils::parseLegacyDate(s).has_value(),
+                 qPrintable(QStringLiteral("Expected rejection for '%1'").arg(s)));
+    }
+
+    QCOMPARE(DateFieldUtils::formatDisplayDateFromRaw(QStringLiteral("2026/04/03")), QStringLiteral("2026-04-03"));
+    QCOMPARE(DateFieldUtils::formatDisplayDateFromRaw(QStringLiteral("03/04/2026")), QStringLiteral("03/04/2026"));
+}
+
+void TestDateFieldUtils::testMonthChoiceLabels()
+{
+    QCOMPARE(DateFieldUtils::monthChoiceLabel(1), QStringLiteral("01 - Jan"));
+    QCOMPARE(DateFieldUtils::monthChoiceLabel(9), QStringLiteral("09 - Sep"));
+    QCOMPARE(DateFieldUtils::monthChoiceLabel(12), QStringLiteral("12 - Dec"));
+    QVERIFY(DateFieldUtils::monthChoiceLabel(0).isEmpty());
+    QVERIFY(DateFieldUtils::monthChoiceLabel(13).isEmpty());
+}
+
+#include "TestDateFieldUtils.moc"

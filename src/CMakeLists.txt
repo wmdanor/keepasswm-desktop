@@ -27,6 +27,7 @@ set(core_SOURCES
         core/CustomData.cpp
         core/Database.cpp
         core/DatabaseStats.cpp
+        core/DateFieldUtils.cpp
         core/Entry.cpp
         core/EntryAttachments.cpp
         core/EntryAttributes.cpp

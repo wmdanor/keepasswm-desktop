@@ -148,6 +148,7 @@ public:
         ProtectedMultiline,
         Url,
         Date,
+        YearMonth,
         Divider
     };
 

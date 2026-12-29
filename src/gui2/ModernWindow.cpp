@@ -565,6 +565,8 @@ namespace
             return ModernWindow::tr("URL");
         case VaultSession::FieldType::Date:
             return ModernWindow::tr("Date");
+        case VaultSession::FieldType::YearMonth:
+            return ModernWindow::tr("Card expiry");
         case VaultSession::FieldType::Divider:
             return ModernWindow::tr("Section divider");
         }
