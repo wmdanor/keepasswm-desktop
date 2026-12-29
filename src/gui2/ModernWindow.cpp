@@ -7732,7 +7732,9 @@ void ModernWindow::updateDetail()
                     if (field.fieldType == VaultSession::FieldType::YearMonth) {
                         if (const auto parsed = DateFieldUtils::parseLegacyYearMonth(field.value)) {
                             displayText = DateFieldUtils::formatDisplayYearMonth(*parsed);
-                            fieldExpired = DateFieldUtils::isYearMonthExpired(*parsed, Clock::currentDateTime().date());
+                            fieldExpired =
+                                DateFieldUtils::isExpiryFieldSemantic(field.key, field.label)
+                                && DateFieldUtils::isYearMonthExpired(*parsed, Clock::currentDateTime().date());
                         } else {
                             fieldLegacyUnparsed = true;
                         }

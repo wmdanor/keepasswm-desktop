@@ -132,6 +132,13 @@ void TestDateFieldUtils::testYearMonthDisplayAndExpiry()
     QVERIFY(!DateFieldUtils::isYearMonthExpired({2026, 12}, refToday));
     QVERIFY(!DateFieldUtils::isYearMonthExpired({2027, 1}, refToday));
     QVERIFY(!DateFieldUtils::isYearMonthExpired({0, 0}, refToday));
+
+    QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Expiration Date")));
+    QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Valid Thru")));
+    QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Card Expiry")));
+    QVERIFY(!DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Valid From")));
+    QVERIFY(!DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Issue Date")));
+    QVERIFY(!DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Start Date")));
 }
 
 void TestDateFieldUtils::testCanonicalDateValidationAndFormatting()

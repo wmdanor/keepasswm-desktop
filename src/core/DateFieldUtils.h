@@ -83,6 +83,10 @@ namespace DateFieldUtils
     // Returns true strictly when ym is earlier than today's year/month.
     bool isYearMonthExpired(const YearMonth& ym, const QDate& today = QDate::currentDate());
 
+    // Returns true when a YearMonth field's key or label represents an expiration/valid-thru date
+    // (and NOT a start/valid-from/issue date).
+    bool isExpiryFieldSemantic(const QString& key, const QString& label = {});
+
     // Deterministic dropdown label for month 1..12, e.g. "01 - Jan" .. "12 - Dec".
     QString monthChoiceLabel(int month);
 } // namespace DateFieldUtils

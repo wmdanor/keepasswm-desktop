@@ -365,13 +365,16 @@ namespace
         ccTemplate->attributes()->set(QStringLiteral("_etm_position_Card Number"), QStringLiteral("1"));
         ccTemplate->attributes()->set(QStringLiteral("_etm_title_Card Number"), QStringLiteral("Card Number"));
         ccTemplate->attributes()->set(QStringLiteral("_etm_type_Card Number"), QStringLiteral("Inline"));
-        ccTemplate->attributes()->set(QStringLiteral("_etm_position_Expiration Date"), QStringLiteral("2"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_position_Valid From"), QStringLiteral("2"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_title_Valid From"), QStringLiteral("Valid From"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_type_Valid From"), QStringLiteral("YearMonth"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_position_Expiration Date"), QStringLiteral("3"));
         ccTemplate->attributes()->set(QStringLiteral("_etm_title_Expiration Date"), QStringLiteral("Expiration Date"));
-        ccTemplate->attributes()->set(QStringLiteral("_etm_type_Expiration Date"), QStringLiteral("Date Time"));
-        ccTemplate->attributes()->set(QStringLiteral("_etm_position_CVV"), QStringLiteral("3"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_type_Expiration Date"), QStringLiteral("YearMonth"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_position_CVV"), QStringLiteral("4"));
         ccTemplate->attributes()->set(QStringLiteral("_etm_title_CVV"), QStringLiteral("CVV"));
         ccTemplate->attributes()->set(QStringLiteral("_etm_type_CVV"), QStringLiteral("Protected Inline"));
-        ccTemplate->attributes()->set(QStringLiteral("_etm_position_PIN"), QStringLiteral("4"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_position_PIN"), QStringLiteral("5"));
         ccTemplate->attributes()->set(QStringLiteral("_etm_title_PIN"), QStringLiteral("PIN"));
         ccTemplate->attributes()->set(QStringLiteral("_etm_type_PIN"), QStringLiteral("Protected Inline"));
 
@@ -383,7 +386,8 @@ namespace
                                      Tools::uuidToHex(ccTemplate->uuid()).toUpper());
         debitCard->attributes()->set(QStringLiteral("Cardholder"), QStringLiteral("ALEX DEMO"), false);
         debitCard->attributes()->set(QStringLiteral("Card Number"), QStringLiteral("4539 1284 5509 8412"), false);
-        debitCard->attributes()->set(QStringLiteral("Expiration Date"), QStringLiteral("09/28"), false);
+        debitCard->attributes()->set(QStringLiteral("Valid From"), QStringLiteral("2024-09"), false);
+        debitCard->attributes()->set(QStringLiteral("Expiration Date"), QStringLiteral("2028-09"), false);
         debitCard->attributes()->set(QStringLiteral("CVV"), QStringLiteral("742"), true);
         debitCard->attributes()->set(QStringLiteral("PIN"), QStringLiteral("5190"), true);
         debitCard->setTags(QStringLiteral("finance"));
@@ -943,6 +947,53 @@ int main(int argc, char* argv[])
         }
     };
 
+    auto captureCardDateShots = [&window, &rec, &maybeAudit](const QString& cardViewOut,
+                                                             const QString& cardEditOut,
+                                                             const QString& identityEditOut,
+                                                             const QString& themeTag) {
+        auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+        auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (groups) {
+            if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {
+                groups->setCurrentItem(allItems);
+            }
+        }
+        pumpUi(60);
+        if (entries) {
+            if (auto* cardItem = findEntryStartingWith(entries, QStringLiteral("[Lloyds GBP] Debit"))) {
+                entries->setCurrentItem(cardItem, QItemSelectionModel::ClearAndSelect);
+                pumpUi(80);
+                rec.snap(&window, cardViewOut);
+                maybeAudit(&window, themeTag + QStringLiteral("/card_view/1180x740"), true);
+                if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
+                    editBtn->click();
+                    pumpUi(80);
+                    rec.snap(&window, cardEditOut);
+                    maybeAudit(&window, themeTag + QStringLiteral("/card_edit/1180x740"), true);
+                    if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+                        cancelBtn->click();
+                        pumpUi(60);
+                    }
+                }
+            }
+        }
+        if (auto* tmplBtn = window.findChild<QPushButton*>(QStringLiteral("newTemplateButton"))) {
+            if (auto* tmplMenu = tmplBtn->menu()) {
+                QMetaObject::invokeMethod(tmplMenu, "aboutToShow", Qt::DirectConnection);
+                if (auto* idAct = tmplMenu->findChild<QAction*>(QStringLiteral("actionNewTemplate_Identity"))) {
+                    idAct->trigger();
+                    pumpUi(80);
+                    rec.snap(&window, identityEditOut);
+                    maybeAudit(&window, themeTag + QStringLiteral("/identity_edit/1180x740"), true);
+                    if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+                        cancelBtn->click();
+                        pumpUi(60);
+                    }
+                }
+            }
+        }
+    };
+
     const auto snapTopMenu = [&](const QString& buttonName,
                                  const QString& subMenuObjectName,
                                  const QString& outPath,
@@ -1216,6 +1267,10 @@ int main(int argc, char* argv[])
         }
         pumpUi(60);
         captureCustomFieldsEditShot(outDir + QStringLiteral("/modern_04b_custom_fields_light.png"));
+        captureCardDateShots(outDir + QStringLiteral("/modern_25_card_view_light.png"),
+                             outDir + QStringLiteral("/modern_26_card_edit_light.png"),
+                             outDir + QStringLiteral("/modern_27_identity_dates_light.png"),
+                             QStringLiteral("light"));
         captureLinkShots(outDir + QStringLiteral("/modern_04c_links_light.png"),
                          outDir + QStringLiteral("/modern_04d_links_edit_light.png"));
         selectDemoEntry();
@@ -1593,6 +1648,10 @@ int main(int argc, char* argv[])
                            outDir + QStringLiteral("/modern_20d_ssh_key_card_dark.png"),
                            outDir + QStringLiteral("/modern_21b_ssh_key_edit_dark.png"));
 #endif
+        captureCardDateShots(outDir + QStringLiteral("/modern_25b_card_view_dark.png"),
+                             outDir + QStringLiteral("/modern_26b_card_edit_dark.png"),
+                             outDir + QStringLiteral("/modern_27b_identity_dates_dark.png"),
+                             QStringLiteral("dark"));
         captureUpdateShots(window,
                            rec,
                            outDir + QStringLiteral("/modern_22b_updates_stable_dark.png"),

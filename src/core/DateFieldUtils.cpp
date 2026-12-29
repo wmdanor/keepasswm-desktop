@@ -248,6 +248,29 @@ namespace DateFieldUtils
         return QDate(ym.year, ym.month, 1) < QDate(today.year(), today.month(), 1);
     }
 
+    bool isExpiryFieldSemantic(const QString& key, const QString& label)
+    {
+        const auto isStartLike = [](const QString& text) {
+            return text.contains(QLatin1String("from"), Qt::CaseInsensitive)
+                   || text.contains(QLatin1String("start"), Qt::CaseInsensitive)
+                   || text.contains(QLatin1String("issue"), Qt::CaseInsensitive)
+                   || text.contains(QLatin1String("since"), Qt::CaseInsensitive)
+                   || text.contains(QLatin1String("birth"), Qt::CaseInsensitive)
+                   || text.contains(QLatin1String("join"), Qt::CaseInsensitive);
+        };
+        if (isStartLike(key) || isStartLike(label)) {
+            return false;
+        }
+        const auto isExpiryLike = [](const QString& text) {
+            return text.contains(QLatin1String("expir"), Qt::CaseInsensitive)
+                   || text.contains(QLatin1String("valid thru"), Qt::CaseInsensitive)
+                   || text.contains(QLatin1String("valid through"), Qt::CaseInsensitive)
+                   || text.contains(QLatin1String("valid until"), Qt::CaseInsensitive)
+                   || text.contains(QLatin1String("valid to"), Qt::CaseInsensitive);
+        };
+        return isExpiryLike(key) || isExpiryLike(label);
+    }
+
     QString monthChoiceLabel(int month)
     {
         if (!QDate::isValid(2000, month, 1)) {
