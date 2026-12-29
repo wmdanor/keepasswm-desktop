@@ -100,14 +100,12 @@ public:
 private:
     struct Private;
 
-    bool run(const std::function<bool(QString*)>& task, QString* error);
     bool fetch(const QString& localPath, QString* error);
     bool upload(const QString& localPath, const QByteArray& remotePath, QString* error);
     void removeOldUploads(const QByteArray& uploadPath);
     QString sftpError(const QString& action) const;
 
     std::unique_ptr<Private> d;
-    static QString s_knownHostsFile;
 
     Q_DISABLE_COPY(SftpConnection)
 };

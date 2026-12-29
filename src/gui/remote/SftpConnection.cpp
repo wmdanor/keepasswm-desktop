@@ -18,24 +18,12 @@
 #include "SftpConnection.h"
 
 #include "RemoteSettings.h"
-
-#include "core/Database.h"
-#include "core/Group.h"
-#include "gui/MessageBox.h"
-#include "sshagent/KeeAgentSettings.h"
-#include "sshagent/OpenSSHKey.h"
+#include "SshSessionBase.h"
 
 #include <QCryptographicHash>
-#include <QElapsedTimer>
-#include <QEventLoop>
 #include <QFile>
-#include <QFutureWatcher>
-#include <QPointer>
-#include <QTimer>
 #include <QUuid>
-#include <QtConcurrent>
 
-#include <botan/mem_ops.h>
 #include <libssh/libssh.h>
 #include <libssh/sftp.h>
 
@@ -43,18 +31,8 @@
 #include <atomic>
 #include <fcntl.h>
 
-#ifdef Q_OS_WIN
-#include <winsock2.h>
-#else
-#include <sys/socket.h>
-#endif
-
 namespace
 {
-    // How long the server may stay silent
-    constexpr int TimeoutSeconds = 15;
-    // How long one step, such as a download, may take. A server that sends very slowly could hold a sync forever.
-    constexpr int MaxStepSeconds = 10 * 60;
     constexpr int BufferSize = 128 * 1024;
     // Far more than any real database or folder needs, so that a server cannot send data without an end
     constexpr quint64 MaxDatabaseSize = 1024 * 1024 * 1024;
@@ -75,21 +53,11 @@ namespace
     {
         sftp_closedir(dir);
     }
-    using KeyPtr = std::unique_ptr<ssh_key_struct, Deleter<ssh_key_struct, ssh_key_free>>;
     using FilePtr = std::unique_ptr<sftp_file_struct, Deleter<sftp_file_struct, closeFile>>;
     using DirPtr = std::unique_ptr<sftp_dir_struct, Deleter<sftp_dir_struct, closeDir>>;
     using AttributesPtr =
         std::unique_ptr<sftp_attributes_struct, Deleter<sftp_attributes_struct, sftp_attributes_free>>;
     using StringPtr = std::unique_ptr<char, Deleter<char, ssh_string_free_char>>;
-
-    void shutDownSocket(socket_t socket)
-    {
-#ifdef Q_OS_WIN
-        ::shutdown(socket, SD_BOTH);
-#else
-        ::shutdown(socket, SHUT_RDWR);
-#endif
-    }
 
     // Ends with a random part, so that two uploads never write to the same file
     const QByteArray UploadSuffix = QByteArrayLiteral(".tmp");
@@ -136,31 +104,24 @@ namespace
 
 struct SftpConnection::Private
 {
-    QString host;
-    int port;
-    QByteArray user;
-    QByteArray path;
-    QUuid keyEntry;
+    explicit Private(const RemoteParams& params)
+        : ssh(params)
+    {
+        // A relative path starts in the home folder. The server does not know "~".
+        const auto rawPath = params.sftpPath.toUtf8();
+        path = rawPath.startsWith("~/") ? rawPath.mid(2) : rawPath;
+    }
 
-    ssh_session session = nullptr;
+    SshSessionBase ssh;
+    QByteArray path;
     sftp_session sftp = nullptr;
-    // Changes with every answer from the server
-    std::atomic<int> progress{0};
-    std::function<bool()> isSessionValid;
-    bool connected = false;
-    bool timedOut = false;
-    bool unreachable = false;
     bool fileMissing = false;
-    bool needsConfirmation = false;
-    bool authFailed = false;
     ContinuousSyncPolicy::RemoteFileStat lastRemoteStat;
 };
 
-QString SftpConnection::s_knownHostsFile;
-
 void SftpConnection::setKnownHostsFile(const QString& path)
 {
-    s_knownHostsFile = path;
+    SshSessionBase::setKnownHostsFile(path);
 }
 
 quint64 SftpConnection::statCount()
@@ -175,20 +136,7 @@ quint64 SftpConnection::downloadCount()
 
 QList<Entry*> SftpConnection::keyEntries(const QSharedPointer<Database>& db)
 {
-    QList<Entry*> entries;
-    if (!db || !db->rootGroup()) {
-        return entries;
-    }
-    for (auto* entry : db->rootGroup()->entriesRecursive()) {
-        KeeAgentSettings settings;
-        if (!entry->isRecycled() && settings.fromEntry(entry) && settings.keyConfigured()) {
-            entries << entry;
-        }
-    }
-    std::sort(entries.begin(), entries.end(), [](const Entry* a, const Entry* b) {
-        return QString::localeAwareCompare(a->title(), b->title()) < 0;
-    });
-    return entries;
+    return SshSessionBase::keyEntries(db);
 }
 
 QString SftpConnection::missingSetting(const RemoteParams& params)
@@ -212,94 +160,22 @@ QString SftpConnection::missingSetting(const RemoteParams& params)
 }
 
 SftpConnection::SftpConnection(const RemoteParams& params)
-    : d(new Private)
+    : d(std::make_unique<Private>(params))
 {
-    d->host = params.sftpHost;
-    d->port = params.sftpPort;
-    d->user = params.sftpUser.toUtf8();
-    // A relative path starts in the home folder. The server does not know "~".
-    const auto path = params.sftpPath.toUtf8();
-    d->path = path.startsWith("~/") ? path.mid(2) : path;
-    d->keyEntry = params.sftpKeyEntry;
 }
 
 SftpConnection::~SftpConnection()
 {
     if (d->sftp) {
         sftp_free(d->sftp);
+        d->sftp = nullptr;
     }
-    if (d->session) {
-        ssh_disconnect(d->session);
-        ssh_free(d->session);
-    }
-}
-
-bool SftpConnection::run(const std::function<bool(QString*)>& task, QString* error)
-{
-    // libssh waits without a limit once it is connected, so end the connection if the server stops answering
-    QTimer timer;
-    QElapsedTimer silence;
-    QElapsedTimer total;
-    int lastProgress = d->progress;
-    bool locked = false;
-    // A dialog that the user opens meanwhile can keep this function waiting after the task is done
-    std::atomic<bool> finished{false};
-    silence.start();
-    total.start();
-    QObject::connect(&timer, &QTimer::timeout, &timer, [&] {
-        if (finished) {
-            timer.stop();
-        } else if (d->isSessionValid && !d->isSessionValid()) {
-            locked = true;
-            timer.stop();
-            shutDownSocket(ssh_get_fd(d->session));
-        } else if (total.hasExpired(MaxStepSeconds * 1000)) {
-            d->timedOut = true;
-            timer.stop();
-            shutDownSocket(ssh_get_fd(d->session));
-        } else if (d->progress != lastProgress) {
-            lastProgress = d->progress;
-            silence.restart();
-        } else if (silence.hasExpired(TimeoutSeconds * 1000)) {
-            d->timedOut = true;
-            shutDownSocket(ssh_get_fd(d->session));
-        }
-    });
-    if (d->connected) {
-        timer.start(100);
-    }
-
-    auto future = QtConcurrent::run([&] {
-        const bool result = task(error);
-        finished = true;
-        return result;
-    });
-    QEventLoop loop;
-    QFutureWatcher<bool> watcher;
-    QObject::connect(&watcher, &QFutureWatcher<bool>::finished, &loop, &QEventLoop::quit);
-    watcher.setFuture(future);
-    loop.exec();
-    if (d->connected && !finished) {
-        // Quitting the app ends every event loop, and with it the timer above, but the task can still wait for the
-        // server
-        locked = true;
-        shutDownSocket(ssh_get_fd(d->session));
-    }
-    const bool success = future.result();
-    if (!success && locked) {
-        *error = tr("The connection was canceled.");
-    } else if (!success && d->timedOut) {
-        d->unreachable = true;
-        *error = tr("The server %1 stopped answering.").arg(d->host);
-    } else if (!success && d->sftp && !ssh_is_connected(d->session)) {
-        d->unreachable = true;
-    }
-    return success;
+    d->ssh.close();
 }
 
 bool SftpConnection::isServerUnreachable() const
 {
-    return d->unreachable;
+    return d->ssh.isServerUnreachable();
 }
 
 bool SftpConnection::isFileMissing() const
@@ -309,12 +185,12 @@ bool SftpConnection::isFileMissing() const
 
 bool SftpConnection::needsConfirmation() const
 {
-    return d->needsConfirmation;
+    return d->ssh.needsConfirmation();
 }
 
 bool SftpConnection::isAuthFailed() const
 {
-    return d->authFailed;
+    return d->ssh.isAuthFailed();
 }
 
 ContinuousSyncPolicy::RemoteFileStat SftpConnection::lastRemoteStat() const
@@ -333,9 +209,7 @@ bool SftpConnection::stat(ContinuousSyncPolicy::RemoteFileStat* outStat, QString
         }
         return false;
     }
-    QString localError;
-    QString* errTarget = error ? error : &localError;
-    return run(
+    return d->ssh.run(
         [&](QString* taskError) {
             d->fileMissing = false;
             s_statCount.fetch_add(1, std::memory_order_relaxed);
@@ -344,10 +218,10 @@ bool SftpConnection::stat(ContinuousSyncPolicy::RemoteFileStat* outStat, QString
                 if (sftp_get_error(d->sftp) == SSH_FX_NO_SUCH_FILE) {
                     d->fileMissing = true;
                 }
-                *taskError = sftpError(tr("Could not check %1 on %2.").arg(QString::fromUtf8(d->path), d->host));
+                *taskError = sftpError(tr("Could not check %1 on %2.").arg(QString::fromUtf8(d->path), d->ssh.host()));
                 return false;
             }
-            ++d->progress;
+            d->ssh.noteProgress();
             const auto st = extractRemoteStat(attributes.get());
             d->lastRemoteStat = st;
             if (outStat) {
@@ -355,7 +229,8 @@ bool SftpConnection::stat(ContinuousSyncPolicy::RemoteFileStat* outStat, QString
             }
             return true;
         },
-        errTarget);
+        error,
+        [this] { return d->sftp != nullptr; });
 }
 
 bool SftpConnection::open(QWidget* parent,
@@ -364,172 +239,21 @@ bool SftpConnection::open(QWidget* parent,
                           const std::function<bool()>& isSessionValid,
                           bool mayAsk)
 {
-    d->isSessionValid = isSessionValid;
-    // The user can close the window that asked for the connection, or a lock closes it. The question below belongs to
-    // the main window, because a window that is deleted would take an open question with it.
-    const QPointer<QWidget> asking(parent);
-    QPointer<QWidget> mainWindow(parent);
-    while (mainWindow && mainWindow->parentWidget()) {
-        mainWindow = mainWindow->parentWidget();
+    if (d->sftp) {
+        sftp_free(d->sftp);
+        d->sftp = nullptr;
     }
-    const auto canceled = [&] {
-        if ((!parent || asking) && (!isSessionValid || isSessionValid())) {
-            return false;
-        }
-        *error = tr("The connection was canceled.");
-        return true;
-    };
+    d->fileMissing = false;
 
-    // Take the key first. The database could be locked while the connection starts.
-    KeyPtr key;
-    {
-        auto* entry = db && db->rootGroup() ? db->rootGroup()->findEntryByUuid(d->keyEntry) : nullptr;
-        KeeAgentSettings settings;
-        OpenSSHKey entryKey;
-        if (!entry || entry->isRecycled() || !settings.fromEntry(entry)) {
-            *error = tr("The entry with the SSH key for this sync target was not found. "
-                        "Select it again in the Remote Sync settings.");
-            return false;
-        }
-        if (!settings.toOpenSSHKey(entry, entryKey, true)) {
-            *error = tr("Could not read the SSH key of \"%1\": %2").arg(entry->title(), settings.errorString());
-            return false;
-        }
-        ssh_key rawKey = nullptr;
-        auto keyText = entryKey.privateKey();
-        auto keyData = keyText.toLatin1();
-        Botan::secure_scrub_memory(keyText.data(), static_cast<size_t>(keyText.size()) * sizeof(QChar));
-        const auto imported = ssh_pki_import_privkey_base64(keyData.constData(), nullptr, nullptr, nullptr, &rawKey);
-        Botan::secure_scrub_memory(keyData.data(), static_cast<size_t>(keyData.size()));
-        if (imported != SSH_OK) {
-            *error = tr("The type of the SSH key of \"%1\" is not supported.").arg(entry->title());
-            return false;
-        }
-        key.reset(rawKey);
-    }
-
-    ssh_init();
-    d->session = ssh_new();
-    if (!d->session) {
-        *error = tr("Could not start an SSH connection.");
-        return false;
-    }
-    const auto host = d->host.toUtf8();
-    const auto port = static_cast<unsigned int>(d->port);
-    const long timeout = TimeoutSeconds;
-    // Only the settings of the sync target count, not ~/.ssh/config
-    const bool processConfig = false;
-    ssh_options_set(d->session, SSH_OPTIONS_PROCESS_CONFIG, &processConfig);
-    ssh_options_set(d->session, SSH_OPTIONS_TIMEOUT, &timeout);
-    if (!s_knownHostsFile.isEmpty()) {
-        ssh_options_set(d->session, SSH_OPTIONS_KNOWNHOSTS, QFile::encodeName(s_knownHostsFile).constData());
-    }
-    if (ssh_options_set(d->session, SSH_OPTIONS_PORT, &port) != SSH_OK
-        || ssh_options_set(d->session, SSH_OPTIONS_HOST, host.constData()) != SSH_OK
-        || ssh_options_set(d->session, SSH_OPTIONS_USER, d->user.constData()) != SSH_OK) {
-        *error = tr("The server, port or user name is not valid.");
-        return false;
-    }
-
-    auto knownHost = SSH_KNOWN_HOSTS_ERROR;
-    QString fingerprint;
-    d->connected = run(
-        [&](QString* taskError) {
-            ssh_key rawServerKey = nullptr;
-            if (ssh_connect(d->session) != SSH_OK || ssh_get_server_publickey(d->session, &rawServerKey) != SSH_OK) {
-                d->unreachable = true;
-                *taskError =
-                    tr("Could not connect to %1: %2").arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
-                return false;
-            }
-            const KeyPtr serverKey(rawServerKey);
-            unsigned char* hash = nullptr;
-            size_t hashSize = 0;
-            if (ssh_get_publickey_hash(serverKey.get(), SSH_PUBLICKEY_HASH_SHA256, &hash, &hashSize) == SSH_OK) {
-                const StringPtr text(ssh_get_fingerprint_hash(SSH_PUBLICKEY_HASH_SHA256, hash, hashSize));
-                fingerprint = QString::fromUtf8(text.get());
-                ssh_clean_pubkey_hash(&hash);
-            }
-            knownHost = ssh_session_is_known_server(d->session);
-            if (knownHost == SSH_KNOWN_HOSTS_ERROR || fingerprint.isEmpty()) {
-                *taskError = tr("Could not check the identity of %1: %2")
-                                 .arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
-                return false;
-            }
-            return true;
-        },
-        error);
-    if (!d->connected) {
-        return false;
-    }
-
-    if (knownHost == SSH_KNOWN_HOSTS_CHANGED || knownHost == SSH_KNOWN_HOSTS_OTHER) {
-        *error = tr("The identity of %1 has changed, so nothing was synced. Someone could be impersonating the server. "
-                    "If you changed the server yourself, remove its old line from ~/.ssh/known_hosts and sync again.\n"
-                    "New fingerprint: %2")
-                     .arg(d->host, fingerprint);
-        return false;
-    }
-    if (knownHost != SSH_KNOWN_HOSTS_OK) {
-        if (canceled()) {
-            return false;
-        }
-        if (!mayAsk) {
-            d->needsConfirmation = true;
-            *error =
-                tr("This computer does not know the server %1 yet. Sync once yourself to confirm it.").arg(d->host);
-            return false;
-        }
-        const auto answer =
-            MessageBox::question(mainWindow,
-                                 tr("Unknown server"),
-                                 tr("This computer connects to %1 for the first time.\n\n"
-                                    "Fingerprint of the server:\n%2\n\n"
-                                    "Trust this server? Only continue if this is the fingerprint of your server.")
-                                     .arg(d->host.toHtmlEscaped(), fingerprint),
-                                 MessageBox::Yes | MessageBox::Cancel,
-                                 MessageBox::Cancel);
-        // The vault can lock while the question is open
-        if (canceled()) {
-            return false;
-        }
-        if (answer != MessageBox::Yes) {
-            *error = tr("The server %1 is not trusted, so nothing was synced.").arg(d->host);
-            return false;
-        }
-        if (ssh_session_update_known_hosts(d->session) != SSH_OK) {
-            *error = tr("Could not remember the identity of %1: %2")
-                         .arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
-            return false;
-        }
-    }
-    if (canceled()) {
-        return false;
-    }
-
-    return run(
-        [&](QString* taskError) {
-            const auto signedIn = ssh_userauth_publickey(d->session, nullptr, key.get());
-            if (signedIn == SSH_AUTH_PARTIAL) {
-                d->authFailed = true;
-                *taskError = tr("%1 asks for more than an SSH key, which is not supported.").arg(d->host);
-                return false;
-            }
-            if (signedIn != SSH_AUTH_SUCCESS) {
-                if (signedIn == SSH_AUTH_DENIED) {
-                    d->authFailed = true;
-                }
-                *taskError =
-                    tr("%1 did not accept the SSH key for the user \"%2\".").arg(d->host, QString::fromUtf8(d->user));
-                return false;
-            }
-            auto* sftp = sftp_new(d->session);
+    return d->ssh.open(
+        parent, db, error, isSessionValid, mayAsk, [this](ssh_session session, QString* taskError) -> bool {
+            auto* sftp = sftp_new(session);
             if (!sftp || sftp_init(sftp) != SSH_OK) {
                 if (sftp) {
                     sftp_free(sftp);
                 }
                 *taskError =
-                    tr("%1 does not offer SFTP: %2").arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
+                    tr("%1 does not offer SFTP: %2").arg(d->ssh.host(), QString::fromUtf8(ssh_get_error(session)));
                 return false;
             }
             d->sftp = sftp;
@@ -547,8 +271,7 @@ bool SftpConnection::open(QWidget* parent,
                 d->path = realPath.get();
             }
             return true;
-        },
-        error);
+        });
 }
 
 QString SftpConnection::sftpError(const QString& action) const
@@ -559,13 +282,13 @@ QString SftpConnection::sftpError(const QString& action) const
         reason = tr("There is no such file or folder.");
         break;
     case SSH_FX_PERMISSION_DENIED:
-        reason = tr("The user \"%1\" has no permission.").arg(QString::fromUtf8(d->user));
+        reason = tr("The user \"%1\" has no permission.").arg(QString::fromUtf8(d->ssh.user()));
         break;
     case SSH_FX_FAILURE:
         reason = tr("The server refused it. Its disk may be full, or it cannot replace a file in one step.");
         break;
     default:
-        reason = QString::fromUtf8(ssh_get_error(d->session));
+        reason = QString::fromUtf8(ssh_get_error(d->ssh.session()));
     }
     return QStringLiteral("%1 %2").arg(action, reason);
 }
@@ -573,7 +296,7 @@ QString SftpConnection::sftpError(const QString& action) const
 bool SftpConnection::fetch(const QString& localPath, QString* error)
 {
     d->fileMissing = false;
-    const auto action = tr("Could not download %1 from %2.").arg(QString::fromUtf8(d->path), d->host);
+    const auto action = tr("Could not download %1 from %2.").arg(QString::fromUtf8(d->path), d->ssh.host());
     const FilePtr remoteFile(sftp_open(d->sftp, d->path.constData(), O_RDONLY, 0));
     if (!remoteFile) {
         if (sftp_get_error(d->sftp) == SSH_FX_NO_SUCH_FILE) {
@@ -583,7 +306,7 @@ bool SftpConnection::fetch(const QString& localPath, QString* error)
         return false;
     }
     s_downloadCount.fetch_add(1, std::memory_order_relaxed);
-    const auto tooLarge = tr("The database on %1 is larger than 1 GiB.").arg(d->host);
+    const auto tooLarge = tr("The database on %1 is larger than 1 GiB.").arg(d->ssh.host());
     const AttributesPtr attributes(sftp_fstat(remoteFile.get()));
     if (attributes && (attributes->flags & SSH_FILEXFER_ATTR_SIZE) && attributes->size > MaxDatabaseSize) {
         *error = tooLarge;
@@ -598,7 +321,7 @@ bool SftpConnection::fetch(const QString& localPath, QString* error)
     QByteArray buffer(BufferSize, Qt::Uninitialized);
     ssize_t size = 0;
     while ((size = sftp_read(remoteFile.get(), buffer.data(), buffer.size())) > 0) {
-        ++d->progress;
+        d->ssh.noteProgress();
         if (localFile.write(buffer.constData(), size) != size) {
             *error = QStringLiteral("%1 %2").arg(action, localFile.errorString());
             return false;
@@ -618,7 +341,7 @@ bool SftpConnection::fetch(const QString& localPath, QString* error)
         return false;
     }
     if (localFile.size() == 0) {
-        *error = tr("The database on %1 is empty.").arg(d->host);
+        *error = tr("The database on %1 is empty.").arg(d->ssh.host());
         return false;
     }
     return true;
@@ -626,14 +349,15 @@ bool SftpConnection::fetch(const QString& localPath, QString* error)
 
 bool SftpConnection::download(const QString& localPath, QString* error)
 {
-    return run([&](QString* taskError) { return fetch(localPath, taskError); }, error);
+    return d->ssh.run(
+        [&](QString* taskError) { return fetch(localPath, taskError); }, error, [this] { return d->sftp != nullptr; });
 }
 
 bool SftpConnection::upload(const QString& localPath, const QByteArray& remotePath, QString* error)
 {
     const auto action =
         tr("Could not write to the folder of %1 on %2. A sync creates, renames and deletes files there.")
-            .arg(QString::fromUtf8(d->path), d->host);
+            .arg(QString::fromUtf8(d->path), d->ssh.host());
     QFile localFile(localPath);
     if (!localFile.open(QIODevice::ReadOnly)) {
         *error = localFile.errorString();
@@ -657,7 +381,7 @@ bool SftpConnection::upload(const QString& localPath, const QByteArray& remotePa
                 return false;
             }
             written += size;
-            ++d->progress;
+            d->ssh.noteProgress();
         }
     }
     // The new file has to be on the disk of the server before it replaces the old one
@@ -674,7 +398,7 @@ bool SftpConnection::upload(const QString& localPath, const QByteArray& remotePa
         // Some servers don't support permissions. The upload itself is fine.
         sftp_chmod(d->sftp, remotePath.constData(), attributes->permissions & 0777);
     }
-    ++d->progress;
+    d->ssh.noteProgress();
     return true;
 }
 
@@ -700,7 +424,7 @@ void SftpConnection::removeOldUploads(const QByteArray& uploadPath)
         if (!file) {
             break;
         }
-        ++d->progress;
+        d->ssh.noteProgress();
         if (file->type == SSH_FILEXFER_TYPE_REGULAR && isUploadName(file->name, databaseName)
             && (file->flags & SSH_FILEXFER_ATTR_ACMODTIME) && file->mtime < upload->mtime
             && upload->mtime - file->mtime > MinimumAge) {
@@ -709,7 +433,7 @@ void SftpConnection::removeOldUploads(const QByteArray& uploadPath)
     }
     for (const auto& path : oldUploads) {
         sftp_unlink(d->sftp, path.constData());
-        ++d->progress;
+        d->ssh.noteProgress();
     }
 }
 
@@ -719,7 +443,7 @@ SftpConnection::ReplaceResult SftpConnection::replace(const QString& localPath,
                                                       QString* error)
 {
     auto result = ReplaceResult::Failed;
-    run(
+    d->ssh.run(
         [&](QString* taskError) {
             const auto uploadPath = newUploadPath(d->path);
             bool uploaded = upload(localPath, uploadPath, taskError);
@@ -747,7 +471,8 @@ SftpConnection::ReplaceResult SftpConnection::replace(const QString& localPath,
             const AttributesPtr uploadedAttr(sftp_stat(d->sftp, uploadPath.constData()));
             // libssh replaces the old file in one step if the server can, and fails without a change if it cannot
             if (sftp_rename(d->sftp, uploadPath.constData(), d->path.constData()) != SSH_NO_ERROR) {
-                *taskError = sftpError(tr("Could not replace %1 on %2.").arg(QString::fromUtf8(d->path), d->host));
+                *taskError =
+                    sftpError(tr("Could not replace %1 on %2.").arg(QString::fromUtf8(d->path), d->ssh.host()));
                 sftp_unlink(d->sftp, uploadPath.constData());
                 return false;
             }
@@ -755,6 +480,7 @@ SftpConnection::ReplaceResult SftpConnection::replace(const QString& localPath,
             result = ReplaceResult::Replaced;
             return true;
         },
-        error);
+        error,
+        [this] { return d->sftp != nullptr; });
     return result;
 }

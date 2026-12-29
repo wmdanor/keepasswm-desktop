@@ -122,6 +122,10 @@ add_unit_test(NAME testsharedmergecases SOURCES TestSharedMergeCases.cpp
         LIBS testsupport ${TEST_LIBRARIES})
 target_compile_definitions(testsharedmergecases PRIVATE KEEPASSWM_CORE_CASES_DIR="${KEEPASSWM_CORE_CASES_DIR}")
 
+add_unit_test(NAME testsyncprotocol SOURCES TestSyncProtocol.cpp
+        LIBS testsupport ${TEST_LIBRARIES})
+target_compile_definitions(testsyncprotocol PRIVATE KEEPASSWM_CORE_SYNC_CASES_DIR="${KEEPASSWM_CORE_SYNC_CASES_DIR}")
+
 add_unit_test(NAME testmergedifferential SOURCES TestMergeDifferential.cpp
         LIBS testsupport ${TEST_LIBRARIES})
 

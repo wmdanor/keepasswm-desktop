@@ -67,6 +67,7 @@
 #include "gui/DatabaseWidget.h"
 #endif
 #ifdef KPXC_FEATURE_SSHAGENT
+#include "gui/remote/SyncServerSubscriber.h"
 #include "sshagent/KeeAgentSettings.h"
 #include "sshagent/OpenSSHKey.h"
 #include "sshagent/SSHAgent.h"
@@ -1112,6 +1113,71 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_wakeWatchTimer.setInterval(WakeWatchIntervalMs);
     connect(&m_wakeWatchTimer, &QTimer::timeout, this, &ModernWindow::checkWakeSleepGap);
 
+#ifdef KPXC_FEATURE_SSHAGENT
+    m_syncServerSubscriber = std::make_unique<SyncServerSubscriber>(this);
+    connect(m_syncServerSubscriber.get(), &SyncServerSubscriber::subscribed, this, [this](const QString& profileName) {
+        if (m_locking || !m_session.isUnlocked() || m_autoSync != AutoSync::On || profileName != m_mainSyncTarget) {
+            return;
+        }
+        m_autoSyncPolicyState.pushSubscribed = true;
+        if (!isLocalSyncDirty(m_mainSyncTarget) && !m_autoSyncPolicyState.deferredWhileBusy) {
+            m_autoSyncTimer.stop();
+        }
+        updateSyncUi();
+    });
+    connect(m_syncServerSubscriber.get(),
+            &SyncServerSubscriber::remoteVaultChanged,
+            this,
+            [this](const QString& profileName, const QString& newServerSha256Hex) {
+                if (m_locking || !m_session.isUnlocked() || m_autoSync != AutoSync::On
+                    || profileName != m_mainSyncTarget) {
+                    return;
+                }
+                if (!newServerSha256Hex.isEmpty()) {
+                    m_observedServerSha256.insert(profileName, newServerSha256Hex);
+                    const QString lastSyncedSha = m_syncRecord.profiles.value(profileName).serverFileSha256;
+                    if (newServerSha256Hex == lastSyncedSha && !isLocalSyncDirty(profileName)) {
+                        return;
+                    }
+                }
+                scheduleAutoSync(0, /*replaceExisting=*/true);
+            });
+    connect(m_syncServerSubscriber.get(),
+            &SyncServerSubscriber::reconnecting,
+            this,
+            [this](const QString& profileName, int /*delayMs*/, const QString& /*errorMessage*/) {
+                if (profileName == m_mainSyncTarget) {
+                    m_autoSyncPolicyState.pushSubscribed = false;
+                }
+            });
+    connect(m_syncServerSubscriber.get(),
+            &SyncServerSubscriber::halted,
+            this,
+            [this](const QString& profileName, SyncServerSubscriber::HaltReason reason, const QString& errorMessage) {
+                if (m_locking || !m_session.isUnlocked() || m_autoSync != AutoSync::On
+                    || profileName != m_mainSyncTarget) {
+                    return;
+                }
+                m_autoSyncPolicyState.pushSubscribed = false;
+                m_lastSyncError = errorMessage;
+                m_lastSyncErrorProfile = profileName;
+                switch (reason) {
+                case SyncServerSubscriber::HaltReason::AuthFailed:
+                    m_lastSyncProblem = ClassicBridge::SyncProblem::AuthFailed;
+                    break;
+                case SyncServerSubscriber::HaltReason::NeedsConfirmation:
+                    m_lastSyncProblem = ClassicBridge::SyncProblem::NeedsUser;
+                    break;
+                case SyncServerSubscriber::HaltReason::HostKeyMismatch:
+                case SyncServerSubscriber::HaltReason::InvalidConfig:
+                case SyncServerSubscriber::HaltReason::None:
+                    m_lastSyncProblem = ClassicBridge::SyncProblem::None;
+                    break;
+                }
+                updateSyncUi();
+            });
+#endif
+
     // Not every system reports this. Then the next attempt finds the server.
     if (QNetworkInformation::loadBackendByFeatures(QNetworkInformation::Feature::Reachability)) {
         connect(QNetworkInformation::instance(),
@@ -1120,6 +1186,11 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
                 [this](QNetworkInformation::Reachability reachability) {
                     if (reachability >= QNetworkInformation::Reachability::Local && m_autoSync == AutoSync::On
                         && m_session.isUnlocked() && !m_locking) {
+#ifdef KPXC_FEATURE_SSHAGENT
+                        if (m_syncServerSubscriber) {
+                            m_syncServerSubscriber->resetBackoffAndReconnect();
+                        }
+#endif
                         if (m_syncing) {
                             if (!m_pendingWakeEvent) {
                                 m_pendingWakeEvent = ContinuousSyncPolicy::TriggerEvent::NetworkOnline;
@@ -1426,6 +1497,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 
 ModernWindow::~ModernWindow()
 {
+    stopSyncServerSubscriber();
     closeQuickUnlockDialog();
 #ifdef KPXC_FEATURE_BROWSER
     if (m_frontendHost) {
@@ -4257,6 +4329,7 @@ bool ModernWindow::unlockWithCredentials(const QString& password,
 void ModernWindow::lock()
 {
     QScopedValueRollback<bool> lockingGuard(m_locking, true);
+    stopSyncServerSubscriber();
     m_externalMutationTimer.stop();
     m_searchDebounceTimer.stop();
     m_syncAgeTimer.stop();
@@ -4324,6 +4397,7 @@ void ModernWindow::lock()
 void ModernWindow::closeCurrentDatabase()
 {
     QScopedValueRollback<bool> lockingGuard(m_locking, true);
+    stopSyncServerSubscriber();
     m_password->clear();
     clipboard()->clearCopiedText();
     m_externalMutationTimer.stop();
@@ -4764,6 +4838,11 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     // Another target may have been synced, or the sync may have brought other settings for the main one
     updateSyncTargets();
     if (m_autoSync == AutoSync::On && targetProfile == m_mainSyncTarget && !result.canceled) {
+#ifdef KPXC_FEATURE_SSHAGENT
+        if (result.success && m_syncServerSubscriber) {
+            m_syncServerSubscriber->resetBackoffAndReconnect();
+        }
+#endif
         const auto decision = ContinuousSyncPolicy::onCheckFinished(m_autoSyncPolicyState,
                                                                     mainSyncTargetKind(),
                                                                     toPolicyOutcome(result),
@@ -4773,16 +4852,20 @@ void ModernWindow::syncWithRemote(const QString& profileName)
                                                                     m_autoSyncPolicyConfig);
         applyAutoSyncDecision(decision, /*replaceExisting=*/true);
     } else if (m_autoSync == AutoSync::On) {
+        const auto mainKind = mainSyncTargetKind();
         if (result.problem == ClassicBridge::SyncProblem::ConcurrentChange
             && !m_autoSyncPolicyState.hasRefusedOrUserError && m_autoSyncPolicyState.unreachableFailures == 0) {
             scheduleAutoSync(clampAutoSyncDelayMs(m_autoSyncPolicyConfig.concurrentChangeRetryMs));
-        } else if (!m_autoSyncTimer.isActive()) {
-            const bool isSftp = (mainSyncTargetKind() == ContinuousSyncPolicy::TargetKind::Sftp);
+        } else if (!m_autoSyncTimer.isActive()
+                   && !(mainKind == ContinuousSyncPolicy::TargetKind::KeepasswmServer
+                        && m_autoSyncPolicyState.pushSubscribed)) {
+            const bool isSftp = (mainKind == ContinuousSyncPolicy::TargetKind::Sftp);
+            const bool isKeepasswmServer = (mainKind == ContinuousSyncPolicy::TargetKind::KeepasswmServer);
             const qint64 fallbackDelay =
                 (m_autoSyncPolicyState.hasRefusedOrUserError || (isSftp && !m_autoSyncPolicyState.lastRemoteStat.valid))
                     ? m_autoSyncPolicyConfig.fullCheckIntervalMs
-                    : (isSftp ? m_autoSyncPolicyConfig.lightCheckIntervalMs
-                              : m_autoSyncPolicyConfig.customCommandIntervalMs);
+                    : ((isSftp || isKeepasswmServer) ? m_autoSyncPolicyConfig.lightCheckIntervalMs
+                                                     : m_autoSyncPolicyConfig.customCommandIntervalMs);
             scheduleAutoSync(clampAutoSyncDelayMs(fallbackDelay));
         }
     }
@@ -4810,6 +4893,11 @@ void ModernWindow::recordSync(const QString& profileName,
 
     if (!result.serverSha256.isEmpty()) {
         m_observedServerSha256.insert(profileName, result.serverSha256);
+#ifdef KPXC_FEATURE_SSHAGENT
+        if (m_syncServerSubscriber && profileName == m_mainSyncTarget) {
+            m_syncServerSubscriber->updateKnownServerSha256(result.serverSha256);
+        }
+#endif
     } else {
         m_observedServerSha256.remove(profileName);
     }
@@ -4860,12 +4948,14 @@ void ModernWindow::updateSyncTargets()
     m_remoteSyncProfiles.clear();
     m_remoteSyncCanDownload.clear();
     m_remoteSyncIsSftp.clear();
+    m_remoteSyncTransport.clear();
     m_remoteSyncApprovals.clear();
     m_remoteSyncProfiles.reserve(targets.size());
     for (const auto& target : targets) {
         m_remoteSyncProfiles.append(target.name);
         m_remoteSyncCanDownload.insert(target.name, target.canDownload);
         m_remoteSyncIsSftp.insert(target.name, target.useSftp);
+        m_remoteSyncTransport.insert(target.name, target.transport);
         m_remoteSyncApprovals.insert(target.name, target.approval);
         if (!target.canDownload) {
             m_observedServerSha256.remove(target.name);
@@ -4907,6 +4997,7 @@ void ModernWindow::updateSyncTargets()
         m_autoSyncTimer.stop();
         m_wakeWatchTimer.stop();
     }
+    syncServerSubscriberState();
 }
 
 QString ModernWindow::displayedSyncTarget() const
@@ -4972,6 +5063,9 @@ QString ModernWindow::remoteSyncNote(const QString& profileName, const RemoteSyn
         return tr("This target only uploads.");
     }
     if (m_autoSync == AutoSync::On && profileName == m_mainSyncTarget) {
+        if (m_remoteSyncTransport.value(profileName) == RemoteTransport::KeepasswmServer) {
+            return tr("Syncs automatically with live server push while unlocked.");
+        }
         return tr("Syncs automatically while unlocked.");
     }
     if (m_autoSync == AutoSync::Paused && (profileName == m_mainSyncTarget || m_mainSyncTarget.isEmpty())) {
@@ -5002,8 +5096,15 @@ void ModernWindow::clearSyncRuntimeState()
 
 ContinuousSyncPolicy::TargetKind ModernWindow::mainSyncTargetKind() const
 {
-    return m_remoteSyncIsSftp.value(m_mainSyncTarget, false) ? ContinuousSyncPolicy::TargetKind::Sftp
-                                                             : ContinuousSyncPolicy::TargetKind::CustomCommand;
+    switch (m_remoteSyncTransport.value(m_mainSyncTarget, RemoteTransport::CustomCommand)) {
+    case RemoteTransport::KeepasswmServer:
+        return ContinuousSyncPolicy::TargetKind::KeepasswmServer;
+    case RemoteTransport::Sftp:
+        return ContinuousSyncPolicy::TargetKind::Sftp;
+    case RemoteTransport::CustomCommand:
+        return ContinuousSyncPolicy::TargetKind::CustomCommand;
+    }
+    return ContinuousSyncPolicy::TargetKind::CustomCommand;
 }
 
 bool ModernWindow::isLocalSyncDirty(const QString& profileName) const
@@ -5095,6 +5196,11 @@ void ModernWindow::handleSystemWake()
     if (m_locking || m_autoSync != AutoSync::On || !m_session.isUnlocked()) {
         return;
     }
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (m_syncServerSubscriber) {
+        m_syncServerSubscriber->resetBackoffAndReconnect();
+    }
+#endif
     if (m_syncing) {
         m_pendingWakeEvent = ContinuousSyncPolicy::TriggerEvent::SystemWake;
         return;
@@ -5406,9 +5512,11 @@ void ModernWindow::mergeFromDatabase()
 void ModernWindow::refreshRemoteSyncContext()
 {
     if (!m_session.isUnlocked()) {
+        stopSyncServerSubscriber();
         m_remoteSyncProfiles.clear();
         m_remoteSyncCanDownload.clear();
         m_remoteSyncIsSftp.clear();
+        m_remoteSyncTransport.clear();
         m_remoteSyncApprovals.clear();
         m_syncRecord = {};
         m_syncContextDbKey.clear();
@@ -5424,6 +5532,7 @@ void ModernWindow::refreshRemoteSyncContext()
 
     const QString dbKey = RemoteSyncState::normalizeDatabaseKey(m_session.filePath());
     if (dbKey != m_syncContextDbKey) {
+        stopSyncServerSubscriber();
         clearSyncRuntimeState();
         m_syncContextDbKey = dbKey;
     }
@@ -5437,6 +5546,7 @@ void ModernWindow::refreshRemoteSyncContext()
                                                         isLocalSyncDirty(m_mainSyncTarget),
                                                         monotonicNowMs(),
                                                         m_autoSyncPolicyConfig));
+    syncServerSubscriberState();
     if (!m_remoteSyncProfiles.isEmpty()) {
         if (!m_syncAgeTimer.isActive()) {
             m_syncAgeTimer.start();
@@ -5445,6 +5555,44 @@ void ModernWindow::refreshRemoteSyncContext()
         m_syncAgeTimer.stop();
     }
     updateSyncUi();
+}
+
+void ModernWindow::stopSyncServerSubscriber()
+{
+    m_autoSyncPolicyState.pushSubscribed = false;
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (m_syncServerSubscriber) {
+        m_syncServerSubscriber->stop();
+    }
+#endif
+}
+
+void ModernWindow::syncServerSubscriberState()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (!m_syncServerSubscriber) {
+        return;
+    }
+    if (m_locking || !m_session.isUnlocked() || m_autoSync != AutoSync::On || m_mainSyncTarget.isEmpty()
+        || m_remoteSyncTransport.value(m_mainSyncTarget) != RemoteTransport::KeepasswmServer) {
+        stopSyncServerSubscriber();
+        return;
+    }
+    const auto db = m_session.legacyDatabase();
+    const auto params = ClassicBridge::remoteSyncTargetParams(db, m_mainSyncTarget);
+    if (!params || !params->usesKeepasswmServer()) {
+        stopSyncServerSubscriber();
+        return;
+    }
+    const QString approval = m_remoteSyncApprovals.value(m_mainSyncTarget);
+    const QString knownServerSha = m_syncRecord.profiles.value(m_mainSyncTarget).serverFileSha256;
+    const QString path = m_session.filePath();
+    m_syncServerSubscriber->start(*params, db, m_mainSyncTarget, approval, knownServerSha, [this, db, path] {
+        return !m_locking && m_session.isUnlocked() && m_autoSync == AutoSync::On && m_session.legacyDatabase() == db
+               && m_session.filePath() == path;
+    });
+    m_autoSyncPolicyState.pushSubscribed = m_syncServerSubscriber->isHealthy();
+#endif
 }
 
 void ModernWindow::refreshCurrentDbFileHash(bool allowAsync)

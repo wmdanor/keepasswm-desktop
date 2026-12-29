@@ -18,6 +18,10 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/..)
 add_unit_test(NAME testgui SOURCES TestGui.cpp ../util/TemporaryFile.cpp ../mock/MockRemoteProcess.cpp LIBS ${TEST_LIBRARIES})
 add_unit_test(NAME testguimodern SOURCES TestModernGui.cpp ../util/TemporaryFile.cpp
         LIBS keepassxc_gui_2 testsupport ${TEST_LIBRARIES})
+if(KPXC_FEATURE_SSHAGENT AND UNIX)
+    add_unit_test(NAME testguisyncserver SOURCES ../TestSyncServerIntegration.cpp ../util/TemporaryFile.cpp
+            LIBS keepassxc_gui_2 testsupport ${TEST_LIBRARIES})
+endif()
 if(KPXC_FEATURE_BROWSER)
     add_unit_test(NAME testguimodernrealapp SOURCES TestModernRealApp.cpp
             LIBS browser ${TEST_LIBRARIES})

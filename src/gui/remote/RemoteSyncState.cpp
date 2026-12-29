@@ -202,11 +202,15 @@ namespace RemoteSyncState
         if (!db || !db->rootGroup()) {
             return {};
         }
+        const RemoteTransport transport = params.effectiveTransport();
+        const bool directSsh = transport != RemoteTransport::CustomCommand;
         QJsonObject object;
         // Only known to someone who can open the database, so the stored value does not help to guess the settings
         object["database"] = db->rootGroup()->uuid().toString(QUuid::WithoutBraces);
-        object["useSftp"] = params.useSftp;
-        if (params.useSftp) {
+        object["useSftp"] = directSsh;
+        if (directSsh) {
+            object["protocol"] = (transport == RemoteTransport::KeepasswmServer) ? QStringLiteral("kpwm-sync-v1")
+                                                                                 : QStringLiteral("sftp");
             object["host"] = params.sftpHost;
             object["port"] = params.sftpPort;
             object["user"] = params.sftpUser;

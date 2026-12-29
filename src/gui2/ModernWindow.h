@@ -76,11 +76,15 @@ class QVBoxLayout;
 class QTreeWidget;
 class QTreeWidgetItem;
 class QuickUnlockDialog;
+#ifdef KPXC_FEATURE_SSHAGENT
+class SyncServerSubscriber;
+#endif
 
 class ModernWindow : public QMainWindow
 {
     Q_OBJECT
     friend class TestModernGui;
+    friend class TestSyncServerIntegration;
 
 public:
     explicit ModernWindow(bool allowScreenCapture);
@@ -224,6 +228,8 @@ private:
     bool isUserOccupied() const;
     void mergeFromDatabase();
     void refreshRemoteSyncContext();
+    void syncServerSubscriberState();
+    void stopSyncServerSubscriber();
     void refreshCurrentDbFileHash(bool allowAsync = true);
     Q_INVOKABLE void updateSyncUi();
     void showSyncBanner(const QString& state,
@@ -478,6 +484,7 @@ private:
     QStringList m_remoteSyncProfiles;
     QMap<QString, bool> m_remoteSyncCanDownload;
     QMap<QString, bool> m_remoteSyncIsSftp;
+    QMap<QString, RemoteTransport> m_remoteSyncTransport;
     QMap<QString, QString> m_remoteSyncApprovals;
     RemoteSyncState::DatabaseRecord m_syncRecord;
     QString m_syncContextDbKey;
@@ -522,6 +529,9 @@ private:
     QTimer m_autoSyncTimer;
     QTimer m_syncBannerTimer;
     int m_syncBannerAutoHideMs = 0;
+#ifdef KPXC_FEATURE_SSHAGENT
+    std::unique_ptr<SyncServerSubscriber> m_syncServerSubscriber;
+#endif
 
     QPushButton* m_syncButton = nullptr;
     QMenu* m_syncMenu = nullptr;
