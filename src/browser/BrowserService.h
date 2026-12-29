@@ -81,21 +81,26 @@ public:
     QString getKey(const QString& id);
     QString storeKey(const QString& key);
     QString getDatabaseHash(bool legacy = false);
+    static QString databaseHash(const QSharedPointer<Database>& db, bool legacy = false);
+    static bool verifyDatabaseAssociation(const QSharedPointer<Database>& db, const QString& id, const QString& key);
+    static bool isDatabaseAuthorized(const QSharedPointer<Database>& db, const StringPairList& authorizedKeys);
+    static bool isEntryVisibleToBrowser(const Entry* entry);
 
     bool isDatabaseOpened() const;
     bool openDatabase(bool triggerUnlock);
     void lockDatabase();
 
-    QJsonObject getDatabaseGroups();
-    QJsonArray getDatabaseEntries();
+    QJsonObject getDatabaseGroups(const StringPairList* authorizedKeys = nullptr);
+    QJsonArray getDatabaseEntries(const StringPairList* authorizedKeys = nullptr);
     QJsonObject createNewGroup(const QString& groupName,
                                const QSharedPointer<Database>& selectedDb = {},
-                               bool isPasskeysGroup = false);
-    QString getCurrentTotp(const QString& uuid);
+                               bool isPasskeysGroup = false,
+                               const StringPairList* authorizedKeys = nullptr);
+    QString getCurrentTotp(const QString& uuid, const StringPairList* authorizedKeys = nullptr);
     void showPasswordGenerator(const KeyPairMessage& keyPairMessage);
     bool isPasswordGeneratorRequested() const;
     QSharedPointer<Database> getDatabase(const QUuid& rootGroupUuid = {});
-    QSharedPointer<Database> selectedDatabase();
+    QSharedPointer<Database> selectedDatabase(const StringPairList* authorizedKeys = nullptr);
     QList<QSharedPointer<Database>> getOpenDatabases();
 
     QJsonObject showPasskeysRegisterPrompt(const QJsonObject& publicKeyOptions,
@@ -126,10 +131,13 @@ public:
                   const QString& group,
                   const QString& groupUuid,
                   const bool downloadFavicon,
-                  const QSharedPointer<Database>& selectedDb = {});
-    bool updateEntry(const EntryParameters& entryParameters, const QString& uuid);
-    bool deleteEntry(const QString& uuid);
-    bool openEntry(const QString& uuid);
+                  const QSharedPointer<Database>& selectedDb = {},
+                  const StringPairList* authorizedKeys = nullptr);
+    bool updateEntry(const EntryParameters& entryParameters,
+                     const QString& uuid,
+                     const StringPairList* authorizedKeys = nullptr);
+    bool deleteEntry(const QString& uuid, const StringPairList* authorizedKeys = nullptr);
+    bool openEntry(const QString& uuid, const StringPairList* authorizedKeys = nullptr);
     void removePluginData(Entry* entry) const;
     QString listedUrl(const Entry* entry) const;
     QJsonArray findEntries(const EntryParameters& entryParameters, const StringPairList& keyList, bool* entriesFound);
@@ -229,6 +237,7 @@ private:
     void hideWindow() const;
     void raiseWindow(const bool force = false);
     void updateWindowState();
+    void clearClientAssociations();
 
     QPointer<BrowserHost> m_browserHost;
     QHash<QString, QSharedPointer<BrowserAction>> m_browserClients;

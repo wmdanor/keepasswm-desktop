@@ -226,78 +226,89 @@ BrowserHost::parseSocketData(const QByteArray& socketData, const int socketDesc,
 // Coalesced messages rely entirely on that message format.
 QJsonObject BrowserHost::parseMessage(const QByteArray& socketData, const int socketDesc, const qsizetype maxLength)
 {
-    if (socketData.isEmpty()) {
+    if (socketData.isEmpty() || maxLength <= 0) {
         return {};
     }
 
     // Ignore any garbage at the beginning and try to find the position where JSON data starts
     auto startPos = socketData.indexOf('{');
     if (startPos < 0) {
-        //  Allow -1 because message can be fragmented. Set startPos back to 0.
+        // Allow -1 because message can be fragmented. Set startPos back to 0.
         startPos = 0;
     }
 
-    const auto message = socketData.mid(startPos);
-    QJsonParseError error;
-    auto json = QJsonDocument::fromJson(message, &error);
-    if (json.isNull()) {
+    QByteArray message = socketData.mid(startPos);
+    bool combinedWithBuffer = false;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (message.size() > maxLength) {
+            qWarning() << "Fragmented message exceeded the maximum allowed length.";
+            m_messageBuffer.remove(socketDesc);
+            return {};
+        }
+
+        QJsonParseError error;
+        auto json = QJsonDocument::fromJson(message, &error);
+        if (!json.isNull()) {
+            m_messageBuffer.remove(socketDesc);
+            return json.object();
+        }
+
         qWarning() << "Failed to read proxy message: " << error.error << error.errorString();
 
-        // First fragmented message is of these errors. Partial message must be stored to a temporary buffer.
-        if (error.error == QJsonParseError::UnterminatedObject || error.error == QJsonParseError::UnterminatedArray
-            || error.error == QJsonParseError::UnterminatedString) {
+        // First fragmented message (or still-incomplete combined buffer): store partial object up to maxLength
+        // only when truncation happens at the end of the buffer (not a syntax error mid-payload).
+        if ((error.error == QJsonParseError::UnterminatedObject || error.error == QJsonParseError::UnterminatedArray
+             || error.error == QJsonParseError::UnterminatedString)
+            && error.offset >= message.size() && message.startsWith('{')) {
             m_messageBuffer.insert(socketDesc, message);
             return {};
         }
 
-        // Nth fragmented message can be an illegal value or illegal number
-        if (error.error == QJsonParseError::IllegalValue || error.error == QJsonParseError::IllegalNumber) {
-            return parseFragmentedMessage(message, socketDesc, maxLength);
-        }
-
-        // This error can happen with two different scenarios:
-        // 1. Identifies a non-fragmented message with garbage at the end.
-        // 2. Identifies a fragmented message and passes it forward.
+        // Handle non-fragmented object followed by trailing garbage.
         if (error.error == QJsonParseError::GarbageAtEnd && error.offset > 0) {
-            // Parse message before the error offset and parse the JSON again
             const auto parsedMessage = message.left(error.offset);
             if (parsedMessage.startsWith('{')) {
-                json = QJsonDocument::fromJson(parsedMessage, &error);
-                if (!json.isNull() && error.error == QJsonParseError::NoError) {
+                QJsonParseError trimError;
+                json = QJsonDocument::fromJson(parsedMessage, &trimError);
+                if (!json.isNull() && trimError.error == QJsonParseError::NoError) {
                     m_messageBuffer.remove(socketDesc);
                     return json.object();
                 }
-            } else {
-                return parseFragmentedMessage(message, socketDesc, maxLength);
             }
         }
-    } else {
-        m_messageBuffer.remove(socketDesc);
-        return json.object();
+
+        // Combine with a previously buffered fragment at most once, consuming it to prevent unbounded recursion.
+        if (combinedWithBuffer) {
+            m_messageBuffer.remove(socketDesc);
+            return {};
+        }
+
+        const bool canCombine =
+            error.error == QJsonParseError::IllegalValue || error.error == QJsonParseError::IllegalNumber
+            || error.error == QJsonParseError::GarbageAtEnd || error.error == QJsonParseError::UnterminatedObject
+            || error.error == QJsonParseError::UnterminatedArray || error.error == QJsonParseError::UnterminatedString;
+        if (!canCombine) {
+            m_messageBuffer.remove(socketDesc);
+            return {};
+        }
+
+        QByteArray previousBuffer = m_messageBuffer.take(socketDesc);
+        if (previousBuffer.isEmpty()) {
+            return {};
+        }
+
+        if (previousBuffer.size() > maxLength - message.size()) {
+            qWarning() << "Combined fragmented messages exceeded the maximum allowed length.";
+            return {};
+        }
+
+        previousBuffer.append(message);
+        message = std::move(previousBuffer);
+        combinedWithBuffer = true;
     }
 
     return {};
-}
-
-// Returns the previous message(s) from the buffer, combines them with the current one, and parses again
-QJsonObject
-BrowserHost::parseFragmentedMessage(const QByteArray& message, const int socketDesc, const qsizetype maxLength)
-{
-    auto currentBuffer = m_messageBuffer.value(socketDesc);
-    if (currentBuffer.length() == 0) {
-        qWarning() << "Previous buffer not found.";
-        m_messageBuffer.remove(socketDesc);
-        return {};
-    }
-
-    if (currentBuffer.length() + message.length() > maxLength) {
-        qWarning() << "Combined fragmented messages exceeded the maximum allowed length.";
-        m_messageBuffer.remove(socketDesc);
-        return {};
-    }
-
-    currentBuffer.append(message);
-    return parseMessage(currentBuffer, socketDesc, maxLength);
 }
 
 void BrowserHost::proxyDisconnected()
