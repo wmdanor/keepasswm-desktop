@@ -1225,6 +1225,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
                const QString& search,
                std::function<void(const QPair<Entry*, QString>&, bool)> onMatchActivated) -> QDialog* {
         auto* dialog = new AutoTypeQuickDialog();
+        dialog->setTransientOwner(this);
         connect(this, &ModernWindow::vaultLocking, dialog, &AutoTypeQuickDialog::abortOnLock);
         dialog->setMatches(matches, dbs, lastMatch, windowTitle, search, std::move(onMatchActivated));
         return dialog;
@@ -2244,7 +2245,6 @@ void ModernWindow::showQuickUnlockDialog(const QString& subtitle)
     }
 
     YubiKey::KeyMap keys;
-    std::optional<YubiKeySlot> selectedSlot = m_rememberedYubiKeySlot;
     if (m_hardwareKeyCombo) {
         for (int i = 0; i < m_hardwareKeyCombo->count(); ++i) {
             const auto data = m_hardwareKeyCombo->itemData(i);
@@ -2252,11 +2252,18 @@ void ModernWindow::showQuickUnlockDialog(const QString& subtitle)
                 keys.insert(data.value<YubiKeySlot>(), m_hardwareKeyCombo->itemText(i));
             }
         }
-        if (m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
-            selectedSlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
-        }
     }
     const bool useHardwareKey = m_useHardwareKey && m_useHardwareKey->isChecked();
+    std::optional<YubiKeySlot> selectedSlot;
+    if (useHardwareKey) {
+        if (m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
+            selectedSlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
+        } else {
+            selectedSlot = desiredHardwareKeySlot();
+        }
+    } else if (keys.isEmpty()) {
+        selectedSlot = desiredHardwareKeySlot();
+    }
 
     auto* dlg = new QuickUnlockDialog(m_allowScreenCapture);
     m_quickUnlockDialog = dlg;
@@ -3285,10 +3292,23 @@ QWidget* ModernWindow::createUnlockPage()
         }
     });
     connect(m_useHardwareKey, &QCheckBox::toggled, this, [this](bool checked) {
+        m_hardwareKeyUserOverride = true;
         const bool hasValidKey = m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>();
+        if (checked && hasValidKey) {
+            m_overrideYubiKeySlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
+        } else {
+            m_overrideYubiKeySlot.reset();
+        }
         if (m_hardwareKeyCombo) {
             m_hardwareKeyCombo->setEnabled(checked && hasValidKey && !m_path.isEmpty() && !m_session.isUnlocked()
                                            && !m_unlocking);
+        }
+    });
+    connect(m_hardwareKeyCombo, &QComboBox::currentIndexChanged, this, [this] {
+        if (m_useHardwareKey && m_useHardwareKey->isChecked() && m_hardwareKeyCombo
+            && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
+            m_hardwareKeyUserOverride = true;
+            m_overrideYubiKeySlot = m_hardwareKeyCombo->currentData().value<YubiKeySlot>();
         }
     });
     connect(m_refreshHardwareKeys, &QPushButton::clicked, this, &ModernWindow::pollHardwareKeys);
@@ -3887,16 +3907,26 @@ void ModernWindow::pollHardwareKeys()
     QTimer::singleShot(0, this, [] { YubiKey::instance()->findValidKeysAsync(); });
 }
 
+std::optional<YubiKeySlot> ModernWindow::desiredHardwareKeySlot() const
+{
+    return m_hardwareKeyUserOverride ? m_overrideYubiKeySlot : m_rememberedYubiKeySlot;
+}
+
 void ModernWindow::onHardwareKeysDetected(bool found)
 {
     m_pollingHardwareKeys = false;
     if (m_refreshHardwareKeys) {
         m_refreshHardwareKeys->setEnabled(!m_unlocking);
     }
+    applyDetectedHardwareKeys(found ? YubiKey::instance()->foundKeys() : YubiKey::KeyMap{});
+}
+
+void ModernWindow::applyDetectedHardwareKeys(const YubiKey::KeyMap& keys)
+{
+    const auto targetSlot = desiredHardwareKeySlot();
     if (!m_useHardwareKey || !m_hardwareKeyCombo) {
         if (m_quickUnlockDialog) {
-            m_quickUnlockDialog->setHardwareKeys(found ? YubiKey::instance()->foundKeys() : YubiKey::KeyMap{},
-                                                 m_rememberedYubiKeySlot);
+            m_quickUnlockDialog->setHardwareKeys(keys, targetSlot);
         }
         return;
     }
@@ -3905,47 +3935,34 @@ void ModernWindow::onHardwareKeysDetected(bool found)
     const QSignalBlocker checkBlock(m_useHardwareKey);
     m_hardwareKeyCombo->clear();
 
-    if (!found) {
+    if (keys.isEmpty()) {
         m_hardwareKeyCombo->addItem(tr("No hardware keys detected"));
         m_hardwareKeyCombo->setEnabled(false);
         m_useHardwareKey->setChecked(false);
         m_useHardwareKey->setEnabled(false);
         if (m_quickUnlockDialog) {
-            m_quickUnlockDialog->setHardwareKeys({}, m_rememberedYubiKeySlot);
+            m_quickUnlockDialog->setHardwareKeys({}, targetSlot);
         }
         return;
     }
 
-    const auto keys = YubiKey::instance()->foundKeys();
     int selectedIndex = 0;
-    bool matchedRemembered = false;
+    bool matchedTarget = false;
     for (auto it = keys.cbegin(); it != keys.cend(); ++it) {
         m_hardwareKeyCombo->addItem(it.value(), QVariant::fromValue(it.key()));
-        if (m_rememberedYubiKeySlot && *m_rememberedYubiKeySlot == it.key()) {
+        if (targetSlot && *targetSlot == it.key()) {
             selectedIndex = m_hardwareKeyCombo->count() - 1;
-            matchedRemembered = true;
+            matchedTarget = true;
         }
     }
 
-    const bool hasKeys = m_hardwareKeyCombo->count() > 0;
-    const bool allowSelect = hasKeys && !m_path.isEmpty() && !m_session.isUnlocked() && !m_unlocking;
-    if (!hasKeys) {
-        m_hardwareKeyCombo->addItem(tr("No hardware keys detected"));
-        m_useHardwareKey->setChecked(false);
-        m_useHardwareKey->setEnabled(false);
-        m_hardwareKeyCombo->setEnabled(false);
-        if (m_quickUnlockDialog) {
-            m_quickUnlockDialog->setHardwareKeys({}, m_rememberedYubiKeySlot);
-        }
-        return;
-    }
-
+    const bool allowSelect = !m_path.isEmpty() && !m_session.isUnlocked() && !m_unlocking;
     m_hardwareKeyCombo->setCurrentIndex(selectedIndex);
     m_useHardwareKey->setEnabled(allowSelect);
-    m_useHardwareKey->setChecked(allowSelect && matchedRemembered);
-    m_hardwareKeyCombo->setEnabled(allowSelect && matchedRemembered);
+    m_useHardwareKey->setChecked(allowSelect && matchedTarget);
+    m_hardwareKeyCombo->setEnabled(allowSelect && matchedTarget);
     if (m_quickUnlockDialog) {
-        m_quickUnlockDialog->setHardwareKeys(keys, m_rememberedYubiKeySlot);
+        m_quickUnlockDialog->setHardwareKeys(keys, targetSlot);
     }
 }
 
@@ -4087,6 +4104,8 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
 
     QString effectiveKeyFile = keyFile;
     m_rememberedYubiKeySlot.reset();
+    m_overrideYubiKeySlot.reset();
+    m_hardwareKeyUserOverride = false;
     if (config()->get(Config::RememberLastKeyFiles).toBool()) {
         const auto dbKey = QDir::toNativeSeparators(m_path);
         if (effectiveKeyFile.isEmpty()) {
@@ -4173,6 +4192,13 @@ bool ModernWindow::unlockWithCredentials(const QString& password,
     if (fromQuickDialog && m_keyFile) {
         m_keyFile->setText(keyFile);
     }
+    if (crKey) {
+        m_rememberedYubiKeySlot = crKey->slotData();
+    } else {
+        m_rememberedYubiKeySlot.reset();
+    }
+    m_overrideYubiKeySlot.reset();
+    m_hardwareKeyUserOverride = false;
     if (fromQuickDialog && m_quickUnlockDialog) {
         m_quickUnlockDialog->setBusy(false);
     }
@@ -4318,6 +4344,9 @@ void ModernWindow::closeCurrentDatabase()
     m_pendingGlobalAutoType = false;
     m_relockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    m_rememberedYubiKeySlot.reset();
+    m_overrideYubiKeySlot.reset();
+    m_hardwareKeyUserOverride = false;
     closeQuickUnlockDialog();
     AutoTypeQuickDialog::clearRecentState();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {

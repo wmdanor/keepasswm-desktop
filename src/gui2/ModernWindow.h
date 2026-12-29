@@ -113,6 +113,8 @@ private:
     void clearRecentDatabases();
     void pollHardwareKeys();
     void onHardwareKeysDetected(bool found);
+    void applyDetectedHardwareKeys(const YubiKey::KeyMap& keys);
+    std::optional<YubiKeySlot> desiredHardwareKeySlot() const;
     void setUnlockStatus(const QString& text, bool isError = false);
     void setUnlockBusy(bool busy);
     void buildSyncMenu();
@@ -392,6 +394,8 @@ private:
     bool m_allowScreenCapture = false;
     int m_trayIconAttempts = 0;
     std::optional<YubiKeySlot> m_rememberedYubiKeySlot;
+    std::optional<YubiKeySlot> m_overrideYubiKeySlot;
+    bool m_hardwareKeyUserOverride = false;
     QHash<QUuid, QPixmap> m_customIconCache;
     QHash<QString, QPixmap> m_resolvedIconCache;
     QString m_lastAppliedStylesheet;

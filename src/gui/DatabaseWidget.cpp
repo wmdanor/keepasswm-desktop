@@ -1576,7 +1576,9 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
             return false;
         }
     }
-    MergeShadowCheck::recordSyncResult(shadowResult);
+    if (MergeShadowCheck::shouldRecordSyncResult(shadowResult, !changeList.isEmpty())) {
+        MergeShadowCheck::recordSyncResult(shadowResult);
+    }
     return true;
 }
 

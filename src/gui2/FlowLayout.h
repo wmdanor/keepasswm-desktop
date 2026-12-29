@@ -33,11 +33,24 @@
 class FlowLayout final : public QLayout
 {
 public:
+    enum class SingleRowMode
+    {
+        LeftAligned,
+        StretchFirst,
+        RightAlignLast,
+    };
+
     explicit FlowLayout(int hSpacing = 6, int vSpacing = 6, QWidget* parent = nullptr)
         : QLayout(parent)
         , m_hSpace(hSpacing)
         , m_vSpace(vSpacing)
     {
+    }
+
+    void setSingleRowMode(SingleRowMode mode)
+    {
+        m_singleRowMode = mode;
+        invalidate();
     }
 
     ~FlowLayout() override
@@ -101,6 +114,9 @@ public:
     {
         QSize size;
         for (const auto* item : m_items) {
+            if (const auto* w = item->widget(); w && w->isHidden()) {
+                continue;
+            }
             size = size.expandedTo(item->minimumSize());
         }
         const auto margins = contentsMargins();
@@ -109,6 +125,13 @@ public:
     }
 
 private:
+    struct PlacedItem
+    {
+        QLayoutItem* item = nullptr;
+        QRect geom;
+        int row = 0;
+    };
+
     int doLayout(const QRect& rect, bool testOnly) const
     {
         int left = 0;
@@ -120,25 +143,68 @@ private:
         int x = effectiveRect.x();
         int y = effectiveRect.y();
         int lineHeight = 0;
+        int currentRow = 0;
+
+        QList<PlacedItem> placed;
+        QList<int> rowHeights;
+        if (!testOnly) {
+            placed.reserve(m_items.size());
+        }
 
         for (auto* item : m_items) {
             // Skip hidden children so invisible widgets do not occupy spacing slots
             if (auto* w = item->widget(); w && w->isHidden()) {
                 continue;
             }
-            const auto itemSize = item->sizeHint();
+            QSize itemSize = item->sizeHint();
+            if (effectiveRect.width() > 0 && itemSize.width() > effectiveRect.width()) {
+                itemSize.setWidth(std::max(item->minimumSize().width(), effectiveRect.width()));
+            }
             int nextX = x + itemSize.width() + m_hSpace;
-            if (nextX - m_hSpace > effectiveRect.right() && lineHeight > 0) {
+            if (nextX - m_hSpace > effectiveRect.right() + 1 && lineHeight > 0) {
+                rowHeights.append(lineHeight);
+                ++currentRow;
                 x = effectiveRect.x();
                 y += lineHeight + m_vSpace;
                 nextX = x + itemSize.width() + m_hSpace;
                 lineHeight = 0;
             }
             if (!testOnly) {
-                item->setGeometry(QRect(QPoint(x, y), itemSize));
+                placed.append({item, QRect(QPoint(x, y), itemSize), currentRow});
             }
             x = nextX;
             lineHeight = std::max(lineHeight, itemSize.height());
+        }
+
+        if (lineHeight > 0) {
+            rowHeights.append(lineHeight);
+        }
+
+        if (!testOnly && !placed.isEmpty()) {
+            const bool singleRow = (rowHeights.size() == 1);
+            if (singleRow && placed.size() >= 2) {
+                const int extra = effectiveRect.right() - placed.last().geom.right();
+                if (extra > 0) {
+                    if (m_singleRowMode == SingleRowMode::StretchFirst) {
+                        placed[0].geom.setWidth(placed[0].geom.width() + extra);
+                        for (int i = 1; i < placed.size(); ++i) {
+                            placed[i].geom.translate(extra, 0);
+                        }
+                    } else if (m_singleRowMode == SingleRowMode::RightAlignLast) {
+                        placed.last().geom.translate(extra, 0);
+                    }
+                }
+            } else if (!singleRow && m_singleRowMode == SingleRowMode::StretchFirst && placed.size() >= 2
+                       && placed[1].row > 0 && effectiveRect.width() > placed[0].geom.width()) {
+                placed[0].geom.setWidth(effectiveRect.width());
+            }
+
+            for (auto& entry : placed) {
+                const int rowH = rowHeights.value(entry.row, entry.geom.height());
+                const int dy = std::max(0, (rowH - entry.geom.height()) / 2);
+                entry.geom.translate(0, dy);
+                entry.item->setGeometry(entry.geom);
+            }
         }
         return y + lineHeight - rect.y() + bottom;
     }
@@ -146,6 +212,7 @@ private:
     QList<QLayoutItem*> m_items;
     int m_hSpace;
     int m_vSpace;
+    SingleRowMode m_singleRowMode = SingleRowMode::LeftAligned;
 };
 
 #endif // KEEPASSXC_GUI2_FLOWLAYOUT_H

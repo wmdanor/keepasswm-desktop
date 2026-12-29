@@ -981,7 +981,9 @@ namespace ClassicBridge
             }
             if (!remoteChanged || !canUpload) {
                 // The server already has everything, or this target only downloads
-                MergeShadowCheck::recordSyncResult(shadowResult);
+                if (MergeShadowCheck::shouldRecordSyncResult(shadowResult, localChanged || remoteChanged)) {
+                    MergeShadowCheck::recordSyncResult(shadowResult);
+                }
                 result.serverSha256 = downloadedSha256;
 #ifdef KPXC_FEATURE_SSHAGENT
                 if (sftp) {
@@ -1040,7 +1042,9 @@ namespace ClassicBridge
                 }
             }
             if (result.uploaded) {
-                MergeShadowCheck::recordSyncResult(shadowResult);
+                if (MergeShadowCheck::shouldRecordSyncResult(shadowResult, localChanged || remoteChanged)) {
+                    MergeShadowCheck::recordSyncResult(shadowResult);
+                }
                 collectSafeSyncChanges(remoteChanges,
                                        SyncChange::Direction::Pushed,
                                        groupUuids,

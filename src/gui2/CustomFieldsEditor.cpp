@@ -17,6 +17,7 @@
 
 #include "CustomFieldsEditor.h"
 
+#include "FlowLayout.h"
 #include "gui/Icons.h"
 #include "gui2/ModernTheme.h"
 
@@ -160,6 +161,7 @@ namespace
 
             m_name = new QLineEdit(field ? field->key : QString(), this);
             m_name->setObjectName(QStringLiteral("customFieldName"));
+            m_name->setMinimumWidth(60);
             m_name->setReadOnly(field && !field->canRename);
             form->addRow(makeLabel(CustomFieldsEditor::tr("Name"), this, QStringLiteral("fieldLabel")), m_name);
             if (m_name->isReadOnly()) {
@@ -185,10 +187,10 @@ namespace
             auto* multiHeaderLayout = new QHBoxLayout(m_multilineHeader);
             multiHeaderLayout->setContentsMargins(0, 0, 0, 0);
             multiHeaderLayout->setSpacing(8);
-            multiHeaderLayout->addWidget(makeLabel(CustomFieldsEditor::tr("Protected multiline value"),
-                                                   m_multilineHeader,
-                                                   QStringLiteral("infoText")),
-                                         1);
+            auto* multiHeaderLabel = makeLabel(
+                CustomFieldsEditor::tr("Protected multiline value"), m_multilineHeader, QStringLiteral("infoText"));
+            multiHeaderLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            multiHeaderLayout->addWidget(multiHeaderLabel, 1);
             m_hideMultilineSecret = new QPushButton(CustomFieldsEditor::tr("Hide"), m_multilineHeader);
             m_hideMultilineSecret->setObjectName(QStringLiteral("customFieldHideMultilineSecret"));
             m_hideMultilineSecret->setIcon(icons()->icon(QStringLiteral("password-show-off")));
@@ -215,7 +217,7 @@ namespace
 
             m_secret = new QLineEdit(m_secretSinglePage);
             m_secret->setObjectName(QStringLiteral("customFieldSecretValue"));
-            m_secret->setMinimumWidth(80);
+            m_secret->setMinimumWidth(60);
             m_secret->setEchoMode(QLineEdit::Password);
             m_secret->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
             m_secret->setPlaceholderText(CustomFieldsEditor::tr("Enter protected value"));
@@ -245,6 +247,7 @@ namespace
             multiHiddenRow->setSpacing(8);
 
             m_multilineMaskLabel = makeLabel({}, m_secretMultilineHiddenPage, QStringLiteral("infoText"));
+            m_multilineMaskLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
             multiHiddenRow->addWidget(m_multilineMaskLabel, 1);
 
             m_showMultilineSecret = new QPushButton(CustomFieldsEditor::tr("Show"), m_secretMultilineHiddenPage);
@@ -440,30 +443,45 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    auto* controls = new QHBoxLayout;
-    auto* add = new QPushButton(tr("Add field"), this);
+    auto* controlsHost = new QWidget(this);
+    auto* controlsFlow = new FlowLayout(6, 6, controlsHost);
+    controlsFlow->setContentsMargins(0, 0, 0, 0);
+    controlsFlow->setSingleRowMode(FlowLayout::SingleRowMode::RightAlignLast);
+
+    auto* editGroup = new QWidget(controlsHost);
+    auto* editRow = new QHBoxLayout(editGroup);
+    editRow->setContentsMargins(0, 0, 0, 0);
+    editRow->setSpacing(6);
+    auto* add = new QPushButton(tr("Add field"), editGroup);
     add->setIcon(icons()->icon(QStringLiteral("entry-new")));
     add->setProperty("role", QStringLiteral("subtleAction"));
-    m_remove = new QPushButton(tr("Remove"), this);
+    m_remove = new QPushButton(tr("Remove"), editGroup);
     m_remove->setIcon(icons()->icon(QStringLiteral("entry-delete")));
     m_remove->setProperty("role", QStringLiteral("subtleAction"));
-    m_up = new QPushButton(tr("Move up"), this);
+    editRow->addWidget(add);
+    editRow->addWidget(m_remove);
+
+    auto* orderGroup = new QWidget(controlsHost);
+    auto* orderRow = new QHBoxLayout(orderGroup);
+    orderRow->setContentsMargins(0, 0, 0, 0);
+    orderRow->setSpacing(6);
+    m_up = new QPushButton(tr("Move up"), orderGroup);
     m_up->setIcon(icons()->icon(QStringLiteral("move-up")));
     m_up->setProperty("role", QStringLiteral("subtleAction"));
-    m_down = new QPushButton(tr("Move down"), this);
+    m_down = new QPushButton(tr("Move down"), orderGroup);
     m_down->setIcon(icons()->icon(QStringLiteral("move-down")));
     m_down->setProperty("role", QStringLiteral("subtleAction"));
-    controls->addWidget(add);
-    controls->addWidget(m_remove);
-    controls->addStretch();
-    controls->addWidget(m_up);
-    controls->addWidget(m_down);
-    layout->addLayout(controls);
+    orderRow->addWidget(m_up);
+    orderRow->addWidget(m_down);
+
+    controlsFlow->addWidget(editGroup);
+    controlsFlow->addWidget(orderGroup);
+    layout->addWidget(controlsHost);
 
     auto* body = new QHBoxLayout;
     auto* listFrame = new QFrame(this);
     listFrame->setObjectName(QStringLiteral("customFieldsListFrame"));
-    listFrame->setMinimumWidth(160);
+    listFrame->setMinimumWidth(130);
     listFrame->setMaximumWidth(230);
     auto* listFrameLayout = new QVBoxLayout(listFrame);
     listFrameLayout->setContentsMargins(4, 4, 4, 4);

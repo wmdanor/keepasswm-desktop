@@ -78,6 +78,7 @@ private:
     bool m_busy = false;
     bool m_applyingTheme = false;
     bool m_suppressClearOnHide = false;
+    bool m_hardwareKeyUserOverride = false;
     QString m_databasePath;
     std::optional<YubiKeySlot> m_preferredSlot;
 
