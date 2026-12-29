@@ -744,3 +744,47 @@ void TestPasskeys::testAllowLocalhostWithPasskeys()
     QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, "http://test.localhost"));
     QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(true, "http://localhost.example.com"));
 }
+
+void TestPasskeys::testClientDataJsonInjectionAndValidation()
+{
+    // Challenge validation rejects non-base64url, JSON injection, and <16 decoded bytes on both create and get
+    QVERIFY(!passkeyUtils()->isValidChallenge(QStringLiteral("short")));
+    QVERIFY(!passkeyUtils()->isValidChallenge(QStringLiteral("AAAAAAAAAAAAAAAA"))); // 16 chars = 12 bytes < 16 bytes
+    QVERIFY(passkeyUtils()->isValidChallenge(QStringLiteral("AAAAAAAAAAAAAAAAAAAAAA"))); // 22 chars = 16 bytes
+    QVERIFY(!passkeyUtils()->isValidChallenge(
+        QStringLiteral(R"(validPrefix1234567890","origin":"https://victim.example","x":")")));
+    QVERIFY(!passkeyUtils()->isValidChallenge(QStringLiteral("not+base64/url==1234567890")));
+
+    // Assertion (get) MUST reject invalid/injected challenge
+    QJsonObject badGetOptions = browserMessageBuilder()->getJsonObject(PublicKeyCredentialRequestOptions.toUtf8());
+    badGetOptions["challenge"] = QStringLiteral(R"(aaaaaaaaaaaaaaaaaaaaaa","origin":"https://victim.example","x":")");
+    QJsonObject assertionOut;
+    QCOMPARE(browserPasskeysClient()->getAssertionOptions(
+                 badGetOptions, QStringLiteral("https://webauthn.io"), &assertionOut),
+             ERROR_PASSKEYS_INVALID_CHALLENGE);
+    QVERIFY(assertionOut.isEmpty());
+
+    // Origin allowlist MUST reject paths, queries, fragments, userinfo, quotes, and control chars
+    QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com/path")));
+    QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com/")));
+    QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com?q=1")));
+    QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com#frag")));
+    QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://user@example.com")));
+    QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(
+        false, QStringLiteral(R"(https://evil.example","origin":"https://victim.example)")));
+    QVERIFY(passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com:8443")));
+
+    // Defense-in-depth: buildClientDataJson itself escapes quotes/backslashes via QJsonDocument
+    const QJsonObject tricky{{"challenge", QStringLiteral(R"(abc"def\ghi)")}};
+    const QString serialized =
+        passkeyUtils()->buildClientDataJson(tricky, QStringLiteral(R"(https://a.example","x":"y)"), true);
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(serialized.toUtf8(), &parseError);
+    QCOMPARE(parseError.error, QJsonParseError::NoError);
+    QVERIFY(doc.isObject());
+    QCOMPARE(doc.object().keys().size(), 4);
+    QCOMPARE(doc.object().value(QStringLiteral("type")).toString(), QStringLiteral("webauthn.get"));
+    QCOMPARE(doc.object().value(QStringLiteral("challenge")).toString(), QStringLiteral(R"(abc"def\ghi)"));
+    QCOMPARE(doc.object().value(QStringLiteral("origin")).toString(), QStringLiteral(R"(https://a.example","x":"y)"));
+    QCOMPARE(doc.object().value(QStringLiteral("crossOrigin")).toBool(), false);
+}

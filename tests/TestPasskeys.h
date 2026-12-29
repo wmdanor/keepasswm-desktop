@@ -54,5 +54,6 @@ private slots:
     void testIsResidentKeyRequired();
     void testIsUserVerificationRequired();
     void testAllowLocalhostWithPasskeys();
+    void testClientDataJsonInjectionAndValidation();
 };
 #endif // KEEPASSXC_TESTPASSKEYS_H
