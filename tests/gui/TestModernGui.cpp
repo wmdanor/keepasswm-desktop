@@ -76,6 +76,7 @@
 #endif
 #include "keeshare/KeeShare.h"
 #include "keeshare/KeeShareSettings.h"
+#include "keys/ChallengeResponseKey.h"
 #include "keys/FileKey.h"
 #include "keys/PasswordKey.h"
 #include "mock/MockClock.h"
@@ -104,6 +105,7 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDateTimeEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -152,6 +154,7 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QWindow>
 
 #include <algorithm>
 #include <atomic>
@@ -463,6 +466,8 @@ private slots:
     void testSftpSyncPermanentDeletionNoResurrectionAndNoBounce();
     void testSftpSyncRemoteNewRecycleBinAdoptionAndNoBounce();
     void testCompactEntryEditorLayoutNoOverflow();
+    void testQuickUnlockHardwareKeySync();
+    void testAutoTypeQuickDialogStackingAndTransientParent();
 
 private:
     bool startSshServer();
@@ -12826,6 +12831,16 @@ void TestModernGui::testSyncPopoverMergeShadowCheckDisplayAndPrivacy()
     // Top-bar sync button never includes merge check diagnostics.
     QVERIFY(!syncButton->text().contains(QStringLiteral("Merge check")));
 
+    // 1b. Syncing an already identical up-to-date database is a no-op and must NOT increment "Merge check: N syncs".
+    triggerSyncPopoverAction(m_window.get());
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(0));
+    QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    mergeCheckLabel = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardMergeCheck"));
+    QVERIFY(mergeCheckLabel != nullptr);
+    QCOMPARE(mergeCheckLabel->text(), QStringLiteral("Merge check: 0 syncs, 0 differences"));
+
     // 2. Edit server copy and run a real sync -> Merge check updates to 1 sync, 0 differences.
     clock->advanceSecond(30);
     {
@@ -12847,6 +12862,17 @@ void TestModernGui::testSyncPopoverMergeShadowCheckDisplayAndPrivacy()
     QVERIFY(mergeCheckLabel != nullptr);
     QCOMPARE(mergeCheckLabel->text(), QStringLiteral("Merge check: 1 sync, 0 differences"));
     QVERIFY(syncMenu->findChild<QLabel*>(QStringLiteral("syncCardTrimmedEdits")) == nullptr);
+
+    // 2b. Immediate follow-up sync when local and server are logically identical (despite different KDBX encryption
+    //     salts/IVs) must NOT increment "Merge check: N syncs".
+    triggerSyncPopoverAction(m_window.get());
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(1));
+    QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    mergeCheckLabel = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardMergeCheck"));
+    QVERIFY(mergeCheckLabel != nullptr);
+    QCOMPARE(mergeCheckLabel->text(), QStringLiteral("Merge check: 1 sync, 0 differences"));
 
     // Privacy check: persisted local stats MUST NEVER contain entry title, password, UUID, or digest.
     const QString statsJson = config()->get(Config::GUI_MergeShadowCheckStats).toString();
@@ -12899,6 +12925,27 @@ void TestModernGui::testSyncPopoverMergeShadowCheckDisplayAndPrivacy()
     QCOMPARE(trimmedLabel->text(), QStringLiteral("Trimmed losing edits: 1"));
     QCOMPARE(config()->get(Config::GUI_MergeLosingEditsTrimmed).toLongLong(), 1LL);
 
+    // 3b. Real local-only push increments "Merge check", and a follow-up no-op sync leaves it unchanged.
+    clock->advanceSecond(30);
+    {
+        auto activeDb = GuiFrontendHost::activeHost()->activeDatabase();
+        QVERIFY(activeDb);
+        auto* localEntry = activeDb->rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(localEntry != nullptr);
+        localEntry->setUsername(QStringLiteral("local-pushed-user"));
+        QString err;
+        QVERIFY2(activeDb->save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    triggerSyncPopoverAction(m_window.get());
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(3));
+    QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+
+    triggerSyncPopoverAction(m_window.get());
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(3));
+    QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+
     // Verify zero shadow-check or trimmed-edits keys were written into the .kdbx database itself.
     {
         Database reloaded;
@@ -12934,7 +12981,7 @@ void TestModernGui::testSyncPopoverMergeShadowCheckDisplayAndPrivacy()
                 return false;
             });
         QVERIFY(!failResult.success);
-        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(3));
         QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
     }
 
@@ -13003,7 +13050,7 @@ void TestModernGui::testSyncPopoverMergeShadowCheckDisplayAndPrivacy()
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     mergeCheckLabel = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardMergeCheck"));
     QVERIFY(mergeCheckLabel != nullptr);
-    QCOMPARE(mergeCheckLabel->text(), QStringLiteral("Merge check: 3 syncs, 0 differences"));
+    QCOMPARE(mergeCheckLabel->text(), QStringLiteral("Merge check: 4 syncs, 0 differences"));
 }
 
 void TestModernGui::testContinuousAutoSyncLightStatSkipsDownloadAndDetectsChange()
@@ -13650,7 +13697,7 @@ void TestModernGui::testSftpSyncPermanentDeletionNoResurrectionAndNoBounce()
         QVERIFY2(reloadedLocal.open(localPath, m_key, &err), qPrintable(err));
         QVERIFY(reloadedLocal.rootGroup()->findEntryByUuid(remoteDelUuid) == nullptr);
 
-        // Follow-up sync must be a strict no-op (0 uploads, 0 changes)
+        // Follow-up sync must be a strict no-op (0 uploads, 0 changes, and Merge check count unchanged)
         clock->advanceSecond(30);
         const auto res2 = runSftpSync(db);
         QVERIFY2(res2.success, qPrintable(res2.errorMessage));
@@ -13658,7 +13705,7 @@ void TestModernGui::testSftpSyncPermanentDeletionNoResurrectionAndNoBounce()
         QVERIFY(!res2.remoteChanged);
         QVERIFY(!res2.uploaded);
         QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaBeforePull);
-        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(1));
         QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
     }
 
@@ -13678,7 +13725,7 @@ void TestModernGui::testSftpSyncPermanentDeletionNoResurrectionAndNoBounce()
         QVERIFY2(res.success, qPrintable(res.errorMessage));
         QVERIFY(res.remoteChanged);
         QVERIFY(res.uploaded);
-        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(3));
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
         QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
 
         Database reloadedServer;
@@ -13686,7 +13733,7 @@ void TestModernGui::testSftpSyncPermanentDeletionNoResurrectionAndNoBounce()
         QVERIFY(reloadedServer.rootGroup()->findEntryByUuid(localDelUuid) == nullptr);
         const QString serverShaAfterPush = RemoteSyncState::computeFileSha256(serverPath);
 
-        // Repeated sync must be a 0-upload no-op
+        // Repeated sync must be a 0-upload no-op without incrementing Merge check count
         clock->advanceSecond(30);
         const auto res2 = runSftpSync(db);
         QVERIFY2(res2.success, qPrintable(res2.errorMessage));
@@ -13694,7 +13741,7 @@ void TestModernGui::testSftpSyncPermanentDeletionNoResurrectionAndNoBounce()
         QVERIFY(!res2.remoteChanged);
         QVERIFY(!res2.uploaded);
         QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaAfterPush);
-        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(4));
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
         QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
     }
 
@@ -13738,7 +13785,7 @@ void TestModernGui::testSftpSyncPermanentDeletionNoResurrectionAndNoBounce()
         QVERIFY(res.localChanged);
         QVERIFY(res.remoteChanged);
         QVERIFY(res.uploaded);
-        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(5));
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(3));
         QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
 
         const Entry* localKept = db->rootGroup()->findEntryByUuid(keepEditUuid);
@@ -13753,7 +13800,7 @@ void TestModernGui::testSftpSyncPermanentDeletionNoResurrectionAndNoBounce()
         QCOMPARE(serverKept->password(), QStringLiteral("surviving-local-edit"));
         QVERIFY(reloadedServer.rootGroup()->findEntryByUuid(olderEditUuid) == nullptr);
 
-        // Follow-up sync settles with 0 uploads and 0 differences
+        // Follow-up sync settles with 0 uploads, 0 differences, and unchanged Merge check count
         const QString serverShaSettled = RemoteSyncState::computeFileSha256(serverPath);
         clock->advanceSecond(30);
         const auto res2 = runSftpSync(db);
@@ -13762,7 +13809,7 @@ void TestModernGui::testSftpSyncPermanentDeletionNoResurrectionAndNoBounce()
         QVERIFY(!res2.remoteChanged);
         QVERIFY(!res2.uploaded);
         QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaSettled);
-        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(6));
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(3));
         QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
     }
 #endif
@@ -13899,7 +13946,7 @@ void TestModernGui::testSftpSyncRemoteNewRecycleBinAdoptionAndNoBounce()
         QVERIFY(reloadedEntry->isRecycled());
     }
 
-    // Follow-up sync must be a strict 0-upload no-op
+    // Follow-up sync must be a strict 0-upload no-op without incrementing Merge check count
     clock->advanceSecond(30);
     const auto followRes =
         ClassicBridge::syncWithRemote(m_window.get(), activeDb, QStringLiteral("Server"), [&](QString* saveErr) {
@@ -13910,7 +13957,7 @@ void TestModernGui::testSftpSyncRemoteNewRecycleBinAdoptionAndNoBounce()
     QVERIFY(!followRes.remoteChanged);
     QVERIFY(!followRes.uploaded);
     QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaBeforeSync);
-    QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
+    QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(1));
     QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
 #endif
 }
@@ -14166,6 +14213,405 @@ void TestModernGui::testCompactEntryEditorLayoutNoOverflow()
         cancelBtn->click();
         QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
         lockWindow();
+    }
+}
+
+void TestModernGui::testQuickUnlockHardwareKeySync()
+{
+    class MockChallengeResponseKey final : public ChallengeResponseKey
+    {
+    public:
+        MockChallengeResponseKey(YubiKeySlot slot, QByteArray secret)
+            : ChallengeResponseKey(slot)
+            , m_secret(std::move(secret))
+        {
+        }
+
+        QByteArray rawKey() const override
+        {
+            return m_response;
+        }
+
+        bool challenge(const QByteArray& challenge) override
+        {
+            setError({});
+            m_response = QCryptographicHash::hash(challenge + m_secret, QCryptographicHash::Sha256);
+            return true;
+        }
+
+    private:
+        QByteArray m_secret;
+        QByteArray m_response;
+    };
+
+    const bool oldRemember = config()->get(Config::RememberLastKeyFiles).toBool();
+    const QVariant oldLastCr = config()->get(Config::LastChallengeResponse);
+    const auto cleanup = qScopeGuard([this, oldRemember, oldLastCr] {
+        m_window->closeQuickUnlockDialog();
+        config()->set(Config::RememberLastKeyFiles, oldRemember);
+        config()->set(Config::LastChallengeResponse, oldLastCr);
+        config()->sync();
+    });
+    config()->set(Config::RememberLastKeyFiles, true);
+    config()->set(Config::LastChallengeResponse, QVariantHash{});
+
+    const YubiKeySlot slotA{111111u, 2};
+    const YubiKeySlot slotB{222222u, 2};
+    YubiKey::KeyMap keys;
+    keys.insert(slotA, QStringLiteral("YubiKey #111111 (Slot 2)"));
+    keys.insert(slotB, QStringLiteral("YubiKey #222222 (Slot 2)"));
+
+    const auto pwOnlyPath = createDisposableVault(QStringLiteral("hwkey-sync-pwonly.kdbx"));
+    QVERIFY(!pwOnlyPath.isEmpty());
+
+    const auto crKeyB = QSharedPointer<MockChallengeResponseKey>::create(slotB, QByteArrayLiteral("yubi-secret-B"));
+    const auto crDbPath = m_dir.filePath(QStringLiteral("hwkey-sync-yubi.kdbx"));
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
+        key->addChallengeResponseKey(crKeyB);
+        Database db;
+        QVERIFY(db.setKey(key));
+        auto* entry = new Entry();
+        entry->setTitle(QStringLiteral("Hardware Key Entry"));
+        entry->setGroup(db.rootGroup());
+        QString err;
+        QVERIFY2(db.saveAs(crDbPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* mainHwCheck = m_window->findChild<QCheckBox*>(QStringLiteral("unlockUseHardwareKey"));
+    auto* mainHwCombo = m_window->findChild<QComboBox*>(QStringLiteral("unlockHardwareKeyCombo"));
+    QVERIFY(pages && mainHwCheck && mainHwCombo);
+
+    auto waitForPollIdle = [this] {
+        QApplication::processEvents();
+        QTRY_VERIFY(!m_window->m_pollingHardwareKeys);
+    };
+
+    // 1. Hardware key OFF on main unlock screen -> OFF in Quick Unlock, including after key re-detection.
+    m_window->openDatabase(pwOnlyPath);
+    waitForPollIdle();
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(mainHwCheck->isEnabled());
+    QVERIFY(!mainHwCheck->isChecked());
+    QVERIFY(!mainHwCombo->isEnabled());
+    QCOMPARE(mainHwCombo->currentData().value<YubiKeySlot>(), slotA);
+
+    m_window->showQuickUnlockDialog(QStringLiteral("Unlock for Auto-Type"));
+    QPointer<QuickUnlockDialog> quickDlg = m_window->m_quickUnlockDialog;
+    QVERIFY(quickDlg != nullptr);
+    auto* quickHwCheck = quickDlg->findChild<QCheckBox*>(QStringLiteral("quickUnlockUseHardwareKey"));
+    auto* quickHwCombo = quickDlg->findChild<QComboBox*>(QStringLiteral("quickUnlockHardwareKeyCombo"));
+    auto* quickSummary = quickDlg->findChild<QLabel*>(QStringLiteral("quickUnlockAuthSummaryLabel"));
+    QVERIFY(quickHwCheck && quickHwCombo && quickSummary);
+    QVERIFY(quickHwCheck->isEnabled());
+    QVERIFY(!quickHwCheck->isChecked());
+    QVERIFY(!quickHwCombo->isEnabled());
+    QVERIFY(!quickSummary->text().contains(QStringLiteral("YubiKey")));
+
+    // Re-detecting hardware keys while Quick Unlock is open must NOT flip it on.
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(!mainHwCheck->isChecked());
+    QVERIFY(!quickHwCheck->isChecked());
+    QVERIFY(!quickHwCombo->isEnabled());
+
+    // Direct configure(..., selectedSlot=slotA, useHardwareKey=false) must explicitly force hardware key OFF.
+    quickDlg->configure(pwOnlyPath, QStringLiteral("Reconfigured"), QString(), keys, slotA, false);
+    QVERIFY(!quickHwCheck->isChecked());
+    QVERIFY(!quickHwCombo->isEnabled());
+    m_window->closeQuickUnlockDialog();
+    QTRY_VERIFY(!quickDlg);
+
+    // 2. Hardware key ON on main unlock screen -> Quick Unlock uses the same key and honors user override on refresh.
+    mainHwCheck->setChecked(true);
+    const int mainSlotBIdx = mainHwCombo->findData(QVariant::fromValue(slotB));
+    QVERIFY(mainSlotBIdx >= 0);
+    mainHwCombo->setCurrentIndex(mainSlotBIdx);
+    QVERIFY(mainHwCheck->isChecked());
+    QVERIFY(mainHwCombo->isEnabled());
+
+    m_window->showQuickUnlockDialog(QStringLiteral("Unlock for Auto-Type"));
+    quickDlg = m_window->m_quickUnlockDialog;
+    QVERIFY(quickDlg != nullptr);
+    quickHwCheck = quickDlg->findChild<QCheckBox*>(QStringLiteral("quickUnlockUseHardwareKey"));
+    quickHwCombo = quickDlg->findChild<QComboBox*>(QStringLiteral("quickUnlockHardwareKeyCombo"));
+    QVERIFY(quickHwCheck && quickHwCombo);
+    QVERIFY(quickHwCheck->isChecked());
+    QVERIFY(quickHwCombo->isEnabled());
+    QCOMPARE(quickHwCombo->currentData().value<YubiKeySlot>(), slotB);
+
+    // Re-detecting hardware keys preserves ON + slotB on both screens.
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(mainHwCheck->isChecked());
+    QCOMPARE(mainHwCombo->currentData().value<YubiKeySlot>(), slotB);
+    QVERIFY(quickHwCheck->isChecked());
+    QCOMPARE(quickHwCombo->currentData().value<YubiKeySlot>(), slotB);
+
+    // Unchecking inside Quick Unlock stays OFF even after re-detection.
+    quickHwCheck->setChecked(false);
+    QVERIFY(!quickHwCheck->isChecked());
+    QVERIFY(!quickHwCombo->isEnabled());
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(!quickHwCheck->isChecked());
+    QVERIFY(!quickHwCombo->isEnabled());
+    m_window->closeQuickUnlockDialog();
+    QTRY_VERIFY(!quickDlg);
+
+    // 3. Successful unlock WITH hardware key from Quick Unlock remembers slotB on BOTH screens after lock (no restart).
+    m_window->openDatabase(crDbPath);
+    waitForPollIdle();
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(!mainHwCheck->isChecked());
+
+    QVERIFY(m_window->unlockWithCredentials(QStringLiteral("disposable"), QString(), crKeyB, /*fromQuickDialog=*/true));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    const QString crDbKey = QDir::toNativeSeparators(QFileInfo(crDbPath).absoluteFilePath());
+    QCOMPARE(config()->get(Config::LastChallengeResponse).toHash().value(crDbKey).toString(),
+             QStringLiteral("222222:2"));
+
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QVERIFY(mainHwCheck->isChecked());
+    QVERIFY(mainHwCombo->isEnabled());
+    QCOMPARE(mainHwCombo->currentData().value<YubiKeySlot>(), slotB);
+
+    m_window->showQuickUnlockDialog(QStringLiteral("Unlock for Auto-Type"));
+    quickDlg = m_window->m_quickUnlockDialog;
+    QVERIFY(quickDlg != nullptr);
+    quickHwCheck = quickDlg->findChild<QCheckBox*>(QStringLiteral("quickUnlockUseHardwareKey"));
+    quickHwCombo = quickDlg->findChild<QComboBox*>(QStringLiteral("quickUnlockHardwareKeyCombo"));
+    QVERIFY(quickHwCheck && quickHwCombo);
+    QVERIFY(quickHwCheck->isChecked());
+    QVERIFY(quickHwCombo->isEnabled());
+    QCOMPARE(quickHwCombo->currentData().value<YubiKeySlot>(), slotB);
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(quickHwCheck->isChecked());
+    QCOMPARE(quickHwCombo->currentData().value<YubiKeySlot>(), slotB);
+    m_window->closeQuickUnlockDialog();
+    QTRY_VERIFY(!quickDlg);
+
+    // 4. Stale remembered hardware key turned OFF via main screen unlock -> stays OFF on BOTH screens after lock.
+    const QString pwDbKey = QDir::toNativeSeparators(QFileInfo(pwOnlyPath).absoluteFilePath());
+    {
+        QVariantHash seededCr = config()->get(Config::LastChallengeResponse).toHash();
+        seededCr.insert(pwDbKey, QStringLiteral("111111:2"));
+        config()->set(Config::LastChallengeResponse, seededCr);
+    }
+    m_window->openDatabase(pwOnlyPath);
+    waitForPollIdle();
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(mainHwCheck->isChecked());
+    QCOMPARE(mainHwCombo->currentData().value<YubiKeySlot>(), slotA);
+
+    mainHwCheck->setChecked(false);
+    QVERIFY(m_window->unlockWithCredentials(QStringLiteral("disposable"), QString(), {}, /*fromQuickDialog=*/false));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(!config()->get(Config::LastChallengeResponse).toHash().contains(pwDbKey));
+
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QVERIFY(!mainHwCheck->isChecked());
+    QVERIFY(!mainHwCombo->isEnabled());
+
+    m_window->showQuickUnlockDialog(QStringLiteral("Unlock for Auto-Type"));
+    quickDlg = m_window->m_quickUnlockDialog;
+    QVERIFY(quickDlg != nullptr);
+    quickHwCheck = quickDlg->findChild<QCheckBox*>(QStringLiteral("quickUnlockUseHardwareKey"));
+    quickHwCombo = quickDlg->findChild<QComboBox*>(QStringLiteral("quickUnlockHardwareKeyCombo"));
+    QVERIFY(quickHwCheck && quickHwCombo);
+    QVERIFY(!quickHwCheck->isChecked());
+    QVERIFY(!quickHwCombo->isEnabled());
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(!mainHwCheck->isChecked());
+    QVERIFY(!quickHwCheck->isChecked());
+    m_window->closeQuickUnlockDialog();
+    QTRY_VERIFY(!quickDlg);
+
+    // 5. Stale remembered hardware key turned OFF via Quick Unlock -> stays OFF on BOTH screens after lock.
+    {
+        QVariantHash seededCr = config()->get(Config::LastChallengeResponse).toHash();
+        seededCr.insert(pwDbKey, QStringLiteral("111111:2"));
+        config()->set(Config::LastChallengeResponse, seededCr);
+    }
+    m_window->openDatabase(pwOnlyPath);
+    waitForPollIdle();
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(mainHwCheck->isChecked());
+
+    QVERIFY(m_window->unlockWithCredentials(QStringLiteral("disposable"), QString(), {}, /*fromQuickDialog=*/true));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(!config()->get(Config::LastChallengeResponse).toHash().contains(pwDbKey));
+
+    lockWindow();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QVERIFY(!mainHwCheck->isChecked());
+    m_window->showQuickUnlockDialog(QStringLiteral("Unlock for Auto-Type"));
+    quickDlg = m_window->m_quickUnlockDialog;
+    QVERIFY(quickDlg != nullptr);
+    quickHwCheck = quickDlg->findChild<QCheckBox*>(QStringLiteral("quickUnlockUseHardwareKey"));
+    QVERIFY(quickHwCheck);
+    QVERIFY(!quickHwCheck->isChecked());
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(!mainHwCheck->isChecked());
+    QVERIFY(!quickHwCheck->isChecked());
+    m_window->closeQuickUnlockDialog();
+    QTRY_VERIFY(!quickDlg);
+
+    // 6. Pending async detection: remembered OFF stays OFF once keys arrive; remembered ON turns ON once keys arrive.
+    m_window->applyDetectedHardwareKeys({});
+    m_window->showQuickUnlockDialog(QStringLiteral("Pending detection off"));
+    quickDlg = m_window->m_quickUnlockDialog;
+    QVERIFY(quickDlg != nullptr);
+    quickHwCheck = quickDlg->findChild<QCheckBox*>(QStringLiteral("quickUnlockUseHardwareKey"));
+    QVERIFY(quickHwCheck);
+    waitForPollIdle();
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(!mainHwCheck->isChecked());
+    QVERIFY(!quickHwCheck->isChecked());
+    m_window->closeQuickUnlockDialog();
+    QTRY_VERIFY(!quickDlg);
+
+    m_window->openDatabase(crDbPath);
+    waitForPollIdle();
+    m_window->applyDetectedHardwareKeys({});
+    m_window->showQuickUnlockDialog(QStringLiteral("Pending detection on"));
+    quickDlg = m_window->m_quickUnlockDialog;
+    QVERIFY(quickDlg != nullptr);
+    quickHwCheck = quickDlg->findChild<QCheckBox*>(QStringLiteral("quickUnlockUseHardwareKey"));
+    quickHwCombo = quickDlg->findChild<QComboBox*>(QStringLiteral("quickUnlockHardwareKeyCombo"));
+    QVERIFY(quickHwCheck && quickHwCombo);
+    waitForPollIdle();
+    m_window->applyDetectedHardwareKeys(keys);
+    QVERIFY(mainHwCheck->isChecked());
+    QCOMPARE(mainHwCombo->currentData().value<YubiKeySlot>(), slotB);
+    QVERIFY(quickHwCheck->isChecked());
+    QCOMPARE(quickHwCombo->currentData().value<YubiKeySlot>(), slotB);
+    m_window->closeQuickUnlockDialog();
+    QTRY_VERIFY(!quickDlg);
+}
+
+void TestModernGui::testAutoTypeQuickDialogStackingAndTransientParent()
+{
+    const bool prevQuitOnLastWindowClosed = QApplication::quitOnLastWindowClosed();
+    QApplication::setQuitOnLastWindowClosed(false);
+    const auto restoreState = qScopeGuard([this, prevQuitOnLastWindowClosed] {
+        AutoTypeQuickDialog::clearRecentState();
+        QApplication::setQuitOnLastWindowClosed(prevQuitOnLastWindowClosed);
+        if (m_window) {
+            m_window->showNormal();
+            m_window->show();
+        }
+    });
+    AutoTypeQuickDialog::clearRecentState();
+
+    const auto path = createDisposableVault(QStringLiteral("autotype-stacking.kdbx"));
+    QVERIFY(!path.isEmpty());
+    m_window->showNormal();
+    m_window->show();
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY(m_window->isVisible() && !m_window->isMinimized() && m_window->windowHandle() != nullptr);
+
+    auto db = GuiFrontendHost::activeHost()->activeDatabase();
+    QVERIFY(db && !db->rootGroup()->entriesRecursive().isEmpty());
+    Entry* sampleEntry = db->rootGroup()->entriesRecursive().first();
+    const QList<QPair<Entry*, QString>> matches{{sampleEntry, QStringLiteral("{USERNAME}{TAB}{PASSWORD}{ENTER}")}};
+
+    // 1. Visible, non-minimized main window -> transientParent attached to ModernWindow, search focused,
+    //    and activating Auto-Type clears transientParent + hides dialog BEFORE invoking callback.
+    {
+        bool callbackInvoked = false;
+        bool visibleDuringCallback = true;
+        QWindow* transientDuringCallback = reinterpret_cast<QWindow*>(0x1);
+        QPointer<AutoTypeQuickDialog> dlg;
+
+        QDialog* raw = GuiFrontendHost::activeHost()->createAutoTypeDialog(
+            matches,
+            {db},
+            {},
+            QStringLiteral("Example Login — Browser"),
+            QString(),
+            [&](const QPair<Entry*, QString>& selected, bool) {
+                callbackInvoked = (selected.first == sampleEntry);
+                visibleDuringCallback = dlg && dlg->isVisible();
+                transientDuringCallback =
+                    (dlg && dlg->windowHandle()) ? dlg->windowHandle()->transientParent() : nullptr;
+            });
+        dlg = qobject_cast<AutoTypeQuickDialog*>(raw);
+        QVERIFY(dlg != nullptr);
+        QVERIFY(dlg->windowFlags().testFlag(Qt::Dialog));
+        QVERIFY(dlg->windowFlags().testFlag(Qt::WindowStaysOnTopHint));
+        QVERIFY(!dlg->testAttribute(Qt::WA_X11BypassTransientForHint));
+        QVERIFY(dlg->windowHandle() != nullptr);
+        QCOMPARE(dlg->windowHandle()->transientParent(), m_window->windowHandle());
+
+        dlg->show();
+        dlg->raise();
+        dlg->activateWindow();
+        auto* searchInput = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        QVERIFY(searchInput != nullptr);
+        QTRY_VERIFY(dlg->isVisible());
+        QCOMPARE(dlg->windowHandle()->transientParent(), m_window->windowHandle());
+        QTRY_VERIFY(searchInput->hasFocus());
+
+        QTest::keyClick(searchInput, Qt::Key_Return);
+        QVERIFY(callbackInvoked);
+        QVERIFY(!visibleDuringCallback);
+        QCOMPARE(transientDuringCallback, static_cast<QWindow*>(nullptr));
+        QTRY_VERIFY(!dlg);
+    }
+
+    // 2. Hidden main window -> independent top-level (no transientParent), does NOT show ModernWindow.
+    {
+        m_window->hide();
+        QTRY_VERIFY(!m_window->isVisible());
+
+        QDialog* raw = GuiFrontendHost::activeHost()->createAutoTypeDialog(
+            matches, {db}, {}, QStringLiteral("Hidden Owner Target"), QString(), {});
+        QPointer<AutoTypeQuickDialog> dlg = qobject_cast<AutoTypeQuickDialog*>(raw);
+        QVERIFY(dlg != nullptr);
+        QVERIFY(dlg->windowFlags().testFlag(Qt::Dialog));
+        QVERIFY(dlg->windowFlags().testFlag(Qt::WindowStaysOnTopHint));
+        QVERIFY(dlg->testAttribute(Qt::WA_X11BypassTransientForHint));
+
+        dlg->show();
+        QTRY_VERIFY(dlg->isVisible());
+        QVERIFY(dlg->windowHandle() != nullptr);
+        QCOMPARE(dlg->windowHandle()->transientParent(), static_cast<QWindow*>(nullptr));
+        QVERIFY(!m_window->isVisible());
+
+        auto* searchInput = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        QVERIFY(searchInput != nullptr);
+        QTRY_VERIFY(searchInput->hasFocus());
+
+        dlg->reject();
+        QTRY_VERIFY(!dlg);
+        QVERIFY(!m_window->isVisible());
+    }
+
+    // 3. Minimized main window -> independent top-level (no transientParent), keeps ModernWindow minimized.
+    {
+        m_window->showMinimized();
+        QTRY_VERIFY(m_window->isMinimized());
+
+        QDialog* raw = GuiFrontendHost::activeHost()->createAutoTypeDialog(
+            matches, {db}, {}, QStringLiteral("Minimized Owner Target"), QString(), {});
+        QPointer<AutoTypeQuickDialog> dlg = qobject_cast<AutoTypeQuickDialog*>(raw);
+        QVERIFY(dlg != nullptr);
+        QVERIFY(dlg->testAttribute(Qt::WA_X11BypassTransientForHint));
+
+        dlg->show();
+        QTRY_VERIFY(dlg->isVisible());
+        QVERIFY(dlg->windowHandle() != nullptr);
+        QCOMPARE(dlg->windowHandle()->transientParent(), static_cast<QWindow*>(nullptr));
+        QVERIFY(m_window->isMinimized());
+
+        dlg->reject();
+        QTRY_VERIFY(!dlg);
+        QVERIFY(m_window->isMinimized());
     }
 }
 

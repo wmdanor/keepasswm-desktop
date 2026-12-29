@@ -47,6 +47,7 @@
 #include <QTextDocument>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <QWindow>
 
 #include <algorithm>
 
@@ -112,7 +113,7 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
     setObjectName(QStringLiteral("modernAutoTypeDialog"));
     setAttribute(Qt::WA_DeleteOnClose);
     setAttribute(Qt::WA_X11BypassTransientForHint);
-    setWindowFlags((windowFlags() | Qt::WindowStaysOnTopHint) & ~Qt::WindowContextHelpButtonHint);
+    setWindowFlags((windowFlags() | Qt::Dialog | Qt::WindowStaysOnTopHint) & ~Qt::WindowContextHelpButtonHint);
     setWindowTitle(tr("Quick Auto-Type — KeePassWM"));
     setWindowIcon(icons()->applicationIcon());
 
@@ -703,11 +704,16 @@ void AutoTypeQuickDialog::activateCurrentMatch()
     if (!item.entry) {
         return;
     }
-    saveRecentState(item.entry.data(), item.sequence);
+    auto callback = m_onMatchActivated;
+    const bool virtualMode = m_virtualMode;
+    Entry* entry = item.entry.data();
+    const QString sequence = item.sequence;
+    saveRecentState(entry, sequence);
     m_accepted = true;
+    releaseForTargetWindow();
     accept();
-    if (m_onMatchActivated) {
-        m_onMatchActivated({item.entry.data(), item.sequence}, m_virtualMode);
+    if (callback) {
+        callback({entry, sequence}, virtualMode);
     }
 }
 
@@ -717,11 +723,15 @@ void AutoTypeQuickDialog::activateMatchWithSequence(const QString& sequence)
     if (!item.entry || sequence.isEmpty()) {
         return;
     }
-    saveRecentState(item.entry.data(), sequence);
+    auto callback = m_onMatchActivated;
+    const bool virtualMode = m_virtualMode;
+    Entry* entry = item.entry.data();
+    saveRecentState(entry, sequence);
     m_accepted = true;
+    releaseForTargetWindow();
     accept();
-    if (m_onMatchActivated) {
-        m_onMatchActivated({item.entry.data(), sequence}, m_virtualMode);
+    if (callback) {
+        callback({entry, sequence}, virtualMode);
     }
 }
 
@@ -889,9 +899,60 @@ void AutoTypeQuickDialog::changeEvent(QEvent* event)
     }
 }
 
+void AutoTypeQuickDialog::setTransientOwner(QWidget* owner)
+{
+    m_transientOwner = owner;
+    syncTransientParent();
+}
+
+void AutoTypeQuickDialog::reject()
+{
+    releaseForTargetWindow();
+    QDialog::reject();
+}
+
+void AutoTypeQuickDialog::syncTransientParent()
+{
+    const bool ownerVisible = m_transientOwner && m_transientOwner->isVisible() && !m_transientOwner->isMinimized()
+                              && m_transientOwner->windowHandle() != nullptr;
+    setAttribute(Qt::WA_X11BypassTransientForHint, !ownerVisible);
+    if (ownerVisible) {
+        // Attach transientParent before mapping so Wayland (KWin) and X11 stack the popup above the visible app window.
+        winId();
+        if (auto* handle = windowHandle()) {
+            handle->setTransientParent(m_transientOwner->windowHandle());
+        }
+    } else if (auto* handle = windowHandle()) {
+        handle->setTransientParent(nullptr);
+    }
+}
+
+void AutoTypeQuickDialog::releaseForTargetWindow()
+{
+    if (auto* handle = windowHandle(); handle && handle->transientParent()) {
+        handle->setTransientParent(nullptr);
+    }
+    lower();
+    hide();
+}
+
+void AutoTypeQuickDialog::focusSearchInput(bool selectAll)
+{
+    if (!m_searchInput) {
+        return;
+    }
+    m_searchInput->setFocus(Qt::ActiveWindowFocusReason);
+    if (selectAll && !m_searchInput->text().isEmpty()) {
+        QSignalBlocker blocker(m_searchInput);
+        m_searchInput->selectAll();
+        m_searchAutoSelected = true;
+    }
+}
+
 void AutoTypeQuickDialog::showEvent(QShowEvent* event)
 {
     const bool keepAutoSelect = m_searchAutoSelected && !m_searchInput->text().isEmpty();
+    syncTransientParent();
     QDialog::showEvent(event);
 
     QSize size = config()->get(Config::GUI_AutoTypeSelectDialogSize).toSize();
@@ -900,6 +961,9 @@ void AutoTypeQuickDialog::showEvent(QShowEvent* event)
     }
 
     auto* screen = QApplication::screenAt(QCursor::pos());
+    if (!screen && m_transientOwner) {
+        screen = m_transientOwner->screen();
+    }
     if (!screen) {
         screen = QApplication::primaryScreen();
     }
@@ -915,12 +979,18 @@ void AutoTypeQuickDialog::showEvent(QShowEvent* event)
         resize(size);
     }
 
-    m_searchInput->setFocus();
-    if (keepAutoSelect) {
-        QSignalBlocker blocker(m_searchInput);
-        m_searchInput->selectAll();
-        m_searchAutoSelected = true;
-    }
+    raise();
+    activateWindow();
+    focusSearchInput(keepAutoSelect);
+    QTimer::singleShot(0, this, [this] {
+        if (isVisible()) {
+            raise();
+            activateWindow();
+            if (!m_searchInput->hasFocus() && !m_entryList->hasFocus()) {
+                focusSearchInput(m_searchAutoSelected);
+            }
+        }
+    });
 }
 
 void AutoTypeQuickDialog::hideEvent(QHideEvent* event)
@@ -928,8 +998,8 @@ void AutoTypeQuickDialog::hideEvent(QHideEvent* event)
     if (!m_stateSaved) {
         saveRecentState();
     }
-    if (!m_accepted && isVisible()) {
-        // Keep last user-chosen size persisted even on Esc/Cancel
+    if (auto* handle = windowHandle(); handle && handle->transientParent()) {
+        handle->setTransientParent(nullptr);
     }
     if (width() >= 540 && height() >= 380) {
         config()->set(Config::GUI_AutoTypeSelectDialogSize, size());

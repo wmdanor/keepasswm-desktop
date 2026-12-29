@@ -148,6 +148,7 @@ namespace MergeShadowCheck
         bool matched = false;
         bool coreError = false;
         bool skipped = false;
+        bool planChanged = false;
         quint64 losingEditsTrimmed = 0;
         QMap<QString, quint64> categoryCounts;
         qint64 rustElapsedUs = 0;
@@ -202,6 +203,14 @@ namespace MergeShadowCheck
      */
     ShadowComparisonResult
     runShadowCheck(const PreMergeSnapshot& pre, const Database* postLocal, const Database* postRemote = nullptr);
+
+    /**
+     * Returns true when a completed sync shadow check should be persisted in stats.
+     * Pure identical-file no-op checks (no C++ Merger changes and no Rust plan changes) are
+     * skipped to match Android's FilesInSync behavior, while real sync merges and any
+     * mismatch/core error are always recorded.
+     */
+    bool shouldRecordSyncResult(const ShadowComparisonResult& result, bool mergerChanged);
 
     /**
      * Local-only persistence in keepassxc-local.ini (never written to .kdbx).
