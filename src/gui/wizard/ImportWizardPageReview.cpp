@@ -246,11 +246,15 @@ QSharedPointer<Database> ImportWizardPageReview::importRemote(const QString& dow
                                                               const QString& password,
                                                               const QString& keyfile)
 {
-    auto* params = new RemoteParams();
+    if (!m_remoteHandler) {
+        m_remoteHandler = new RemoteHandler(this);
+    }
+
+    QScopedPointer<RemoteParams> params(new RemoteParams());
     params->downloadCommand = downloadCommand;
     params->downloadInput = downloadInput;
 
-    auto result = m_remoteHandler->download(params);
+    auto result = m_remoteHandler->download(params.data());
 
     if (!result.success) {
         m_ui->messageWidget->showMessage(result.errorMessage, KMessageWidget::Error, -1);

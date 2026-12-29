@@ -22,6 +22,7 @@
 
 #include <QListWidgetItem>
 #include <QPointer>
+#include <QSet>
 
 class Database;
 class RemoteSettings;
@@ -77,6 +78,7 @@ private:
     bool m_autoSyncEnabled = false;
     QString m_mainTarget;
     QString m_autoSyncApproval;
+    QSet<QString> m_locallySavedCommands;
     // The name field holds the name of a saved target
     bool m_autoSyncFieldsKnown = false;
 };

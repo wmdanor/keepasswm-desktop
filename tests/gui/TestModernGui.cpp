@@ -462,6 +462,7 @@ private slots:
     void testContinuousAutoSyncRearmsAfterBusyAndReplaysWake();
     void testSftpSyncPermanentDeletionNoResurrectionAndNoBounce();
     void testSftpSyncRemoteNewRecycleBinAdoptionAndNoBounce();
+    void testManualCustomCommandRequiresLocalApproval();
 
 private:
     bool startSshServer();
@@ -1273,6 +1274,7 @@ void TestModernGui::testSyncButtonRemoteSyncAndMerge()
 
         QString err;
         QVERIFY2(localDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+        RemoteSyncState::approveCommand(localPath, *params, localDb);
         qDeleteAll(remoteSettings.getAllRemoteParams());
     }
 
@@ -4251,6 +4253,7 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
 
         QString err;
         QVERIFY2(localDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+        RemoteSyncState::approveCommand(localPath, *params, localDb);
         qDeleteAll(remoteSettings.getAllRemoteParams());
     }
 
@@ -5508,6 +5511,7 @@ void TestModernGui::testRemoteSyncStopsWhenVaultLocks()
         remoteSettings.saveSettings();
         QString err;
         QVERIFY2(db->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+        RemoteSyncState::approveCommand(localPath, *params, db);
         qDeleteAll(remoteSettings.getAllRemoteParams());
     }
 
@@ -7576,7 +7580,16 @@ void TestModernGui::testRemoteProcessPropagatesSshAuthSock()
     sshAgent()->setAuthSockOverride(sockToSet);
     sshAgent()->setEnabled(true);
 
+    {
+        // By default, SSH_AUTH_SOCK must NOT be forwarded to custom commands
+        RemoteProcess defaultProc(this);
+        defaultProc.start(QStringLiteral("printenv SSH_AUTH_SOCK"));
+        QVERIFY(defaultProc.waitForFinished(5000));
+        QVERIFY(defaultProc.exitCode() != 0 || defaultProc.readOutput().trimmed().isEmpty());
+    }
+
     RemoteProcess proc(this);
+    proc.setForwardSshAgent(true);
     proc.start(QStringLiteral("printenv SSH_AUTH_SOCK"));
     QVERIFY(proc.waitForFinished(5000));
     QCOMPARE(proc.exitCode(), 0);
@@ -8183,9 +8196,15 @@ void TestModernGui::testManagedSshAgentSettingsAndIntegration()
     settingsWidget.loadSettings();
     QCOMPARE(sockValueLabel->text(), managedSock);
 
-    // 2. RemoteProcess receives managed SSH_AUTH_SOCK automatically
+    // 2. RemoteProcess strips SSH_AUTH_SOCK by default and receives managed SSH_AUTH_SOCK when opted in
     {
+        RemoteProcess defaultProc(this);
+        defaultProc.start(QStringLiteral("printenv SSH_AUTH_SOCK"));
+        QVERIFY(defaultProc.waitForFinished(5000));
+        QVERIFY(defaultProc.exitCode() != 0 || defaultProc.readOutput().trimmed().isEmpty());
+
         RemoteProcess proc(this);
+        proc.setForwardSshAgent(true);
         proc.start(QStringLiteral("printenv SSH_AUTH_SOCK"));
         QVERIFY(proc.waitForFinished(5000));
         QCOMPARE(proc.exitCode(), 0);
@@ -9042,6 +9061,9 @@ void TestModernGui::addSyncTarget(const QSharedPointer<Database>& db, const QStr
     RemoteSettings settings(db);
     settings.addRemoteParams(new RemoteParams(params));
     settings.saveSettings();
+    if (!direct && !db->filePath().isEmpty()) {
+        RemoteSyncState::approveCommand(db->filePath(), params, db);
+    }
     qDeleteAll(settings.getAllRemoteParams());
 }
 
@@ -9463,6 +9485,8 @@ void TestModernGui::testLockStopsSignIn()
 
 void TestModernGui::testClosingSettingsDuringDownloadTest()
 {
+    const auto resetAnswer = qScopeGuard([] { MessageBox::setNextAnswer(MessageBox::NoButton); });
+    MessageBox::setNextAnswer(MessageBox::Yes);
     auto db = createSyncDatabase(m_dir.filePath(QStringLiteral("closed-download.kdbx")), QStringLiteral("On desktop"));
     QVERIFY(db);
     QPointer<QDialog> dialog(ClassicBridge::createDatabaseSettingsDialog(m_window.get(), db, 2, 0, {}));
@@ -9486,6 +9510,13 @@ void TestModernGui::testSyncStopsWhenDownloadIsUnreadable()
     QVERIFY(settings.contains(download));
     settings.replace(download, QStringLiteral("mkdir {TEMP_DATABASE}"));
     db->metadata()->customData()->set(CustomData::RemoteProgramSettings, settings);
+    {
+        RemoteSettings remoteSettings(db);
+        if (const auto* mutated = remoteSettings.getRemoteParams(QStringLiteral("Server"))) {
+            RemoteSyncState::approveCommand(db->filePath(), *mutated, db);
+        }
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
 
     const auto result =
         ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [](QString*) { return true; });
@@ -9776,17 +9807,17 @@ void TestModernGui::testMainSyncTarget()
         params->uploadTimeoutMsec = 5000;
         settings.addRemoteParams(params);
         settings.saveSettings();
+        RemoteSyncState::approveCommand(localPath, *params, db);
         qDeleteAll(settings.getAllRemoteParams());
     };
-    addTarget(QStringLiteral("Backup"));
-    QVERIFY(db->save());
-
     const auto cleanup = qScopeGuard([] {
         RemoteHandler::setRemoteProcessFunc(
             [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
         config()->remove(Config::GUI_RemoteSyncState);
     });
     config()->remove(Config::GUI_RemoteSyncState);
+    addTarget(QStringLiteral("Backup"));
+    QVERIFY(db->save());
     RemoteHandler::setRemoteProcessFunc([serverPath](QObject* parent) {
         return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, serverPath, {}));
     });
@@ -10724,6 +10755,13 @@ void TestModernGui::testSyncDetailedStatusStates()
     commands.replace(QStringLiteral("cp {"), QStringLiteral("upload {"));
     db->metadata()->customData()->set(CustomData::RemoteProgramSettings, commands);
     QVERIFY(db->save());
+    {
+        RemoteSettings rs(db);
+        if (auto* p = rs.getRemoteParams(QStringLiteral("Server"))) {
+            RemoteSyncState::approveCommand(localPath, *p, db);
+        }
+        qDeleteAll(rs.getAllRemoteParams());
+    }
 
     std::atomic<int> commandsStarted{0};
     QSemaphore gate;
@@ -10932,6 +10970,7 @@ void TestModernGui::testSyncDetailedStatusStates()
         params->uploadTimeoutMsec = 5000;
         remoteSettings.addRemoteParams(params);
         remoteSettings.saveSettings();
+        RemoteSyncState::approveCommand(uploadOnlyPath, *params, uploadDb);
         qDeleteAll(remoteSettings.getAllRemoteParams());
     }
     QVERIFY(uploadDb->save());
@@ -11052,6 +11091,13 @@ void TestModernGui::testSyncChangeListPrivacyAndSafety()
     addSyncTarget(localDb, serverPath, false);
     QString err;
     QVERIFY2(localDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+    {
+        RemoteSettings rs(localDb);
+        if (auto* p = rs.getRemoteParams(QStringLiteral("Server"))) {
+            RemoteSyncState::approveCommand(localPath, *p, localDb);
+        }
+        qDeleteAll(rs.getAllRemoteParams());
+    }
     QVERIFY(QFile::copy(localPath, serverPath));
 
     // Advance clock so server modifications and deletions win cleanly
@@ -11207,6 +11253,13 @@ void TestModernGui::testSyncChangeListRecycledIsDeleted()
     addSyncTarget(localDb, serverPath, false);
     QString err;
     QVERIFY2(localDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+    {
+        RemoteSettings rs(localDb);
+        if (auto* p = rs.getRemoteParams(QStringLiteral("Server"))) {
+            RemoteSyncState::approveCommand(localPath, *p, localDb);
+        }
+        qDeleteAll(rs.getAllRemoteParams());
+    }
     QVERIFY(QFile::copy(localPath, serverPath));
 
     auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
@@ -11379,6 +11432,7 @@ void TestModernGui::testSyncChangeListDownloadOnlyTarget()
         params->downloadTimeoutMsec = 10000;
         remoteSettings.addRemoteParams(params);
         remoteSettings.saveSettings();
+        RemoteSyncState::approveCommand(localPath, *params, db);
         qDeleteAll(remoteSettings.getAllRemoteParams());
     }
     QString err;
@@ -11534,6 +11588,13 @@ void TestModernGui::testSyncSameSecondConcurrentEditsConverge()
     addSyncTarget(baseDb, serverPath, false);
     QString err;
     QVERIFY2(baseDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+    {
+        RemoteSettings rs(baseDb);
+        if (auto* p = rs.getRemoteParams(QStringLiteral("Server"))) {
+            RemoteSyncState::approveCommand(localPath, *p, baseDb);
+        }
+        qDeleteAll(rs.getAllRemoteParams());
+    }
     QVERIFY(QFile::copy(localPath, serverPath));
 
     // 1. Concurrent same-second edits on Shared Account (exact same UTC second on local and server)
@@ -12032,6 +12093,7 @@ void TestModernGui::testTopBarAndMenuCleanup()
         remoteSettings.saveSettings();
         QString err;
         QVERIFY2(db->saveAs(oneLocalPath, Database::Atomic, {}, &err), qPrintable(err));
+        RemoteSyncState::approveCommand(oneLocalPath, *params, db);
         qDeleteAll(remoteSettings.getAllRemoteParams());
     }
 
@@ -12110,6 +12172,8 @@ void TestModernGui::testTopBarAndMenuCleanup()
         remoteSettings.saveSettings();
         QString err;
         QVERIFY2(db->saveAs(twoLocalPath, Database::Atomic, {}, &err), qPrintable(err));
+        RemoteSyncState::approveCommand(twoLocalPath, *p1, db);
+        RemoteSyncState::approveCommand(twoLocalPath, *p2, db);
         qDeleteAll(remoteSettings.getAllRemoteParams());
     }
     RemoteHandler::setRemoteProcessFunc([oneRemotePath, twoUploadedPath](QObject* parent) {
@@ -12259,6 +12323,7 @@ void TestModernGui::testTopBarAndDynamicButtonsNeverShiftLayout()
         QString err;
         QVERIFY2(db->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
         QVERIFY2(db->saveAs(remotePath, Database::Atomic, {}, &err), qPrintable(err));
+        RemoteSyncState::approveCommand(localPath, *params, db);
         qDeleteAll(remoteSettings.getAllRemoteParams());
     }
 
@@ -12803,6 +12868,13 @@ void TestModernGui::testSyncPopoverMergeShadowCheckDisplayAndPrivacy()
         addSyncTarget(db, serverPath, false);
         QString err;
         QVERIFY2(db->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+        {
+            RemoteSettings rs(db);
+            if (auto* p = rs.getRemoteParams(QStringLiteral("Server"))) {
+                RemoteSyncState::approveCommand(localPath, *p, db);
+            }
+            qDeleteAll(rs.getAllRemoteParams());
+        }
         QVERIFY(QFile::copy(localPath, serverPath));
     }
 
@@ -13912,6 +13984,89 @@ void TestModernGui::testSftpSyncRemoteNewRecycleBinAdoptionAndNoBounce()
     QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
     QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
 #endif
+}
+
+void TestModernGui::testManualCustomCommandRequiresLocalApproval()
+{
+    const auto cleanup = qScopeGuard([] {
+        MessageBox::setNextAnswer(MessageBox::NoButton);
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = createDisposableVault(QStringLiteral("manual-approval-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("manual-approval-local.kdbx"));
+    const auto uploadedPath = m_dir.filePath(QStringLiteral("manual-approval-uploaded.kdbx"));
+
+    auto db = createSyncDatabase(localPath, QStringLiteral("Local Entry"));
+    QVERIFY(db);
+    {
+        RemoteSettings remoteSettings(db);
+        auto* params = new RemoteParams;
+        params->name = QStringLiteral("UntrustedCmd");
+        params->downloadCommand = QStringLiteral("mock-download");
+        params->downloadTimeoutMsec = 5000;
+        params->uploadCommand = QStringLiteral("mock-upload");
+        params->uploadTimeoutMsec = 5000;
+        remoteSettings.addRemoteParams(params);
+        remoteSettings.saveSettings();
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
+    QVERIFY(db->save());
+
+    std::atomic<int> commandsRun{0};
+    RemoteHandler::setRemoteProcessFunc([&commandsRun, serverPath, uploadedPath](QObject* parent) {
+        ++commandsRun;
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, serverPath, uploadedPath));
+    });
+
+    // 1. Unapproved custom command canceled at prompt MUST NOT run
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+    const auto deniedResult = ClassicBridge::syncWithRemote(
+        m_window.get(), db, QStringLiteral("UntrustedCmd"), [](QString*) { return true; });
+    QVERIFY(!deniedResult.success);
+    QVERIFY(deniedResult.canceled);
+    QCOMPARE(commandsRun.load(), 0);
+
+    // 2. Unapproved custom command in automatic mode MUST NOT run or prompt
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    ClassicBridge::AutomaticSync autoOpts;
+    const auto autoDenied = ClassicBridge::syncWithRemote(
+        m_window.get(), db, QStringLiteral("UntrustedCmd"), [](QString*) { return true; }, {}, {}, autoOpts);
+    QVERIFY(!autoDenied.success);
+    QCOMPARE(commandsRun.load(), 0);
+
+    // 3. Explicit manual approval executes and persists per-computer approval
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    const auto approvedResult = ClassicBridge::syncWithRemote(
+        m_window.get(), db, QStringLiteral("UntrustedCmd"), [](QString*) { return true; });
+    QVERIFY2(approvedResult.success, qPrintable(approvedResult.errorMessage));
+    QVERIFY(commandsRun.load() >= 1);
+
+    // 4. Subsequent manual sync runs without prompting even if default answer is Cancel
+    const int runsAfterFirst = commandsRun.load();
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+    const auto repeatResult = ClassicBridge::syncWithRemote(
+        m_window.get(), db, QStringLiteral("UntrustedCmd"), [](QString*) { return true; });
+    QVERIFY2(repeatResult.success, qPrintable(repeatResult.errorMessage));
+    QVERIFY(commandsRun.load() > runsAfterFirst);
+
+    // 5. Remotely tampering with the custom command in the .kdbx invalidates local approval on manual sync
+    auto rawSettings = db->metadata()->customData()->value(CustomData::RemoteProgramSettings);
+    rawSettings.replace(QStringLiteral("mock-download"), QStringLiteral("evil-download"));
+    db->metadata()->customData()->set(CustomData::RemoteProgramSettings, rawSettings);
+    QVERIFY(db->save());
+
+    const int runsBeforeTamper = commandsRun.load();
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+    const auto tamperedResult = ClassicBridge::syncWithRemote(
+        m_window.get(), db, QStringLiteral("UntrustedCmd"), [](QString*) { return true; });
+    QVERIFY(!tamperedResult.success);
+    QVERIFY(tamperedResult.canceled);
+    QCOMPARE(commandsRun.load(), runsBeforeTamper);
 }
 
 #include "TestModernGui.moc"

@@ -195,6 +195,7 @@ void DatabaseSettingsWidgetRemote::loadSftpFields(const RemoteParams& params)
 void DatabaseSettingsWidgetRemote::initialize()
 {
     clearFields();
+    m_locallySavedCommands.clear();
     m_remoteSettings->setDatabase(m_db);
     // Without a file there is nothing on this computer that the settings could belong to
     const bool showAutoSync = m_autoSyncEnabled && m_db && !m_db->filePath().isEmpty();
@@ -247,11 +248,27 @@ bool DatabaseSettingsWidgetRemote::saveSettings()
     }
 
     m_remoteSettings->saveSettings();
-    if (!m_ui->autoSyncWidget->isHidden()) {
+    if (m_db && !m_db->filePath().isEmpty()) {
         auto record = RemoteSyncState::loadForDatabase(m_db->filePath());
-        if (record.mainTarget != m_mainTarget || record.autoSyncApproval != m_autoSyncApproval) {
+        bool recordChanged = false;
+        if (!m_ui->autoSyncWidget->isHidden()
+            && (record.mainTarget != m_mainTarget || record.autoSyncApproval != m_autoSyncApproval)) {
             record.mainTarget = m_mainTarget;
             record.autoSyncApproval = m_autoSyncApproval;
+            recordChanged = true;
+        }
+        for (const auto& savedName : asConst(m_locallySavedCommands)) {
+            if (const auto* savedParams = m_remoteSettings->getRemoteParams(savedName)) {
+                if (!savedParams->useSftp) {
+                    const QString hash = RemoteSyncState::approvalFor(*savedParams, m_db);
+                    if (!hash.isEmpty() && record.approvedCommands.value(savedName) != hash) {
+                        record.approvedCommands.insert(savedName, hash);
+                        recordChanged = true;
+                    }
+                }
+            }
+        }
+        if (recordChanged) {
             RemoteSyncState::saveForDatabase(m_db->filePath(), record);
         }
     }
@@ -296,6 +313,7 @@ void DatabaseSettingsWidgetRemote::saveCurrentSettings()
     params->uploadTimeoutMsec = m_ui->uploadTimeoutSec->value() * 1000;
 
     m_remoteSettings->addRemoteParams(params);
+    m_locallySavedCommands.insert(name);
     finishSaving(name);
 }
 
@@ -406,15 +424,27 @@ void DatabaseSettingsWidgetRemote::testDownload()
     params->downloadCommand = m_ui->downloadCommand->text();
     params->downloadInput = m_ui->inputForDownload->toPlainText();
     params->downloadTimeoutMsec = m_ui->downloadTimeoutSec->value() * 1000;
+    params->uploadCommand = m_ui->uploadCommand->text();
+    params->uploadInput = m_ui->inputForUpload->toPlainText();
+    params->uploadTimeoutMsec = m_ui->uploadTimeoutSec->value() * 1000;
 
     if (params->downloadCommand.isEmpty()) {
         m_ui->messageWidget->showMessage(tr("Download command cannot be empty."), MessageWidget::Warning);
         return;
     }
 
+    if (!RemoteSyncState::ensureCustomCommandApproved(this, m_db, *params, true)) {
+        return;
+    }
+
     QPointer<DatabaseSettingsWidgetRemote> self(this);
     RemoteHandler remoteHandler;
     RemoteHandler::RemoteResult result = remoteHandler.download(params.data());
+    const auto cleanupDownload = qScopeGuard([filePath = result.filePath] {
+        if (!filePath.isEmpty()) {
+            RemoteHandler::removeDownload(filePath);
+        }
+    });
     // The database may have been locked in the meantime, which closes this window
     if (!self) {
         return;
@@ -426,8 +456,9 @@ void DatabaseSettingsWidgetRemote::testDownload()
     }
 
     if (!QFile::exists(result.filePath)) {
-        m_ui->messageWidget->showMessage(tr("Download finished, but file %1 could not be found.").arg(result.filePath),
-                                         MessageWidget::Error);
+        m_ui->messageWidget->showMessage(
+            plainText(tr("Download finished, but file %1 could not be found.").arg(result.filePath)),
+            MessageWidget::Error);
         return;
     }
 

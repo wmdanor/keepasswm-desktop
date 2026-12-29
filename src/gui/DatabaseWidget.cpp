@@ -61,6 +61,7 @@
 #include "keeshare/KeeShare.h"
 #include "remote/RemoteHandler.h"
 #include "remote/RemoteSettings.h"
+#include "remote/RemoteSyncState.h"
 
 #ifdef KPXC_FEATURE_NETWORK
 #include "gui/IconDownloaderDialog.h"
@@ -1220,6 +1221,13 @@ int DatabaseWidget::addChildWidget(QWidget* w)
 
 void DatabaseWidget::syncWithRemote(const RemoteParams* params)
 {
+    if (!params) {
+        return;
+    }
+    if (!params->useSftp && !RemoteSyncState::ensureCustomCommandApproved(this, m_db, *params, true)) {
+        return;
+    }
+
     setDisabled(true);
     emit databaseSyncInProgress();
 

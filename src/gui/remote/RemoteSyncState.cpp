@@ -20,6 +20,7 @@
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Group.h"
+#include "gui/MessageBox.h"
 #include "gui/remote/RemoteSettings.h"
 
 #include <QCoreApplication>
@@ -112,6 +113,13 @@ namespace RemoteSyncState
         record.lastProfile = dbObj.value(QStringLiteral("lastProfile")).toString();
         record.mainTarget = dbObj.value(QStringLiteral("mainTarget")).toString();
         record.autoSyncApproval = dbObj.value(QStringLiteral("autoSyncApproval")).toString();
+        const QJsonObject approvedCmdsObj = dbObj.value(QStringLiteral("approvedCommands")).toObject();
+        for (auto it = approvedCmdsObj.constBegin(); it != approvedCmdsObj.constEnd(); ++it) {
+            const QString hash = it.value().toString();
+            if (!it.key().isEmpty() && !hash.isEmpty()) {
+                record.approvedCommands.insert(it.key(), hash);
+            }
+        }
         const QJsonObject profilesObj = dbObj.value(QStringLiteral("profiles")).toObject();
         for (auto it = profilesObj.constBegin(); it != profilesObj.constEnd(); ++it) {
             const QJsonObject pObj = it.value().toObject();
@@ -156,10 +164,18 @@ namespace RemoteSyncState
             profilesObj.insert(it.key(), pObj);
         }
 
+        QJsonObject approvedCmdsObj;
+        for (auto it = record.approvedCommands.constBegin(); it != record.approvedCommands.constEnd(); ++it) {
+            if (!it.key().isEmpty() && !it.value().isEmpty()) {
+                approvedCmdsObj.insert(it.key(), it.value());
+            }
+        }
+
         QJsonObject dbObj;
         dbObj.insert(QStringLiteral("lastProfile"), record.lastProfile);
         dbObj.insert(QStringLiteral("mainTarget"), record.mainTarget);
         dbObj.insert(QStringLiteral("autoSyncApproval"), record.autoSyncApproval);
+        dbObj.insert(QStringLiteral("approvedCommands"), approvedCmdsObj);
         dbObj.insert(QStringLiteral("profiles"), profilesObj);
         rootObj.insert(dbKey, dbObj);
 
@@ -222,6 +238,88 @@ namespace RemoteSyncState
         }
         const auto json = QJsonDocument(object).toJson(QJsonDocument::Compact);
         return QString::fromLatin1(QCryptographicHash::hash(json, QCryptographicHash::Sha256).toHex());
+    }
+
+    bool isCommandApproved(const DatabaseRecord& record, const RemoteParams& params, const QSharedPointer<Database>& db)
+    {
+        if (params.useSftp) {
+            return true;
+        }
+        const QString expected = approvalFor(params, db);
+        if (expected.isEmpty()) {
+            return false;
+        }
+        if (!params.name.isEmpty() && record.approvedCommands.value(params.name) == expected) {
+            return true;
+        }
+        return !record.autoSyncApproval.isEmpty() && record.autoSyncApproval == expected;
+    }
+
+    void approveCommand(const QString& filePath, const RemoteParams& params, const QSharedPointer<Database>& db)
+    {
+        if (params.useSftp || params.name.isEmpty()) {
+            return;
+        }
+        const QString approval = approvalFor(params, db);
+        if (approval.isEmpty()) {
+            return;
+        }
+        DatabaseRecord record = loadForDatabase(filePath);
+        record.approvedCommands.insert(params.name, approval);
+        saveForDatabase(filePath, record);
+    }
+
+    bool ensureCustomCommandApproved(QWidget* parent,
+                                     const QSharedPointer<Database>& db,
+                                     const RemoteParams& params,
+                                     bool allowPrompt,
+                                     bool* canceled)
+    {
+        if (canceled) {
+            *canceled = false;
+        }
+        if (params.useSftp) {
+            return true;
+        }
+        if (!db) {
+            return false;
+        }
+
+        const DatabaseRecord record = loadForDatabase(db->filePath());
+        if (isCommandApproved(record, params, db)) {
+            return true;
+        }
+        if (!allowPrompt) {
+            return false;
+        }
+
+        QStringList commandLines;
+        if (!params.downloadCommand.isEmpty()) {
+            commandLines << syncTr("Download command: %1").arg(params.downloadCommand.toHtmlEscaped());
+        }
+        if (!params.uploadCommand.isEmpty()) {
+            commandLines << syncTr("Upload command: %1").arg(params.uploadCommand.toHtmlEscaped());
+        }
+
+        const QString prompt =
+            syncTr("The Remote Sync target \"%1\" runs custom command(s) stored inside the database that have not "
+                   "been approved on this computer:\n\n%2\n\nOnly allow this if you trust the exact command(s) above.")
+                .arg(params.name.toHtmlEscaped(), commandLines.join(QStringLiteral("\n")));
+
+        const auto answer = MessageBox::warning(parent,
+                                                syncTr("Approve Remote Sync Command"),
+                                                prompt,
+                                                MessageBox::Yes | MessageBox::Cancel,
+                                                MessageBox::Cancel);
+        if (answer != MessageBox::Yes) {
+            if (canceled) {
+                *canceled = true;
+            }
+            return false;
+        }
+
+        approveCommand(db->filePath(), params, db);
+        return true;
     }
 
     TargetStatusResult evaluateTargetStatus(const TargetStatusInput& input)

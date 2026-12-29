@@ -686,6 +686,22 @@ namespace ClassicBridge
             return result;
         }
 
+        if (!params->useSftp) {
+            bool approvalCanceled = false;
+            if (!RemoteSyncState::ensureCustomCommandApproved(
+                    parent, db, *params, !automatic.has_value(), &approvalCanceled)) {
+                result.canceled = approvalCanceled;
+                result.problem = automatic ? SyncProblem::NeedsUser : SyncProblem::None;
+                result.errorMessage =
+                    approvalCanceled ? QObject::tr("Custom Remote Sync command was not approved.")
+                                     : QObject::tr("Custom Remote Sync command requires approval on this computer.");
+                return result;
+            }
+            if (sessionEnded()) {
+                return result;
+            }
+        }
+
         const auto progress = [&onProgress](const QString& stage) {
             if (onProgress) {
                 onProgress(stage);
