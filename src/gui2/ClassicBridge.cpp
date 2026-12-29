@@ -902,28 +902,28 @@ namespace ClassicBridge
             collectGroupUuids(db->rootGroup(), groupUuids);
             collectGroupUuids(remoteDb->rootGroup(), groupUuids);
             QSet<QUuid> recycleBinUuids;
-            if (const auto* bin = db->metadata()->recycleBin(); bin && !bin->uuid().isNull()) {
+            if (const auto* bin = db->metadata()->recycleBin();
+                bin && bin != db->rootGroup() && !bin->uuid().isNull()) {
                 recycleBinUuids.insert(bin->uuid());
             }
-            if (const auto* bin = remoteDb->metadata()->recycleBin(); bin && !bin->uuid().isNull()) {
+            if (const auto* bin = remoteDb->metadata()->recycleBin(); bin && bin != remoteDb->rootGroup()
+                                                                      && !bin->uuid().isNull()
+                                                                      && bin->uuid() != db->rootGroup()->uuid()) {
                 recycleBinUuids.insert(bin->uuid());
             }
             QSet<QUuid> localNewerEntries;
             QSet<QUuid> remoteNewerEntries;
             collectEntryNewerSides(db->rootGroup(), remoteDb->rootGroup(), localNewerEntries, remoteNewerEntries);
 
-            const auto shadowSyncMode = (db->rootGroup()->mergeMode() == Group::Synchronize)
-                                            ? MergeShadowCheck::SyncMode::Synchronize
-                                            : MergeShadowCheck::SyncMode::KeepNewer;
-            const auto shadowPre = MergeShadowCheck::capturePreMerge(db.data(), remoteDb.data(), shadowSyncMode);
+            const auto shadowPre =
+                MergeShadowCheck::capturePreMerge(db.data(), remoteDb.data(), MergeShadowCheck::SyncMode::Synchronize);
 
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
             localToRemote.setSyncMerge(true);
             remoteToLocal.setSyncMerge(true);
-            if (db->rootGroup()->mergeMode() == Group::Synchronize) {
-                localToRemote.setForcedMergeMode(Group::Synchronize);
-            }
+            localToRemote.setForcedMergeMode(Group::Synchronize);
+            remoteToLocal.setForcedMergeMode(Group::Synchronize);
             const auto remoteChanges = localToRemote.merge();
             if (localToRemote.hasError()) {
                 result.errorMessage = QObject::tr("Sync merge failed: %1").arg(localToRemote.lastError());

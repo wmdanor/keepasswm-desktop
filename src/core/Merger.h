@@ -58,6 +58,7 @@ public:
         [[nodiscard]] const QString& group() const;
         [[nodiscard]] const QUuid& uuid() const;
         [[nodiscard]] const QString& details() const;
+        [[nodiscard]] bool isGroup() const;
 
         [[nodiscard]] QString toString() const;
         void merge();
@@ -71,6 +72,7 @@ public:
         QString m_group;
         QUuid m_uuid;
         QString m_details;
+        bool m_isGroup{false};
     };
 
     using ChangeList = QList<Change>;

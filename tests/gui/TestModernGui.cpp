@@ -460,6 +460,8 @@ private slots:
     void testContinuousAutoSyncAuthRefusedAndUnreachableBackoff();
     void testContinuousAutoSyncFocusWakeEditingAndSaveThenLock();
     void testContinuousAutoSyncRearmsAfterBusyAndReplaysWake();
+    void testSftpSyncPermanentDeletionNoResurrectionAndNoBounce();
+    void testSftpSyncRemoteNewRecycleBinAdoptionAndNoBounce();
 
 private:
     bool startSshServer();
@@ -12935,18 +12937,21 @@ void TestModernGui::testSyncPopoverMergeShadowCheckDisplayAndPrivacy()
         QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
     }
 
-    // 5. Default-mode (KeepNewer) sync with an unshared tombstone and a one-sided entry over history limit
-    //    must still report 0 differences and advance syncsChecked by 1.
+    // 5. Fresh default-mode DB (rootGroup()->mergeMode() == Group::KeepNewer) must STILL run remote sync
+    //    in Group::Synchronize: syncing the unshared tombstone, trimming the one-sided entry's history to
+    //    historyMaxItems == 1, and passing MergeShadowCheck with 0 differences.
     clock->advanceSecond(30);
+    const QUuid unsharedTombstoneUuid = QUuid::createUuid();
+    const QUuid oneSidedEntryUuid = QUuid::createUuid();
     {
         Database serverDb;
         QString err;
         QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
         serverDb.metadata()->setHistoryMaxItems(1);
-        serverDb.addDeletedObject({QUuid::createUuid(), QDateTime::fromSecsSinceEpoch(1766700000, Qt::UTC)});
+        serverDb.addDeletedObject({unsharedTombstoneUuid, QDateTime::fromSecsSinceEpoch(1766700000, Qt::UTC)});
         auto* oneSided = new Entry();
         oneSided->setUpdateTimeinfo(false);
-        oneSided->setUuid(QUuid::createUuid());
+        oneSided->setUuid(oneSidedEntryUuid);
         oneSided->setTitle(QStringLiteral("RemoteOnlyOverflow"));
         const QDateTime curDt = QDateTime::fromSecsSinceEpoch(1766700050, Qt::UTC);
         TimeInfo ti;
@@ -12982,6 +12987,17 @@ void TestModernGui::testSyncPopoverMergeShadowCheckDisplayAndPrivacy()
                 return activeDb->save(Database::Atomic, {}, err);
             });
         QVERIFY2(okResult.success, qPrintable(okResult.errorMessage));
+        const Entry* syncedOneSided = activeDb->rootGroup()->findEntryByUuid(oneSidedEntryUuid);
+        QVERIFY(syncedOneSided != nullptr);
+        QCOMPARE(syncedOneSided->historyItems().size(), 1);
+        bool hasTombstone = false;
+        for (const auto& del : activeDb->deletedObjects()) {
+            if (del.uuid == unsharedTombstoneUuid) {
+                hasTombstone = true;
+                break;
+            }
+        }
+        QVERIFY(hasTombstone);
     }
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     mergeCheckLabel = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardMergeCheck"));
@@ -13517,6 +13533,384 @@ void TestModernGui::testContinuousAutoSyncRearmsAfterBusyAndReplaysWake()
     QCOMPARE(m_window->m_lastSyncProblem, ClassicBridge::SyncProblem::ServerUnreachable);
     QCOMPARE(m_window->m_autoSyncPolicyState.unreachableFailures, 0);
     QVERIFY(timer->isActive() && timer->remainingTime() <= 2000);
+#endif
+}
+
+void TestModernGui::testSftpSyncPermanentDeletionNoResurrectionAndNoBounce()
+{
+#ifndef KPXC_FEATURE_SSHAGENT
+    QSKIP("SSH agent / SFTP support is not enabled in this build.");
+#else
+    START_SSH_SERVER();
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 8, 10), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        MessageBox::setNextAnswer(MessageBox::NoButton);
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        MergeShadowCheck::clearStats();
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+    MergeShadowCheck::clearStats();
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("del-sync-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("del-sync-local.kdbx"));
+
+    const QUuid remoteDelUuid = QUuid::createUuid();
+    const QUuid localDelUuid = QUuid::createUuid();
+    const QUuid keepEditUuid = QUuid::createUuid();
+    const QUuid olderEditUuid = QUuid::createUuid();
+
+    auto seedDb = QSharedPointer<Database>::create();
+    QVERIFY(seedDb->setKey(m_key));
+    auto addSeedEntry = [&](const QUuid& uuid, const QString& title, const QString& pwd) {
+        auto* e = new Entry();
+        e->setUuid(uuid);
+        e->setTitle(title);
+        e->setPassword(pwd);
+        e->setGroup(seedDb->rootGroup());
+    };
+    addSeedEntry(remoteDelUuid, QStringLiteral("Android Deleted"), QStringLiteral("p1"));
+    addSeedEntry(localDelUuid, QStringLiteral("Desktop Deleted"), QStringLiteral("p2"));
+    addSeedEntry(keepEditUuid, QStringLiteral("Edit Beats Delete"), QStringLiteral("p3"));
+    addSeedEntry(olderEditUuid, QStringLiteral("Delete Beats Older Edit"), QStringLiteral("p4"));
+
+    addSyncTarget(seedDb, serverPath, /*direct=*/true);
+    QString err;
+    QVERIFY2(seedDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(localPath, serverPath));
+
+    // Trust ephemeral test SSH host key once
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    {
+        RemoteSettings settings(seedDb);
+        const RemoteParams params = *settings.getRemoteParams(QStringLiteral("Server"));
+        qDeleteAll(settings.getAllRemoteParams());
+        SftpConnection trustConn(params);
+        QVERIFY2(trustConn.open(m_window.get(), seedDb, &err), qPrintable(err));
+    }
+    MessageBox::setNextAnswer(MessageBox::NoButton);
+
+    // Open a fresh KDBX from disk WITHOUT calling setMergeMode(Group::Synchronize)
+    auto openFreshLocal = [&]() {
+        auto db = QSharedPointer<Database>::create();
+        QString openErr;
+        if (!db->open(localPath, m_key, &openErr)) {
+            return QSharedPointer<Database>();
+        }
+        return db;
+    };
+
+    auto runSftpSync = [&](const QSharedPointer<Database>& db) {
+        return ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* saveErr) {
+            return db->save(Database::Atomic, {}, saveErr);
+        });
+    };
+
+    // 1. Remote permanently deletes "Android Deleted" -> Desktop syncs:
+    //    entry is deleted locally, ZERO uploads back to SFTP, 0 shadow differences, and follow-up sync is a no-op.
+    clock->advanceSecond(30);
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        Entry* doomed = serverDb.rootGroup()->findEntryByUuid(remoteDelUuid);
+        QVERIFY(doomed != nullptr);
+        delete doomed;
+        QVERIFY(serverDb.rootGroup()->findEntryByUuid(remoteDelUuid) == nullptr);
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    const QString serverShaBeforePull = RemoteSyncState::computeFileSha256(serverPath);
+    QVERIFY(!serverShaBeforePull.isEmpty());
+
+    {
+        auto db = openFreshLocal();
+        QVERIFY(db);
+        QCOMPARE(db->rootGroup()->mergeMode(), Group::KeepNewer);
+
+        const auto res = runSftpSync(db);
+        QVERIFY2(res.success, qPrintable(res.errorMessage));
+        QVERIFY(res.localChanged);
+        QVERIFY(!res.remoteChanged);
+        QVERIFY(!res.uploaded);
+        QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaBeforePull);
+        QVERIFY(db->rootGroup()->findEntryByUuid(remoteDelUuid) == nullptr);
+
+        const auto stats = MergeShadowCheck::loadStats();
+        QCOMPARE(stats.syncsChecked, quint64(1));
+        QCOMPARE(stats.differences, quint64(0));
+
+        // Verify persisted local DB also deleted the entry
+        Database reloadedLocal;
+        QVERIFY2(reloadedLocal.open(localPath, m_key, &err), qPrintable(err));
+        QVERIFY(reloadedLocal.rootGroup()->findEntryByUuid(remoteDelUuid) == nullptr);
+
+        // Follow-up sync must be a strict no-op (0 uploads, 0 changes)
+        clock->advanceSecond(30);
+        const auto res2 = runSftpSync(db);
+        QVERIFY2(res2.success, qPrintable(res2.errorMessage));
+        QVERIFY(!res2.localChanged);
+        QVERIFY(!res2.remoteChanged);
+        QVERIFY(!res2.uploaded);
+        QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaBeforePull);
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
+        QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+    }
+
+    // 2. Desktop permanently deletes "Desktop Deleted" -> syncs to SFTP ->
+    //    server entry is deleted, stays deleted across repeated syncs with 0 bounce.
+    clock->advanceSecond(30);
+    {
+        auto db = openFreshLocal();
+        QVERIFY(db);
+        QCOMPARE(db->rootGroup()->mergeMode(), Group::KeepNewer);
+        Entry* doomed = db->rootGroup()->findEntryByUuid(localDelUuid);
+        QVERIFY(doomed != nullptr);
+        delete doomed;
+        QVERIFY2(db->save(Database::Atomic, {}, &err), qPrintable(err));
+
+        const auto res = runSftpSync(db);
+        QVERIFY2(res.success, qPrintable(res.errorMessage));
+        QVERIFY(res.remoteChanged);
+        QVERIFY(res.uploaded);
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(3));
+        QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+
+        Database reloadedServer;
+        QVERIFY2(reloadedServer.open(serverPath, m_key, &err), qPrintable(err));
+        QVERIFY(reloadedServer.rootGroup()->findEntryByUuid(localDelUuid) == nullptr);
+        const QString serverShaAfterPush = RemoteSyncState::computeFileSha256(serverPath);
+
+        // Repeated sync must be a 0-upload no-op
+        clock->advanceSecond(30);
+        const auto res2 = runSftpSync(db);
+        QVERIFY2(res2.success, qPrintable(res2.errorMessage));
+        QVERIFY(!res2.localChanged);
+        QVERIFY(!res2.remoteChanged);
+        QVERIFY(!res2.uploaded);
+        QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaAfterPush);
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(4));
+        QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+    }
+
+    // 3. Concurrent edit vs permanent delete:
+    //    - keepEditUuid: local edit at T >= remote deletion at T -> keeps edited entry on BOTH sides.
+    //    - olderEditUuid: local edit at T_old < remote deletion at T_del -> deletes entry on BOTH sides.
+    clock->advanceSecond(30);
+    {
+        auto db = openFreshLocal();
+        QVERIFY(db);
+        QCOMPARE(db->rootGroup()->mergeMode(), Group::KeepNewer);
+        Entry* olderEdited = db->rootGroup()->findEntryByUuid(olderEditUuid);
+        QVERIFY(olderEdited != nullptr);
+        olderEdited->beginUpdate();
+        olderEdited->setPassword(QStringLiteral("stale-local-edit"));
+        olderEdited->endUpdate();
+        QVERIFY2(db->save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    clock->advanceSecond(30);
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        delete serverDb.rootGroup()->findEntryByUuid(keepEditUuid);
+        delete serverDb.rootGroup()->findEntryByUuid(olderEditUuid);
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    // Edit keepEditUuid at the exact same second (edit_time == deletion_time >= deletion_time)
+    {
+        auto db = openFreshLocal();
+        QVERIFY(db);
+        QCOMPARE(db->rootGroup()->mergeMode(), Group::KeepNewer);
+        Entry* keepEdited = db->rootGroup()->findEntryByUuid(keepEditUuid);
+        QVERIFY(keepEdited != nullptr);
+        keepEdited->beginUpdate();
+        keepEdited->setPassword(QStringLiteral("surviving-local-edit"));
+        keepEdited->endUpdate();
+        QVERIFY2(db->save(Database::Atomic, {}, &err), qPrintable(err));
+
+        const auto res = runSftpSync(db);
+        QVERIFY2(res.success, qPrintable(res.errorMessage));
+        QVERIFY(res.localChanged);
+        QVERIFY(res.remoteChanged);
+        QVERIFY(res.uploaded);
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(5));
+        QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+
+        const Entry* localKept = db->rootGroup()->findEntryByUuid(keepEditUuid);
+        QVERIFY(localKept != nullptr);
+        QCOMPARE(localKept->password(), QStringLiteral("surviving-local-edit"));
+        QVERIFY(db->rootGroup()->findEntryByUuid(olderEditUuid) == nullptr);
+
+        Database reloadedServer;
+        QVERIFY2(reloadedServer.open(serverPath, m_key, &err), qPrintable(err));
+        const Entry* serverKept = reloadedServer.rootGroup()->findEntryByUuid(keepEditUuid);
+        QVERIFY(serverKept != nullptr);
+        QCOMPARE(serverKept->password(), QStringLiteral("surviving-local-edit"));
+        QVERIFY(reloadedServer.rootGroup()->findEntryByUuid(olderEditUuid) == nullptr);
+
+        // Follow-up sync settles with 0 uploads and 0 differences
+        const QString serverShaSettled = RemoteSyncState::computeFileSha256(serverPath);
+        clock->advanceSecond(30);
+        const auto res2 = runSftpSync(db);
+        QVERIFY2(res2.success, qPrintable(res2.errorMessage));
+        QVERIFY(!res2.localChanged);
+        QVERIFY(!res2.remoteChanged);
+        QVERIFY(!res2.uploaded);
+        QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaSettled);
+        QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(6));
+        QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+    }
+#endif
+}
+
+void TestModernGui::testSftpSyncRemoteNewRecycleBinAdoptionAndNoBounce()
+{
+#ifndef KPXC_FEATURE_SSHAGENT
+    QSKIP("SSH agent / SFTP support is not enabled in this build.");
+#else
+    START_SSH_SERVER();
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 8, 11), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        MessageBox::setNextAnswer(MessageBox::NoButton);
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        MergeShadowCheck::clearStats();
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+    MergeShadowCheck::clearStats();
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("bin-adopt-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("bin-adopt-local.kdbx"));
+    const QUuid entryUuid = QUuid::createUuid();
+    const QUuid liveUuid = QUuid::createUuid();
+
+    auto seedDb = QSharedPointer<Database>::create();
+    QVERIFY(seedDb->setKey(m_key));
+    QVERIFY(seedDb->metadata()->recycleBin() == nullptr);
+    {
+        auto* e = new Entry();
+        e->setUuid(entryUuid);
+        e->setTitle(QStringLiteral("Recycled On Phone"));
+        e->setPassword(QStringLiteral("secret-bin"));
+        e->setGroup(seedDb->rootGroup());
+
+        auto* live = new Entry();
+        live->setUuid(liveUuid);
+        live->setTitle(QStringLiteral("Still Live"));
+        live->setPassword(QStringLiteral("secret-live"));
+        live->setGroup(seedDb->rootGroup());
+    }
+    addSyncTarget(seedDb, serverPath, /*direct=*/true);
+    QString err;
+    QVERIFY2(seedDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(localPath, serverPath));
+
+    // Trust ephemeral test SSH host key once
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    {
+        RemoteSettings settings(seedDb);
+        const RemoteParams params = *settings.getRemoteParams(QStringLiteral("Server"));
+        qDeleteAll(settings.getAllRemoteParams());
+        SftpConnection trustConn(params);
+        QVERIFY2(trustConn.open(m_window.get(), seedDb, &err), qPrintable(err));
+    }
+    MessageBox::setNextAnswer(MessageBox::NoButton);
+
+    // Remote creates a brand-new Recycle Bin and recycles "Recycled On Phone" into it
+    clock->advanceSecond(45);
+    QUuid remoteBinUuid;
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        Entry* target = serverDb.rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(target != nullptr);
+        serverDb.recycleEntry(target);
+        QVERIFY(serverDb.metadata()->recycleBin() != nullptr);
+        remoteBinUuid = serverDb.metadata()->recycleBin()->uuid();
+        QVERIFY(!remoteBinUuid.isNull());
+        QVERIFY(target->isRecycled());
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    const QString serverShaBeforeSync = RemoteSyncState::computeFileSha256(serverPath);
+
+    // Open fresh default-mode DB in ModernWindow (WITHOUT setting Group::Synchronize) and sync
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && pages);
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto activeDb = GuiFrontendHost::activeHost()->activeDatabase();
+    QVERIFY(activeDb);
+    QCOMPARE(activeDb->rootGroup()->mergeMode(), Group::KeepNewer);
+    QVERIFY(activeDb->metadata()->recycleBin() == nullptr);
+
+    triggerSyncPopoverAction(m_window.get());
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    // Desktop must adopt server's Recycle Bin metadata, mark entry recycled, and NOT re-upload to SFTP
+    QVERIFY(activeDb->metadata()->recycleBin() != nullptr);
+    QCOMPARE(activeDb->metadata()->recycleBin()->uuid(), remoteBinUuid);
+    const Entry* syncedEntry = activeDb->rootGroup()->findEntryByUuid(entryUuid);
+    QVERIFY(syncedEntry != nullptr);
+    QVERIFY(syncedEntry->isRecycled());
+    QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaBeforeSync);
+    QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(1));
+    QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
+
+    // Verify VaultSession classifies the entry under Recycle Bin (NOT All Items)
+    VaultSession::EntryFilter allFilter;
+    allFilter.smart = VaultSession::SmartFilter::AllItems;
+    VaultSession::EntryFilter recycleFilter;
+    recycleFilter.smart = VaultSession::SmartFilter::RecycleBin;
+    const auto allItems = m_window->m_session.entries(allFilter);
+    const auto recycleItems = m_window->m_session.entries(recycleFilter);
+    auto containsUuid = [](const QList<VaultSession::EntryItem>& list, const QUuid& id) {
+        for (const auto& item : list) {
+            if (item.id == id) {
+                return true;
+            }
+        }
+        return false;
+    };
+    QVERIFY(!containsUuid(allItems, entryUuid));
+    QVERIFY(containsUuid(allItems, liveUuid));
+    QVERIFY(containsUuid(recycleItems, entryUuid));
+
+    // Verify persisted local DB also retains the adopted Recycle Bin metadata
+    {
+        Database reloadedLocal;
+        QVERIFY2(reloadedLocal.open(localPath, m_key, &err), qPrintable(err));
+        QVERIFY(reloadedLocal.metadata()->recycleBin() != nullptr);
+        QCOMPARE(reloadedLocal.metadata()->recycleBin()->uuid(), remoteBinUuid);
+        const Entry* reloadedEntry = reloadedLocal.rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(reloadedEntry != nullptr);
+        QVERIFY(reloadedEntry->isRecycled());
+    }
+
+    // Follow-up sync must be a strict 0-upload no-op
+    clock->advanceSecond(30);
+    const auto followRes =
+        ClassicBridge::syncWithRemote(m_window.get(), activeDb, QStringLiteral("Server"), [&](QString* saveErr) {
+            return activeDb->save(Database::Atomic, {}, saveErr);
+        });
+    QVERIFY2(followRes.success, qPrintable(followRes.errorMessage));
+    QVERIFY(!followRes.localChanged);
+    QVERIFY(!followRes.remoteChanged);
+    QVERIFY(!followRes.uploaded);
+    QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), serverShaBeforeSync);
+    QCOMPARE(MergeShadowCheck::loadStats().syncsChecked, quint64(2));
+    QCOMPARE(MergeShadowCheck::loadStats().differences, quint64(0));
 #endif
 }
 
