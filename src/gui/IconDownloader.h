@@ -46,6 +46,12 @@ private slots:
     void fetchReadyRead();
 
 private:
+    static constexpr qsizetype MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024;
+    static constexpr int MAX_IMAGE_DIMENSION = 2048;
+    static constexpr int MAX_IMAGE_FRAMES = 32;
+
+    static bool isPrivateOrLocalHost(const QString& host);
+    static bool isAllowedRedirect(const QUrl& fromUrl, const QUrl& toUrl);
     void fetchFavicon(const QUrl& url);
     QImage parseImage(QByteArray& imageBytes) const;
 

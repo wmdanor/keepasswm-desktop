@@ -17,6 +17,7 @@
 
 #include "TestIconDownloader.h"
 
+#include <QBuffer>
 #include <QTest>
 
 #include "core/Config.h"
@@ -106,4 +107,102 @@ void TestIconDownloader::testIconDownloader_data()
     QTest::newRow("Relative path should be preserved")
         << "https://test.com/rel-path/"
         << QStringList{"https://test.com/rel-path/favicon.ico", "https://test.com/favicon.ico"};
+}
+
+void TestIconDownloader::testFallbackSkipsPrivateAndIpHosts()
+{
+    config()->set(Config::Security_IconDownloadFallback, true);
+
+    const QStringList privateAndIpUrls = {
+        QStringLiteral("https://192.168.1.1/admin"),
+        QStringLiteral("https://127.0.0.1:8443"),
+        QStringLiteral("https://134.130.155.184"),
+        QStringLiteral("https://[::1]/"),
+        QStringLiteral("https://nas.local"),
+        QStringLiteral("https://router.lan"),
+        QStringLiteral("https://svc.internal"),
+        QStringLiteral("https://box.home.arpa"),
+        QStringLiteral("https://intranet"),
+        QStringLiteral("https://localhost"),
+    };
+    for (const auto& entryUrl : privateAndIpUrls) {
+        IconDownloader downloader;
+        downloader.setUrl(entryUrl);
+        for (const auto& candidate : downloader.m_urlsToTry) {
+            QVERIFY2(candidate.host() != QLatin1String("icons.duckduckgo.com"),
+                     qPrintable(QStringLiteral("Leaked %1 to DuckDuckGo").arg(entryUrl)));
+        }
+    }
+
+    IconDownloader publicDownloader;
+    publicDownloader.setUrl(QStringLiteral("https://login.example.com"));
+    QVERIFY(!publicDownloader.m_urlsToTry.isEmpty());
+    QCOMPARE(publicDownloader.m_urlsToTry.first().host(), QStringLiteral("icons.duckduckgo.com"));
+    config()->set(Config::Security_IconDownloadFallback, false);
+}
+
+void TestIconDownloader::testRedirectPolicy()
+{
+    const QUrl httpsOrigin(QStringLiteral("https://example.com/favicon.ico"));
+    const QUrl httpOrigin(QStringLiteral("http://example.com/favicon.ico"));
+    const QUrl privateOrigin(QStringLiteral("https://192.168.1.1/favicon.ico"));
+
+    QVERIFY(IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://cdn.example.com/icon.png"))));
+    QVERIFY(IconDownloader::isAllowedRedirect(httpOrigin, QUrl(QStringLiteral("https://example.com/favicon.ico"))));
+    QVERIFY(IconDownloader::isAllowedRedirect(httpOrigin, QUrl(QStringLiteral("http://cdn.example.com/favicon.ico"))));
+
+    // Block unsafe schemes, HTTPS downgrade, and SSRF into private/loopback/local hosts
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("file:///etc/passwd"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("qrc:/icons/app.png"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("data:image/png;base64,AAAA"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("http://example.com/favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://127.0.0.1/favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin,
+                                               QUrl(QStringLiteral("https://169.254.169.254/latest/meta-data"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[::ffff:127.0.0.1]/icon"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://nas.local/favicon.ico"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://intranet/favicon.ico"))));
+
+    // Same private host redirect allowed; cross-host private redirect blocked
+    QVERIFY(
+        IconDownloader::isAllowedRedirect(privateOrigin, QUrl(QStringLiteral("https://192.168.1.1/static/icon.png"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(privateOrigin, QUrl(QStringLiteral("https://127.0.0.1/icon.png"))));
+}
+
+void TestIconDownloader::testParseImageRejectsSvgAndOversized()
+{
+    IconDownloader downloader;
+
+    // SVG must be rejected
+    QByteArray svgBytes(
+        R"(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="red"/></svg>)");
+    QVERIFY(downloader.parseImage(svgBytes).isNull());
+
+    // Valid small PNG must succeed
+    QImage sample(16, 16, QImage::Format_ARGB32);
+    sample.fill(Qt::blue);
+    QByteArray pngBytes;
+    {
+        QBuffer buf(&pngBytes);
+        QVERIFY(buf.open(QIODevice::WriteOnly));
+        QVERIFY(sample.save(&buf, "PNG"));
+    }
+    const QImage parsed = downloader.parseImage(pngBytes);
+    QVERIFY(!parsed.isNull());
+    QCOMPARE(parsed.size(), QSize(16, 16));
+
+    // Oversized image dimensions (> 2048x2048) must be rejected
+    QImage oversized(2049, 16, QImage::Format_ARGB32);
+    oversized.fill(Qt::red);
+    QByteArray bigPngBytes;
+    {
+        QBuffer buf(&bigPngBytes);
+        QVERIFY(buf.open(QIODevice::WriteOnly));
+        QVERIFY(oversized.save(&buf, "PNG"));
+    }
+    QVERIFY(downloader.parseImage(bigPngBytes).isNull());
+
+    // Payload exceeding MAX_DOWNLOAD_BYTES must be rejected
+    QByteArray hugePayload(IconDownloader::MAX_DOWNLOAD_BYTES + 1, '\0');
+    QVERIFY(downloader.parseImage(hugePayload).isNull());
 }

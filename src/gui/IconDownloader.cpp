@@ -21,10 +21,32 @@
 #include "networking/NetworkManager.h"
 
 #include <QBuffer>
+#include <QHostAddress>
 #include <QImageReader>
 #include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QSet>
+
+#include <algorithm>
 
 #define MAX_REDIRECTS 5
+
+namespace
+{
+    bool isAllowedRasterFormat(const QByteArray& format)
+    {
+        static const QSet<QByteArray> allowedFormats = {
+            QByteArrayLiteral("ico"),
+            QByteArrayLiteral("png"),
+            QByteArrayLiteral("jpg"),
+            QByteArrayLiteral("jpeg"),
+            QByteArrayLiteral("gif"),
+            QByteArrayLiteral("bmp"),
+            QByteArrayLiteral("webp"),
+        };
+        return allowedFormats.contains(format.toLower());
+    }
+} // namespace
 
 IconDownloader::IconDownloader(QObject* parent)
     : QObject(parent)
@@ -38,6 +60,84 @@ IconDownloader::IconDownloader(QObject* parent)
 IconDownloader::~IconDownloader()
 {
     abortDownload();
+}
+
+bool IconDownloader::isPrivateOrLocalHost(const QString& host)
+{
+    QString normalized = host.trimmed().toLower();
+    if (normalized.isEmpty()) {
+        return true;
+    }
+
+    if (normalized.startsWith(QLatin1Char('[')) && normalized.endsWith(QLatin1Char(']'))) {
+        normalized = normalized.mid(1, normalized.size() - 2);
+    }
+
+    QHostAddress address;
+    if (address.setAddress(normalized)) {
+        if (address.protocol() == QAbstractSocket::IPv6Protocol) {
+            bool converted = false;
+            const quint32 ipv4 = address.toIPv4Address(&converted);
+            if (converted) {
+                address = QHostAddress(ipv4);
+            }
+        }
+        return !address.isGlobal();
+    }
+
+    while (normalized.endsWith(QLatin1Char('.'))) {
+        normalized.chop(1);
+    }
+    if (normalized.isEmpty() || !normalized.contains(QLatin1Char('.'))) {
+        return true;
+    }
+
+    static const QStringList localSuffixes = {
+        QStringLiteral(".local"),
+        QStringLiteral(".localhost"),
+        QStringLiteral(".internal"),
+        QStringLiteral(".lan"),
+        QStringLiteral(".home.arpa"),
+        QStringLiteral(".localdomain"),
+    };
+    if (normalized == QLatin1String("localhost")) {
+        return true;
+    }
+    for (const auto& suffix : localSuffixes) {
+        if (normalized.endsWith(suffix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IconDownloader::isAllowedRedirect(const QUrl& fromUrl, const QUrl& toUrl)
+{
+    if (!fromUrl.isValid() || !toUrl.isValid() || toUrl.isRelative() || toUrl.host().isEmpty()) {
+        return false;
+    }
+
+    const QString fromScheme = fromUrl.scheme().toLower();
+    const QString toScheme = toUrl.scheme().toLower();
+    if (fromScheme == QLatin1String("https")) {
+        if (toScheme != QLatin1String("https")) {
+            return false;
+        }
+    } else if (fromScheme == QLatin1String("http")) {
+        if (toScheme != QLatin1String("https") && toScheme != QLatin1String("http")) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if (isPrivateOrLocalHost(toUrl.host())) {
+        if (!isPrivateOrLocalHost(fromUrl.host()) || toUrl.host().compare(fromUrl.host(), Qt::CaseInsensitive) != 0) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void IconDownloader::setUrl(const QString& entryUrl)
@@ -81,14 +181,17 @@ void IconDownloader::setUrl(const QString& entryUrl)
         secondLevelDomain = UrlTools::getBaseDomainFromUrl(url.toString());
     }
 
-    // Start with the "fallback" url (if enabled) to try to get the best favicon
-    if (config()->get(Config::Security_IconDownloadFallback).toBool()) {
+    // Start with the "fallback" url (if enabled) for public domain names only;
+    // never leak raw IP addresses, single-label intranet hosts, or local domains to a third-party service.
+    if (config()->get(Config::Security_IconDownloadFallback).toBool() && !hostIsIp
+        && !isPrivateOrLocalHost(fullyQualifiedDomain)) {
         QUrl fallbackUrl = QUrl("https://icons.duckduckgo.com");
         fallbackUrl.setPath("/ip3/" + QUrl::toPercentEncoding(fullyQualifiedDomain) + ".ico");
         m_urlsToTry.append(fallbackUrl);
 
         // Also try a direct pull of the second-level domain (if possible)
-        if (!hostIsIp && fullyQualifiedDomain != secondLevelDomain) {
+        if (!secondLevelDomain.isEmpty() && fullyQualifiedDomain != secondLevelDomain
+            && !isPrivateOrLocalHost(secondLevelDomain)) {
             fallbackUrl.setPath("/ip3/" + QUrl::toPercentEncoding(secondLevelDomain) + ".ico");
             m_urlsToTry.append(fallbackUrl);
         }
@@ -149,6 +252,7 @@ void IconDownloader::fetchFavicon(const QUrl& url)
     m_fetchUrl = url;
 
     QNetworkRequest request(url);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     m_reply = getNetMgr()->get(request);
 
     connect(m_reply, &QNetworkReply::finished, this, &IconDownloader::fetchFinished);
@@ -157,7 +261,25 @@ void IconDownloader::fetchFavicon(const QUrl& url)
 
 void IconDownloader::fetchReadyRead()
 {
-    m_bytesReceived += m_reply->readAll();
+    if (!m_reply) {
+        return;
+    }
+
+    const qsizetype remaining = MAX_DOWNLOAD_BYTES - m_bytesReceived.size();
+    if (remaining <= 0) {
+        m_bytesReceived.clear();
+        abortDownload();
+        return;
+    }
+
+    const QByteArray chunk = m_reply->read(remaining + 1);
+    if (chunk.size() > remaining) {
+        m_bytesReceived.clear();
+        abortDownload();
+        return;
+    }
+
+    m_bytesReceived.append(chunk);
 }
 
 void IconDownloader::fetchFinished()
@@ -173,13 +295,12 @@ void IconDownloader::fetchFinished()
 
     if (!error) {
         if (redirectTarget.isValid()) {
-            // Redirected, we need to follow it, or fall through if we have
-            // done too many redirects already.
-            if (m_redirects < MAX_REDIRECTS) {
+            // Redirected, validate target scheme/host and follow up to MAX_REDIRECTS.
+            if (redirectTarget.isRelative()) {
+                redirectTarget = m_fetchUrl.resolved(redirectTarget);
+            }
+            if (m_redirects < MAX_REDIRECTS && isAllowedRedirect(m_fetchUrl, redirectTarget)) {
                 m_redirects++;
-                if (redirectTarget.isRelative()) {
-                    redirectTarget = m_fetchUrl.resolved(redirectTarget);
-                }
                 fetchFavicon(redirectTarget);
                 return;
             }
@@ -208,27 +329,63 @@ void IconDownloader::fetchFinished()
  * Parse fetched image bytes.
  *
  * Parses the given byte array into a QImage. Unlike QImage::loadFromData(), this method
- * tries to extract the highest resolution image from .ICO files.
+ * tries to extract the highest resolution image from .ICO files while rejecting non-raster
+ * formats (such as SVG) and oversized images.
  *
  * @param imageBytes raw image bytes
  * @return parsed image
  */
 QImage IconDownloader::parseImage(QByteArray& imageBytes) const
 {
+    if (imageBytes.isEmpty() || imageBytes.size() > MAX_DOWNLOAD_BYTES) {
+        return {};
+    }
+
     QBuffer buff(&imageBytes);
     buff.open(QIODevice::ReadOnly);
     QImageReader reader(&buff);
 
-    if (reader.imageCount() <= 0) {
-        return reader.read();
+    const QByteArray detectedFormat = reader.format();
+    if (!isAllowedRasterFormat(detectedFormat)) {
+        return {};
     }
 
-    QImage img;
-    for (int i = 0; i < reader.imageCount(); ++i) {
-        if (img.isNull() || reader.size().width() > img.size().width()) {
-            img = reader.read();
+    auto readBoundedFrame = [&]() -> QImage {
+        const QSize frameSize = reader.size();
+        if (frameSize.isValid()
+            && (frameSize.width() <= 0 || frameSize.height() <= 0 || frameSize.width() > MAX_IMAGE_DIMENSION
+                || frameSize.height() > MAX_IMAGE_DIMENSION)) {
+            return {};
         }
-        reader.jumpToNextImage();
+        QImage candidate = reader.read();
+        if (candidate.isNull() || candidate.width() > MAX_IMAGE_DIMENSION || candidate.height() > MAX_IMAGE_DIMENSION) {
+            return {};
+        }
+        return candidate;
+    };
+
+    const int frameCount = reader.imageCount();
+    if (frameCount <= 0) {
+        return readBoundedFrame();
+    }
+
+    const int boundedFrames = std::min(frameCount, MAX_IMAGE_FRAMES);
+    QImage img;
+    for (int i = 0; i < boundedFrames; ++i) {
+        const QSize frameSize = reader.size();
+        const bool withinBounds =
+            !frameSize.isValid()
+            || (frameSize.width() > 0 && frameSize.height() > 0 && frameSize.width() <= MAX_IMAGE_DIMENSION
+                && frameSize.height() <= MAX_IMAGE_DIMENSION);
+        if (withinBounds && (img.isNull() || frameSize.width() > img.size().width())) {
+            const QImage candidate = readBoundedFrame();
+            if (!candidate.isNull() && (img.isNull() || candidate.width() > img.size().width())) {
+                img = candidate;
+            }
+        }
+        if (!reader.jumpToNextImage()) {
+            break;
+        }
     }
 
     return img;
