@@ -88,7 +88,8 @@ public:
     void updateKnownServerSha256(const QString& sha256Hex);
 
     /// Resets exponential backoff and reconnects immediately (e.g. on wake, network online, or manual sync).
-    void resetBackoffAndReconnect();
+    /// Halted states (auth failure, host-key mismatch, unknown host) are only resumed when `resumeFromHalt` is true.
+    void resetBackoffAndReconnect(bool resumeFromHalt = false);
 
     /// Immediately stops the subscriber, shuts down any active socket, joins the worker thread,
     /// and clears all database references.

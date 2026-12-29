@@ -4840,7 +4840,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     if (m_autoSync == AutoSync::On && targetProfile == m_mainSyncTarget && !result.canceled) {
 #ifdef KPXC_FEATURE_SSHAGENT
         if (result.success && m_syncServerSubscriber) {
-            m_syncServerSubscriber->resetBackoffAndReconnect();
+            m_syncServerSubscriber->resetBackoffAndReconnect(/*resumeFromHalt=*/true);
         }
 #endif
         const auto decision = ContinuousSyncPolicy::onCheckFinished(m_autoSyncPolicyState,

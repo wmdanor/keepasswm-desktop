@@ -694,6 +694,25 @@ void TestSyncServerIntegration::testHostKeyChangeUnapprovedAndTransportSwitchRef
         QTRY_VERIFY_WITH_TIMEOUT(m_window->m_session.isUnlocked(), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(m_window->m_syncServerSubscriber->state(), SyncServerSubscriber::State::Halted, 5000);
         QCOMPARE(m_window->m_syncServerSubscriber->haltReason(), SyncServerSubscriber::HaltReason::HostKeyMismatch);
+
+        // Once halted on HostKeyMismatch, updateSyncTargets(), system wake, and default resetBackoffAndReconnect(false)
+        // must NOT hammer the server with fresh connection attempts.
+        const quint64 haltedAttempts = SyncServerSubscriber::connectAttemptCount();
+        m_window->updateSyncTargets();
+        m_window->handleSystemWake();
+        m_window->m_syncServerSubscriber->resetBackoffAndReconnect();
+        QTest::qWait(250);
+        QCOMPARE(m_window->m_syncServerSubscriber->state(), SyncServerSubscriber::State::Halted);
+        QCOMPARE(m_window->m_syncServerSubscriber->haltReason(), SyncServerSubscriber::HaltReason::HostKeyMismatch);
+        QCOMPARE(SyncServerSubscriber::connectAttemptCount(), haltedAttempts);
+
+        // Once the old host key is removed, the new key is trusted, and manual resumeFromHalt=true is triggered,
+        // the subscriber recovers cleanly.
+        QFile::remove(m_dir.filePath(QStringLiteral("known-hosts")));
+        trustCurrentServer(db, params);
+        m_window->m_syncServerSubscriber->resetBackoffAndReconnect(/*resumeFromHalt=*/true);
+        QTRY_VERIFY_WITH_TIMEOUT(m_window->m_syncServerSubscriber->isHealthy(), 5000);
+        QVERIFY(SyncServerSubscriber::connectAttemptCount() > haltedAttempts);
     }
 }
 

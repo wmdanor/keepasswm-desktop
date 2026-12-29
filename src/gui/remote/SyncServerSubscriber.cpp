@@ -55,7 +55,7 @@ namespace
     {
         qsizetype offset = 0;
         while (offset < data.size()) {
-            if (stopRequested.load(std::memory_order_acquire)) {
+            if (stopRequested.load(std::memory_order_seq_cst)) {
                 return false;
             }
             const uint32_t chunk = static_cast<uint32_t>(std::min<qsizetype>(data.size() - offset, 64 * 1024));
@@ -78,7 +78,7 @@ namespace
     {
         qsizetype offset = 0;
         while (offset < len) {
-            if (stopRequested.load(std::memory_order_acquire)) {
+            if (stopRequested.load(std::memory_order_seq_cst)) {
                 return ReadStatus::Stopped;
             }
             const qint64 elapsed = livenessTimer.elapsed();
@@ -88,7 +88,7 @@ namespace
             const int remainingMs = static_cast<int>(std::min<qint64>(ReadPollIntervalMs, watchdogMs - elapsed));
             const uint32_t want = static_cast<uint32_t>(len - offset);
             const int n = ssh_channel_read_timeout(channel, dst + offset, want, 0, std::max(1, remainingMs));
-            if (stopRequested.load(std::memory_order_acquire)) {
+            if (stopRequested.load(std::memory_order_seq_cst)) {
                 return ReadStatus::Stopped;
             }
             if (n > 0) {
@@ -237,16 +237,15 @@ void SyncServerSubscriber::setActiveSocket(socket_t fd)
 {
     std::lock_guard<std::mutex> lock(m_socketMutex);
     m_activeSocket = fd;
+    if (fd != SSH_INVALID_SOCKET && m_stopRequested.load(std::memory_order_seq_cst)) {
+        SshSessionBase::shutDownSocket(fd);
+    }
 }
 
 void SyncServerSubscriber::shutdownActiveSocket()
 {
-    socket_t fd = SSH_INVALID_SOCKET;
-    {
-        std::lock_guard<std::mutex> lock(m_socketMutex);
-        fd = m_activeSocket;
-    }
-    SshSessionBase::shutDownSocket(fd);
+    std::lock_guard<std::mutex> lock(m_socketMutex);
+    SshSessionBase::shutDownSocket(m_activeSocket);
 }
 
 void SyncServerSubscriber::joinWorker()
@@ -269,7 +268,8 @@ void SyncServerSubscriber::start(const RemoteParams& params,
     }
 
     if (m_hasConfig && m_profileName == profileName && m_approval == approval && m_db == db
-        && (m_state == State::Connecting || m_state == State::Subscribed || m_state == State::Backoff)) {
+        && (m_state == State::Connecting || m_state == State::Subscribed || m_state == State::Backoff
+            || m_state == State::Halted)) {
         updateKnownServerSha256(knownServerSha256);
         m_isSessionValid = isSessionValid;
         return;
@@ -299,7 +299,7 @@ void SyncServerSubscriber::start(const RemoteParams& params,
     launchAttempt();
 }
 
-void SyncServerSubscriber::resetBackoffAndReconnect()
+void SyncServerSubscriber::resetBackoffAndReconnect(bool resumeFromHalt)
 {
     if (!m_hasConfig || !m_db) {
         return;
@@ -308,7 +308,7 @@ void SyncServerSubscriber::resetBackoffAndReconnect()
         stop();
         return;
     }
-    if (m_state == State::Backoff || m_state == State::Halted) {
+    if (m_state == State::Backoff || (resumeFromHalt && m_state == State::Halted)) {
         m_backoffTimer.stop();
         m_backoffAttempt = 0;
         m_haltReason = HaltReason::None;
@@ -320,7 +320,7 @@ void SyncServerSubscriber::stop()
 {
     ++m_generation;
     m_backoffTimer.stop();
-    m_stopRequested.store(true, std::memory_order_release);
+    m_stopRequested.store(true, std::memory_order_seq_cst);
     shutdownActiveSocket();
     joinWorker();
     setActiveSocket(SSH_INVALID_SOCKET);
@@ -353,7 +353,7 @@ void SyncServerSubscriber::launchAttempt()
         return;
     }
 
-    m_stopRequested.store(false, std::memory_order_release);
+    m_stopRequested.store(false, std::memory_order_seq_cst);
     const quint64 generation = ++m_generation;
     m_state = State::Connecting;
     s_connectAttemptCount.fetch_add(1, std::memory_order_relaxed);
@@ -406,7 +406,7 @@ void SyncServerSubscriber::launchAttempt()
                 session, host, port, user, std::move(key), m_stopRequested, [this](socket_t fd) {
                     setActiveSocket(fd);
                 });
-            if (connRes.canceled || m_stopRequested.load(std::memory_order_acquire)) {
+            if (connRes.canceled || m_stopRequested.load(std::memory_order_seq_cst)) {
                 finish(EndReason::StopRequested, {});
                 return;
             }
@@ -426,7 +426,7 @@ void SyncServerSubscriber::launchAttempt()
             channel = ssh_channel_new(session);
             if (!channel || ssh_channel_open_session(channel) != SSH_OK
                 || ssh_channel_request_exec(channel, ProtocolExecCommand) != SSH_OK) {
-                if (m_stopRequested.load(std::memory_order_acquire)) {
+                if (m_stopRequested.load(std::memory_order_seq_cst)) {
                     finish(EndReason::StopRequested, {});
                 } else {
                     finish(EndReason::Disconnected,
@@ -443,7 +443,7 @@ void SyncServerSubscriber::launchAttempt()
             helloReq.protocolVersion = KeepasswmCore::SyncProtocolVersion;
             const auto helloEncoded = KeepasswmCore::syncEncodeClientRequest(helloReq);
             if (!helloEncoded.ok() || !writeAllToChannel(channel, helloEncoded.frame, m_stopRequested)) {
-                finish(m_stopRequested.load(std::memory_order_acquire) ? EndReason::StopRequested
+                finish(m_stopRequested.load(std::memory_order_seq_cst) ? EndReason::StopRequested
                                                                        : EndReason::Disconnected,
                        tr("Could not send handshake to %1.").arg(host));
                 return;
@@ -476,7 +476,7 @@ void SyncServerSubscriber::launchAttempt()
             subReq.vault = vaultName;
             const auto subEncoded = KeepasswmCore::syncEncodeClientRequest(subReq);
             if (!subEncoded.ok() || !writeAllToChannel(channel, subEncoded.frame, m_stopRequested)) {
-                finish(m_stopRequested.load(std::memory_order_acquire) ? EndReason::StopRequested
+                finish(m_stopRequested.load(std::memory_order_seq_cst) ? EndReason::StopRequested
                                                                        : EndReason::Disconnected,
                        tr("Could not send subscribe request to %1.").arg(host));
                 return;
@@ -508,7 +508,7 @@ void SyncServerSubscriber::launchAttempt()
 
             QElapsedTimer livenessTimer;
             livenessTimer.start();
-            while (!m_stopRequested.load(std::memory_order_acquire)) {
+            while (!m_stopRequested.load(std::memory_order_seq_cst)) {
                 KeepasswmCore::SyncServerMessage eventMsg;
                 bool eventProtoErr = false;
                 QString eventErr;

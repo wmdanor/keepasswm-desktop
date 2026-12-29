@@ -57,11 +57,18 @@ struct SyncServerConnection::Private
     QString serverVersion;
     QStringList serverFeatures;
     bool fileMissing = false;
+    bool closePending = false;
     ContinuousSyncPolicy::RemoteFileStat lastRemoteStat;
     QString lastServerSha256Hex;
 
+    void markDesync()
+    {
+        closePending = true;
+    }
+
     void closeChannelAndSession()
     {
+        closePending = false;
         if (channel) {
             if (ssh_channel_is_open(channel)) {
                 ssh_channel_send_eof(channel);
@@ -93,7 +100,7 @@ struct SyncServerConnection::Private
                     *error = SyncServerConnection::tr("Could not send data to %1: %2")
                                  .arg(ssh.host(), QString::fromUtf8(ssh_get_error(ssh.session())));
                 }
-                closeChannelAndSession();
+                markDesync();
                 return false;
             }
             offset += written;
@@ -127,7 +134,7 @@ struct SyncServerConnection::Private
                                      .arg(ssh.host(), QString::fromUtf8(ssh_get_error(ssh.session())));
                     }
                 }
-                closeChannelAndSession();
+                markDesync();
                 return false;
             }
             offset += n;
@@ -157,7 +164,7 @@ struct SyncServerConnection::Private
         }
         quint32 headerLen = 0;
         if (!SyncServerConnection::parseAndValidateHeaderLength(prefix, &headerLen, error)) {
-            closeChannelAndSession();
+            markDesync();
             return false;
         }
         QByteArray payload(static_cast<int>(headerLen), Qt::Uninitialized);
@@ -171,7 +178,7 @@ struct SyncServerConnection::Private
                 *error =
                     SyncServerConnection::tr("The server %1 sent an invalid sync frame (%2).").arg(ssh.host(), detail);
             }
-            closeChannelAndSession();
+            markDesync();
             return false;
         }
         if (outMsg) {
@@ -185,19 +192,20 @@ struct SyncServerConnection::Private
         channel = ssh_channel_new(session);
         if (!channel) {
             *error = SyncServerConnection::tr("Could not open an SSH channel to %1.").arg(ssh.host());
+            markDesync();
             return false;
         }
         if (ssh_channel_open_session(channel) != SSH_OK) {
             *error = SyncServerConnection::tr("Could not open an SSH session channel on %1: %2")
                          .arg(ssh.host(), QString::fromUtf8(ssh_get_error(session)));
-            closeChannelAndSession();
+            markDesync();
             return false;
         }
         // Execute the protocol command without requesting a PTY (raw full-duplex binary stream).
         if (ssh_channel_request_exec(channel, ProtocolExecCommand) != SSH_OK) {
             *error = SyncServerConnection::tr("%1 refused the KeePassWM Sync Server command: %2")
                          .arg(ssh.host(), QString::fromUtf8(ssh_get_error(session)));
-            closeChannelAndSession();
+            markDesync();
             return false;
         }
 
@@ -207,17 +215,19 @@ struct SyncServerConnection::Private
         helloReq.id = reqId;
         helloReq.protocolVersion = KeepasswmCore::SyncProtocolVersion;
         if (!sendRequest(helloReq, error)) {
+            markDesync();
             return false;
         }
 
         KeepasswmCore::SyncServerMessage resp;
         if (!readServerMessage(&resp, error)) {
+            markDesync();
             return false;
         }
         if (resp.kind == KeepasswmCore::SyncServerMessageKind::Error) {
             *error = SyncServerConnection::tr("The sync server on %1 rejected the connection (%2): %3")
                          .arg(ssh.host(), resp.errorCode, resp.errorMessage);
-            closeChannelAndSession();
+            markDesync();
             return false;
         }
         if (resp.kind != KeepasswmCore::SyncServerMessageKind::HelloOk || !resp.id.has_value() || *resp.id != reqId
@@ -225,7 +235,7 @@ struct SyncServerConnection::Private
             *error = SyncServerConnection::tr("The server %1 did not respond with a compatible KeePassWM Sync "
                                               "protocol v1 handshake.")
                          .arg(ssh.host());
-            closeChannelAndSession();
+            markDesync();
             return false;
         }
 
@@ -233,7 +243,7 @@ struct SyncServerConnection::Private
         if (effectiveMaxVaultBytes < KeepasswmCore::SyncMinKdbxBytes) {
             *error =
                 SyncServerConnection::tr("The server %1 advertised an invalid maximum vault size.").arg(ssh.host());
-            closeChannelAndSession();
+            markDesync();
             return false;
         }
         serverVersion = resp.serverVersion;
@@ -421,10 +431,14 @@ bool SyncServerConnection::open(QWidget* parent,
         return false;
     }
 
-    return d->ssh.open(
-        parent, db, error, isSessionValid, mayAsk, [this](ssh_session session, QString* taskError) -> bool {
+    const bool ok =
+        d->ssh.open(parent, db, error, isSessionValid, mayAsk, [this](ssh_session session, QString* taskError) -> bool {
             return d->performHello(session, taskError);
         });
+    if (!ok || d->closePending) {
+        d->closeChannelAndSession();
+    }
+    return ok;
 }
 
 bool SyncServerConnection::stat(StatResult* outStat, QString* error)
@@ -438,7 +452,7 @@ bool SyncServerConnection::stat(StatResult* outStat, QString* error)
         }
         return false;
     }
-    return d->ssh.run(
+    const bool ok = d->ssh.run(
         [&](QString* taskError) -> bool {
             d->fileMissing = false;
             s_statCount.fetch_add(1, std::memory_order_relaxed);
@@ -459,15 +473,15 @@ bool SyncServerConnection::stat(StatResult* outStat, QString* error)
             if (resp.kind == KeepasswmCore::SyncServerMessageKind::Error) {
                 *taskError = tr("Could not check %1 on %2 (%3): %4")
                                  .arg(d->vaultName, d->ssh.host(), resp.errorCode, resp.errorMessage);
-                if (!resp.id.has_value()) {
-                    d->closeChannelAndSession();
+                if (!resp.id.has_value() || *resp.id != reqId) {
+                    d->markDesync();
                 }
                 return false;
             }
             if (resp.kind != KeepasswmCore::SyncServerMessageKind::StatOk || !resp.id.has_value()
                 || *resp.id != reqId) {
                 *taskError = tr("The server %1 sent an unexpected response to stat.").arg(d->ssh.host());
-                d->closeChannelAndSession();
+                d->markDesync();
                 return false;
             }
 
@@ -493,6 +507,10 @@ bool SyncServerConnection::stat(StatResult* outStat, QString* error)
         },
         error,
         [this] { return d->channel != nullptr; });
+    if (d->closePending || !d->ssh.isConnected()) {
+        d->closeChannelAndSession();
+    }
+    return ok;
 }
 
 bool SyncServerConnection::get(const QString& localPath, QString* error)
@@ -503,7 +521,7 @@ bool SyncServerConnection::get(const QString& localPath, QString* error)
         }
         return false;
     }
-    return d->ssh.run(
+    const bool ok = d->ssh.run(
         [&](QString* taskError) -> bool {
             d->fileMissing = false;
             const auto action = tr("Could not download %1 from %2.").arg(d->vaultName, d->ssh.host());
@@ -526,14 +544,14 @@ bool SyncServerConnection::get(const QString& localPath, QString* error)
                     d->fileMissing = true;
                 }
                 *taskError = QStringLiteral("%1 (%2: %3)").arg(action, resp.errorCode, resp.errorMessage);
-                if (!resp.id.has_value()) {
-                    d->closeChannelAndSession();
+                if (!resp.id.has_value() || *resp.id != reqId) {
+                    d->markDesync();
                 }
                 return false;
             }
             if (resp.kind != KeepasswmCore::SyncServerMessageKind::GetOk || !resp.id.has_value() || *resp.id != reqId) {
                 *taskError = tr("The server %1 sent an unexpected response to get.").arg(d->ssh.host());
-                d->closeChannelAndSession();
+                d->markDesync();
                 return false;
             }
             if (resp.sha256.size() != 32 || resp.size != resp.bodyBytes
@@ -541,7 +559,7 @@ bool SyncServerConnection::get(const QString& localPath, QString* error)
                 if (taskError->isEmpty()) {
                     *taskError = tr("The server %1 sent an invalid vault download header.").arg(d->ssh.host());
                 }
-                d->closeChannelAndSession();
+                d->markDesync();
                 return false;
             }
 
@@ -551,7 +569,7 @@ bool SyncServerConnection::get(const QString& localPath, QString* error)
             if (!saveFile.open(QIODevice::WriteOnly)) {
                 *taskError = QStringLiteral("%1 %2").arg(action, saveFile.errorString());
                 // Must close session because unread raw body bytes remain on the SSH stream.
-                d->closeChannelAndSession();
+                d->markDesync();
                 return false;
             }
 
@@ -566,7 +584,6 @@ bool SyncServerConnection::get(const QString& localPath, QString* error)
                 const qsizetype want = static_cast<qsizetype>(std::min<quint64>(remaining, StreamChunkBytes));
                 if (!d->readExact(buffer.data(), want, taskError)) {
                     saveFile.cancelWriting();
-                    QFile::remove(localPath);
                     return false;
                 }
                 if (!headerValidated) {
@@ -577,10 +594,9 @@ bool SyncServerConnection::get(const QString& localPath, QString* error)
                         const auto hdrValid = KeepasswmCore::syncValidateKdbxHeader(header12);
                         if (!hdrValid.ok()) {
                             saveFile.cancelWriting();
-                            QFile::remove(localPath);
                             *taskError =
                                 tr("The downloaded file from %1 is not a valid KDBX database.").arg(d->ssh.host());
-                            d->closeChannelAndSession();
+                            d->markDesync();
                             return false;
                         }
                         headerValidated = true;
@@ -589,9 +605,8 @@ bool SyncServerConnection::get(const QString& localPath, QString* error)
                 hasher.addData(QByteArrayView(buffer.constData(), want));
                 if (saveFile.write(buffer.constData(), want) != want) {
                     saveFile.cancelWriting();
-                    QFile::remove(localPath);
                     *taskError = QStringLiteral("%1 %2").arg(action, saveFile.errorString());
-                    d->closeChannelAndSession();
+                    d->markDesync();
                     return false;
                 }
                 remaining -= static_cast<quint64>(want);
@@ -603,17 +618,15 @@ bool SyncServerConnection::get(const QString& localPath, QString* error)
                                                  reinterpret_cast<const uint8_t*>(resp.sha256.constData()),
                                                  32)) {
                 saveFile.cancelWriting();
-                QFile::remove(localPath);
                 *taskError =
                     tr("The downloaded database from %1 failed SHA-256 integrity verification.").arg(d->ssh.host());
-                d->closeChannelAndSession();
+                d->markDesync();
                 return false;
             }
 
             if (!saveFile.commit()) {
-                QFile::remove(localPath);
                 *taskError = QStringLiteral("%1 %2").arg(action, saveFile.errorString());
-                d->closeChannelAndSession();
+                d->markDesync();
                 return false;
             }
 
@@ -625,6 +638,10 @@ bool SyncServerConnection::get(const QString& localPath, QString* error)
         },
         error,
         [this] { return d->channel != nullptr; });
+    if (d->closePending || !d->ssh.isConnected()) {
+        d->closeChannelAndSession();
+    }
+    return ok;
 }
 
 SyncServerConnection::ReplaceResult
@@ -693,7 +710,7 @@ SyncServerConnection::put(const QString& localPath, const std::optional<QByteArr
                 if (got <= 0) {
                     *taskError = tr("The local database changed or could not be read during upload.");
                     // Exact body_bytes were already promised on the wire; close immediately to prevent desync.
-                    d->closeChannelAndSession();
+                    d->markDesync();
                     return false;
                 }
                 if (!d->writeAll(buffer.constData(), static_cast<qsizetype>(got), taskError)) {
@@ -712,6 +729,7 @@ SyncServerConnection::put(const QString& localPath, const std::optional<QByteArr
                 d->lastRemoteStat.size = resp.stat.size;
                 d->lastRemoteStat.mtimeSec = resp.stat.mtime;
                 d->lastServerSha256Hex = resp.stat.sha256Hex;
+                d->fileMissing = false;
                 outcome = ReplaceResult::Replaced;
                 return true;
             }
@@ -722,6 +740,11 @@ SyncServerConnection::put(const QString& localPath, const std::optional<QByteArr
                     d->lastRemoteStat.size = resp.current->size;
                     d->lastRemoteStat.mtimeSec = resp.current->mtime;
                     d->lastServerSha256Hex = resp.current->sha256Hex;
+                    d->fileMissing = false;
+                } else if (resp.current.has_value() && !resp.current->exists) {
+                    d->lastRemoteStat = {};
+                    d->lastServerSha256Hex.clear();
+                    d->fileMissing = true;
                 }
                 outcome = ReplaceResult::ChangedOnServer;
                 return true;
@@ -731,10 +754,13 @@ SyncServerConnection::put(const QString& localPath, const std::optional<QByteArr
             } else {
                 *taskError = tr("The server %1 sent an unexpected response to upload.").arg(d->ssh.host());
             }
-            d->closeChannelAndSession();
+            d->markDesync();
             return false;
         },
         error,
         [this] { return d->channel != nullptr; });
+    if (d->closePending || !d->ssh.isConnected()) {
+        d->closeChannelAndSession();
+    }
     return outcome;
 }
