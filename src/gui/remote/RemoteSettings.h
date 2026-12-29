@@ -25,23 +25,49 @@
 
 class Database;
 
+enum class RemoteTransport
+{
+    CustomCommand,
+    Sftp,
+    KeepasswmServer
+};
+
 struct RemoteParams
 {
     QString name;
     QString downloadCommand;
     QString downloadInput;
-    int downloadTimeoutMsec;
+    int downloadTimeoutMsec = 10000;
     QString uploadCommand;
     QString uploadInput;
-    int uploadTimeoutMsec;
+    int uploadTimeoutMsec = 10000;
 
     // Connect directly instead of running the commands above
     bool useSftp = false;
+    RemoteTransport transport = RemoteTransport::CustomCommand;
     QString sftpHost;
     int sftpPort = 22;
     QString sftpUser;
     QString sftpPath;
     QUuid sftpKeyEntry;
+
+    [[nodiscard]] RemoteTransport effectiveTransport() const
+    {
+        if (transport != RemoteTransport::CustomCommand) {
+            return transport;
+        }
+        return useSftp ? RemoteTransport::Sftp : RemoteTransport::CustomCommand;
+    }
+
+    [[nodiscard]] bool usesDirectSsh() const
+    {
+        return effectiveTransport() != RemoteTransport::CustomCommand;
+    }
+
+    [[nodiscard]] bool usesKeepasswmServer() const
+    {
+        return effectiveTransport() == RemoteTransport::KeepasswmServer;
+    }
 };
 Q_DECLARE_METATYPE(RemoteParams)
 

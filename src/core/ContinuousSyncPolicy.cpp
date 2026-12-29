@@ -54,6 +54,9 @@ namespace ContinuousSyncPolicy
     CheckKind
     decideCheckKind(TargetKind targetKind, const State& state, bool localDirty, qint64 nowMs, const Config& config)
     {
+        if (targetKind == TargetKind::KeepasswmServer) {
+            return localDirty ? CheckKind::FullSync : CheckKind::LightStat;
+        }
         if (targetKind != TargetKind::Sftp) {
             return CheckKind::FullSync;
         }
@@ -93,18 +96,24 @@ namespace ContinuousSyncPolicy
                                      qint64 nowMs,
                                      const Config& config)
     {
+        const bool isDirectSsh = (targetKind == TargetKind::Sftp || targetKind == TargetKind::KeepasswmServer);
         switch (outcome) {
         case SyncOutcome::SuccessFullSync:
             state.lastCheckMs = nowMs;
             state.lastFullSyncMs = nowMs;
-            state.lastRemoteStat =
-                (targetKind == TargetKind::Sftp && observedStat.valid) ? observedStat : RemoteFileStat{};
+            state.lastRemoteStat = (isDirectSsh && observedStat.valid) ? observedStat : RemoteFileStat{};
             state.unreachableFailures = 0;
             state.authFailures = 0;
             state.hasRefusedOrUserError = false;
             state.deferredWhileBusy = false;
             if (localDirtyAfter) {
                 return {true, config.saveDebounceMs};
+            }
+            if (targetKind == TargetKind::KeepasswmServer) {
+                if (state.pushSubscribed) {
+                    return {false, 0};
+                }
+                return {true, config.lightCheckIntervalMs};
             }
             if (targetKind != TargetKind::Sftp) {
                 return {true, config.customCommandIntervalMs};
@@ -113,7 +122,7 @@ namespace ContinuousSyncPolicy
 
         case SyncOutcome::SuccessStatUnchanged:
             state.lastCheckMs = nowMs;
-            if (targetKind == TargetKind::Sftp && observedStat.valid) {
+            if (isDirectSsh && observedStat.valid) {
                 state.lastRemoteStat = observedStat;
             }
             state.unreachableFailures = 0;
@@ -122,6 +131,12 @@ namespace ContinuousSyncPolicy
             state.deferredWhileBusy = false;
             if (localDirtyAfter) {
                 return {true, config.saveDebounceMs};
+            }
+            if (targetKind == TargetKind::KeepasswmServer) {
+                if (state.pushSubscribed) {
+                    return {false, 0};
+                }
+                return {true, config.lightCheckIntervalMs};
             }
             if (targetKind != TargetKind::Sftp) {
                 return {true, config.customCommandIntervalMs};
@@ -215,6 +230,9 @@ namespace ContinuousSyncPolicy
             }
             if (localDirty) {
                 return {true, config.focusDelayMs};
+            }
+            if (targetKind == TargetKind::KeepasswmServer && state.pushSubscribed) {
+                return {false, 0};
             }
             if (state.lastCheckMs >= 0 && nowMs >= state.lastCheckMs
                 && (nowMs - state.lastCheckMs) < config.focusCooldownMs) {

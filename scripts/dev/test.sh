@@ -91,7 +91,7 @@ run_unit() {
 run_gui() {
     echo "Note: excluding testguifdosecrets in bare Xvfb (TestGuiFdoSecrets::testServiceSearchBlockingUnlock hangs without a secret service daemon)."
     run_xvfb ctest --test-dir "$BUILD_DIR" --output-on-failure \
-        -R "^(testcli|testgui|testguimodern|testguipixmaps|testguiattachments|testguibrowser)$"
+        -R "^(testcli|testgui|testguimodern|testguisyncserver|testguipixmaps|testguiattachments|testguibrowser)$"
 }
 
 run_smoke() {

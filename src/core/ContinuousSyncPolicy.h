@@ -62,6 +62,7 @@ namespace ContinuousSyncPolicy
     enum class TargetKind
     {
         Sftp,
+        KeepasswmServer,
         CustomCommand
     };
 
@@ -103,6 +104,8 @@ namespace ContinuousSyncPolicy
         int authFailures = 0;
         bool hasRefusedOrUserError = false;
         bool deferredWhileBusy = false;
+        /// True while a persistent KeepasswmServer push subscription is connected and healthy.
+        bool pushSubscribed = false;
     };
 
     struct ScheduleDecision

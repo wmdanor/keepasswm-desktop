@@ -20,6 +20,7 @@
 
 #include "config-keepassx.h"
 #include "core/ContinuousSyncPolicy.h"
+#include "gui/remote/RemoteSettings.h"
 
 #include <QList>
 #include <QSharedPointer>
@@ -87,6 +88,7 @@ namespace ClassicBridge
         QString name;
         bool canDownload = false;
         bool useSftp = false;
+        RemoteTransport transport = RemoteTransport::CustomCommand;
         QString approval;
     };
 
@@ -98,7 +100,7 @@ namespace ClassicBridge
         bool remoteChanged = false;
         bool downloaded = false;
         bool uploaded = false;
-        /// True when a lightweight sftp_stat check verified the remote file was unchanged and skipped download.
+        /// True when a lightweight stat check verified the remote file was unchanged and skipped download.
         bool statUnchanged = false;
         QString errorMessage;
         SyncProblem problem = SyncProblem::None;
@@ -106,7 +108,7 @@ namespace ClassicBridge
         QString savedLocalSha256;
         /// The file that this sync saw or left on the server. Empty if unknown or upload-only.
         QString serverSha256;
-        /// Remote SFTP (size, mtime) observed on a successful SFTP check/sync.
+        /// Remote (size, mtime) observed on a successful direct SSH check/sync.
         ContinuousSyncPolicy::RemoteFileStat remoteStat;
         /// Safe in-memory list of entries/groups added, changed, or deleted during this sync.
         QList<SyncChange> changes;
@@ -120,7 +122,7 @@ namespace ClassicBridge
         /// Files of the last sync. If both are still the same, there is nothing to merge.
         QString localSha256;
         QString serverSha256;
-        /// When true for an SFTP target, probe via sftp_stat first and skip download if unchanged.
+        /// When true for a direct SSH target, probe via stat first and skip download if unchanged.
         bool allowStatSkip = false;
         ContinuousSyncPolicy::RemoteFileStat cachedRemoteStat;
         qint64 lastFullSyncMs = -1;
@@ -150,6 +152,8 @@ namespace ClassicBridge
 
     QStringList remoteSyncProfileNames(const QSharedPointer<Database>& db);
     QList<RemoteTargetInfo> remoteSyncTargets(const QSharedPointer<Database>& db);
+    /// Returns a copy of the configured RemoteParams for `profileName`, or std::nullopt if missing.
+    std::optional<RemoteParams> remoteSyncTargetParams(const QSharedPointer<Database>& db, const QString& profileName);
     /// RemoteSyncState::approvalFor() of the target with this name, or empty if there is none
     QString remoteSyncApproval(const QSharedPointer<Database>& db, const QString& profileName);
     QSharedPointer<Database> promptUnlockDatabase(QWidget* parent, const QString& filePath, const QString& title = {});

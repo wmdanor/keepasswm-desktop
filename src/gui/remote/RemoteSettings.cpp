@@ -91,7 +91,7 @@ QString RemoteSettings::toConfig() const
 {
     QJsonArray config;
     for (const auto params : m_remoteParams.values()) {
-        if (params->useSftp) {
+        if (params->usesDirectSsh()) {
             continue;
         }
         QJsonObject object;
@@ -132,11 +132,15 @@ QString RemoteSettings::toSftpConfig() const
 {
     QJsonArray config;
     for (const auto params : m_remoteParams.values()) {
-        if (!params->useSftp) {
+        const RemoteTransport transport = params->effectiveTransport();
+        if (transport == RemoteTransport::CustomCommand) {
             continue;
         }
         QJsonObject object;
         object["name"] = params->name;
+        if (transport == RemoteTransport::KeepasswmServer) {
+            object["protocol"] = QStringLiteral("kpwm-sync-v1");
+        }
         object["host"] = params->sftpHost;
         object["port"] = params->sftpPort;
         object["user"] = params->sftpUser;
@@ -151,15 +155,36 @@ void RemoteSettings::fromSftpConfig(const QString& data)
 {
     for (const auto& item : QJsonDocument::fromJson(data.toUtf8()).array()) {
         const auto object = item.toObject();
+        const QJsonValue protocolVal = object.value(QStringLiteral("protocol"));
+        RemoteTransport transport = RemoteTransport::Sftp;
+        if (!protocolVal.isUndefined() && !protocolVal.isNull()) {
+            if (!protocolVal.isString()) {
+                qWarning() << "RemoteSettings::fromSftpConfig: Ignoring target with non-string protocol";
+                continue;
+            }
+            const QString protocol = protocolVal.toString();
+            if (protocol.isEmpty() || protocol == QLatin1String("sftp")) {
+                transport = RemoteTransport::Sftp;
+            } else if (protocol == QLatin1String("kpwm-sync-v1")) {
+                transport = RemoteTransport::KeepasswmServer;
+            } else {
+                // Never silently downgrade an unrecognized protocol to plain SFTP.
+                qWarning() << "RemoteSettings::fromSftpConfig: Ignoring target with unsupported protocol:" << protocol;
+                continue;
+            }
+        }
         auto* params = new RemoteParams();
         // KeePassXC does not know these targets, so it can add a command target with the same name
         const auto name = object["name"].toString();
         params->name = name;
+        const QString suffixTag =
+            (transport == RemoteTransport::KeepasswmServer) ? QStringLiteral("Sync Server") : QStringLiteral("SFTP");
         for (int i = 1; m_remoteParams.contains(params->name); ++i) {
-            params->name =
-                i == 1 ? QStringLiteral("%1 (SFTP)").arg(name) : QStringLiteral("%1 (SFTP %2)").arg(name).arg(i);
+            params->name = i == 1 ? QStringLiteral("%1 (%2)").arg(name, suffixTag)
+                                  : QStringLiteral("%1 (%2 %3)").arg(name, suffixTag).arg(i);
         }
         params->useSftp = true;
+        params->transport = transport;
         params->sftpHost = object["host"].toString();
         params->sftpPort = object["port"].toInt(22);
         params->sftpUser = object["user"].toString();
