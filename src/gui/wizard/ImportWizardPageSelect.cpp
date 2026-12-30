@@ -76,6 +76,7 @@ ImportWizardPageSelect::ImportWizardPageSelect(QWidget* parent)
     registerField("ImportKeyFile", m_ui->keyFileEdit);
     registerField("DownloadCommand", m_ui->downloadCommand);
     registerField("DownloadInput", m_ui->downloadCommandInput, "plainText", "textChanged");
+    registerField("AllowSshAgent", m_ui->allowSshAgentCheckBox);
 }
 
 ImportWizardPageSelect::~ImportWizardPageSelect()
@@ -127,6 +128,7 @@ void ImportWizardPageSelect::itemSelected(QListWidgetItem* current, QListWidgetI
     m_ui->importFileEdit->clear();
     m_ui->passwordEdit->clear();
     m_ui->keyFileEdit->clear();
+    m_ui->allowSshAgentCheckBox->setChecked(false);
 
     auto type = current->data(Qt::UserRole).toInt();
     setField("ImportType", type);
@@ -274,6 +276,11 @@ void ImportWizardPageSelect::setDownloadCommand(bool downloadCommandEnabled)
     m_ui->downloadCommandInputLabel->setVisible(downloadCommandEnabled);
     m_ui->downloadCommandInput->setVisible(downloadCommandEnabled);
     m_ui->downloadCommandHelpButton->setVisible(downloadCommandEnabled);
+#if !defined(Q_OS_WIN)
+    m_ui->allowSshAgentCheckBox->setVisible(downloadCommandEnabled);
+#else
+    m_ui->allowSshAgentCheckBox->setVisible(false);
+#endif
 
     m_ui->temporaryDatabaseRadio->setVisible(downloadCommandEnabled);
 
@@ -287,6 +294,9 @@ void ImportWizardPageSelect::setDownloadCommand(bool downloadCommandEnabled)
         if (downloadCommandStateChanged) {
             auto diff = m_ui->downloadCommand->height() + m_ui->downloadCommandInput->height()
                         + m_ui->temporaryDatabaseRadio->height() + m_ui->inputFields->layout()->spacing();
+#if !defined(Q_OS_WIN)
+            diff += m_ui->allowSshAgentCheckBox->sizeHint().height() + m_ui->inputFields->layout()->spacing();
+#endif
             height += downloadCommandEnabled ? diff : -diff;
         }
         window()->resize(window()->width(), height);

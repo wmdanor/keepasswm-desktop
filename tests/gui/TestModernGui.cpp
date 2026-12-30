@@ -43,6 +43,7 @@
 #include "gui/Icons.h"
 #include "gui/MergeDialog.h"
 #include "gui/MessageBox.h"
+#include "gui/MessageWidget.h"
 #include "gui/SquareSvgWidget.h"
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
 #include "gui/osutils/OSUtils.h"
@@ -55,6 +56,7 @@
 #include "gui/remote/RemoteSettings.h"
 #include "gui/remote/RemoteSyncState.h"
 #include "gui/reports/ReportsDialog.h"
+#include "gui/wizard/ImportWizard.h"
 #include "gui2/AutoTypeQuickDialog.h"
 #include "gui2/ClassicBridge.h"
 #include "gui2/CustomFieldsEditor.h"
@@ -145,6 +147,7 @@
 #include <QStyleOptionSlider>
 #include <QStyledItemDelegate>
 #include <QTabWidget>
+#include <QTableWidget>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -471,6 +474,7 @@ private slots:
     void testManualCustomCommandRequiresLocalApproval();
     void testLockingDuringCustomCommandApprovalPrompt();
     void testCustomCommandSshAgentOptIn();
+    void testRemoteImportWizardSshAgentOptIn();
 
 private:
     bool startSshServer();
@@ -14470,6 +14474,147 @@ void TestModernGui::testCustomCommandSshAgentOptIn()
     QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     MessageBox::setNextAnswer(MessageBox::NoButton);
     m_window->lock();
+#else
+    QSKIP("SSH agent forwarding opt-in test is Unix-only");
+#endif
+}
+
+void TestModernGui::testRemoteImportWizardSshAgentOptIn()
+{
+#if !defined(Q_OS_WIN)
+#if defined(KPXC_FEATURE_SSHAGENT)
+    const bool oldAgentEnabled = sshAgent()->isEnabled();
+    QString oldAgentOverride = sshAgent()->authSockOverride();
+#endif
+    const QByteArray oldSystemSock = qgetenv("SSH_AUTH_SOCK");
+    const auto cleanup = qScopeGuard([&] {
+        if (oldSystemSock.isNull()) {
+            qunsetenv("SSH_AUTH_SOCK");
+        } else {
+            qputenv("SSH_AUTH_SOCK", oldSystemSock);
+        }
+#if defined(KPXC_FEATURE_SSHAGENT)
+        sshAgent()->setAuthSockOverride(oldAgentOverride);
+        sshAgent()->setEnabled(oldAgentEnabled);
+#endif
+    });
+
+    const QString systemSock = m_dir.filePath(QStringLiteral("import-system-ssh-agent.sock"));
+    const QString overrideSock = m_dir.filePath(QStringLiteral("import-override-ssh-agent.sock"));
+    qputenv("SSH_AUTH_SOCK", systemSock.toUtf8());
+#if defined(KPXC_FEATURE_SSHAGENT)
+    sshAgent()->setEnabled(false);
+#endif
+
+    const auto remotePath = m_dir.filePath(QStringLiteral("wizard-remote-source.kdbx"));
+    auto sourceDb = createSyncDatabase(remotePath, QStringLiteral("Remote Imported Entry"));
+    QVERIFY(sourceDb);
+    QVERIFY(sourceDb->save());
+
+    const auto envLogPath = m_dir.filePath(QStringLiteral("wizard-ssh-env.log"));
+    const auto scriptPath = m_dir.filePath(QStringLiteral("wizard-remote-dl.sh"));
+    {
+        QFile f(scriptPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString body = QStringLiteral("#!/bin/sh\n"
+                                            "printf '%s\\n' \"${SSH_AUTH_SOCK:-NONE}\" > '%1'\n"
+                                            "if [ -z \"${SSH_AUTH_SOCK:-}\" ]; then\n"
+                                            "  echo 'Permission denied (publickey) <tag>' >&2\n"
+                                            "  exit 1\n"
+                                            "fi\n"
+                                            "cp '%2' \"$1\"\n")
+                                 .arg(envLogPath, remotePath);
+        f.write(body.toUtf8());
+        f.close();
+        QVERIFY(f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    }
+    auto readLoggedSock = [&]() {
+        QFile f(envLogPath);
+        if (!f.open(QIODevice::ReadOnly)) {
+            return QString();
+        }
+        return QString::fromUtf8(f.readAll()).trimmed();
+    };
+
+    ImportWizard wizard;
+    wizard.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&wizard));
+
+    auto* importTypeList = wizard.currentPage()->findChild<QListWidget*>(QStringLiteral("importTypeList"));
+    QVERIFY(importTypeList);
+    for (int i = 0; i < importTypeList->count(); ++i) {
+        auto* item = importTypeList->item(i);
+        if (item->data(Qt::UserRole) == ImportWizard::IMPORT_REMOTE) {
+            importTypeList->setCurrentItem(item);
+            break;
+        }
+    }
+
+    auto* allowSshCheck = wizard.currentPage()->findChild<QCheckBox*>(QStringLiteral("allowSshAgentCheckBox"));
+    QVERIFY(allowSshCheck);
+    QVERIFY(allowSshCheck->isVisible());
+    QVERIFY(!allowSshCheck->isChecked()); // Off by default
+
+    auto* downloadCmdEdit = wizard.currentPage()->findChild<QLineEdit*>(QStringLiteral("downloadCommand"));
+    auto* passwordEdit = wizard.currentPage()->findChild<QLineEdit*>(QStringLiteral("passwordEdit"));
+    QVERIFY(downloadCmdEdit && passwordEdit);
+    downloadCmdEdit->setText(QStringLiteral("\"%1\" {TEMP_DATABASE}").arg(scriptPath));
+    passwordEdit->setText(QStringLiteral("disposable"));
+
+    // 1. Default unchecked: SSH_AUTH_SOCK is stripped, real download error stays visible and HTML-escaped, Finish fails
+    QFile::remove(envLogPath);
+    wizard.next();
+    QCOMPARE(readLoggedSock(), QStringLiteral("NONE"));
+    auto* msgWidget = wizard.currentPage()->findChild<MessageWidget*>(QStringLiteral("messageWidget"));
+    QVERIFY(msgWidget);
+    QVERIFY(msgWidget->isVisible());
+    QVERIFY2(msgWidget->text().contains(QStringLiteral("Permission denied (publickey)")),
+             qPrintable(msgWidget->text()));
+    QVERIFY2(msgWidget->text().contains(QStringLiteral("&lt;tag&gt;")), qPrintable(msgWidget->text()));
+    QVERIFY(!msgWidget->text().contains(QStringLiteral("Password or key file may be incorrect")));
+    QVERIFY(!wizard.validateCurrentPage());
+    QVERIFY(!wizard.database());
+
+    // 2. Opt in (external system SSH_AUTH_SOCK, built-in agent off): download succeeds and preview opens cleanly
+    wizard.back();
+    allowSshCheck = wizard.currentPage()->findChild<QCheckBox*>(QStringLiteral("allowSshAgentCheckBox"));
+    QVERIFY(allowSshCheck && !allowSshCheck->isChecked());
+    allowSshCheck->click();
+    QVERIFY(allowSshCheck->isChecked());
+
+    QFile::remove(envLogPath);
+    wizard.next();
+    QCOMPARE(readLoggedSock(), systemSock);
+    QVERIFY(!wizard.currentPage()->findChildren<QTableWidget*>().isEmpty());
+    QVERIFY(wizard.validateCurrentPage());
+    QVERIFY(wizard.database());
+    QVERIFY(wizard.database()->rootGroup()->findEntryByPath(QStringLiteral("/Remote Imported Entry")));
+
+    // 3. Opt in with built-in SSH agent enabled forwards built-in socket path
+#if defined(KPXC_FEATURE_SSHAGENT)
+    QString sockArg = overrideSock;
+    sshAgent()->setAuthSockOverride(sockArg);
+    sshAgent()->setEnabled(true);
+    wizard.back();
+    allowSshCheck = wizard.currentPage()->findChild<QCheckBox*>(QStringLiteral("allowSshAgentCheckBox"));
+    QVERIFY(allowSshCheck && allowSshCheck->isChecked());
+    QFile::remove(envLogPath);
+    wizard.next();
+    QCOMPARE(readLoggedSock(), overrideSock);
+    QVERIFY(wizard.validateCurrentPage());
+    QVERIFY(wizard.database());
+    QVERIFY(wizard.database()->rootGroup()->findEntryByPath(QStringLiteral("/Remote Imported Entry")));
+#endif
+
+    // 4. Switching away from Remote Database hides and resets the SSH agent checkbox
+    wizard.back();
+    importTypeList = wizard.currentPage()->findChild<QListWidget*>(QStringLiteral("importTypeList"));
+    QVERIFY(importTypeList);
+    importTypeList->setCurrentRow(0); // CSV
+    allowSshCheck = wizard.currentPage()->findChild<QCheckBox*>(QStringLiteral("allowSshAgentCheckBox"));
+    QVERIFY(allowSshCheck);
+    QVERIFY(!allowSshCheck->isVisible());
+    QVERIFY(!allowSshCheck->isChecked());
 #else
     QSKIP("SSH agent forwarding opt-in test is Unix-only");
 #endif

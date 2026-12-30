@@ -103,6 +103,8 @@ bool IconDownloader::isPrivateOrLocalHost(const QString& host)
         }
 
         if (address.protocol() == QAbstractSocket::IPv4Protocol) {
+            // Block RFC 1918, CGNAT, loopback, link-local, documentation, benchmark, multicast, and reserved IPv4
+            // ranges.
             static const QVector<QPair<QHostAddress, int>> nonGlobalV4 = {
                 {QHostAddress(QStringLiteral("0.0.0.0")), 8},
                 {QHostAddress(QStringLiteral("10.0.0.0")), 8},
@@ -127,6 +129,7 @@ bool IconDownloader::isPrivateOrLocalHost(const QString& host)
             return false;
         }
 
+        // Block unspecified, loopback, local NAT64, ULA, link-local, deprecated site-local, and multicast IPv6 ranges.
         static const QVector<QPair<QHostAddress, int>> nonGlobalV6 = {
             {QHostAddress(QStringLiteral("::")), 128},
             {QHostAddress(QStringLiteral("::1")), 128},
@@ -144,6 +147,7 @@ bool IconDownloader::isPrivateOrLocalHost(const QString& host)
         return false;
     }
 
+    // Reject single-label intranet hostnames and well-known private/local DNS suffixes.
     if (!normalized.contains(QLatin1Char('.'))) {
         return true;
     }

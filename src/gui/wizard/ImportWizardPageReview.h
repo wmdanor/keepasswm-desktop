@@ -59,7 +59,8 @@ private:
     QSharedPointer<Database> importRemote(const QString& downloadCommand,
                                           const QString& downloadInput,
                                           const QString& password,
-                                          const QString& keyfile);
+                                          const QString& keyfile,
+                                          bool allowSshAgent = false);
 
     void setupDatabasePreview();
 
