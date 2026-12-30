@@ -101,6 +101,7 @@
 #include "util/TemporaryFile.h"
 
 #include <QAbstractButton>
+#include <QAbstractItemView>
 #include <QAction>
 #include <QBuffer>
 #include <QCalendarWidget>
@@ -144,6 +145,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QStyle>
 #include <QStyleOptionSlider>
 #include <QStyledItemDelegate>
 #include <QTabWidget>
@@ -15132,6 +15134,35 @@ void TestModernGui::testStandardizedDateAndCardExpiryPickers()
                                         .arg(rightX)
                                         .arg(detailScroll->viewport()->width())));
             }
+            auto* monthCombo = ymPicker->monthCombo();
+            auto* yearCombo = ymPicker->yearCombo();
+            QVERIFY(monthCombo && yearCombo);
+            QCOMPARE(monthCombo->maxVisibleItems(), 10);
+            QCOMPARE(yearCombo->maxVisibleItems(), 10);
+            QVERIFY(yearCombo->view() != nullptr);
+            QCOMPARE(yearCombo->view()->verticalScrollBarPolicy(), Qt::ScrollBarAsNeeded);
+            QCOMPARE(yearCombo->style()->styleHint(QStyle::SH_ComboBox_Popup, nullptr, yearCombo), 0);
+
+            // Verify opening the Year QComboBox renders a compact scrollable dropdown (not a full-height QMenu popup)
+            const auto hidePopupGuard = qScopeGuard([yearCombo] {
+                yearCombo->hidePopup();
+                QApplication::processEvents();
+            });
+            yearCombo->showPopup();
+            QTRY_VERIFY(yearCombo->view()->isVisible());
+            QApplication::processEvents();
+            QWidget* popupContainer = yearCombo->view()->window();
+            QVERIFY(popupContainer != nullptr);
+            QVERIFY(popupContainer != m_window.get());
+            QVERIFY(popupContainer->isVisible());
+            QVERIFY2(popupContainer->height() > 0 && popupContainer->height() <= 360
+                         && popupContainer->height() < m_window->height(),
+                     qPrintable(QStringLiteral("Year combo popup height=%1 (window=%2) theme=%3")
+                                    .arg(popupContainer->height())
+                                    .arg(m_window->height())
+                                    .arg(theme)));
+            QVERIFY2(yearCombo->view()->verticalScrollBar() && yearCombo->view()->verticalScrollBar()->isVisible(),
+                     qPrintable(QStringLiteral("Year combo popup scrollbar not visible in theme=%1").arg(theme)));
         }
         m_window->resize(1280, 800);
         QApplication::processEvents();
@@ -15236,6 +15267,20 @@ void TestModernGui::testStandardizedDateAndCardExpiryPickers()
                               false);
         QApplication::sendEvent(ymPicker.yearCombo(), &yearWheel);
         QCOMPARE(ymPicker.rawValue(), QStringLiteral("2029-05"));
+
+        // Default year range is compact (currentYear - 10 .. currentYear + 20 = 31 years + placeholder),
+        // while stored out-of-range valid years (1900..2199) are still inserted and selected dynamically.
+        QCOMPARE(ymPicker.yearCombo()->count(), 32);
+        ymPicker.setRawValue(QStringLiteral("1995-03"));
+        QVERIFY(ymPicker.selectedYearMonth().has_value());
+        QCOMPARE(ymPicker.selectedYearMonth()->year, 1995);
+        QCOMPARE(ymPicker.selectedYearMonth()->month, 3);
+        QCOMPARE(ymPicker.rawValue(), QStringLiteral("1995-03"));
+        ymPicker.setRawValue(QStringLiteral("2095-11"));
+        QVERIFY(ymPicker.selectedYearMonth().has_value());
+        QCOMPARE(ymPicker.selectedYearMonth()->year, 2095);
+        QCOMPARE(ymPicker.selectedYearMonth()->month, 11);
+        QCOMPARE(ymPicker.rawValue(), QStringLiteral("2095-11"));
     }
 
     // 6b. M1 (group expiry preserved on rename, end-of-day 23:59:59 when explicitly changed) +

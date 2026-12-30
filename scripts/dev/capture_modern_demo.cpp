@@ -33,6 +33,7 @@
 #include "sshagent/OpenSSHKeyGen.h"
 #endif
 
+#include <QAbstractItemView>
 #include <QAbstractScrollArea>
 #include <QBuffer>
 #include <QCalendarWidget>
@@ -1028,7 +1029,36 @@ int main(int argc, char* argv[])
                                  + QStringLiteral("/modern_29%1_imported_card_edit_960_%2.png").arg(suffix, themeTag));
                     maybeAudit(&window, themeTag + QStringLiteral("/imported_card_edit/960x640"), true);
                     window.resize(prevSize);
-                    pumpUi(60);
+                    pumpUi(80);
+                    if (auto* ymPicker =
+                            window.findChild<YearMonthPickerWidget*>(QStringLiteral("editorTemplateField_@exp_date"))) {
+                        if (auto* yearCombo = ymPicker->yearCombo()) {
+                            yearCombo->showPopup();
+                            pumpUi(120);
+                            QWidget* popup = yearCombo->view() ? yearCombo->view()->window() : nullptr;
+                            if (popup && popup != &window && popup->isVisible()) {
+                                qInfo("Year QComboBox popup (%s): %dx%d at (%d,%d), window=%dx%d",
+                                      qPrintable(themeTag),
+                                      popup->width(),
+                                      popup->height(),
+                                      popup->x(),
+                                      popup->y(),
+                                      window.width(),
+                                      window.height());
+                                QPixmap shot = window.grab();
+                                const QPixmap popShot = popup->grab();
+                                const QPoint popPos = window.mapFromGlobal(popup->pos());
+                                QPainter painter(&shot);
+                                painter.drawPixmap(popPos, popShot);
+                                painter.end();
+                                shot.save(
+                                    outDir
+                                    + QStringLiteral("/modern_29%1_year_combo_popup_%2.png").arg(suffix, themeTag));
+                            }
+                            yearCombo->hidePopup();
+                            pumpUi(40);
+                        }
+                    }
                     if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
                         cancelBtn->click();
                         pumpUi(60);

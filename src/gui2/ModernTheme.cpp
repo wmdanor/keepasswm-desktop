@@ -1004,10 +1004,24 @@ namespace ModernTheme
                 background: %8;
                 color: %2;
                 border: 1px solid %7;
+                border-radius: 6px;
                 padding: 4px;
                 outline: 0;
                 selection-background-color: %12;
                 selection-color: %15;
+            }
+            QComboBox QAbstractItemView::item {
+                padding: 4px 8px;
+                min-height: 22px;
+                border-radius: 4px;
+            }
+            QComboBox QAbstractItemView::item:hover {
+                background: %14;
+                color: %2;
+            }
+            QComboBox QAbstractItemView::item:selected {
+                background: %12;
+                color: %15;
             }
             QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDateTimeEdit:focus {
                 border: 1px solid %12;
@@ -1378,6 +1392,7 @@ namespace ModernTheme
         const auto controlsCss =
             QStringLiteral(R"(
             QComboBox {
+                combobox-popup: 0;
                 padding: 5px 26px 5px 8px;
             }
             QComboBox#entrySortCombo {

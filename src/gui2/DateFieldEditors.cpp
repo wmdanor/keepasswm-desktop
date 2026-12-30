@@ -21,6 +21,7 @@
 #include "gui2/FlowLayout.h"
 #include "gui2/ModernTheme.h"
 
+#include <QAbstractItemView>
 #include <QCalendarWidget>
 #include <QComboBox>
 #include <QDateEdit>
@@ -114,6 +115,11 @@ YearMonthPickerWidget::YearMonthPickerWidget(QWidget* parent)
     m_monthCombo = new QComboBox(rowHost);
     m_monthCombo->setObjectName(QStringLiteral("yearMonthMonthCombo"));
     m_monthCombo->setMinimumWidth(104);
+    m_monthCombo->setMaxVisibleItems(10);
+    m_monthCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    if (auto* monthView = m_monthCombo->view()) {
+        monthView->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    }
     m_monthCombo->addItem(tr("Month"), 0);
     for (int month = 1; month <= 12; ++month) {
         m_monthCombo->addItem(DateFieldUtils::monthChoiceLabel(month), month);
@@ -123,10 +129,15 @@ YearMonthPickerWidget::YearMonthPickerWidget(QWidget* parent)
     m_yearCombo = new QComboBox(rowHost);
     m_yearCombo->setObjectName(QStringLiteral("yearMonthYearCombo"));
     m_yearCombo->setMinimumWidth(78);
+    m_yearCombo->setMaxVisibleItems(10);
+    m_yearCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    if (auto* yearView = m_yearCombo->view()) {
+        yearView->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    }
     m_yearCombo->addItem(tr("Year"), 0);
     const int currentYear = clampedToday().year();
-    const int startYear = std::max(DateFieldUtils::MinYear, currentYear - 15);
-    const int endYear = std::min(DateFieldUtils::MaxYear, currentYear + 25);
+    const int startYear = std::max(DateFieldUtils::MinYear, currentYear - 10);
+    const int endYear = std::min(DateFieldUtils::MaxYear, currentYear + 20);
     for (int year = startYear; year <= endYear; ++year) {
         m_yearCombo->addItem(QString::number(year), year);
     }
