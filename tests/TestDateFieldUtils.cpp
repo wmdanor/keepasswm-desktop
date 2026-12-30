@@ -152,6 +152,10 @@ void TestDateFieldUtils::testYearMonthDisplayAndExpiry()
     QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("@exp_date")));
     QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("cc_exp")));
     QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Valid Thru")));
+    QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("valid_until")));
+    QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("valid_through")));
+    QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("valid_to")));
+    QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Reissue Expiry")));
     QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Card Expiry")));
     QVERIFY(!DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Valid From")));
     QVERIFY(!DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Issue Date")));
@@ -182,9 +186,13 @@ void TestDateFieldUtils::testDateToYearMonthUpgrade()
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Credit Card"), {}));
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Visa Card"), {}));
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("Valid From"), QStringLiteral("Valid From"), QStringLiteral("Credit card"), {}));
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("Custom Field"), QStringLiteral("Custom Field"), {}, QStringLiteral("202905")));
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), {}, QStringLiteral("05/29")));
 
     // Genuine full-date fields stay Date even if legacy value looks like MM/YY or YYYY-MM
     QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
@@ -211,6 +219,22 @@ void TestDateFieldUtils::testDateToYearMonthUpgrade()
         QStringLiteral("Valid Thru"), QStringLiteral("Valid Thru"), QStringLiteral("Lease"), {}));
     QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("Exp Date"), QStringLiteral("Exp Date"), QStringLiteral("Contract"), {}));
+    // Document/identity templates whose name contains "Card" must stay Date
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("ID Card"), {}));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Passport Card"), {}));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Valid Thru"), QStringLiteral("Valid Thru"), QStringLiteral("Insurance Card"), {}));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Warranty Card"), {}));
+    // Arbitrary non-expiry Date fields with MM/YY or YYYY-MM must stay Date (no silent 2099 rollover)
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Issue Date"), QStringLiteral("Issue Date"), {}, QStringLiteral("05/99")));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Renewal Date"), QStringLiteral("Renewal Date"), {}, QStringLiteral("2029-05")));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Purchase Date"), QStringLiteral("Purchase Date"), {}, QStringLiteral("05/29")));
     QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("License Expiration"),
                                                           QStringLiteral("License Expiration"),
                                                           QStringLiteral("Driver License"),

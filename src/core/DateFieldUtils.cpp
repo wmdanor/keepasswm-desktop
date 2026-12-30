@@ -250,8 +250,9 @@ namespace DateFieldUtils
                                       const QString& templateName,
                                       const QString& rawValue)
     {
-        // 1. Keep genuine full-date document / identity / personal fields as Date, even if a
-        //    legacy value looks like MM/YY (e.g. Date of Birth = "05/99" must not become 2099).
+        // 1. Keep genuine full-date document / identity / personal fields and templates as Date,
+        //    even if a template name contains "Card" (e.g. "ID Card", "Passport Card", "Insurance Card")
+        //    or a legacy value looks like MM/YY (e.g. Date of Birth = "05/99" must not become 2099).
         static const QSet<QString> nonCardTokens = {
             QStringLiteral("id"),           QStringLiteral("identity"), QStringLiteral("passport"),
             QStringLiteral("license"),      QStringLiteral("licence"),  QStringLiteral("driver"),
@@ -292,11 +293,14 @@ namespace DateFieldUtils
                 break;
             }
         }
-        if (!isCardTemplate) {
-            for (const auto& tok : templateTokens) {
-                if (nonCardTokens.contains(tok)) {
-                    return false;
-                }
+        for (const auto& tok : templateTokens) {
+            // Allow payment-network "Visa Card" templates while keeping travel "Visa" / document "* Card"
+            // templates (e.g. "ID Card", "Passport Card", "Insurance Card", "Warranty Card") as Date.
+            if (isCardTemplate && tok == QLatin1String("visa")) {
+                continue;
+            }
+            if (nonCardTokens.contains(tok)) {
+                return false;
             }
         }
 
@@ -305,16 +309,10 @@ namespace DateFieldUtils
             return false;
         }
 
-        // 3. If the current non-empty value strictly parses as a year-month (e.g. 202905, 2029-05,
-        //    05/29, 05/2029) and NOT a full calendar date, resolve as YearMonth.
-        if (isYearMonthOnlyValue(rawValue)) {
-            return true;
-        }
-
         const QString normKey = keyTokens.join(QLatin1Char('_'));
         const QString normLabel = labelTokens.join(QLatin1Char('_'));
 
-        // 4. Imported 1Password/KPEntryTemplates '@' card date keys (e.g. "@exp_date").
+        // 3. Imported 1Password/KPEntryTemplates '@' card date keys (e.g. "@exp_date").
         static const QSet<QString> cardGenericDateNames = {
             QStringLiteral("exp"),
             QStringLiteral("exp_date"),
@@ -337,7 +335,7 @@ namespace DateFieldUtils
             return true;
         }
 
-        // 5. Unambiguously card-specific expiry field names regardless of template name.
+        // 4. Unambiguously card-specific expiry field names regardless of template name.
         static const QSet<QString> explicitCardDateNames = {
             QStringLiteral("card_expiry"),
             QStringLiteral("card_expiry_date"),
@@ -351,10 +349,27 @@ namespace DateFieldUtils
             return true;
         }
 
-        // 6. Card-like template (e.g. "Credit card", "Debit Card", "Payment Card", "Bank Card")
+        // 5. Card-like template (e.g. "Credit card", "Debit Card", "Payment Card", "Bank Card")
         //    with a generic expiry/valid-from field name.
         if (isCardTemplate && (cardGenericDateNames.contains(normKey) || cardGenericDateNames.contains(normLabel))) {
             return true;
+        }
+
+        // 6. Value-based fallback for imported legacy Date fields:
+        //    - Unambiguous 6-digit YYYYMM (e.g. "202905") on non-excluded fields, OR
+        //    - Any year-month-only value (YYYY-MM, MM/YY, MM/YYYY, YYYYMM) when the field name
+        //      itself is an expiry/valid-from field. Arbitrary non-expiry Date fields (e.g.
+        //      "Issue Date" = "05/99" or "Renewal Date" = "2029-05") stay Date.
+        const QString trimmedVal = rawValue.trimmed();
+        if (!trimmedVal.isEmpty()) {
+            const QStringView valView(trimmedVal);
+            if (valView.size() == 6 && isAsciiDigits(valView) && parseLegacyYearMonth(trimmedVal).has_value()) {
+                return true;
+            }
+            if ((cardGenericDateNames.contains(normKey) || cardGenericDateNames.contains(normLabel))
+                && isYearMonthOnlyValue(trimmedVal)) {
+                return true;
+            }
         }
 
         return false;
@@ -399,13 +414,24 @@ namespace DateFieldUtils
 
     bool isExpiryFieldSemantic(const QString& key, const QString& label)
     {
+        static const QSet<QString> startTokens = {
+            QStringLiteral("from"),
+            QStringLiteral("validfrom"),
+            QStringLiteral("start"),
+            QStringLiteral("issue"),
+            QStringLiteral("issued"),
+            QStringLiteral("since"),
+            QStringLiteral("birth"),
+            QStringLiteral("join"),
+            QStringLiteral("joined"),
+        };
         const auto isStartLike = [](const QString& text) {
-            return text.contains(QLatin1String("from"), Qt::CaseInsensitive)
-                   || text.contains(QLatin1String("start"), Qt::CaseInsensitive)
-                   || text.contains(QLatin1String("issue"), Qt::CaseInsensitive)
-                   || text.contains(QLatin1String("since"), Qt::CaseInsensitive)
-                   || text.contains(QLatin1String("birth"), Qt::CaseInsensitive)
-                   || text.contains(QLatin1String("join"), Qt::CaseInsensitive);
+            for (const auto& tok : tokenizeFieldName(text)) {
+                if (startTokens.contains(tok)) {
+                    return true;
+                }
+            }
+            return false;
         };
         if (isStartLike(key) || isStartLike(label)) {
             return false;
@@ -422,7 +448,9 @@ namespace DateFieldUtils
             const QString norm = tokens.join(QLatin1Char('_'));
             return norm == QLatin1String("exp_date") || norm == QLatin1String("expdate")
                    || norm == QLatin1String("cc_exp") || norm == QLatin1String("valid_thru")
-                   || norm == QLatin1String("validthru") || tokens.contains(QStringLiteral("exp"));
+                   || norm == QLatin1String("validthru") || norm == QLatin1String("valid_through")
+                   || norm == QLatin1String("valid_until") || norm == QLatin1String("valid_to")
+                   || tokens.contains(QStringLiteral("exp"));
         };
         return isExpiryLike(key) || isExpiryLike(label);
     }

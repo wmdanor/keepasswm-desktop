@@ -427,7 +427,7 @@ namespace
     protected:
         bool eventFilter(QObject* watched, QEvent* event) override
         {
-            if (!event) {
+            if (!event || m_refreshing) {
                 return QObject::eventFilter(watched, event);
             }
             const auto type = event->type();
