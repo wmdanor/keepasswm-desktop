@@ -176,7 +176,7 @@ void TestDateFieldUtils::testDateToYearMonthUpgrade()
     QVERIFY(!DateFieldUtils::isYearMonthOnlyValue(QStringLiteral("03/04/2026")));
     QVERIFY(!DateFieldUtils::isYearMonthOnlyValue(QString()));
 
-    // Imported Credit Card fields with legacy _etm_type_* = Date upgrade to YearMonth
+    // Imported payment-card fields with legacy _etm_type_* = Date upgrade to YearMonth
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("@exp_date"),
                                                          QStringLiteral("@exp_date"),
                                                          QStringLiteral("Credit card"),
@@ -186,13 +186,35 @@ void TestDateFieldUtils::testDateToYearMonthUpgrade()
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Credit Card"), {}));
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
-        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Visa Card"), {}));
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Debit Card"), {}));
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Payment Card"), {}));
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Bank Card"), {}));
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Visa Credit Card"), {}));
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("Valid From"), QStringLiteral("Valid From"), QStringLiteral("Credit card"), {}));
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("Custom Field"), QStringLiteral("Custom Field"), {}, QStringLiteral("202905")));
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), {}, QStringLiteral("05/29")));
+
+    // Non-payment "* Card" templates MUST stay Date (M2: Gift/Transit/Library/Health/Visa Card can have a real day)
+    for (const QString& nonPaymentCard : {QStringLiteral("Gift Card"),
+                                          QStringLiteral("Transit Card"),
+                                          QStringLiteral("Library Card"),
+                                          QStringLiteral("Health Card"),
+                                          QStringLiteral("Reward Card"),
+                                          QStringLiteral("Visa Card"),
+                                          QStringLiteral("Card")}) {
+        QVERIFY2(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+                     QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), nonPaymentCard, {}),
+                 qPrintable(nonPaymentCard));
+        QVERIFY2(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+                     QStringLiteral("Valid Until"), QStringLiteral("Valid Until"), nonPaymentCard, {}),
+                 qPrintable(nonPaymentCard));
+    }
 
     // Genuine full-date fields stay Date even if legacy value looks like MM/YY or YYYY-MM
     QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
@@ -328,6 +350,13 @@ void TestDateFieldUtils::testLegacyDateParsing()
 
     QCOMPARE(DateFieldUtils::formatDisplayDateFromRaw(QStringLiteral("2026/04/03")), QStringLiteral("2026-04-03"));
     QCOMPARE(DateFieldUtils::formatDisplayDateFromRaw(QStringLiteral("03/04/2026")), QStringLiteral("03/04/2026"));
+    QVERIFY(DateFieldUtils::hasIsoTimeComponent(QStringLiteral("2026-05-17T10:30:00Z")));
+    QVERIFY(DateFieldUtils::hasIsoTimeComponent(QStringLiteral("2026-05-17 10:30:00")));
+    QVERIFY(!DateFieldUtils::hasIsoTimeComponent(QStringLiteral("2026-05-17")));
+    QVERIFY(!DateFieldUtils::hasIsoTimeComponent(QStringLiteral("2026/05/17")));
+    QVERIFY(!DateFieldUtils::hasIsoTimeComponent(QStringLiteral("03/04/2026")));
+    QCOMPARE(DateFieldUtils::formatDisplayDateFromRaw(QStringLiteral("2026-05-17T10:30:00Z")),
+             QStringLiteral("2026-05-17T10:30:00Z"));
 }
 
 void TestDateFieldUtils::testMonthChoiceLabels()

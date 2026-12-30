@@ -3786,6 +3786,130 @@ void TestVaultSession::testDateAndYearMonthTemplateSchemaAndValidation()
         }
     }
     QVERIFY(foundDob);
+
+    // 8. M2 regression: non-payment "* Card" templates (e.g. Gift Card, Transit Card) with Date fields
+    //    must stay Date and preserve full YYYY-MM-DD (never truncated to YYYY-MM).
+    VaultSession::TemplateDefinitionEdit giftCardTmpl;
+    giftCardTmpl.name = QStringLiteral("Gift Card");
+    giftCardTmpl.fields = {
+        {QStringLiteral("Expiration Date"),
+         QStringLiteral("Expiration Date"),
+         VaultSession::FieldType::Date,
+         false,
+         true,
+         0,
+         {}},
+    };
+    const QUuid giftTmplId = session.createTemplate(giftCardTmpl, &error);
+    QVERIFY2(!giftTmplId.isNull(), qPrintable(error));
+
+    VaultSession::EntryEdit giftEntryEdit;
+    giftEntryEdit.templateId = Tools::uuidToHex(giftTmplId).toUpper();
+    giftEntryEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Store Gift Card"));
+    giftEntryEdit.customFields.append(
+        {std::nullopt, QStringLiteral("Expiration Date"), QStringLiteral("2027-03-17"), false});
+    const QUuid giftEntryId = session.createEntry(rootId, giftEntryEdit, &error);
+    QVERIFY2(!giftEntryId.isNull(), qPrintable(error));
+    QCOMPARE(session.fieldValue(giftEntryId, QStringLiteral("Expiration Date")), QStringLiteral("2027-03-17"));
+    const auto giftDetails = session.details(giftEntryId);
+    bool foundGiftExp = false;
+    for (const auto& f : giftDetails.fields) {
+        if (f.key == QLatin1String("Expiration Date")) {
+            foundGiftExp = true;
+            QCOMPARE(f.fieldType, VaultSession::FieldType::Date);
+        }
+    }
+    QVERIFY(foundGiftExp);
+
+    VaultSession::TemplateDefinitionEdit transitCardTmpl;
+    transitCardTmpl.name = QStringLiteral("Transit Card");
+    transitCardTmpl.fields = {
+        {QStringLiteral("Valid Until"),
+         QStringLiteral("Valid Until"),
+         VaultSession::FieldType::Date,
+         false,
+         true,
+         0,
+         {}},
+    };
+    const QUuid transitTmplId = session.createTemplate(transitCardTmpl, &error);
+    QVERIFY2(!transitTmplId.isNull(), qPrintable(error));
+
+    VaultSession::EntryEdit transitEdit;
+    transitEdit.templateId = Tools::uuidToHex(transitTmplId).toUpper();
+    transitEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Metro Pass"));
+    transitEdit.customFields.append({std::nullopt, QStringLiteral("Valid Until"), QStringLiteral("2027-03-17"), false});
+    const QUuid transitEntryId = session.createEntry(rootId, transitEdit, &error);
+    QVERIFY2(!transitEntryId.isNull(), qPrintable(error));
+    QCOMPARE(session.fieldValue(transitEntryId, QStringLiteral("Valid Until")), QStringLiteral("2027-03-17"));
+
+    // M2 guard in validateEntryEdit(): even on an explicit payment-card template whose schema type is Date,
+    // submitting a full calendar date YYYY-MM-DD must NEVER be silently truncated to YYYY-MM.
+    VaultSession::EntryEdit fullDateOnCardSchemaEdit;
+    fullDateOnCardSchemaEdit.templateId = Tools::uuidToHex(importedTmplId).toUpper();
+    fullDateOnCardSchemaEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Full-Day Card"));
+    fullDateOnCardSchemaEdit.customFields.append(
+        {std::nullopt, QStringLiteral("@exp_date"), QStringLiteral("2027-03-17"), false});
+    const QUuid fullDateCardId = session.createEntry(rootId, fullDateOnCardSchemaEdit, &error);
+    QVERIFY2(!fullDateCardId.isNull(), qPrintable(error));
+    QCOMPARE(session.fieldValue(fullDateCardId, QStringLiteral("@exp_date")), QStringLiteral("2027-03-17"));
+    const auto fullDateCardDetails = session.details(fullDateCardId);
+    bool foundFullDateCardExp = false;
+    for (const auto& f : fullDateCardDetails.fields) {
+        if (f.key == QLatin1String("@exp_date")) {
+            foundFullDateCardExp = true;
+            QCOMPARE(f.fieldType, VaultSession::FieldType::Date);
+        }
+    }
+    QVERIFY(foundFullDateCardExp);
+
+    // 9. L1 regression: imported legacy template with Date schema and legacy "05/29" default value
+    //    resolves identically in editor and save validation (both resolveEffectiveFieldType -> YearMonth).
+    VaultSession::TemplateDefinitionEdit travelTmpl;
+    travelTmpl.name = QStringLiteral("Travel Pass");
+    travelTmpl.fields = {
+        {QStringLiteral("Expiration Date"),
+         QStringLiteral("Expiration Date"),
+         VaultSession::FieldType::Date,
+         false,
+         true,
+         0,
+         {}},
+    };
+    const QUuid travelTmplId = session.createTemplate(travelTmpl, &error);
+    QVERIFY2(!travelTmplId.isNull(), qPrintable(error));
+    auto* rawTravelTmpl = session.legacyEntry(travelTmplId);
+    QVERIFY(rawTravelTmpl);
+    // Simulate a legacy KDBX template storing "05/29" as default value on a Date-typed Expiration Date field.
+    rawTravelTmpl->attributes()->set(QStringLiteral("Expiration Date"), QStringLiteral("05/29"), false);
+    session.invalidateSnapshot();
+
+    QCOMPARE(VaultSession::resolveEffectiveFieldType(VaultSession::FieldType::Date,
+                                                     false,
+                                                     QStringLiteral("Expiration Date"),
+                                                     QStringLiteral("Expiration Date"),
+                                                     QStringLiteral("Travel Pass"),
+                                                     QStringLiteral("05/29")),
+             VaultSession::FieldType::YearMonth);
+
+    VaultSession::EntryEdit travelEntryEdit;
+    travelEntryEdit.templateId = Tools::uuidToHex(travelTmplId).toUpper();
+    travelEntryEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Rail Pass"));
+    travelEntryEdit.customFields.append(
+        {std::nullopt, QStringLiteral("Expiration Date"), QStringLiteral("2029-05"), false});
+    const QUuid travelEntryId = session.createEntry(rootId, travelEntryEdit, &error);
+    QVERIFY2(!travelEntryId.isNull(), qPrintable(error));
+    QCOMPARE(session.fieldValue(travelEntryId, QStringLiteral("Expiration Date")), QStringLiteral("2029-05"));
+
+    // Submitting a full date on the same Travel Pass template still preserves YYYY-MM-DD (M2).
+    VaultSession::EntryEdit travelFullDateEdit;
+    travelFullDateEdit.templateId = Tools::uuidToHex(travelTmplId).toUpper();
+    travelFullDateEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Rail Pass Exact Day"));
+    travelFullDateEdit.customFields.append(
+        {std::nullopt, QStringLiteral("Expiration Date"), QStringLiteral("2027-03-17"), false});
+    const QUuid travelFullDateId = session.createEntry(rootId, travelFullDateEdit, &error);
+    QVERIFY2(!travelFullDateId.isNull(), qPrintable(error));
+    QCOMPARE(session.fieldValue(travelFullDateId, QStringLiteral("Expiration Date")), QStringLiteral("2027-03-17"));
 }
 
 #include "TestVaultSession.moc"

@@ -707,6 +707,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_expiryDateTime->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_expiryDateTime->setEnabled(initialExpires);
     ModernTheme::configureDateEditCalendar(m_expiryDateTime);
+    DateFieldEditors::installUnfocusedWheelGuard(m_expiryDateTime);
 
     expiryDateRow->addWidget(m_expiresCheck);
     expiryDateRow->addWidget(m_expiryDateTime, 1);
@@ -1655,11 +1656,14 @@ void EntryEditorWidget::rebuildTemplateFields()
                                  || (sf.type == VaultSession::FieldType::ProtectedInline
                                      || sf.type == VaultSession::FieldType::ProtectedMultiline);
         row.isProtected = isProtected;
-        auto effectiveType = sf.type;
-        if (!isProtected && effectiveType == VaultSession::FieldType::Date
-            && DateFieldUtils::shouldUpgradeDateToYearMonth(sf.key, sf.label, activeTemplateName, initialValue)) {
-            effectiveType = VaultSession::FieldType::YearMonth;
+        QString baselineValue;
+        if (existed && !row.originallyProtected) {
+            baselineValue = existingIt->value;
+        } else if (!existed && m_isNew && !sf.defaultValue.isEmpty()) {
+            baselineValue = sf.defaultValue;
         }
+        const auto effectiveType = VaultSession::resolveEffectiveFieldType(
+            sf.type, isProtected, sf.key, sf.label, activeTemplateName, baselineValue);
         row.type = effectiveType;
         const QString fieldKey = sf.key;
 

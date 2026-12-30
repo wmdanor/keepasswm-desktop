@@ -72,15 +72,20 @@ namespace DateFieldUtils
     std::optional<YearMonth> parseLegacyYearMonth(const QString& raw);
     std::optional<QDate> parseLegacyDate(const QString& raw);
 
+    // Returns true when a raw value is a valid ISO-8601 date-time string that includes a time
+    // component (e.g. "2026-05-17T10:30:00Z" or "2026-05-17 10:30:00").
+    bool hasIsoTimeComponent(const QString& raw);
+
     // Returns true when a non-empty raw string strictly parses as a year-month value
     // (YYYY-MM, YYYY/MM, YYYYMM, MM/YY, MM/YYYY, MM / YYYY) and NOT a full calendar date.
     bool isYearMonthOnlyValue(const QString& raw);
 
     // Determines whether a legacy/imported template field typed as Date should be resolved as
-    // YearMonth (e.g. imported Credit Card templates with _etm_type_@exp_date = Date or
-    // Date-typed fields holding a year-month-only value such as 202905), while keeping genuine
-    // full-date fields (e.g. ID Expiration Date, Passport Expiration Date, or full YYYY-MM-DD
-    // values) as Date.
+    // YearMonth (e.g. imported payment-card templates with _etm_type_@exp_date = Date, explicit
+    // payment-card templates like Credit/Debit/Payment/Bank Card, or Date-typed fields holding a
+    // year-month-only value such as 202905), while keeping genuine full-date fields (e.g. Gift
+    // Card, Transit Card, ID Expiration Date, Passport Expiration Date, or full YYYY-MM-DD values)
+    // as Date.
     bool shouldUpgradeDateToYearMonth(const QString& key,
                                       const QString& label = {},
                                       const QString& templateName = {},
@@ -88,7 +93,8 @@ namespace DateFieldUtils
 
     // Human-readable display formatting (non-destructive fallback to raw on unparseable strings):
     // - YearMonth -> "MM / YYYY" (e.g. "09 / 2029")
-    // - Date -> "YYYY-MM-DD" (unambiguous ISO-8601)
+    // - Date -> "YYYY-MM-DD" (unambiguous ISO-8601), or the original trimmed string when a valid
+    //   ISO-8601 date-time includes a time component so the time part is never hidden
     QString formatDisplayYearMonth(const YearMonth& ym);
     QString formatDisplayYearMonthFromRaw(const QString& raw);
     QString formatDisplayDate(const QDate& date);

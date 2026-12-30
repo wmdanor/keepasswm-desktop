@@ -21,9 +21,13 @@
 #include "gui2/FlowLayout.h"
 #include "gui2/ModernTheme.h"
 
+#include <QCalendarWidget>
 #include <QComboBox>
 #include <QDateEdit>
+#include <QEvent>
+#include <QFocusEvent>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QPushButton>
 #include <QSignalBlocker>
@@ -35,6 +39,31 @@
 
 namespace
 {
+    class UnfocusedWheelGuard final : public QObject
+    {
+    public:
+        explicit UnfocusedWheelGuard(QWidget* target)
+            : QObject(target)
+            , m_target(target)
+        {
+            target->setFocusPolicy(Qt::StrongFocus);
+            target->installEventFilter(this);
+        }
+
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (watched == m_target && event->type() == QEvent::Wheel && m_target && !m_target->hasFocus()) {
+                event->ignore();
+                return true;
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        QWidget* m_target = nullptr;
+    };
+
     QLabel* makeNoticeLabel(QWidget* parent, const QString& objectName, const QString& role)
     {
         auto* label = new QLabel(parent);
@@ -59,6 +88,16 @@ namespace
     }
 } // namespace
 
+namespace DateFieldEditors
+{
+    void installUnfocusedWheelGuard(QWidget* widget)
+    {
+        if (widget) {
+            new UnfocusedWheelGuard(widget);
+        }
+    }
+} // namespace DateFieldEditors
+
 YearMonthPickerWidget::YearMonthPickerWidget(QWidget* parent)
     : QWidget(parent)
 {
@@ -79,6 +118,7 @@ YearMonthPickerWidget::YearMonthPickerWidget(QWidget* parent)
     for (int month = 1; month <= 12; ++month) {
         m_monthCombo->addItem(DateFieldUtils::monthChoiceLabel(month), month);
     }
+    DateFieldEditors::installUnfocusedWheelGuard(m_monthCombo);
 
     m_yearCombo = new QComboBox(rowHost);
     m_yearCombo->setObjectName(QStringLiteral("yearMonthYearCombo"));
@@ -90,6 +130,7 @@ YearMonthPickerWidget::YearMonthPickerWidget(QWidget* parent)
     for (int year = startYear; year <= endYear; ++year) {
         m_yearCombo->addItem(QString::number(year), year);
     }
+    DateFieldEditors::installUnfocusedWheelGuard(m_yearCombo);
 
     m_clearButton = new QPushButton(tr("Clear"), rowHost);
     m_clearButton->setObjectName(QStringLiteral("yearMonthClearButton"));
@@ -339,6 +380,8 @@ IsoDatePickerWidget::IsoDatePickerWidget(QWidget* parent)
     m_dateEdit->setMinimumWidth(115);
     m_dateEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     ModernTheme::configureDateEditCalendar(m_dateEdit);
+    DateFieldEditors::installUnfocusedWheelGuard(m_dateEdit);
+    m_dateEdit->installEventFilter(this);
 
     m_inputStack->addWidget(m_setDateButton);
     m_inputStack->addWidget(m_dateEdit);
@@ -358,12 +401,27 @@ IsoDatePickerWidget::IsoDatePickerWidget(QWidget* parent)
 
     connect(m_setDateButton, &QPushButton::clicked, this, &IsoDatePickerWidget::activatePickerWithDefaultDate);
     connect(m_dateEdit, &QDateEdit::dateChanged, this, [this](const QDate&) {
-        if (m_hasDate) {
+        if (m_hasDate || m_pickerPending) {
+            m_hasDate = true;
+            m_pickerPending = false;
             m_legacyRawValue.clear();
+            m_preservedDateTimeRaw.clear();
             syncControlsState();
             emit valueChanged();
         }
     });
+    if (auto* cal = m_dateEdit->calendarWidget()) {
+        const auto commitCalendarDate = [this](const QDate& picked) {
+            if (!picked.isValid()) {
+                return;
+            }
+            if (!m_hasDate || m_pickerPending || !m_preservedDateTimeRaw.isEmpty() || m_dateEdit->date() != picked) {
+                setDate(picked);
+            }
+        };
+        connect(cal, &QCalendarWidget::clicked, this, commitCalendarDate);
+        connect(cal, &QCalendarWidget::activated, this, commitCalendarDate);
+    }
     connect(m_clearButton, &QPushButton::clicked, this, &IsoDatePickerWidget::clearValue);
 
     setFocusProxy(m_setDateButton);
@@ -374,7 +432,9 @@ void IsoDatePickerWidget::setRawValue(const QString& raw)
 {
     const QSignalBlocker blockEdit(m_dateEdit);
     m_legacyRawValue.clear();
+    m_preservedDateTimeRaw.clear();
     m_hasDate = false;
+    m_pickerPending = false;
 
     if (raw.trimmed().isEmpty()) {
         m_dateEdit->setDate(clampedToday());
@@ -385,6 +445,9 @@ void IsoDatePickerWidget::setRawValue(const QString& raw)
     if (const auto parsed = DateFieldUtils::parseLegacyDate(raw)) {
         m_hasDate = true;
         m_dateEdit->setDate(*parsed);
+        if (DateFieldUtils::hasIsoTimeComponent(raw)) {
+            m_preservedDateTimeRaw = raw;
+        }
     } else {
         m_legacyRawValue = raw;
         m_dateEdit->setDate(clampedToday());
@@ -401,7 +464,9 @@ void IsoDatePickerWidget::setDate(const QDate& date)
     {
         const QSignalBlocker blockEdit(m_dateEdit);
         m_legacyRawValue.clear();
+        m_preservedDateTimeRaw.clear();
         m_hasDate = true;
+        m_pickerPending = false;
         m_dateEdit->setDate(date);
     }
     syncControlsState();
@@ -410,11 +475,13 @@ void IsoDatePickerWidget::setDate(const QDate& date)
 
 void IsoDatePickerWidget::clearValue()
 {
-    const bool hadAnything = m_hasDate || !m_legacyRawValue.isEmpty();
+    const bool hadAnything = m_hasDate || !m_legacyRawValue.isEmpty() || !m_preservedDateTimeRaw.isEmpty();
     {
         const QSignalBlocker blockEdit(m_dateEdit);
         m_hasDate = false;
+        m_pickerPending = false;
         m_legacyRawValue.clear();
+        m_preservedDateTimeRaw.clear();
         m_dateEdit->setDate(clampedToday());
     }
     syncControlsState();
@@ -426,6 +493,9 @@ void IsoDatePickerWidget::clearValue()
 QString IsoDatePickerWidget::rawValue() const
 {
     if (m_hasDate && m_dateEdit) {
+        if (!m_preservedDateTimeRaw.isEmpty()) {
+            return m_preservedDateTimeRaw;
+        }
         return DateFieldUtils::formatCanonicalDate(m_dateEdit->date());
     }
     if (!m_legacyRawValue.isEmpty()) {
@@ -490,11 +560,51 @@ QLabel* IsoDatePickerWidget::legacyNoticeLabel() const
     return m_legacyNotice;
 }
 
+bool IsoDatePickerWidget::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == m_dateEdit && m_pickerPending) {
+        if (event->type() == QEvent::KeyPress) {
+            const auto* keyEvent = static_cast<QKeyEvent*>(event);
+            if (keyEvent->key() == Qt::Key_Escape) {
+                m_pickerPending = false;
+                syncControlsState();
+                if (m_setDateButton) {
+                    m_setDateButton->setFocus();
+                }
+                return true;
+            }
+        } else if (event->type() == QEvent::FocusOut) {
+            const auto* focusEvent = static_cast<QFocusEvent*>(event);
+            const auto* cal = m_dateEdit->calendarWidget();
+            if (focusEvent->reason() != Qt::PopupFocusReason && (!cal || !cal->isVisible())) {
+                m_pickerPending = false;
+                syncControlsState();
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
 void IsoDatePickerWidget::activatePickerWithDefaultDate()
 {
+    // If a preserved legacy value is present, open the date editor without overwriting it yet:
+    // the legacy value stays intact until the user actually edits the date or picks a calendar day.
+    if (!m_legacyRawValue.isEmpty()) {
+        {
+            const QSignalBlocker blockEdit(m_dateEdit);
+            m_pickerPending = true;
+            m_dateEdit->setDate(clampedToday());
+        }
+        syncControlsState();
+        m_dateEdit->setFocus();
+        return;
+    }
+
     {
         const QSignalBlocker blockEdit(m_dateEdit);
         m_legacyRawValue.clear();
+        m_preservedDateTimeRaw.clear();
+        m_pickerPending = false;
         m_hasDate = true;
         m_dateEdit->setDate(clampedToday());
     }
@@ -505,13 +615,15 @@ void IsoDatePickerWidget::activatePickerWithDefaultDate()
 
 void IsoDatePickerWidget::syncControlsState()
 {
+    const bool showDateEdit = m_hasDate || m_pickerPending;
     if (m_inputStack) {
-        m_inputStack->setCurrentWidget(m_hasDate ? static_cast<QWidget*>(m_dateEdit)
-                                                 : static_cast<QWidget*>(m_setDateButton));
+        m_inputStack->setCurrentWidget(showDateEdit ? static_cast<QWidget*>(m_dateEdit)
+                                                    : static_cast<QWidget*>(m_setDateButton));
     }
-    setFocusProxy(m_hasDate ? static_cast<QWidget*>(m_dateEdit) : static_cast<QWidget*>(m_setDateButton));
+    setFocusProxy(showDateEdit ? static_cast<QWidget*>(m_dateEdit) : static_cast<QWidget*>(m_setDateButton));
 
     const bool hasLegacy = !m_legacyRawValue.isEmpty();
+    const bool hasPreservedDateTime = !m_preservedDateTimeRaw.isEmpty();
     if (m_clearButton) {
         m_clearButton->setEnabled(m_hasDate || hasLegacy);
     }
@@ -520,6 +632,11 @@ void IsoDatePickerWidget::syncControlsState()
             m_legacyNotice->setText(
                 tr("Unrecognized or ambiguous date preserved: \"%1\". Select a date to replace it, or click Clear.")
                     .arg(m_legacyRawValue));
+            m_legacyNotice->setVisible(true);
+        } else if (hasPreservedDateTime) {
+            m_legacyNotice->setText(
+                tr("Stored timestamp preserved: \"%1\". Changing the date saves date only (YYYY-MM-DD).")
+                    .arg(m_preservedDateTimeRaw.trimmed()));
             m_legacyNotice->setVisible(true);
         } else {
             m_legacyNotice->setVisible(false);

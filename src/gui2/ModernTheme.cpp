@@ -249,15 +249,13 @@ namespace
         bool m_adjusting = false;
     };
 
-    QString buildCalendarStylesheet(const ModernColors& c)
-    {
-        ensureModernResources();
-        const QString chevronDown = c.dark ? QStringLiteral(":/modern/icons/chevron-down-dark.svg")
-                                           : QStringLiteral(":/modern/icons/chevron-down-light.svg");
-        const QString chevronUp = c.dark ? QStringLiteral(":/modern/icons/chevron-up-dark.svg")
-                                         : QStringLiteral(":/modern/icons/chevron-up-light.svg");
-
-        return QStringLiteral(R"(
+    // Popup-scoped QSS template applied directly to QCalendarWidget instances created by
+    // QDateEdit::setCalendarPopup(true). Calendar popups live in top-level Qt::Popup windows that
+    // do not inherit all ModernWindow rules reliably across Qt styles/themes.
+    // Placeholders: %1 surface, %2 border, %3 subtle border, %4 primary text, %5 hover bg,
+    // %6 pressed bg, %7 input bg, %8 accent bg, %9 text on accent, %10 muted label text,
+    // %11 theme-matched down-chevron SVG, %12 theme-matched up-chevron SVG.
+    constexpr const char* CalendarQssTemplate = R"(
             QCalendarWidget {
                 background-color: %1;
                 border: 1px solid %2;
@@ -373,7 +371,18 @@ namespace
             QCalendarWidget QAbstractItemView#qt_calendar_calendarview:disabled {
                 color: %10;
             }
-        )")
+        )";
+
+    QString buildCalendarStylesheet(const ModernColors& c)
+    {
+        ensureModernResources();
+        // Resolve Light/Dark SVG chevrons for the month dropdown menu and year spinbox arrows.
+        const QString chevronDown = c.dark ? QStringLiteral(":/modern/icons/chevron-down-dark.svg")
+                                           : QStringLiteral(":/modern/icons/chevron-down-light.svg");
+        const QString chevronUp = c.dark ? QStringLiteral(":/modern/icons/chevron-up-dark.svg")
+                                         : QStringLiteral(":/modern/icons/chevron-up-light.svg");
+
+        return QString::fromLatin1(CalendarQssTemplate)
             .arg(c.cardBg.name(),
                  c.cardBorder.name(),
                  c.divider.name(),

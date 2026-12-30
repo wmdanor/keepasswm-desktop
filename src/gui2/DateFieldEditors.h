@@ -73,6 +73,13 @@ private:
     QString m_legacyRawValue;
 };
 
+namespace DateFieldEditors
+{
+    // Prevents accidental value changes when scrolling a parent QScrollArea over unfocused
+    // combo boxes or date spinboxes. Sets Qt::StrongFocus and ignores wheel events while unfocused.
+    void installUnfocusedWheelGuard(QWidget* widget);
+} // namespace DateFieldEditors
+
 // Dedicated ISO-8601 full-date picker ("YYYY-MM-DD") backed by QDateEdit with calendar popup
 // and explicit nullable/Clear support so unset optional dates never save a sentinel date.
 // Preserves unparseable or ambiguous legacy raw values non-destructively until edited or cleared.
@@ -102,6 +109,9 @@ public:
 signals:
     void valueChanged();
 
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private:
     void syncControlsState();
     void activatePickerWithDefaultDate();
@@ -112,7 +122,9 @@ private:
     QPushButton* m_clearButton = nullptr;
     QLabel* m_legacyNotice = nullptr;
     bool m_hasDate = false;
+    bool m_pickerPending = false;
     QString m_legacyRawValue;
+    QString m_preservedDateTimeRaw;
 };
 
 #endif // KEEPASSXC_DATEFIELDEDITORS_H

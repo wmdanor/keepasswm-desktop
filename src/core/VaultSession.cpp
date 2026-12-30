@@ -1615,12 +1615,14 @@ namespace
         QSet<QString> dividerKeys;
         QHash<QString, VaultSession::FieldType> schemaFieldTypes;
         QHash<QString, QString> schemaFieldLabels;
+        QHash<QString, QString> schemaFieldDefaults;
         for (const auto& sf : resolution.schema) {
             if (sf.type == VaultSession::FieldType::Divider) {
                 dividerKeys.insert(sf.key);
             } else {
                 schemaFieldTypes.insert(sf.key, sf.type);
                 schemaFieldLabels.insert(sf.key, sf.label);
+                schemaFieldDefaults.insert(sf.key, sf.defaultValue);
             }
         }
         const QString resolvedTemplateName =
@@ -1686,10 +1688,18 @@ namespace
                 const QString existingRaw =
                     (field.originalKey && attributes) ? attributes->value(*field.originalKey) : QString();
                 if (effectiveType && *effectiveType == VaultSession::FieldType::Date) {
-                    const QString fieldLabel = schemaFieldLabels.value(write.key);
-                    if (DateFieldUtils::shouldUpgradeDateToYearMonth(
-                            write.key, fieldLabel, resolvedTemplateName, existingRaw)) {
-                        effectiveType = VaultSession::FieldType::YearMonth;
+                    // Never reduce a submitted full calendar date to YearMonth when the schema type is Date.
+                    if (!DateFieldUtils::parseLegacyDate(*write.value).has_value()) {
+                        const QString baselineValue =
+                            (existingEntry && field.originalKey)
+                                ? existingRaw
+                                : (!existingEntry ? schemaFieldDefaults.value(write.key) : QString());
+                        effectiveType = VaultSession::resolveEffectiveFieldType(*effectiveType,
+                                                                                write.protect,
+                                                                                write.key,
+                                                                                schemaFieldLabels.value(write.key),
+                                                                                resolvedTemplateName,
+                                                                                baselineValue);
                     }
                 }
 
@@ -1945,9 +1955,9 @@ namespace
                         : QString();
                 fieldType = parseFieldType(typeStr, attributes->isProtected(key), key);
             }
-            if (!result.isTemplateDefinition && !masked && fieldType == VaultSession::FieldType::Date
-                && DateFieldUtils::shouldUpgradeDateToYearMonth(key, name, result.templateName, value)) {
-                fieldType = VaultSession::FieldType::YearMonth;
+            if (!result.isTemplateDefinition) {
+                fieldType =
+                    VaultSession::resolveEffectiveFieldType(fieldType, masked, key, name, result.templateName, value);
             }
             const bool fromTemplate = !result.isTemplateDefinition && (schemaField != nullptr);
             const int templatePos = schemaField ? schemaField->position : -1;
@@ -1975,11 +1985,8 @@ namespace
                     continue;
                 }
                 emittedCustomKeys.insert(sf.key);
-                auto fieldType = sf.type;
-                if (!sf.protectedValue && fieldType == VaultSession::FieldType::Date
-                    && DateFieldUtils::shouldUpgradeDateToYearMonth(sf.key, sf.label, result.templateName, {})) {
-                    fieldType = VaultSession::FieldType::YearMonth;
-                }
+                const auto fieldType = VaultSession::resolveEffectiveFieldType(
+                    sf.type, sf.protectedValue, sf.key, sf.label, result.templateName, {});
                 result.fields.append({sf.key,
                                       sf.label,
                                       QString(),
@@ -2494,6 +2501,20 @@ QList<VaultSession::TemplateInfo> VaultSession::templates() const
 {
     const auto snap = snapshot();
     return snap ? snap->templates : QList<TemplateInfo>{};
+}
+
+VaultSession::FieldType VaultSession::resolveEffectiveFieldType(FieldType baseType,
+                                                                bool isProtected,
+                                                                const QString& key,
+                                                                const QString& label,
+                                                                const QString& templateName,
+                                                                const QString& baselineValue)
+{
+    if (!isProtected && baseType == FieldType::Date
+        && DateFieldUtils::shouldUpgradeDateToYearMonth(key, label, templateName, baselineValue)) {
+        return FieldType::YearMonth;
+    }
+    return baseType;
 }
 
 QUuid VaultSession::defaultCreateGroup(const QUuid& preferredGroup) const

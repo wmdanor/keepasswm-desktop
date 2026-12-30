@@ -19,6 +19,7 @@
 
 #include "AutoTypeQuickDialog.h"
 #include "ClassicBridge.h"
+#include "DateFieldEditors.h"
 #include "EntryEditorWidget.h"
 #include "FlowLayout.h"
 #include "IconPickerDialog.h"
@@ -7740,7 +7741,9 @@ void ModernWindow::updateDetail()
                         }
                     } else if (field.fieldType == VaultSession::FieldType::Date) {
                         if (const auto parsed = DateFieldUtils::parseLegacyDate(field.value)) {
-                            displayText = DateFieldUtils::formatDisplayDate(*parsed);
+                            displayText = DateFieldUtils::hasIsoTimeComponent(field.value)
+                                              ? field.value.trimmed()
+                                              : DateFieldUtils::formatDisplayDate(*parsed);
                         } else {
                             fieldLegacyUnparsed = true;
                         }
@@ -10520,14 +10523,30 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     auto* expireCheck = new QCheckBox(tr("Expires"), generalTab);
     expireCheck->setObjectName(QStringLiteral("groupExpireCheck"));
     expireCheck->setChecked(group.expires);
-    auto* expiryEdit = new QDateTimeEdit(
-        group.expiryTime.isValid() ? group.expiryTime : QDateTime::currentDateTime().addYears(1), generalTab);
+    const QDate minExpiryDate(DateFieldUtils::MinYear, 1, 1);
+    const QDate maxExpiryDate(DateFieldUtils::MaxYear, 12, 31);
+    const QDate defaultExpiryDate =
+        std::clamp(Clock::currentDateTime().date().addYears(1), minExpiryDate, maxExpiryDate);
+    const QDate localStoredDate = group.expiryTime.isValid() ? group.expiryTime.toLocalTime().date() : QDate();
+    const bool hasUsableStoredExpiry = group.expires && localStoredDate.isValid() && localStoredDate >= minExpiryDate
+                                       && localStoredDate <= maxExpiryDate;
+    const QDate initialExpiryDate = hasUsableStoredExpiry ? localStoredDate : defaultExpiryDate;
+    auto* expiryEdit = new QDateEdit(initialExpiryDate, generalTab);
     expiryEdit->setObjectName(QStringLiteral("groupExpiryEdit"));
     expiryEdit->setCalendarPopup(true);
     expiryEdit->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
+    expiryEdit->setMinimumDate(minExpiryDate);
+    expiryEdit->setMaximumDate(maxExpiryDate);
     ModernTheme::configureDateEditCalendar(expiryEdit);
+    DateFieldEditors::installUnfocusedWheelGuard(expiryEdit);
     expiryEdit->setEnabled(group.expires);
-    connect(expireCheck, &QCheckBox::toggled, expiryEdit, &QWidget::setEnabled);
+    bool expiryDateChanged = false;
+    bool expiryToggled = false;
+    connect(expireCheck, &QCheckBox::toggled, generalTab, [&](bool checked) {
+        expiryEdit->setEnabled(checked);
+        expiryToggled = true;
+    });
+    connect(expiryEdit, &QDateEdit::dateChanged, generalTab, [&](const QDate&) { expiryDateChanged = true; });
     expireRow->addWidget(expireCheck);
     expireRow->addWidget(expiryEdit, 1);
     generalForm->addRow(label(tr("Expiry"), generalTab, QStringLiteral("fieldLabel")), expireRow);
@@ -10701,8 +10720,13 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
             edit.iconNumber = selectedIconNumber;
         }
     }
-    edit.expires = expireCheck->isChecked();
-    edit.expiryTime = expiryEdit->dateTime();
+    if (expiryToggled || expiryDateChanged) {
+        const bool expires = expireCheck->isChecked();
+        edit.expires = expires;
+        if (expires && (expiryDateChanged || !group.expires || !group.expiryTime.isValid())) {
+            edit.expiryTime = QDateTime(expiryEdit->date(), QTime(23, 59, 59)).toUTC();
+        }
+    }
     edit.searchingEnabled = searchCombo->currentIndex();
     edit.autoTypeEnabled = autoTypeCombo->currentIndex();
     edit.defaultAutoTypeSequence = autoTypeSeqCustomCheck->isChecked() ? autoTypeSeqEdit->text() : QString();

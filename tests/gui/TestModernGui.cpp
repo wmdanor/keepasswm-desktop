@@ -157,6 +157,7 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QWheelEvent>
 #include <QWindow>
 
 #include <algorithm>
@@ -15157,6 +15158,306 @@ void TestModernGui::testStandardizedDateAndCardExpiryPickers()
         auto* importedCard = db.rootGroup()->findEntryByPath(QStringLiteral("/Imported Mastercard"));
         QVERIFY(importedCard);
         QCOMPARE(importedCard->attributes()->value(QStringLiteral("@exp_date")), QStringLiteral("2029-05"));
+    }
+
+    // 6. Round-2 regressions: L2 (non-destructive legacy "Select date…"), L3 (unfocused wheel guard),
+    //    L4 (ISO date-time display & timestamp preservation notice), M1 (group expiry timestamp preserved on rename),
+    //    and L1 (new entry with legacy "05/29" default in Date-typed template field succeeds in UI + save).
+    // 6a. L2 + L3 widget-level deterministic checks on IsoDatePickerWidget and YearMonthPickerWidget
+    {
+        IsoDatePickerWidget isoPicker;
+        isoPicker.setRawValue(QStringLiteral("03/04/2026"));
+        QVERIFY(!isoPicker.hasDate());
+        QVERIFY(isoPicker.hasLegacyUnparsedValue());
+        QCOMPARE(isoPicker.rawValue(), QStringLiteral("03/04/2026"));
+
+        QSignalSpy changedSpy(&isoPicker, &IsoDatePickerWidget::valueChanged);
+        // Clicking "Select date…" on a preserved legacy value must NOT discard it or emit valueChanged
+        isoPicker.setDateButton()->click();
+        QApplication::processEvents();
+        QCOMPARE(changedSpy.count(), 0);
+        QVERIFY(!isoPicker.hasDate());
+        QVERIFY(isoPicker.hasLegacyUnparsedValue());
+        QCOMPARE(isoPicker.rawValue(), QStringLiteral("03/04/2026"));
+
+        // Pressing Escape cancels the pending picker and preserves the legacy text
+        QKeyEvent escEvent(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(isoPicker.dateEdit(), &escEvent);
+        QApplication::processEvents();
+        QCOMPARE(changedSpy.count(), 0);
+        QCOMPARE(isoPicker.rawValue(), QStringLiteral("03/04/2026"));
+
+        // Clicking a calendar day (even today's date) commits the replacement cleanly
+        isoPicker.setDateButton()->click();
+        QApplication::processEvents();
+        const QDate today = isoPicker.dateEdit()->date();
+        emit isoPicker.dateEdit()->calendarWidget()->clicked(today);
+        QApplication::processEvents();
+        QCOMPARE(changedSpy.count(), 1);
+        QVERIFY(isoPicker.hasDate());
+        QVERIFY(!isoPicker.hasLegacyUnparsedValue());
+        QCOMPARE(isoPicker.rawValue(), DateFieldUtils::formatCanonicalDate(today));
+
+        // L3: unfocused mouse wheel over IsoDatePickerWidget::dateEdit must NOT alter the selected date
+        isoPicker.setDate(QDate(2027, 6, 15));
+        isoPicker.dateEdit()->clearFocus();
+        QWheelEvent dateWheel(QPointF(10, 10),
+                              QPointF(10, 10),
+                              QPoint(0, 0),
+                              QPoint(0, 120),
+                              Qt::NoButton,
+                              Qt::NoModifier,
+                              Qt::NoScrollPhase,
+                              false);
+        QApplication::sendEvent(isoPicker.dateEdit(), &dateWheel);
+        QCOMPARE(isoPicker.rawValue(), QStringLiteral("2027-06-15"));
+
+        // L3: unfocused mouse wheel over YearMonthPickerWidget month/year combos must NOT alter card expiry
+        YearMonthPickerWidget ymPicker;
+        ymPicker.setRawValue(QStringLiteral("2029-05"));
+        ymPicker.monthCombo()->clearFocus();
+        ymPicker.yearCombo()->clearFocus();
+        QWheelEvent monthWheel(QPointF(10, 10),
+                               QPointF(10, 10),
+                               QPoint(0, 0),
+                               QPoint(0, -120),
+                               Qt::NoButton,
+                               Qt::NoModifier,
+                               Qt::NoScrollPhase,
+                               false);
+        QApplication::sendEvent(ymPicker.monthCombo(), &monthWheel);
+        QWheelEvent yearWheel(QPointF(10, 10),
+                              QPointF(10, 10),
+                              QPoint(0, 0),
+                              QPoint(0, 120),
+                              Qt::NoButton,
+                              Qt::NoModifier,
+                              Qt::NoScrollPhase,
+                              false);
+        QApplication::sendEvent(ymPicker.yearCombo(), &yearWheel);
+        QCOMPARE(ymPicker.rawValue(), QStringLiteral("2029-05"));
+    }
+
+    // 6b. M1 (group expiry preserved on rename, end-of-day 23:59:59 when explicitly changed) +
+    //     L4 (ISO date-time visible in View mode & preserved in Edit mode until date changed)
+    const QDateTime originalGroupExpiryUtc = QDateTime(QDate(2027, 3, 4), QTime(15, 30, 0)).toUTC();
+    {
+        Database db;
+        QString err;
+        QVERIFY2(db.open(path, m_key, &err), qPrintable(err));
+
+        auto* timedGroup = new Group;
+        timedGroup->setUuid(QUuid::createUuid());
+        timedGroup->setName(QStringLiteral("Expiring Folder"));
+        timedGroup->setExpires(true);
+        timedGroup->setExpiryTime(originalGroupExpiryUtc);
+        timedGroup->setParent(db.rootGroup());
+
+        // Entry with a Date-typed template field storing a legacy ISO date-time string (L4)
+        Group* tmplGroup = const_cast<Group*>(db.metadata()->entryTemplatesGroup());
+        QVERIFY(tmplGroup);
+        auto* dtTmpl = new Entry;
+        dtTmpl->setUuid(QUuid::createUuid());
+        dtTmpl->setTitle(QStringLiteral("Event Ticket"));
+        dtTmpl->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+        dtTmpl->attributes()->set(QStringLiteral("_etm_position_Event Date"), QStringLiteral("0"));
+        dtTmpl->attributes()->set(QStringLiteral("_etm_title_Event Date"), QStringLiteral("Event Date"));
+        dtTmpl->attributes()->set(QStringLiteral("_etm_type_Event Date"), QStringLiteral("Date"));
+        dtTmpl->setGroup(tmplGroup);
+
+        auto* ticket = new Entry;
+        ticket->setUuid(QUuid::createUuid());
+        ticket->setTitle(QStringLiteral("Concert Ticket"));
+        ticket->attributes()->set(QStringLiteral("_etm_template_uuid"), Tools::uuidToHex(dtTmpl->uuid()).toUpper());
+        ticket->attributes()->set(QStringLiteral("Event Date"), QStringLiteral("2026-05-17T10:30:00Z"), false);
+        ticket->setGroup(db.rootGroup());
+
+        // Legacy template with Date schema and "05/29" default value (L1 end-to-end GUI check)
+        auto* travelTmpl = new Entry;
+        travelTmpl->setUuid(QUuid::createUuid());
+        travelTmpl->setTitle(QStringLiteral("Travel Pass"));
+        travelTmpl->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+        travelTmpl->attributes()->set(QStringLiteral("_etm_position_Expiration Date"), QStringLiteral("0"));
+        travelTmpl->attributes()->set(QStringLiteral("_etm_title_Expiration Date"), QStringLiteral("Expiration Date"));
+        travelTmpl->attributes()->set(QStringLiteral("_etm_type_Expiration Date"), QStringLiteral("Date"));
+        travelTmpl->attributes()->set(QStringLiteral("Expiration Date"), QStringLiteral("05/29"), false);
+        travelTmpl->setGroup(tmplGroup);
+
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QApplication::processEvents();
+
+    // M1: Rename "Expiring Folder" without touching expiry -> exact 15:30:00 timestamp must survive unchanged
+    auto* groupsTree = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    QVERIFY(groupsTree);
+    auto openGroupMenu = [&](const QString& groupName) -> QMenu* {
+        auto* foldersHeader = findSidebarItem(groupsTree, QStringLiteral("Folders"));
+        if (foldersHeader && !foldersHeader->data(0, ModernTheme::ExpandedRole).toBool()) {
+            groupsTree->scrollToItem(foldersHeader);
+            const QRect hdrRect = groupsTree->visualItemRect(foldersHeader);
+            if (!hdrRect.isEmpty()) {
+                QTest::mouseClick(groupsTree->viewport(), Qt::LeftButton, Qt::NoModifier, hdrRect.center());
+                QApplication::processEvents();
+            }
+        }
+        groupsTree->expandAll();
+        auto* item = findSidebarItem(groupsTree, groupName);
+        if (!item) {
+            return nullptr;
+        }
+        groupsTree->scrollToItem(item);
+        QApplication::processEvents();
+        const QRect rect = groupsTree->visualItemRect(item);
+        if (rect.isEmpty()) {
+            return nullptr;
+        }
+        emit groupsTree->customContextMenuRequested(rect.center());
+        return groupsTree->findChild<QMenu*>(QStringLiteral("groupContextMenu"));
+    };
+
+    {
+        QPointer<QMenu> menu = openGroupMenu(QStringLiteral("Expiring Folder"));
+        QVERIFY(menu);
+        auto* editAction = menu->findChild<QAction*>(QStringLiteral("actionEditGroup"));
+        QVERIFY(editAction);
+        bool renamed = false;
+        handleNextModalDialog([&renamed](QDialog* dlg) {
+            renamed = true;
+            QCOMPARE(dlg->objectName(), QStringLiteral("groupEditDialog"));
+            auto* nameEdit = dlg->findChild<QLineEdit*>(QStringLiteral("groupNameEdit"));
+            auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("groupSaveButton"));
+            QVERIFY(nameEdit && saveBtn);
+            nameEdit->setText(QStringLiteral("Renamed Expiring Folder"));
+            saveBtn->click();
+        });
+        menu->close();
+        editAction->trigger();
+        QTRY_VERIFY(renamed);
+    }
+
+    saveDb = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
+    QVERIFY(saveDb);
+    saveDb->trigger();
+    QTRY_VERIFY(!saveDb->isEnabled());
+    {
+        Database db;
+        QString err;
+        QVERIFY2(db.open(path, m_key, &err), qPrintable(err));
+        Group* renamedGroup = nullptr;
+        for (Group* child : db.rootGroup()->children()) {
+            if (child && child->name() == QLatin1String("Renamed Expiring Folder")) {
+                renamedGroup = child;
+                break;
+            }
+        }
+        QVERIFY(renamedGroup);
+        QVERIFY(renamedGroup->timeInfo().expires());
+        QCOMPARE(renamedGroup->timeInfo().expiryTime().toUTC(), originalGroupExpiryUtc);
+    }
+
+    // M1 part 2: Changing the expiry date in Edit Group dialog saves end-of-day 23:59:59 (NOT 00:00:00)
+    const QDate newGroupExpiryDate(2027, 4, 10);
+    {
+        QPointer<QMenu> menu = openGroupMenu(QStringLiteral("Renamed Expiring Folder"));
+        QVERIFY(menu);
+        auto* editAction = menu->findChild<QAction*>(QStringLiteral("actionEditGroup"));
+        QVERIFY(editAction);
+        bool dateEdited = false;
+        handleNextModalDialog([&dateEdited, newGroupExpiryDate](QDialog* dlg) {
+            dateEdited = true;
+            auto* expiryEdit = dlg->findChild<QDateEdit*>(QStringLiteral("groupExpiryEdit"));
+            auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("groupSaveButton"));
+            QVERIFY(expiryEdit && saveBtn);
+            expiryEdit->setDate(newGroupExpiryDate);
+            saveBtn->click();
+        });
+        menu->close();
+        editAction->trigger();
+        QTRY_VERIFY(dateEdited);
+    }
+
+    saveDb->trigger();
+    QTRY_VERIFY(!saveDb->isEnabled());
+    {
+        Database db;
+        QString err;
+        QVERIFY2(db.open(path, m_key, &err), qPrintable(err));
+        Group* editedGroup = nullptr;
+        for (Group* child : db.rootGroup()->children()) {
+            if (child && child->name() == QLatin1String("Renamed Expiring Folder")) {
+                editedGroup = child;
+                break;
+            }
+        }
+        QVERIFY(editedGroup);
+        QVERIFY(editedGroup->timeInfo().expires());
+        QCOMPARE(editedGroup->timeInfo().expiryTime().toUTC(),
+                 QDateTime(newGroupExpiryDate, QTime(23, 59, 59)).toUTC());
+    }
+
+    // L4: View mode shows full stored ISO date-time ("2026-05-17T10:30:00Z") with NO Unformatted badge,
+    //     and Edit mode shows the timestamp notice while preserving it until date is explicitly edited.
+    selectEntry(QStringLiteral("Concert Ticket"));
+    {
+        auto* viewEventDate = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Event Date"));
+        QVERIFY(viewEventDate);
+        QCOMPARE(viewEventDate->text(), QStringLiteral("2026-05-17T10:30:00Z"));
+        QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewFieldLegacyPill_Event Date")) == nullptr);
+    }
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QApplication::processEvents();
+    {
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* eventPicker = editor->findChild<IsoDatePickerWidget*>(QStringLiteral("editorTemplateField_Event Date"));
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(eventPicker && saveBtn);
+        QCOMPARE(eventPicker->rawValue(), QStringLiteral("2026-05-17T10:30:00Z"));
+        QVERIFY(eventPicker->legacyNoticeLabel()->isVisibleTo(editor));
+        QVERIFY(eventPicker->legacyNoticeLabel()->text().contains(QStringLiteral("2026-05-17T10:30:00Z")));
+
+        // Editing the date replaces the legacy timestamp with canonical YYYY-MM-DD
+        eventPicker->dateEdit()->setDate(QDate(2026, 5, 18));
+        QCOMPARE(eventPicker->rawValue(), QStringLiteral("2026-05-18"));
+        QVERIFY(!eventPicker->legacyNoticeLabel()->isVisibleTo(editor));
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    }
+    {
+        auto* viewEventDate = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Event Date"));
+        QVERIFY(viewEventDate);
+        QCOMPARE(viewEventDate->text(), QStringLiteral("2026-05-18"));
+    }
+
+    // L1 GUI end-to-end: New entry from Travel Pass template (Date field with legacy "05/29" default)
+    // opens YearMonthPickerWidget and saves "2029-05" without validation disagreement.
+    {
+        auto* templateButton = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+        QVERIFY(templateButton && templateButton->menu());
+        auto* templateMenu = templateButton->menu();
+        QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+        auto* travelAction = templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplate_Travel Pass"));
+        QVERIFY(travelAction);
+        travelAction->trigger();
+        QApplication::processEvents();
+
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+        auto* ymPicker =
+            editor->findChild<YearMonthPickerWidget*>(QStringLiteral("editorTemplateField_Expiration Date"));
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(titleEdit && ymPicker && saveBtn);
+        QCOMPARE(ymPicker->rawValue(), QStringLiteral("2029-05"));
+        titleEdit->setText(QStringLiteral("Commuter Pass"));
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+        auto* viewExp = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Expiration Date"));
+        QVERIFY(viewExp);
+        QCOMPARE(viewExp->text(), QStringLiteral("05 / 2029"));
     }
 }
 

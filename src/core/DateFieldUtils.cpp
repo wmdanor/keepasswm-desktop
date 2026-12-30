@@ -237,6 +237,12 @@ namespace DateFieldUtils
         return std::nullopt;
     }
 
+    bool hasIsoTimeComponent(const QString& raw)
+    {
+        const QString trimmed = raw.trimmed();
+        return trimmed.size() > 10 && parseLegacyDate(trimmed).has_value();
+    }
+
     bool isYearMonthOnlyValue(const QString& raw)
     {
         if (raw.trimmed().isEmpty()) {
@@ -251,8 +257,7 @@ namespace DateFieldUtils
                                       const QString& rawValue)
     {
         // 1. Keep genuine full-date document / identity / personal fields and templates as Date,
-        //    even if a template name contains "Card" (e.g. "ID Card", "Passport Card", "Insurance Card")
-        //    or a legacy value looks like MM/YY (e.g. Date of Birth = "05/99" must not become 2099).
+        //    even if a legacy value looks like MM/YY (e.g. Date of Birth = "05/99" must not become 2099).
         static const QSet<QString> nonCardTokens = {
             QStringLiteral("id"),           QStringLiteral("identity"), QStringLiteral("passport"),
             QStringLiteral("license"),      QStringLiteral("licence"),  QStringLiteral("driver"),
@@ -277,26 +282,41 @@ namespace DateFieldUtils
             }
         }
 
+        // Only match explicit payment-card templates (credit/debit/payment/bank card), NEVER
+        // arbitrary "* Card" templates such as Gift Card, Transit Card, Library Card, or Health Card.
         const QStringList templateTokens = tokenizeFieldName(templateName);
-        static const QSet<QString> cardTemplateTokens = {
-            QStringLiteral("card"),
-            QStringLiteral("cards"),
+        static const QSet<QString> paymentCardCompoundTokens = {
             QStringLiteral("creditcard"),
             QStringLiteral("debitcard"),
             QStringLiteral("paymentcard"),
             QStringLiteral("bankcard"),
         };
-        bool isCardTemplate = false;
+        static const QSet<QString> paymentCardQualifierTokens = {
+            QStringLiteral("credit"),
+            QStringLiteral("debit"),
+            QStringLiteral("payment"),
+            QStringLiteral("bank"),
+        };
+        bool hasCardWord = false;
+        bool hasPaymentQualifier = false;
+        bool isPaymentCardTemplate = false;
         for (const auto& tok : templateTokens) {
-            if (cardTemplateTokens.contains(tok)) {
-                isCardTemplate = true;
-                break;
+            if (paymentCardCompoundTokens.contains(tok)) {
+                isPaymentCardTemplate = true;
+            }
+            if (tok == QLatin1String("card") || tok == QLatin1String("cards")) {
+                hasCardWord = true;
+            }
+            if (paymentCardQualifierTokens.contains(tok)) {
+                hasPaymentQualifier = true;
             }
         }
+        if (hasCardWord && hasPaymentQualifier) {
+            isPaymentCardTemplate = true;
+        }
         for (const auto& tok : templateTokens) {
-            // Allow payment-network "Visa Card" templates while keeping travel "Visa" / document "* Card"
-            // templates (e.g. "ID Card", "Passport Card", "Insurance Card", "Warranty Card") as Date.
-            if (isCardTemplate && tok == QLatin1String("visa")) {
+            // Allow "Visa Credit Card" payment templates while keeping travel "Visa" / document templates as Date.
+            if (isPaymentCardTemplate && tok == QLatin1String("visa")) {
                 continue;
             }
             if (nonCardTokens.contains(tok)) {
@@ -349,9 +369,10 @@ namespace DateFieldUtils
             return true;
         }
 
-        // 5. Card-like template (e.g. "Credit card", "Debit Card", "Payment Card", "Bank Card")
+        // 5. Explicit payment-card template ("Credit Card", "Debit Card", "Payment Card", "Bank Card")
         //    with a generic expiry/valid-from field name.
-        if (isCardTemplate && (cardGenericDateNames.contains(normKey) || cardGenericDateNames.contains(normLabel))) {
+        if (isPaymentCardTemplate
+            && (cardGenericDateNames.contains(normKey) || cardGenericDateNames.contains(normLabel))) {
             return true;
         }
 
@@ -398,6 +419,9 @@ namespace DateFieldUtils
 
     QString formatDisplayDateFromRaw(const QString& raw)
     {
+        if (hasIsoTimeComponent(raw)) {
+            return raw.trimmed();
+        }
         if (const auto parsed = parseLegacyDate(raw)) {
             return formatDisplayDate(*parsed);
         }
