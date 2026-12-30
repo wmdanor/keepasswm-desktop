@@ -4879,6 +4879,10 @@ void ModernWindow::recordSync(const QString& profileName,
                               const ClassicBridge::RemoteSyncResult& result,
                               const QString& fileBefore)
 {
+    // Preserve local custom-command and SSH-agent approvals persisted during the sync or Test Download.
+    const auto persisted = RemoteSyncState::loadForDatabase(m_session.filePath());
+    m_syncRecord.approvedCommands = persisted.approvedCommands;
+    m_syncRecord.sshAgentApprovals = persisted.sshAgentApprovals;
     m_syncRecord.lastProfile = profileName;
     RemoteSyncState::ProfileRecord record;
     record.lastSyncEpochSec = Clock::currentDateTimeUtc().toSecsSinceEpoch();

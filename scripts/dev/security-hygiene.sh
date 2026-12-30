@@ -397,7 +397,10 @@ for path in workflows:
                 job_name = job_blocks[idx]
                 job_body = job_blocks[idx + 1]
                 if INLINE_WRITE_RE.search(job_body):
-                    if "github.event_name != 'pull_request'" not in job_body:
+                    if (
+                        "github.event_name != 'pull_request'" not in job_body
+                        and 'github.event_name != "pull_request"' not in job_body
+                    ):
                         errors.append(
                             f"{path}: job '{job_name}' in pull_request workflow grants elevated write permission without excluding pull_request"
                         )

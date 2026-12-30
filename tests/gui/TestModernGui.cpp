@@ -14434,6 +14434,42 @@ void TestModernGui::testCustomCommandSshAgentOptIn()
         QVERIFY(!RemoteSyncState::isSshAgentAllowed(db, *current));
         qDeleteAll(remoteSettings.getAllRemoteParams());
     }
+
+    // 5. ModernWindow Sync button end-to-end: approving with SSH agent opt-in MUST survive ModernWindow::recordSync()
+    //    so the second sync runs without re-prompting and still forwards SSH_AUTH_SOCK.
+    config()->remove(Config::GUI_RemoteSyncState);
+    config()->sync();
+    setTargetCommands(QStringLiteral("\"%1\" {TEMP_DATABASE} mw").arg(dlScriptPath),
+                      QStringLiteral("\"%1\" {TEMP_DATABASE} mw").arg(ulScriptPath));
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    QVERIFY(syncButton);
+    QTRY_VERIFY(syncButton->isEnabled());
+
+    QFile::remove(envLogPath);
+    answerApprovalPrompt(true);
+    triggerSyncPopoverAction(m_window.get());
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QVERIFY(readLogLines().contains(QStringLiteral("dl:%1").arg(activeExpectedSock)));
+    {
+        const auto persisted = RemoteSyncState::loadForDatabase(localPath);
+        QVERIFY2(!persisted.approvedCommands.value(QStringLiteral("AgentSync")).isEmpty(),
+                 "ModernWindow::recordSync() must not wipe approvedCommands");
+        QVERIFY2(!persisted.sshAgentApprovals.value(QStringLiteral("AgentSync")).isEmpty(),
+                 "ModernWindow::recordSync() must not wipe sshAgentApprovals");
+    }
+
+    // Second sync: if it prompted again, setNextAnswer(Cancel) would cancel/fail the sync
+    QFile::remove(envLogPath);
+    MessageBox::setNextAnswer(MessageBox::Cancel);
+    triggerSyncPopoverAction(m_window.get());
+    QTRY_VERIFY(readLogLines().contains(QStringLiteral("dl:%1").arg(activeExpectedSock)));
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    MessageBox::setNextAnswer(MessageBox::NoButton);
+    m_window->lock();
 #else
     QSKIP("SSH agent forwarding opt-in test is Unix-only");
 #endif
