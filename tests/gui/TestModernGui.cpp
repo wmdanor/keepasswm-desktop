@@ -14582,7 +14582,7 @@ void TestModernGui::testRemoteImportWizardSshAgentOptIn()
     QVERIFY(!wizard.validateCurrentPage());
     QVERIFY(!wizard.database());
 
-    // 2. Opt in (external system SSH_AUTH_SOCK, built-in agent off): download succeeds and preview opens cleanly
+    // 2. Opt in (external system SSH_AUTH_SOCK, built-in agent off, NEW_DATABASE): succeeds and cleans up temp download
     wizard.back();
     allowSshCheck = wizard.currentPage()->findChild<QCheckBox*>(QStringLiteral("allowSshAgentCheckBox"));
     QVERIFY(allowSshCheck && !allowSshCheck->isChecked());
@@ -14596,22 +14596,63 @@ void TestModernGui::testRemoteImportWizardSshAgentOptIn()
     QVERIFY(wizard.validateCurrentPage());
     QVERIFY(wizard.database());
     QVERIFY(wizard.database()->rootGroup()->findEntryByPath(QStringLiteral("/Remote Imported Entry")));
+    QVERIFY(!QFile::exists(wizard.database()->filePath()));
 
-    // 3. Opt in with built-in SSH agent enabled forwards built-in socket path
+    // 3. Opt in with built-in SSH agent enabled and TEMPORARY_DATABASE retains temp file on success
+    wizard.back();
+    auto* tempDbRadio = wizard.currentPage()->findChild<QRadioButton*>(QStringLiteral("temporaryDatabaseRadio"));
+    QVERIFY(tempDbRadio);
+    tempDbRadio->click();
+    QVERIFY(tempDbRadio->isChecked());
 #if defined(KPXC_FEATURE_SSHAGENT)
     QString sockArg = overrideSock;
     sshAgent()->setAuthSockOverride(sockArg);
     sshAgent()->setEnabled(true);
-    wizard.back();
+#endif
     allowSshCheck = wizard.currentPage()->findChild<QCheckBox*>(QStringLiteral("allowSshAgentCheckBox"));
     QVERIFY(allowSshCheck && allowSshCheck->isChecked());
     QFile::remove(envLogPath);
     wizard.next();
+#if defined(KPXC_FEATURE_SSHAGENT)
     QCOMPARE(readLoggedSock(), overrideSock);
+#else
+    QCOMPARE(readLoggedSock(), systemSock);
+#endif
     QVERIFY(wizard.validateCurrentPage());
     QVERIFY(wizard.database());
     QVERIFY(wizard.database()->rootGroup()->findEntryByPath(QStringLiteral("/Remote Imported Entry")));
-#endif
+    const QString retainedTempPath = wizard.database()->filePath();
+    QVERIFY(QFile::exists(retainedTempPath));
+    RemoteHandler::removeDownload(retainedTempPath);
+
+    // 3b. TEMPORARY_DATABASE with wrong password fails and still removes the downloaded temp file
+    wizard.back();
+    passwordEdit = wizard.currentPage()->findChild<QLineEdit*>(QStringLiteral("passwordEdit"));
+    QVERIFY(passwordEdit);
+    passwordEdit->setText(QStringLiteral("wrong-password"));
+    const auto tempPathLog = m_dir.filePath(QStringLiteral("wizard-temp-path.log"));
+    {
+        QFile f(scriptPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString body =
+            QStringLiteral("#!/bin/sh\nprintf '%s\\n' \"$1\" > '%1'\ncp '%2' \"$1\"\n").arg(tempPathLog, remotePath);
+        f.write(body.toUtf8());
+        f.close();
+        QVERIFY(f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    }
+    wizard.next();
+    QVERIFY(!wizard.validateCurrentPage());
+    msgWidget = wizard.currentPage()->findChild<MessageWidget*>(QStringLiteral("messageWidget"));
+    QVERIFY(msgWidget && msgWidget->isVisible());
+    QVERIFY(msgWidget->text().contains(QStringLiteral("Password or key file may be incorrect")));
+    QVERIFY(wizard.currentPage()->findChildren<QTableWidget*>().isEmpty());
+    {
+        QFile f(tempPathLog);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString failedTempPath = QString::fromUtf8(f.readAll()).trimmed();
+        QVERIFY(!failedTempPath.isEmpty());
+        QVERIFY(!QFile::exists(failedTempPath));
+    }
 
     // 4. Switching away from Remote Database hides and resets the SSH agent checkbox
     wizard.back();

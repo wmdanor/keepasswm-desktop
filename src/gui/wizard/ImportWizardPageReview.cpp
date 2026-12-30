@@ -258,12 +258,18 @@ QSharedPointer<Database> ImportWizardPageReview::importRemote(const QString& dow
     params->downloadCommand = downloadCommand;
     params->downloadInput = downloadInput;
 
+    const bool keepOnSuccess = (field("ImportIntoType").toInt() == ImportWizard::TEMPORARY_DATABASE);
+    QPointer<ImportWizardPageReview> self(this);
     auto result = m_remoteHandler->download(params.data());
-    const auto cleanupDownload = qScopeGuard([filePath = result.filePath] {
-        if (!filePath.isEmpty()) {
+    bool keepDownload = false;
+    const auto cleanupDownload = qScopeGuard([filePath = result.filePath, &keepDownload] {
+        if (!keepDownload && !filePath.isEmpty()) {
             RemoteHandler::removeDownload(filePath);
         }
     });
+    if (!self) {
+        return {};
+    }
 
     if (!result.success) {
         const QString escapedError =
@@ -297,5 +303,6 @@ QSharedPointer<Database> ImportWizardPageReview::importRemote(const QString& dow
         return {};
     }
 
+    keepDownload = keepOnSuccess;
     return remoteDb;
 }

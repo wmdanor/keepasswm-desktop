@@ -607,6 +607,33 @@ void TestGui::testOpenRemoteDatabase()
 
     // remote database has been opened
     QTRY_COMPARE(m_tabWidget->tabText(m_tabWidget->currentIndex()), QString("SyncDatabase [Temporary]"));
+
+    // Verify downloaded file stays intact for Temporary Database so saving, locking, and unlocking work
+    DatabaseWidget* tempDbWidget = m_tabWidget->currentDatabaseWidget();
+    QVERIFY(tempDbWidget);
+    QVERIFY(tempDbWidget->database());
+    const QString tempFilePath = tempDbWidget->database()->filePath();
+    QVERIFY2(QFile::exists(tempFilePath), qPrintable(tempFilePath));
+
+    auto* addedEntry = new Entry();
+    addedEntry->setUuid(QUuid::createUuid());
+    addedEntry->setTitle(QStringLiteral("Saved Temporary Entry"));
+    addedEntry->setGroup(tempDbWidget->database()->rootGroup());
+    QVERIFY(tempDbWidget->database()->isModified());
+    QVERIFY(tempDbWidget->save());
+    QVERIFY(!tempDbWidget->database()->isModified());
+
+    triggerAction("actionLockAllDatabases");
+    QVERIFY(tempDbWidget->isLocked());
+    auto* unlockWidget = tempDbWidget->findChild<QWidget*>("databaseOpenWidget");
+    QVERIFY(unlockWidget);
+    auto* editPassword =
+        unlockWidget->findChild<PasswordWidget*>("editPassword")->findChild<QLineEdit*>("passwordEdit");
+    QVERIFY(editPassword);
+    QTest::keyClicks(editPassword, "a");
+    QTest::keyClick(editPassword, Qt::Key_Enter);
+    QTRY_VERIFY(!tempDbWidget->isLocked());
+    QVERIFY(tempDbWidget->database()->rootGroup()->findEntryByPath(QStringLiteral("/Saved Temporary Entry")));
 }
 
 void TestGui::testAutoreloadDatabase()
