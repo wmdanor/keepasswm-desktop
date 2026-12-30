@@ -148,6 +148,7 @@ public:
         ProtectedMultiline,
         Url,
         Date,
+        YearMonth,
         Divider
     };
 
@@ -565,6 +566,12 @@ public:
     };
 
     QList<TemplateInfo> templates() const;
+    static FieldType resolveEffectiveFieldType(FieldType baseType,
+                                               bool isProtected,
+                                               const QString& key,
+                                               const QString& label,
+                                               const QString& templateName,
+                                               const QString& baselineValue = {});
     std::optional<TemplateDefinitionEdit> templateDetails(const QString& templateId) const;
     QUuid ensureTemplatesGroup(QString* error = nullptr);
     QUuid createTemplate(const TemplateDefinitionEdit& edit, QString* error = nullptr);

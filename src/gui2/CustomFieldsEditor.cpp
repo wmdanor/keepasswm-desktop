@@ -17,6 +17,7 @@
 
 #include "CustomFieldsEditor.h"
 
+#include "DateFieldEditors.h"
 #include "FlowLayout.h"
 #include "gui/Icons.h"
 #include "gui2/ModernTheme.h"
@@ -152,6 +153,7 @@ namespace
         FieldForm(const VaultSession::Field* field, const QString& initialSecretValue, QWidget* parent)
             : QWidget(parent)
             , m_originalKey(field ? std::optional<QString>(field->key) : std::nullopt)
+            , m_fieldType(field ? field->fieldType : VaultSession::FieldType::Inline)
         {
             auto* form = new QFormLayout(this);
             form->setContentsMargins(6, 0, 0, 0);
@@ -176,6 +178,8 @@ namespace
             form->addRow(m_protect);
 
             m_values = new QStackedWidget(this);
+            m_values->setMinimumWidth(0);
+            m_values->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
             // Page 0: Multiline / plain editor (also used when a multiline protected value is revealed)
             m_plainPage = new QWidget(m_values);
@@ -260,17 +264,53 @@ namespace
             multiHiddenLayout->addLayout(multiHiddenRow);
             multiHiddenLayout->addStretch();
 
+            // Page 3: Structured Date or YearMonth picker (for typed custom fields)
+            if (m_fieldType == VaultSession::FieldType::YearMonth) {
+                m_structuredPage = new QWidget(m_values);
+                auto* structuredLayout = new QVBoxLayout(m_structuredPage);
+                structuredLayout->setContentsMargins(0, 0, 0, 0);
+                structuredLayout->setSpacing(0);
+                m_yearMonthPicker = new YearMonthPickerWidget(m_structuredPage);
+                m_yearMonthPicker->setObjectName(QStringLiteral("customFieldYearMonthValue"));
+                m_yearMonthPicker->setFieldAccessibleName(field ? field->label : CustomFieldsEditor::tr("Card expiry"));
+                structuredLayout->addWidget(m_yearMonthPicker);
+                structuredLayout->addStretch();
+            } else if (m_fieldType == VaultSession::FieldType::Date) {
+                m_structuredPage = new QWidget(m_values);
+                auto* structuredLayout = new QVBoxLayout(m_structuredPage);
+                structuredLayout->setContentsMargins(0, 0, 0, 0);
+                structuredLayout->setSpacing(0);
+                m_datePicker = new IsoDatePickerWidget(m_structuredPage);
+                m_datePicker->setObjectName(QStringLiteral("customFieldDateValue"));
+                m_datePicker->setFieldAccessibleName(field ? field->label : CustomFieldsEditor::tr("Date"));
+                structuredLayout->addWidget(m_datePicker);
+                structuredLayout->addStretch();
+            }
+
             m_values->addWidget(m_plainPage);
             m_values->addWidget(m_secretSinglePage);
             m_values->addWidget(m_secretMultilineHiddenPage);
+            if (m_structuredPage) {
+                m_values->addWidget(m_structuredPage);
+            }
 
             const QString initialValue =
                 !field ? QString() : (isProtected ? (field->hasValue ? initialSecretValue : QString()) : field->value);
 
             if (!isProtected) {
-                m_plain->setPlainText(initialValue);
-                m_multilineSecret = false;
-                m_values->setCurrentWidget(m_plainPage);
+                if (m_yearMonthPicker) {
+                    m_yearMonthPicker->setRawValue(initialValue);
+                    m_multilineSecret = false;
+                    m_values->setCurrentWidget(m_structuredPage);
+                } else if (m_datePicker) {
+                    m_datePicker->setRawValue(initialValue);
+                    m_multilineSecret = false;
+                    m_values->setCurrentWidget(m_structuredPage);
+                } else {
+                    m_plain->setPlainText(initialValue);
+                    m_multilineSecret = false;
+                    m_values->setCurrentWidget(m_plainPage);
+                }
             } else if (!initialValue.contains(QLatin1Char('\n'))) {
                 m_secret->setText(initialValue);
                 m_multilineSecret = false;
@@ -310,9 +350,20 @@ namespace
                 const QSignalBlocker blockShow(m_showSecret);
 
                 if (protect) {
-                    const QString current = m_plain->toPlainText();
+                    const QString current = m_yearMonthPicker
+                                                ? m_yearMonthPicker->rawValue()
+                                                : (m_datePicker ? m_datePicker->rawValue() : m_plain->toPlainText());
+                    if (m_yearMonthPicker) {
+                        const QSignalBlocker blockYm(m_yearMonthPicker);
+                        m_yearMonthPicker->clearValue();
+                    }
+                    if (m_datePicker) {
+                        const QSignalBlocker blockDate(m_datePicker);
+                        m_datePicker->clearValue();
+                    }
                     if (current.contains(QLatin1Char('\n'))) {
                         m_multilineSecret = true;
+                        m_plain->setPlainText(current);
                         m_multilineMaskLabel->setText(multilineMaskText(current));
                         m_multilineHeader->setVisible(false);
                         m_values->setCurrentWidget(m_secretMultilineHiddenPage);
@@ -328,8 +379,8 @@ namespace
                         m_values->setCurrentWidget(m_secretSinglePage);
                     }
                 } else {
+                    const QString current = m_multilineSecret ? m_plain->toPlainText() : m_secret->text();
                     if (!m_multilineSecret) {
-                        m_plain->setPlainText(m_secret->text());
                         wipeLineEdit(m_secret);
                         m_showSecret->setChecked(false);
                         m_showSecret->setText(CustomFieldsEditor::tr("Show"));
@@ -337,12 +388,32 @@ namespace
                     }
                     m_multilineSecret = false;
                     m_multilineHeader->setVisible(false);
-                    m_values->setCurrentWidget(m_plainPage);
+                    if (m_yearMonthPicker) {
+                        m_plain->clear();
+                        const QSignalBlocker blockYm(m_yearMonthPicker);
+                        m_yearMonthPicker->setRawValue(current);
+                        m_values->setCurrentWidget(m_structuredPage);
+                    } else if (m_datePicker) {
+                        m_plain->clear();
+                        const QSignalBlocker blockDate(m_datePicker);
+                        m_datePicker->setRawValue(current);
+                        m_values->setCurrentWidget(m_structuredPage);
+                    } else {
+                        m_plain->setPlainText(current);
+                        m_values->setCurrentWidget(m_plainPage);
+                    }
                 }
             });
 
             connect(m_plain, &QPlainTextEdit::textChanged, this, [this] { m_valueEdited = true; });
             connect(m_secret, &QLineEdit::textChanged, this, [this] { m_valueEdited = true; });
+            if (m_yearMonthPicker) {
+                connect(
+                    m_yearMonthPicker, &YearMonthPickerWidget::valueChanged, this, [this] { m_valueEdited = true; });
+            }
+            if (m_datePicker) {
+                connect(m_datePicker, &IsoDatePickerWidget::valueChanged, this, [this] { m_valueEdited = true; });
+            }
         }
 
         ~FieldForm() override
@@ -368,6 +439,30 @@ namespace
         QLineEdit* secretEditor() const
         {
             return m_secret;
+        }
+
+        YearMonthPickerWidget* yearMonthPicker() const
+        {
+            return m_yearMonthPicker;
+        }
+
+        IsoDatePickerWidget* datePicker() const
+        {
+            return m_datePicker;
+        }
+
+        bool validate(QString* errorOut) const
+        {
+            if (m_protect && !m_protect->isChecked() && m_yearMonthPicker && m_yearMonthPicker->isIncomplete()) {
+                if (errorOut) {
+                    const QString display = m_name && !m_name->text().trimmed().isEmpty()
+                                                ? m_name->text().trimmed()
+                                                : CustomFieldsEditor::tr("Card expiry");
+                    *errorOut = CustomFieldsEditor::tr("%1: select both month and year, or click Clear.").arg(display);
+                }
+                return false;
+            }
+            return true;
         }
 
         void clearSecrets()
@@ -407,10 +502,17 @@ namespace
             if (m_protect->isChecked()) {
                 return m_multilineSecret ? m_plain->toPlainText() : m_secret->text();
             }
+            if (m_yearMonthPicker) {
+                return m_yearMonthPicker->rawValue();
+            }
+            if (m_datePicker) {
+                return m_datePicker->rawValue();
+            }
             return m_plain->toPlainText();
         }
 
         std::optional<QString> m_originalKey;
+        VaultSession::FieldType m_fieldType = VaultSession::FieldType::Inline;
         bool m_multilineSecret = false;
         bool m_valueEdited = false;
         QLineEdit* m_name = nullptr;
@@ -426,6 +528,9 @@ namespace
         QWidget* m_secretMultilineHiddenPage = nullptr;
         QLabel* m_multilineMaskLabel = nullptr;
         QPushButton* m_showMultilineSecret = nullptr;
+        QWidget* m_structuredPage = nullptr;
+        YearMonthPickerWidget* m_yearMonthPicker = nullptr;
+        IsoDatePickerWidget* m_datePicker = nullptr;
     };
 
     FieldForm* fieldForm(const QListWidgetItem* item)
@@ -481,7 +586,7 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
     auto* body = new QHBoxLayout;
     auto* listFrame = new QFrame(this);
     listFrame->setObjectName(QStringLiteral("customFieldsListFrame"));
-    listFrame->setMinimumWidth(130);
+    listFrame->setMinimumWidth(110);
     listFrame->setMaximumWidth(230);
     auto* listFrameLayout = new QVBoxLayout(listFrame);
     listFrameLayout->setContentsMargins(4, 4, 4, 4);
@@ -503,6 +608,7 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
     setFocusProxy(m_fields);
     body->addWidget(listFrame, 2);
     m_forms = new QStackedWidget(this);
+    m_forms->setMinimumWidth(0);
     auto* empty =
         makeLabel(tr("Add a field to store another value on this entry."), m_forms, QStringLiteral("infoText"));
     empty->setAlignment(Qt::AlignTop);
@@ -548,6 +654,12 @@ void CustomFieldsEditor::appendField(const VaultSession::Field* field, const QSt
     connect(form->protectCheckBox(), &QCheckBox::toggled, this, [this] { markDirty(); });
     connect(form->plainEditor(), &QPlainTextEdit::textChanged, this, [this] { markDirty(); });
     connect(form->secretEditor(), &QLineEdit::textChanged, this, [this] { markDirty(); });
+    if (form->yearMonthPicker()) {
+        connect(form->yearMonthPicker(), &YearMonthPickerWidget::valueChanged, this, [this] { markDirty(); });
+    }
+    if (form->datePicker()) {
+        connect(form->datePicker(), &IsoDatePickerWidget::valueChanged, this, [this] { markDirty(); });
+    }
     if (!field) {
         m_fields->setCurrentItem(item);
         form->nameEditor()->setFocus();
@@ -606,6 +718,16 @@ QList<VaultSession::CustomFieldEdit> CustomFieldsEditor::edits() const
         result.append(fieldForm(m_fields->item(row))->edit());
     }
     return result;
+}
+
+bool CustomFieldsEditor::validate(QString* errorOut) const
+{
+    for (int row = 0; row < m_fields->count(); ++row) {
+        if (!fieldForm(m_fields->item(row))->validate(errorOut)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool CustomFieldsEditor::orderChanged() const

@@ -168,6 +168,9 @@ add_unit_test(NAME testsharing SOURCES TestSharing.cpp
 add_unit_test(NAME testdatabase SOURCES TestDatabase.cpp
         LIBS testsupport ${TEST_LIBRARIES})
 
+add_unit_test(NAME testdatefieldutils SOURCES TestDateFieldUtils.cpp
+        LIBS ${TEST_LIBRARIES})
+
 add_unit_test(NAME testvaultsession SOURCES TestVaultSession.cpp
         LIBS testsupport ${TEST_LIBRARIES})
 

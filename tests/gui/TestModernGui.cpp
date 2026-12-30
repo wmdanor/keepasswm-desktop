@@ -58,6 +58,7 @@
 #include "gui2/AutoTypeQuickDialog.h"
 #include "gui2/ClassicBridge.h"
 #include "gui2/CustomFieldsEditor.h"
+#include "gui2/DateFieldEditors.h"
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/IconPickerDialog.h"
 #include "gui2/ModernReleaseUpdateHelper.h"
@@ -100,8 +101,10 @@
 #include "util/TemporaryFile.h"
 
 #include <QAbstractButton>
+#include <QAbstractItemView>
 #include <QAction>
 #include <QBuffer>
+#include <QCalendarWidget>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -142,6 +145,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QStyle>
 #include <QStyleOptionSlider>
 #include <QStyledItemDelegate>
 #include <QTabWidget>
@@ -149,11 +153,13 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextCharFormat>
 #include <QTextDocument>
 #include <QTextStream>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QWheelEvent>
 #include <QWindow>
 
 #include <algorithm>
@@ -468,6 +474,7 @@ private slots:
     void testCompactEntryEditorLayoutNoOverflow();
     void testQuickUnlockHardwareKeySync();
     void testAutoTypeQuickDialogStackingAndTransientParent();
+    void testStandardizedDateAndCardExpiryPickers();
 
 private:
     bool startSshServer();
@@ -14125,10 +14132,13 @@ void TestModernGui::testCompactEntryEditorLayoutNoOverflow()
             const QRect p1yRect(preset1y->mapTo(detailScroll->widget(), QPoint(0, 0)), preset1y->size());
             QVERIFY2(!dateRect.intersects(p30Rect) && !dateRect.intersects(p1yRect),
                      qPrintable(QStringLiteral("[%1] Expiration controls overlap at 960x640").arg(theme)));
+            const bool fitsOnSameRow = p30Rect.left() >= dateRect.right() && std::abs(p30Rect.y() - dateRect.y()) <= 8;
+            const bool wrapsBelow = p30Rect.top() >= dateRect.bottom();
             QVERIFY2(
-                p30Rect.top() >= dateRect.bottom(),
-                qPrintable(
-                    QStringLiteral("[%1] Expiration presets should wrap cleanly below date at 960x640").arg(theme)));
+                fitsOnSameRow || wrapsBelow,
+                qPrintable(QStringLiteral(
+                               "[%1] Expiration presets should either fit cleanly beside date or wrap below at 960x640")
+                               .arg(theme)));
         }
 
         // 3. Compact 960x640 with inline password generator open (Password mode)
@@ -14663,6 +14673,836 @@ void TestModernGui::testAutoTypeQuickDialogStackingAndTransientParent()
         dlg->reject();
         QTRY_VERIFY(!dlg);
         QVERIFY(m_window->isMinimized());
+    }
+}
+
+void TestModernGui::testStandardizedDateAndCardExpiryPickers()
+{
+    const auto path = createDisposableVault(QStringLiteral("standardized-dates.kdbx"));
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    m_window->resize(1280, 800);
+    m_window->show();
+    QApplication::processEvents();
+
+    // 1. Credit Card Month/Year picker: partial selection blocked, valid future date saved as YYYY-MM and
+    //    displayed as "MM / YYYY", past date shows Expired pill.
+    {
+        auto* templateButton = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+        QVERIFY(templateButton && templateButton->menu());
+        auto* templateMenu = templateButton->menu();
+        QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+        auto* creditCardAction = templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplate_Credit Card"));
+        QVERIFY(creditCardAction);
+        creditCardAction->trigger();
+        QApplication::processEvents();
+
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+        auto* expPicker =
+            editor->findChild<YearMonthPickerWidget*>(QStringLiteral("editorTemplateField_Expiration Date"));
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        auto* errorLbl = editor->findChild<QLabel*>(QStringLiteral("editorError"));
+        QVERIFY(titleEdit && expPicker && saveBtn && errorLbl);
+
+        titleEdit->setText(QStringLiteral("Sapphire Visa"));
+
+        // Partial selection (month only, no year) must block save with clear inline error
+        expPicker->monthCombo()->setCurrentIndex(expPicker->monthCombo()->findData(9));
+        QVERIFY(expPicker->isIncomplete());
+        saveBtn->click();
+        QApplication::processEvents();
+        QVERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+        QVERIFY(errorLbl->isVisibleTo(editor));
+
+        // Select complete future Month + Year -> saves canonical "2029-09"
+        expPicker->yearCombo()->setCurrentIndex(expPicker->yearCombo()->findData(2029));
+        QVERIFY(!expPicker->isIncomplete());
+        QCOMPARE(expPicker->rawValue(), QStringLiteral("2029-09"));
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+        auto* viewExp = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Expiration Date"));
+        QVERIFY(viewExp);
+        QCOMPARE(viewExp->text(), QStringLiteral("09 / 2029"));
+        QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewFieldExpiredPill_Expiration Date")) == nullptr);
+
+        // Edit to an expired month/year -> shows Expired pill on Expiration Date, but NOT on past Valid From
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        QApplication::processEvents();
+        editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* validFromPicker =
+            editor->findChild<YearMonthPickerWidget*>(QStringLiteral("editorTemplateField_Valid From"));
+        expPicker = editor->findChild<YearMonthPickerWidget*>(QStringLiteral("editorTemplateField_Expiration Date"));
+        saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(validFromPicker && expPicker && saveBtn);
+        validFromPicker->setYearMonth({2022, 1});
+        expPicker->setYearMonth({2024, 3});
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+        auto* viewValidFrom = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Valid From"));
+        viewExp = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Expiration Date"));
+        QVERIFY(viewValidFrom && viewExp);
+        QCOMPARE(viewValidFrom->text(), QStringLiteral("01 / 2022"));
+        QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewFieldExpiredPill_Valid From")) == nullptr);
+        QCOMPARE(viewExp->text(), QStringLiteral("03 / 2024"));
+        QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewFieldExpiredPill_Expiration Date")) != nullptr);
+    }
+
+    // 2. Full Date picker (Identity): optional empty date never writes a sentinel like 2000-01-01;
+    //    selecting a leap date saves canonical YYYY-MM-DD; clicking Clear writes empty string.
+    {
+        auto* templateButton = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+        QVERIFY(templateButton && templateButton->menu());
+        auto* templateMenu = templateButton->menu();
+        QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+        auto* identityAction = templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplate_Identity"));
+        QVERIFY(identityAction);
+        identityAction->trigger();
+        QApplication::processEvents();
+
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+        auto* dobPicker = editor->findChild<IsoDatePickerWidget*>(QStringLiteral("editorTemplateField_Date of Birth"));
+        auto* idExpPicker =
+            editor->findChild<IsoDatePickerWidget*>(QStringLiteral("editorTemplateField_ID Expiration Date"));
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(titleEdit && dobPicker && idExpPicker && saveBtn);
+
+        QVERIFY(!dobPicker->hasDate());
+        QVERIFY(dobPicker->rawValue().isEmpty());
+        QVERIFY(!idExpPicker->hasDate());
+        QVERIFY(idExpPicker->rawValue().isEmpty());
+
+        titleEdit->setText(QStringLiteral("Passport Holder"));
+        // Leave ID Expiration Date empty; set Date of Birth via picker button + QDateEdit
+        dobPicker->setDateButton()->click();
+        QApplication::processEvents();
+        QVERIFY(dobPicker->hasDate());
+        dobPicker->dateEdit()->setDate(QDate(1992, 2, 29));
+        QCOMPARE(dobPicker->rawValue(), QStringLiteral("1992-02-29"));
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+        auto* viewDob = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Date of Birth"));
+        QVERIFY(viewDob);
+        QCOMPARE(viewDob->text(), QStringLiteral("1992-02-29"));
+        QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_ID Expiration Date")) == nullptr);
+
+        // Reopen and Clear Date of Birth -> empty string persisted, no sentinel date
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        QApplication::processEvents();
+        editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        dobPicker = editor->findChild<IsoDatePickerWidget*>(QStringLiteral("editorTemplateField_Date of Birth"));
+        saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(dobPicker && saveBtn);
+        dobPicker->clearButton()->click();
+        QApplication::processEvents();
+        QVERIFY(!dobPicker->hasDate());
+        QVERIFY(dobPicker->rawValue().isEmpty());
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+        QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Date of Birth")) == nullptr);
+    }
+
+    // Save DB and verify non-destructive preservation of unparseable/ambiguous legacy values
+    auto* saveDb = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
+    QVERIFY(saveDb);
+    saveDb->trigger();
+    QTRY_VERIFY(!saveDb->isEnabled());
+    lockWindow();
+
+    // Inject unparseable legacy strings directly into the saved KDBX file
+    {
+        Database db;
+        QString err;
+        QVERIFY2(db.open(path, m_key, &err), qPrintable(err));
+        auto* card = db.rootGroup()->findEntryByPath(QStringLiteral("/Sapphire Visa"));
+        auto* idEntry = db.rootGroup()->findEntryByPath(QStringLiteral("/Passport Holder"));
+        QVERIFY(card && idEntry);
+        // Also verify optional unset date did not write any sentinel value
+        QVERIFY(!idEntry->attributes()->hasKey(QStringLiteral("ID Expiration Date")));
+        QVERIFY(idEntry->attributes()->value(QStringLiteral("Date of Birth")).isEmpty());
+
+        card->attributes()->set(QStringLiteral("Expiration Date"), QStringLiteral("End of 2029"), false);
+        idEntry->attributes()->set(QStringLiteral("Date of Birth"), QStringLiteral("03/04/2026"), false);
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QApplication::processEvents();
+
+    auto selectEntry = [this](const QString& prefix) {
+        auto* list = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (!list) {
+            return false;
+        }
+        for (int i = 0; i < list->count(); ++i) {
+            auto* item = list->item(i);
+            if (item->text().startsWith(prefix)) {
+                list->setCurrentItem(item, QItemSelectionModel::ClearAndSelect);
+                QApplication::processEvents();
+                auto* titleLbl = m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"));
+                return titleLbl && titleLbl->text().startsWith(prefix);
+            }
+        }
+        return false;
+    };
+
+    // 3a. Card with unparseable legacy expiry -> shows notice, editing unrelated Title preserves raw value
+    QVERIFY(selectEntry(QStringLiteral("Sapphire Visa")));
+    {
+        auto* lbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Expiration Date"));
+        QVERIFY(lbl);
+        QCOMPARE(lbl->text(), QStringLiteral("End of 2029"));
+    }
+    QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewFieldLegacyPill_Expiration Date")) != nullptr);
+
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QApplication::processEvents();
+    {
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* expPicker =
+            editor->findChild<YearMonthPickerWidget*>(QStringLiteral("editorTemplateField_Expiration Date"));
+        auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(expPicker && titleEdit && saveBtn);
+        QVERIFY(expPicker->hasLegacyUnparsedValue());
+        QVERIFY(expPicker->legacyNoticeLabel()->isVisibleTo(editor));
+
+        // Verify compact 960x640 Light & Dark layout has zero horizontal scrollbar AND zero right-edge button clipping
+        for (const QString& theme : {QStringLiteral("light"), QStringLiteral("dark")}) {
+            config()->set(Config::GUI_ApplicationTheme, theme);
+            kpxcApp->applyTheme();
+            m_window->resize(960, 640);
+            QApplication::processEvents();
+            auto* detailScroll = editor->findChild<QScrollArea*>(QStringLiteral("detailScroll"));
+            QVERIFY(detailScroll && detailScroll->widget() && detailScroll->viewport());
+            QCOMPARE(detailScroll->horizontalScrollBar()->maximum(), 0);
+            QVERIFY2(detailScroll->widget()->width() <= detailScroll->viewport()->width(),
+                     qPrintable(QStringLiteral("theme=%1 panelWidth=%2 viewportWidth=%3")
+                                    .arg(theme)
+                                    .arg(detailScroll->widget()->width())
+                                    .arg(detailScroll->viewport()->width())));
+            for (auto* btn : detailScroll->widget()->findChildren<QPushButton*>()) {
+                if (!btn->isVisibleTo(detailScroll->widget())) {
+                    continue;
+                }
+                const int rightX = btn->mapTo(detailScroll->widget(), QPoint(btn->width() - 1, 0)).x();
+                QVERIFY2(rightX < detailScroll->viewport()->width(),
+                         qPrintable(QStringLiteral("Button %1 (%2) clipped at rightX=%3 >= viewportWidth=%4")
+                                        .arg(btn->objectName(), btn->text())
+                                        .arg(rightX)
+                                        .arg(detailScroll->viewport()->width())));
+            }
+        }
+        m_window->resize(1280, 800);
+        QApplication::processEvents();
+
+        titleEdit->setText(QStringLiteral("Sapphire Visa Renamed"));
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    }
+    {
+        auto* lbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Expiration Date"));
+        QVERIFY(lbl);
+        QCOMPARE(lbl->text(), QStringLiteral("End of 2029"));
+    }
+
+    // 3b. Identity with ambiguous legacy date "03/04/2026" -> preserved non-destructively when editing Title
+    QVERIFY(selectEntry(QStringLiteral("Passport Holder")));
+    {
+        auto* lbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Date of Birth"));
+        QVERIFY(lbl);
+        QCOMPARE(lbl->text(), QStringLiteral("03/04/2026"));
+    }
+    QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewFieldLegacyPill_Date of Birth")) != nullptr);
+
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QApplication::processEvents();
+    {
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* dobPicker = editor->findChild<IsoDatePickerWidget*>(QStringLiteral("editorTemplateField_Date of Birth"));
+        auto* idExpPicker =
+            editor->findChild<IsoDatePickerWidget*>(QStringLiteral("editorTemplateField_ID Expiration Date"));
+        auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(dobPicker && idExpPicker && titleEdit && saveBtn);
+        QVERIFY(dobPicker->hasLegacyUnparsedValue());
+        QVERIFY(dobPicker->legacyNoticeLabel()->isVisibleTo(editor));
+
+        // Verify QCalendarWidget weekend formatting uses ModernTheme labelText (not Qt's hardcoded Qt::red)
+        for (const QString& theme : {QStringLiteral("light"), QStringLiteral("dark")}) {
+            config()->set(Config::GUI_ApplicationTheme, theme);
+            kpxcApp->applyTheme();
+            QTest::qWait(10);
+            QApplication::processEvents();
+            auto* cal = dobPicker->dateEdit()->calendarWidget();
+            QVERIFY(cal);
+            const auto expectedColors = ModernTheme::colors(QApplication::palette());
+            QCOMPARE(cal->weekdayTextFormat(Qt::Saturday).foreground().color(), expectedColors.labelText);
+            QCOMPARE(cal->weekdayTextFormat(Qt::Sunday).foreground().color(), expectedColors.labelText);
+            QCOMPARE(cal->headerTextFormat().foreground().color(), expectedColors.labelText);
+        }
+
+        // Verify genuine full date ID Expiration Date stays IsoDatePickerWidget and saves canonical YYYY-MM-DD
+        idExpPicker->setDate(QDate(2029, 5, 15));
+        QCOMPARE(idExpPicker->rawValue(), QStringLiteral("2029-05-15"));
+
+        titleEdit->setText(QStringLiteral("Passport Holder Renamed"));
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    }
+    {
+        auto* lbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Date of Birth"));
+        QVERIFY(lbl);
+        QCOMPARE(lbl->text(), QStringLiteral("03/04/2026"));
+        auto* idExpLbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_ID Expiration Date"));
+        QVERIFY(idExpLbl);
+        QCOMPARE(idExpLbl->text(), QStringLiteral("2029-05-15"));
+    }
+
+    // 4. TemplateEditorDialog round-trip with Date (YYYY-MM-DD) and Card Expiry (MM / YYYY)
+    {
+        TemplateEditorDialog dlg(nullptr,
+                                 {},
+                                 QStringLiteral("New Template"),
+                                 QStringLiteral("Define fields"),
+                                 QStringLiteral("Create"),
+                                 m_window.get());
+        dlg.show();
+        QApplication::processEvents();
+
+        auto* nameEdit = dlg.findChild<QLineEdit*>(QStringLiteral("templateNameEdit"));
+        auto* addFieldBtn = dlg.findChild<QPushButton*>(QStringLiteral("templateAddFieldButton"));
+        auto* saveBtn = dlg.findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+        auto* errLabel = dlg.findChild<QLabel*>(QStringLiteral("templateEditorError"));
+        QVERIFY(nameEdit && addFieldBtn && saveBtn && errLabel);
+
+        nameEdit->setText(QStringLiteral("Membership Card"));
+        addFieldBtn->click();
+        addFieldBtn->click();
+        QApplication::processEvents();
+
+        const auto labelEdits = dlg.findChildren<QLineEdit*>(QStringLiteral("templateFieldLabelEdit"));
+        const auto typeCombos = dlg.findChildren<QComboBox*>(QStringLiteral("templateFieldTypeCombo"));
+        const auto defaultEdits = dlg.findChildren<QLineEdit*>(QStringLiteral("templateFieldDefaultEdit"));
+        QCOMPARE(labelEdits.size(), 2);
+        QCOMPARE(typeCombos.size(), 2);
+        QCOMPARE(defaultEdits.size(), 2);
+
+        labelEdits[0]->setText(QStringLiteral("Joined"));
+        const int dateIdx = typeCombos[0]->findData(static_cast<int>(VaultSession::FieldType::Date));
+        QVERIFY(dateIdx >= 0);
+        typeCombos[0]->setCurrentIndex(dateIdx);
+
+        labelEdits[1]->setText(QStringLiteral("Valid Thru"));
+        const int ymIdx = typeCombos[1]->findData(static_cast<int>(VaultSession::FieldType::YearMonth));
+        QVERIFY(ymIdx >= 0);
+        typeCombos[1]->setCurrentIndex(ymIdx);
+
+        // Invalid leap date default must be rejected by dialog validation
+        defaultEdits[0]->setText(QStringLiteral("2025-02-29"));
+        saveBtn->click();
+        QApplication::processEvents();
+        QVERIFY(dlg.isVisible());
+        QVERIFY(errLabel->isVisibleTo(&dlg));
+
+        // Valid legacy defaults canonicalize cleanly
+        defaultEdits[0]->setText(QStringLiteral("2024/02/29"));
+        defaultEdits[1]->setText(QStringLiteral("09/29"));
+        saveBtn->click();
+        QApplication::processEvents();
+        QCOMPARE(dlg.result(), static_cast<int>(QDialog::Accepted));
+
+        const auto res = dlg.templateEdit();
+        QCOMPARE(res.name, QStringLiteral("Membership Card"));
+        QCOMPARE(res.fields.size(), 2);
+        QCOMPARE(res.fields[0].type, VaultSession::FieldType::Date);
+        QCOMPARE(res.fields[0].defaultValue, QStringLiteral("2024-02-29"));
+        QCOMPARE(res.fields[1].type, VaultSession::FieldType::YearMonth);
+        QCOMPARE(res.fields[1].defaultValue, QStringLiteral("2029-09"));
+    }
+
+    // 5. Real-world imported Credit card template with _etm_type_@exp_date = Date and 6-digit YYYYMM (202905):
+    //    - View mode displays "05 / 2029" with NO "Unformatted" pill
+    //    - Edit mode opens YearMonthPickerWidget (NOT IsoDatePickerWidget / day calendar), pre-populated with 05 / 2029
+    //    - Saving persists canonical "2029-05"
+    //    - Zero right-edge clipping at 960x640 across Light and Dark
+    saveDb = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
+    QVERIFY(saveDb);
+    if (saveDb->isEnabled()) {
+        saveDb->trigger();
+        QTRY_VERIFY(!saveDb->isEnabled());
+    }
+    lockWindow();
+
+    {
+        Database db;
+        QString err;
+        QVERIFY2(db.open(path, m_key, &err), qPrintable(err));
+        Group* templatesGroup = const_cast<Group*>(db.metadata()->entryTemplatesGroup());
+        QVERIFY(templatesGroup);
+
+        auto* legacyCardTmpl = new Entry();
+        legacyCardTmpl->setUuid(QUuid::createUuid());
+        legacyCardTmpl->setGroup(templatesGroup);
+        legacyCardTmpl->setTitle(QStringLiteral("Credit card"));
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_position_Number"), QStringLiteral("0"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_type_Number"), QStringLiteral("Inline"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_position_CVV"), QStringLiteral("1"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_type_CVV"), QStringLiteral("Protected Inline"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_position_PIN"), QStringLiteral("2"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_type_PIN"), QStringLiteral("Protected Inline"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_position_Card holder"), QStringLiteral("3"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_type_Card holder"), QStringLiteral("Inline"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_position_@exp_date"), QStringLiteral("4"), false);
+        legacyCardTmpl->attributes()->set(QStringLiteral("_etm_type_@exp_date"), QStringLiteral("Date"), false);
+
+        auto* importedCard = new Entry();
+        importedCard->setUuid(QUuid::createUuid());
+        importedCard->setGroup(db.rootGroup());
+        importedCard->setTitle(QStringLiteral("Imported Mastercard"));
+        importedCard->attributes()->set(
+            QStringLiteral("_etm_template_uuid"), Tools::uuidToHex(legacyCardTmpl->uuid()).toUpper(), false);
+        importedCard->attributes()->set(QStringLiteral("Number"), QStringLiteral("5555 4444 3333 2222"), false);
+        importedCard->attributes()->set(QStringLiteral("CVV"), QStringLiteral("123"), true);
+        importedCard->attributes()->set(QStringLiteral("PIN"), QStringLiteral("4567"), true);
+        importedCard->attributes()->set(QStringLiteral("Card holder"), QStringLiteral("Igor Example"), false);
+        importedCard->attributes()->set(QStringLiteral("@exp_date"), QStringLiteral("202905"), false);
+
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QApplication::processEvents();
+    QVERIFY(selectEntry(QStringLiteral("Imported Mastercard")));
+
+    {
+        auto* viewExp = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_@exp_date"));
+        QVERIFY(viewExp);
+        QCOMPARE(viewExp->text(), QStringLiteral("05 / 2029"));
+        QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewFieldLegacyPill_@exp_date")) == nullptr);
+        QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewFieldExpiredPill_@exp_date")) == nullptr);
+    }
+
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QApplication::processEvents();
+    {
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        // Must open YearMonthPickerWidget (NOT IsoDatePickerWidget / day calendar!)
+        auto* ymPicker = editor->findChild<YearMonthPickerWidget*>(QStringLiteral("editorTemplateField_@exp_date"));
+        auto* isoPicker = editor->findChild<IsoDatePickerWidget*>(QStringLiteral("editorTemplateField_@exp_date"));
+        QVERIFY(ymPicker != nullptr);
+        QVERIFY(isoPicker == nullptr);
+        QVERIFY(ymPicker->selectedYearMonth().has_value());
+        QCOMPARE(ymPicker->selectedYearMonth()->year, 2029);
+        QCOMPARE(ymPicker->selectedYearMonth()->month, 5);
+        QCOMPARE(ymPicker->rawValue(), QStringLiteral("2029-05"));
+
+        // Verify zero right-edge clipping of Show / Clear / +1y at 960x640 in Light and Dark
+        for (const QString& theme : {QStringLiteral("light"), QStringLiteral("dark")}) {
+            config()->set(Config::GUI_ApplicationTheme, theme);
+            kpxcApp->applyTheme();
+            m_window->resize(960, 640);
+            QApplication::processEvents();
+            auto* detailScroll = editor->findChild<QScrollArea*>(QStringLiteral("detailScroll"));
+            QVERIFY(detailScroll && detailScroll->widget() && detailScroll->viewport());
+            QVERIFY2(detailScroll->widget()->width() <= detailScroll->viewport()->width(),
+                     qPrintable(QStringLiteral("Imported card theme=%1 panelWidth=%2 viewportWidth=%3")
+                                    .arg(theme)
+                                    .arg(detailScroll->widget()->width())
+                                    .arg(detailScroll->viewport()->width())));
+            for (const QString& btnName : {QStringLiteral("editorTemplateShow_CVV"),
+                                           QStringLiteral("editorTemplateShow_PIN"),
+                                           QStringLiteral("yearMonthClearButton"),
+                                           QStringLiteral("editorExpiryPreset1y")}) {
+                auto* btn = editor->findChild<QPushButton*>(btnName);
+                QVERIFY2(btn != nullptr, qPrintable(btnName));
+                const int rightX = btn->mapTo(detailScroll->widget(), QPoint(btn->width() - 1, 0)).x();
+                QVERIFY2(rightX < detailScroll->viewport()->width(),
+                         qPrintable(QStringLiteral("Imported card %1 rightX=%2 >= viewportWidth=%3")
+                                        .arg(btnName)
+                                        .arg(rightX)
+                                        .arg(detailScroll->viewport()->width())));
+            }
+            auto* monthCombo = ymPicker->monthCombo();
+            auto* yearCombo = ymPicker->yearCombo();
+            QVERIFY(monthCombo && yearCombo);
+            QCOMPARE(monthCombo->maxVisibleItems(), 10);
+            QCOMPARE(yearCombo->maxVisibleItems(), 10);
+            QVERIFY(yearCombo->view() != nullptr);
+            QCOMPARE(yearCombo->view()->verticalScrollBarPolicy(), Qt::ScrollBarAsNeeded);
+            QCOMPARE(yearCombo->style()->styleHint(QStyle::SH_ComboBox_Popup, nullptr, yearCombo), 0);
+
+            // Verify opening the Year QComboBox renders a compact scrollable dropdown (not a full-height QMenu popup)
+            const auto hidePopupGuard = qScopeGuard([yearCombo] {
+                yearCombo->hidePopup();
+                QApplication::processEvents();
+            });
+            yearCombo->showPopup();
+            QTRY_VERIFY(yearCombo->view()->isVisible());
+            QApplication::processEvents();
+            QWidget* popupContainer = yearCombo->view()->window();
+            QVERIFY(popupContainer != nullptr);
+            QVERIFY(popupContainer != m_window.get());
+            QVERIFY(popupContainer->isVisible());
+            QVERIFY2(popupContainer->height() > 0 && popupContainer->height() <= 360
+                         && popupContainer->height() < m_window->height(),
+                     qPrintable(QStringLiteral("Year combo popup height=%1 (window=%2) theme=%3")
+                                    .arg(popupContainer->height())
+                                    .arg(m_window->height())
+                                    .arg(theme)));
+            QVERIFY2(yearCombo->view()->verticalScrollBar() && yearCombo->view()->verticalScrollBar()->isVisible(),
+                     qPrintable(QStringLiteral("Year combo popup scrollbar not visible in theme=%1").arg(theme)));
+        }
+        m_window->resize(1280, 800);
+        QApplication::processEvents();
+
+        // Trigger a month change and back to 05/2029 so it marks edited and saves canonical 2029-05
+        ymPicker->setYearMonth({2029, 6});
+        ymPicker->setYearMonth({2029, 5});
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(saveBtn);
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    }
+
+    // Confirm canonical "2029-05" was persisted to KDBX
+    saveDb = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
+    QVERIFY(saveDb);
+    saveDb->trigger();
+    QTRY_VERIFY(!saveDb->isEnabled());
+    lockWindow();
+    {
+        Database db;
+        QString err;
+        QVERIFY2(db.open(path, m_key, &err), qPrintable(err));
+        auto* importedCard = db.rootGroup()->findEntryByPath(QStringLiteral("/Imported Mastercard"));
+        QVERIFY(importedCard);
+        QCOMPARE(importedCard->attributes()->value(QStringLiteral("@exp_date")), QStringLiteral("2029-05"));
+    }
+
+    // 6. Round-2 regressions: L2 (non-destructive legacy "Select date…"), L3 (unfocused wheel guard),
+    //    L4 (ISO date-time display & timestamp preservation notice), M1 (group expiry timestamp preserved on rename),
+    //    and L1 (new entry with legacy "05/29" default in Date-typed template field succeeds in UI + save).
+    // 6a. L2 + L3 widget-level deterministic checks on IsoDatePickerWidget and YearMonthPickerWidget
+    {
+        IsoDatePickerWidget isoPicker;
+        isoPicker.setRawValue(QStringLiteral("03/04/2026"));
+        QVERIFY(!isoPicker.hasDate());
+        QVERIFY(isoPicker.hasLegacyUnparsedValue());
+        QCOMPARE(isoPicker.rawValue(), QStringLiteral("03/04/2026"));
+
+        QSignalSpy changedSpy(&isoPicker, &IsoDatePickerWidget::valueChanged);
+        // Clicking "Select date…" on a preserved legacy value must NOT discard it or emit valueChanged
+        isoPicker.setDateButton()->click();
+        QApplication::processEvents();
+        QCOMPARE(changedSpy.count(), 0);
+        QVERIFY(!isoPicker.hasDate());
+        QVERIFY(isoPicker.hasLegacyUnparsedValue());
+        QCOMPARE(isoPicker.rawValue(), QStringLiteral("03/04/2026"));
+
+        // Pressing Escape cancels the pending picker and preserves the legacy text
+        QKeyEvent escEvent(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(isoPicker.dateEdit(), &escEvent);
+        QApplication::processEvents();
+        QCOMPARE(changedSpy.count(), 0);
+        QCOMPARE(isoPicker.rawValue(), QStringLiteral("03/04/2026"));
+
+        // Clicking a calendar day (even today's date) commits the replacement cleanly
+        isoPicker.setDateButton()->click();
+        QApplication::processEvents();
+        const QDate today = isoPicker.dateEdit()->date();
+        emit isoPicker.dateEdit()->calendarWidget()->clicked(today);
+        QApplication::processEvents();
+        QCOMPARE(changedSpy.count(), 1);
+        QVERIFY(isoPicker.hasDate());
+        QVERIFY(!isoPicker.hasLegacyUnparsedValue());
+        QCOMPARE(isoPicker.rawValue(), DateFieldUtils::formatCanonicalDate(today));
+
+        // L3: unfocused mouse wheel over IsoDatePickerWidget::dateEdit must NOT alter the selected date
+        isoPicker.setDate(QDate(2027, 6, 15));
+        isoPicker.dateEdit()->clearFocus();
+        QWheelEvent dateWheel(QPointF(10, 10),
+                              QPointF(10, 10),
+                              QPoint(0, 0),
+                              QPoint(0, 120),
+                              Qt::NoButton,
+                              Qt::NoModifier,
+                              Qt::NoScrollPhase,
+                              false);
+        QApplication::sendEvent(isoPicker.dateEdit(), &dateWheel);
+        QCOMPARE(isoPicker.rawValue(), QStringLiteral("2027-06-15"));
+
+        // L3: unfocused mouse wheel over YearMonthPickerWidget month/year combos must NOT alter card expiry
+        YearMonthPickerWidget ymPicker;
+        ymPicker.setRawValue(QStringLiteral("2029-05"));
+        ymPicker.monthCombo()->clearFocus();
+        ymPicker.yearCombo()->clearFocus();
+        QWheelEvent monthWheel(QPointF(10, 10),
+                               QPointF(10, 10),
+                               QPoint(0, 0),
+                               QPoint(0, -120),
+                               Qt::NoButton,
+                               Qt::NoModifier,
+                               Qt::NoScrollPhase,
+                               false);
+        QApplication::sendEvent(ymPicker.monthCombo(), &monthWheel);
+        QWheelEvent yearWheel(QPointF(10, 10),
+                              QPointF(10, 10),
+                              QPoint(0, 0),
+                              QPoint(0, 120),
+                              Qt::NoButton,
+                              Qt::NoModifier,
+                              Qt::NoScrollPhase,
+                              false);
+        QApplication::sendEvent(ymPicker.yearCombo(), &yearWheel);
+        QCOMPARE(ymPicker.rawValue(), QStringLiteral("2029-05"));
+
+        // Default year range is compact (currentYear - 10 .. currentYear + 20 = 31 years + placeholder),
+        // while stored out-of-range valid years (1900..2199) are still inserted and selected dynamically.
+        QCOMPARE(ymPicker.yearCombo()->count(), 32);
+        ymPicker.setRawValue(QStringLiteral("1995-03"));
+        QVERIFY(ymPicker.selectedYearMonth().has_value());
+        QCOMPARE(ymPicker.selectedYearMonth()->year, 1995);
+        QCOMPARE(ymPicker.selectedYearMonth()->month, 3);
+        QCOMPARE(ymPicker.rawValue(), QStringLiteral("1995-03"));
+        ymPicker.setRawValue(QStringLiteral("2095-11"));
+        QVERIFY(ymPicker.selectedYearMonth().has_value());
+        QCOMPARE(ymPicker.selectedYearMonth()->year, 2095);
+        QCOMPARE(ymPicker.selectedYearMonth()->month, 11);
+        QCOMPARE(ymPicker.rawValue(), QStringLiteral("2095-11"));
+    }
+
+    // 6b. M1 (group expiry preserved on rename, end-of-day 23:59:59 when explicitly changed) +
+    //     L4 (ISO date-time visible in View mode & preserved in Edit mode until date changed)
+    const QDateTime originalGroupExpiryUtc = QDateTime(QDate(2027, 3, 4), QTime(15, 30, 0)).toUTC();
+    {
+        Database db;
+        QString err;
+        QVERIFY2(db.open(path, m_key, &err), qPrintable(err));
+
+        auto* timedGroup = new Group;
+        timedGroup->setUuid(QUuid::createUuid());
+        timedGroup->setName(QStringLiteral("Expiring Folder"));
+        timedGroup->setExpires(true);
+        timedGroup->setExpiryTime(originalGroupExpiryUtc);
+        timedGroup->setParent(db.rootGroup());
+
+        // Entry with a Date-typed template field storing a legacy ISO date-time string (L4)
+        Group* tmplGroup = const_cast<Group*>(db.metadata()->entryTemplatesGroup());
+        QVERIFY(tmplGroup);
+        auto* dtTmpl = new Entry;
+        dtTmpl->setUuid(QUuid::createUuid());
+        dtTmpl->setTitle(QStringLiteral("Event Ticket"));
+        dtTmpl->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+        dtTmpl->attributes()->set(QStringLiteral("_etm_position_Event Date"), QStringLiteral("0"));
+        dtTmpl->attributes()->set(QStringLiteral("_etm_title_Event Date"), QStringLiteral("Event Date"));
+        dtTmpl->attributes()->set(QStringLiteral("_etm_type_Event Date"), QStringLiteral("Date"));
+        dtTmpl->setGroup(tmplGroup);
+
+        auto* ticket = new Entry;
+        ticket->setUuid(QUuid::createUuid());
+        ticket->setTitle(QStringLiteral("Concert Ticket"));
+        ticket->attributes()->set(QStringLiteral("_etm_template_uuid"), Tools::uuidToHex(dtTmpl->uuid()).toUpper());
+        ticket->attributes()->set(QStringLiteral("Event Date"), QStringLiteral("2026-05-17T10:30:00Z"), false);
+        ticket->setGroup(db.rootGroup());
+
+        // Legacy template with Date schema and "05/29" default value (L1 end-to-end GUI check)
+        auto* travelTmpl = new Entry;
+        travelTmpl->setUuid(QUuid::createUuid());
+        travelTmpl->setTitle(QStringLiteral("Travel Pass"));
+        travelTmpl->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+        travelTmpl->attributes()->set(QStringLiteral("_etm_position_Expiration Date"), QStringLiteral("0"));
+        travelTmpl->attributes()->set(QStringLiteral("_etm_title_Expiration Date"), QStringLiteral("Expiration Date"));
+        travelTmpl->attributes()->set(QStringLiteral("_etm_type_Expiration Date"), QStringLiteral("Date"));
+        travelTmpl->attributes()->set(QStringLiteral("Expiration Date"), QStringLiteral("05/29"), false);
+        travelTmpl->setGroup(tmplGroup);
+
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QApplication::processEvents();
+
+    // M1: Rename "Expiring Folder" without touching expiry -> exact 15:30:00 timestamp must survive unchanged
+    auto* groupsTree = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    QVERIFY(groupsTree);
+    auto openGroupMenu = [&](const QString& groupName) -> QMenu* {
+        auto* foldersHeader = findSidebarItem(groupsTree, QStringLiteral("Folders"));
+        if (foldersHeader && !foldersHeader->data(0, ModernTheme::ExpandedRole).toBool()) {
+            groupsTree->scrollToItem(foldersHeader);
+            const QRect hdrRect = groupsTree->visualItemRect(foldersHeader);
+            if (!hdrRect.isEmpty()) {
+                QTest::mouseClick(groupsTree->viewport(), Qt::LeftButton, Qt::NoModifier, hdrRect.center());
+                QApplication::processEvents();
+            }
+        }
+        groupsTree->expandAll();
+        auto* item = findSidebarItem(groupsTree, groupName);
+        if (!item) {
+            return nullptr;
+        }
+        groupsTree->scrollToItem(item);
+        QApplication::processEvents();
+        const QRect rect = groupsTree->visualItemRect(item);
+        if (rect.isEmpty()) {
+            return nullptr;
+        }
+        emit groupsTree->customContextMenuRequested(rect.center());
+        return groupsTree->findChild<QMenu*>(QStringLiteral("groupContextMenu"));
+    };
+
+    {
+        QPointer<QMenu> menu = openGroupMenu(QStringLiteral("Expiring Folder"));
+        QVERIFY(menu);
+        auto* editAction = menu->findChild<QAction*>(QStringLiteral("actionEditGroup"));
+        QVERIFY(editAction);
+        bool renamed = false;
+        handleNextModalDialog([&renamed](QDialog* dlg) {
+            renamed = true;
+            QCOMPARE(dlg->objectName(), QStringLiteral("groupEditDialog"));
+            auto* nameEdit = dlg->findChild<QLineEdit*>(QStringLiteral("groupNameEdit"));
+            auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("groupSaveButton"));
+            QVERIFY(nameEdit && saveBtn);
+            nameEdit->setText(QStringLiteral("Renamed Expiring Folder"));
+            saveBtn->click();
+        });
+        menu->close();
+        editAction->trigger();
+        QTRY_VERIFY(renamed);
+    }
+
+    saveDb = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
+    QVERIFY(saveDb);
+    saveDb->trigger();
+    QTRY_VERIFY(!saveDb->isEnabled());
+    {
+        Database db;
+        QString err;
+        QVERIFY2(db.open(path, m_key, &err), qPrintable(err));
+        Group* renamedGroup = nullptr;
+        for (Group* child : db.rootGroup()->children()) {
+            if (child && child->name() == QLatin1String("Renamed Expiring Folder")) {
+                renamedGroup = child;
+                break;
+            }
+        }
+        QVERIFY(renamedGroup);
+        QVERIFY(renamedGroup->timeInfo().expires());
+        QCOMPARE(renamedGroup->timeInfo().expiryTime().toUTC(), originalGroupExpiryUtc);
+    }
+
+    // M1 part 2: Changing the expiry date in Edit Group dialog saves end-of-day 23:59:59 (NOT 00:00:00)
+    const QDate newGroupExpiryDate(2027, 4, 10);
+    {
+        QPointer<QMenu> menu = openGroupMenu(QStringLiteral("Renamed Expiring Folder"));
+        QVERIFY(menu);
+        auto* editAction = menu->findChild<QAction*>(QStringLiteral("actionEditGroup"));
+        QVERIFY(editAction);
+        bool dateEdited = false;
+        handleNextModalDialog([&dateEdited, newGroupExpiryDate](QDialog* dlg) {
+            dateEdited = true;
+            auto* expiryEdit = dlg->findChild<QDateEdit*>(QStringLiteral("groupExpiryEdit"));
+            auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("groupSaveButton"));
+            QVERIFY(expiryEdit && saveBtn);
+            expiryEdit->setDate(newGroupExpiryDate);
+            saveBtn->click();
+        });
+        menu->close();
+        editAction->trigger();
+        QTRY_VERIFY(dateEdited);
+    }
+
+    saveDb->trigger();
+    QTRY_VERIFY(!saveDb->isEnabled());
+    {
+        Database db;
+        QString err;
+        QVERIFY2(db.open(path, m_key, &err), qPrintable(err));
+        Group* editedGroup = nullptr;
+        for (Group* child : db.rootGroup()->children()) {
+            if (child && child->name() == QLatin1String("Renamed Expiring Folder")) {
+                editedGroup = child;
+                break;
+            }
+        }
+        QVERIFY(editedGroup);
+        QVERIFY(editedGroup->timeInfo().expires());
+        QCOMPARE(editedGroup->timeInfo().expiryTime().toUTC(),
+                 QDateTime(newGroupExpiryDate, QTime(23, 59, 59)).toUTC());
+    }
+
+    // L4: View mode shows full stored ISO date-time ("2026-05-17T10:30:00Z") with NO Unformatted badge,
+    //     and Edit mode shows the timestamp notice while preserving it until date is explicitly edited.
+    selectEntry(QStringLiteral("Concert Ticket"));
+    {
+        auto* viewEventDate = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Event Date"));
+        QVERIFY(viewEventDate);
+        QCOMPARE(viewEventDate->text(), QStringLiteral("2026-05-17T10:30:00Z"));
+        QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewFieldLegacyPill_Event Date")) == nullptr);
+    }
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QApplication::processEvents();
+    {
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* eventPicker = editor->findChild<IsoDatePickerWidget*>(QStringLiteral("editorTemplateField_Event Date"));
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(eventPicker && saveBtn);
+        QCOMPARE(eventPicker->rawValue(), QStringLiteral("2026-05-17T10:30:00Z"));
+        QVERIFY(eventPicker->legacyNoticeLabel()->isVisibleTo(editor));
+        QVERIFY(eventPicker->legacyNoticeLabel()->text().contains(QStringLiteral("2026-05-17T10:30:00Z")));
+
+        // Editing the date replaces the legacy timestamp with canonical YYYY-MM-DD
+        eventPicker->dateEdit()->setDate(QDate(2026, 5, 18));
+        QCOMPARE(eventPicker->rawValue(), QStringLiteral("2026-05-18"));
+        QVERIFY(!eventPicker->legacyNoticeLabel()->isVisibleTo(editor));
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    }
+    {
+        auto* viewEventDate = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Event Date"));
+        QVERIFY(viewEventDate);
+        QCOMPARE(viewEventDate->text(), QStringLiteral("2026-05-18"));
+    }
+
+    // L1 GUI end-to-end: New entry from Travel Pass template (Date field with legacy "05/29" default)
+    // opens YearMonthPickerWidget and saves "2029-05" without validation disagreement.
+    {
+        auto* templateButton = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+        QVERIFY(templateButton && templateButton->menu());
+        auto* templateMenu = templateButton->menu();
+        QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+        auto* travelAction = templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplate_Travel Pass"));
+        QVERIFY(travelAction);
+        travelAction->trigger();
+        QApplication::processEvents();
+
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+        auto* ymPicker =
+            editor->findChild<YearMonthPickerWidget*>(QStringLiteral("editorTemplateField_Expiration Date"));
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        QVERIFY(titleEdit && ymPicker && saveBtn);
+        QCOMPARE(ymPicker->rawValue(), QStringLiteral("2029-05"));
+        titleEdit->setText(QStringLiteral("Commuter Pass"));
+        saveBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+        auto* viewExp = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Expiration Date"));
+        QVERIFY(viewExp);
+        QCOMPARE(viewExp->text(), QStringLiteral("05 / 2029"));
     }
 }
 

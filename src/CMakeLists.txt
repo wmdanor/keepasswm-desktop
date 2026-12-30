@@ -27,6 +27,7 @@ set(core_SOURCES
         core/CustomData.cpp
         core/Database.cpp
         core/DatabaseStats.cpp
+        core/DateFieldUtils.cpp
         core/Entry.cpp
         core/EntryAttachments.cpp
         core/EntryAttributes.cpp
@@ -419,6 +420,7 @@ add_library(keepassxc_gui_2 STATIC
         gui2/AutoTypeQuickDialog.cpp
         gui2/ClassicBridge.cpp
         gui2/CustomFieldsEditor.cpp
+        gui2/DateFieldEditors.cpp
         gui2/EntryEditorWidget.cpp
         gui2/IconPickerDialog.cpp
         gui2/ModernAppUpdater.cpp
