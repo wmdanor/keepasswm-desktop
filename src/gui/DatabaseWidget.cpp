@@ -1225,7 +1225,9 @@ void DatabaseWidget::syncWithRemote(const RemoteParams* params)
         return;
     }
     const auto originalDb = m_db;
-    if (!params->useSftp && !RemoteSyncState::ensureCustomCommandApproved(this, originalDb, *params, true)) {
+    bool forwardSshAgent = false;
+    if (!params->usesDirectSsh()
+        && !RemoteSyncState::ensureCustomCommandApproved(this, originalDb, *params, true, nullptr, &forwardSshAgent)) {
         return;
     }
     if (isLocked() || m_db != originalDb) {
@@ -1236,6 +1238,7 @@ void DatabaseWidget::syncWithRemote(const RemoteParams* params)
     emit databaseSyncInProgress();
 
     QScopedPointer<RemoteHandler> remoteHandler(new RemoteHandler(this));
+    remoteHandler->setForwardSshAgent(forwardSshAgent);
     RemoteHandler::RemoteResult result;
     result.success = false;
     result.errorMessage = tr("Remote Sync did not contain any download or upload commands.");
@@ -1289,6 +1292,9 @@ void DatabaseWidget::syncDatabaseWithLockedDatabase(const QString& filePath, con
 void DatabaseWidget::uploadAndFinishSync(const RemoteParams* params, RemoteHandler::RemoteResult result)
 {
     QScopedPointer<RemoteHandler> remoteHandler(new RemoteHandler(this));
+    if (params && !params->usesDirectSsh() && m_db) {
+        remoteHandler->setForwardSshAgent(RemoteSyncState::isSshAgentAllowed(m_db, *params));
+    }
     if (result.success && !params->uploadCommand.isEmpty()) {
         emit updateSyncProgress(75, tr("Uploading..."));
         result = remoteHandler->upload(result.filePath, params);

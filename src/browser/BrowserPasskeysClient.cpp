@@ -132,7 +132,7 @@ int BrowserPasskeysClient::getAssertionOptions(const QJsonObject& publicKeyOptio
         return ERROR_PASSKEYS_EMPTY_PUBLIC_KEY;
     }
 
-    const auto challengeResult = passkeyUtils()->checkChallenge(publicKeyOptions);
+    const auto challengeResult = passkeyUtils()->checkChallenge(publicKeyOptions, false);
     if (challengeResult > 0) {
         return challengeResult;
     }

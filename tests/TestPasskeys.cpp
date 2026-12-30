@@ -747,15 +747,26 @@ void TestPasskeys::testAllowLocalhostWithPasskeys()
 
 void TestPasskeys::testClientDataJsonInjectionAndValidation()
 {
-    // Challenge validation rejects non-base64url, JSON injection, and <16 decoded bytes on both create and get
+    // Challenge validation rejects non-base64url and JSON injection on both create and get;
+    // registration requires >= 16 decoded bytes while sign-in (assertion) accepts shorter non-empty challenges.
     QVERIFY(!passkeyUtils()->isValidChallenge(QStringLiteral("short")));
     QVERIFY(!passkeyUtils()->isValidChallenge(QStringLiteral("AAAAAAAAAAAAAAAA"))); // 16 chars = 12 bytes < 16 bytes
+    QVERIFY(passkeyUtils()->isValidChallenge(QStringLiteral("AAAAAAAAAAAAAAAA"), false)); // assertion accepts <16 bytes
+    QVERIFY(!passkeyUtils()->isValidChallenge(QString(), false));
     QVERIFY(passkeyUtils()->isValidChallenge(QStringLiteral("AAAAAAAAAAAAAAAAAAAAAA"))); // 22 chars = 16 bytes
     QVERIFY(!passkeyUtils()->isValidChallenge(
         QStringLiteral(R"(validPrefix1234567890","origin":"https://victim.example","x":")")));
     QVERIFY(!passkeyUtils()->isValidChallenge(QStringLiteral("not+base64/url==1234567890")));
 
-    // Assertion (get) MUST reject invalid/injected challenge
+    // Long signed challenges (>1024 chars) are allowed up to 65536 chars; oversized ones are rejected
+    const QString longSignedChallenge = QString::fromLatin1(
+        QByteArray(2048, 'x').toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals));
+    QVERIFY(longSignedChallenge.size() > 1024);
+    QVERIFY(passkeyUtils()->isValidChallenge(longSignedChallenge, true));
+    QVERIFY(passkeyUtils()->isValidChallenge(longSignedChallenge, false));
+    QVERIFY(!passkeyUtils()->isValidChallenge(QString(65537, QLatin1Char('A')), false));
+
+    // Assertion (get) MUST reject invalid/injected/empty/oversized challenges, and accept short/long valid base64url
     QJsonObject badGetOptions = browserMessageBuilder()->getJsonObject(PublicKeyCredentialRequestOptions.toUtf8());
     badGetOptions["challenge"] = QStringLiteral(R"(aaaaaaaaaaaaaaaaaaaaaa","origin":"https://victim.example","x":")");
     QJsonObject assertionOut;
@@ -763,6 +774,22 @@ void TestPasskeys::testClientDataJsonInjectionAndValidation()
                  badGetOptions, QStringLiteral("https://webauthn.io"), &assertionOut),
              ERROR_PASSKEYS_INVALID_CHALLENGE);
     QVERIFY(assertionOut.isEmpty());
+
+    QJsonObject shortGetOptions = browserMessageBuilder()->getJsonObject(PublicKeyCredentialRequestOptions.toUtf8());
+    shortGetOptions["challenge"] = QStringLiteral("AAAAAAAAAAA"); // 8 decoded bytes, valid base64url
+    QJsonObject shortAssertionOut;
+    QCOMPARE(browserPasskeysClient()->getAssertionOptions(
+                 shortGetOptions, QStringLiteral("https://webauthn.io"), &shortAssertionOut),
+             PASSKEYS_SUCCESS);
+    QVERIFY(!shortAssertionOut.isEmpty());
+
+    QJsonObject longGetOptions = browserMessageBuilder()->getJsonObject(PublicKeyCredentialRequestOptions.toUtf8());
+    longGetOptions["challenge"] = longSignedChallenge;
+    QJsonObject longAssertionOut;
+    QCOMPARE(browserPasskeysClient()->getAssertionOptions(
+                 longGetOptions, QStringLiteral("https://webauthn.io"), &longAssertionOut),
+             PASSKEYS_SUCCESS);
+    QVERIFY(!longAssertionOut.isEmpty());
 
     // Origin allowlist MUST reject paths, queries, fragments, userinfo, quotes, and control chars
     QVERIFY(!passkeyUtils()->isOriginAllowedWithLocalhost(false, QStringLiteral("https://example.com/path")));

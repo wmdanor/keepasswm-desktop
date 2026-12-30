@@ -117,6 +117,7 @@ void TestIconDownloader::testFallbackSkipsPrivateAndIpHosts()
         QStringLiteral("https://192.168.1.1/admin"),
         QStringLiteral("https://127.0.0.1:8443"),
         QStringLiteral("https://134.130.155.184"),
+        QStringLiteral("https://134.130.155.184./"),
         QStringLiteral("https://[::1]/"),
         QStringLiteral("https://127.0.0.1./"),
         QStringLiteral("https://192.168.1.1./"),
@@ -124,6 +125,8 @@ void TestIconDownloader::testFallbackSkipsPrivateAndIpHosts()
         QStringLiteral("https://[fd12:3456::1]/"),
         QStringLiteral("https://[::ffff:192.168.1.1]/"),
         QStringLiteral("https://[64:ff9b::192.168.1.1]/"),
+        QStringLiteral("https://[2002:c0a8:0101::1]/"),
+        QStringLiteral("https://[2002:7f00:0001::1]/"),
         QStringLiteral("https://nas.local"),
         QStringLiteral("https://router.lan"),
         QStringLiteral("https://svc.internal"),
@@ -158,7 +161,7 @@ void TestIconDownloader::testRedirectPolicy()
     QVERIFY(IconDownloader::isAllowedRedirect(httpOrigin, QUrl(QStringLiteral("https://example.com/favicon.ico"))));
     QVERIFY(IconDownloader::isAllowedRedirect(httpOrigin, QUrl(QStringLiteral("http://cdn.example.com/favicon.ico"))));
 
-    // Block unsafe schemes, HTTPS downgrade, and SSRF into private/loopback/local/CGNAT/ULA/NAT64 hosts
+    // Block unsafe schemes, HTTPS downgrade, and SSRF into private/loopback/local/CGNAT/ULA/NAT64/6to4 hosts
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("file:///etc/passwd"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("qrc:/icons/app.png"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("data:image/png;base64,AAAA"))));
@@ -179,6 +182,10 @@ void TestIconDownloader::testRedirectPolicy()
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[fec0::1]/icon"))));
     QVERIFY(
         !IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[64:ff9b::192.168.1.1]/icon"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[2002:c0a8:0101::1]/icon"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[2002:7f00:0001::1]/icon"))));
+    QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[2002:6440:0001::1]/icon"))));
+    QVERIFY(IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://[2002:8682:9bb8::1]/icon"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://nas.local/favicon.ico"))));
     QVERIFY(!IconDownloader::isAllowedRedirect(httpsOrigin, QUrl(QStringLiteral("https://intranet/favicon.ico"))));
 

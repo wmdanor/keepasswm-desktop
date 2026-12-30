@@ -30,7 +30,7 @@ Q_GLOBAL_STATIC(PasskeyUtils, s_passkeyUtils);
 
 namespace
 {
-    constexpr qsizetype MaxChallengeEncodedLength = 1024;
+    constexpr qsizetype MaxChallengeEncodedLength = 65536;
     constexpr qsizetype MinChallengeDecodedBytes = 16;
     constexpr qsizetype MaxOriginLength = 2048;
 
@@ -84,7 +84,7 @@ PasskeyUtils* PasskeyUtils::instance()
     return s_passkeyUtils;
 }
 
-bool PasskeyUtils::isValidChallenge(const QString& challenge) const
+bool PasskeyUtils::isValidChallenge(const QString& challenge, bool requireMinLength) const
 {
     if (challenge.isEmpty() || challenge.size() > MaxChallengeEncodedLength) {
         return false;
@@ -98,14 +98,14 @@ bool PasskeyUtils::isValidChallenge(const QString& challenge) const
 
     const auto decoded = QByteArray::fromBase64Encoding(
         challenge.toLatin1(), QByteArray::Base64UrlEncoding | QByteArray::AbortOnBase64DecodingErrors);
-    return decoded.decodingStatus == QByteArray::Base64DecodingStatus::Ok
-           && decoded.decoded.size() >= MinChallengeDecodedBytes;
+    const qsizetype minBytes = requireMinLength ? MinChallengeDecodedBytes : 1;
+    return decoded.decodingStatus == QByteArray::Base64DecodingStatus::Ok && decoded.decoded.size() >= minBytes;
 }
 
-int PasskeyUtils::checkChallenge(const QJsonObject& pkOptions) const
+int PasskeyUtils::checkChallenge(const QJsonObject& pkOptions, bool requireMinLength) const
 {
     const auto challengeValue = pkOptions.value(QStringLiteral("challenge"));
-    if (!challengeValue.isString() || !isValidChallenge(challengeValue.toString())) {
+    if (!challengeValue.isString() || !isValidChallenge(challengeValue.toString(), requireMinLength)) {
         return ERROR_PASSKEYS_INVALID_CHALLENGE;
     }
     return PASSKEYS_SUCCESS;
@@ -113,7 +113,7 @@ int PasskeyUtils::checkChallenge(const QJsonObject& pkOptions) const
 
 int PasskeyUtils::checkLimits(const QJsonObject& pkOptions) const
 {
-    const auto challengeResult = checkChallenge(pkOptions);
+    const auto challengeResult = checkChallenge(pkOptions, true);
     if (challengeResult != PASSKEYS_SUCCESS) {
         return challengeResult;
     }

@@ -232,12 +232,48 @@ print(f"OK [skills]: validated frontmatter in {len(skills)} repo skills.")
 PY
 
 # 3. All workflows must pin third-party actions to immutable 40-char commit SHAs and enforce PR least privilege
-python3 - <<'PY' || fail "Workflow action pinning & least-privilege check failed."
+YAML_PYTHON="python3"
+if ! python3 -c "import yaml" >/dev/null 2>&1 && [[ -x /usr/bin/python3 ]] && /usr/bin/python3 -c "import yaml" >/dev/null 2>&1; then
+  YAML_PYTHON="/usr/bin/python3"
+fi
+"$YAML_PYTHON" - <<'PY' || fail "Workflow action pinning & least-privilege check failed."
 import glob
 import re
 import sys
 
-USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+PINNED_ACTION_RE = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}")
+SENSITIVE_SCOPES = {"contents", "statuses", "pull-requests", "id-token"}
+INLINE_WRITE_RE = re.compile(
+    r"(?:^|[\s{,])['\"]?(?:contents|statuses|pull-requests|id-token)['\"]?\s*:\s*['\"]?write['\"]?(?:\s|[},#]|$)",
+    re.MULTILINE,
+)
+
+
+def has_elevated_write(perms) -> bool:
+    if isinstance(perms, str):
+        return perms.strip().lower() == "write-all"
+    if isinstance(perms, dict):
+        for scope, level in perms.items():
+            if str(scope).strip().lower() in SENSITIVE_SCOPES and str(level).strip().lower() == "write":
+                return True
+    return False
+
+
+def extract_triggers(on_val) -> set:
+    if isinstance(on_val, str):
+        return {on_val}
+    if isinstance(on_val, list):
+        return {str(item) for item in on_val}
+    if isinstance(on_val, dict):
+        return {str(key) for key in on_val.keys()}
+    return set()
+
+
 errors = []
 checked = 0
 workflows = sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")))
@@ -248,6 +284,85 @@ if not workflows:
 for path in workflows:
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
+
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            errors.append(f"{path}: invalid YAML: {exc}")
+            continue
+        if not isinstance(doc, dict):
+            errors.append(f"{path}: workflow root must be a YAML mapping")
+            continue
+
+        # YAML 1.1 safe_load parses bare `on:` as boolean True
+        on_val = doc["on"] if "on" in doc else doc.get(True)
+        triggers = extract_triggers(on_val)
+        has_pr = "pull_request" in triggers
+        has_prt = "pull_request_target" in triggers
+
+        jobs = doc.get("jobs") or {}
+        if not isinstance(jobs, dict):
+            errors.append(f"{path}: jobs must be a YAML mapping")
+            continue
+
+        if has_pr and has_elevated_write(doc.get("permissions")):
+            errors.append(
+                f"{path}: pull_request workflow must not grant top-level write-all or contents/statuses/pull-requests/id-token write"
+            )
+
+        for job_name, job_cfg in jobs.items():
+            if not isinstance(job_cfg, dict):
+                continue
+
+            job_uses = job_cfg.get("uses")
+            if isinstance(job_uses, str):
+                ref = job_uses.strip()
+                if not (ref.startswith("./") or ref.startswith("docker://")):
+                    checked += 1
+                    if not PINNED_ACTION_RE.fullmatch(ref):
+                        errors.append(f"{path}: job '{job_name}' reusable workflow not pinned to a 40-char commit SHA: {ref}")
+
+            if has_pr and has_elevated_write(job_cfg.get("permissions")):
+                job_if = str(job_cfg.get("if") or "")
+                if (
+                    "github.event_name != 'pull_request'" not in job_if
+                    and 'github.event_name != "pull_request"' not in job_if
+                ):
+                    errors.append(
+                        f"{path}: job '{job_name}' in pull_request workflow grants elevated write permission without excluding pull_request"
+                    )
+
+            steps = job_cfg.get("steps") or []
+            if not isinstance(steps, list):
+                continue
+            for step_idx, step in enumerate(steps, 1):
+                if not isinstance(step, dict):
+                    continue
+                step_uses = step.get("uses")
+                if not isinstance(step_uses, str):
+                    continue
+                ref = step_uses.strip()
+                if not (ref.startswith("./") or ref.startswith("docker://")):
+                    checked += 1
+                    if not PINNED_ACTION_RE.fullmatch(ref):
+                        errors.append(
+                            f"{path}: job '{job_name}' step {step_idx}: action not pinned to a 40-char commit SHA: {ref}"
+                        )
+                if has_prt and ref.startswith("actions/checkout@"):
+                    with_cfg = step.get("with") if isinstance(step.get("with"), dict) else {}
+                    if with_cfg.get("persist-credentials") is not False:
+                        errors.append(
+                            f"{path}: job '{job_name}' step {step_idx}: pull_request_target checkout step must set persist-credentials: false"
+                        )
+                    if str(with_cfg.get("ref") or "").strip() != "modern-ui":
+                        errors.append(
+                            f"{path}: job '{job_name}' step {step_idx}: pull_request_target checkout step must pin ref: modern-ui"
+                        )
+        continue
+
+    # Zero-dependency fallback when PyYAML is not installed locally
+    USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
     lines = text.splitlines()
     for lineno, line in enumerate(lines, 1):
         m = USES_RE.match(line)
@@ -257,7 +372,7 @@ for path in workflows:
         if ref.startswith("./") or ref.startswith("docker://"):
             continue
         checked += 1
-        if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
+        if not PINNED_ACTION_RE.fullmatch(ref):
             errors.append(f"{path}:{lineno}: action not pinned to a 40-char commit SHA: {ref}")
 
     clean_lines = [re.sub(r"(?<!\S)#.*$", "", ln) for ln in lines]
@@ -270,18 +385,18 @@ for path in workflows:
     if has_pr:
         if re.search(r"(?m)^\s*permissions\s*:\s*write-all\b", clean_text):
             errors.append(f"{path}: pull_request workflow must not use permissions: write-all")
-        # Top-level permissions (before `jobs:`) must never grant write on sensitive scopes
+        if re.search(r"(?m)^\s*permissions\s*:\s*\{", clean_text):
+            errors.append(f"{path}: pull_request workflow must use block-style permissions rather than inline flow maps")
         head_section = clean_text.split("\njobs:", 1)[0]
-        if re.search(r"(?m)^\s*(?:contents|statuses|pull-requests|id-token)\s*:\s*write\b", head_section):
+        if INLINE_WRITE_RE.search(head_section):
             errors.append(f"{path}: pull_request workflow must not grant top-level contents/statuses/pull-requests/id-token write")
-        # Job-level write permissions inside a pull_request workflow must explicitly exclude pull_request events
         if "\njobs:" in clean_text:
             jobs_section = clean_text.split("\njobs:", 1)[1]
             job_blocks = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\s*$", jobs_section)
             for idx in range(1, len(job_blocks), 2):
                 job_name = job_blocks[idx]
                 job_body = job_blocks[idx + 1]
-                if re.search(r"(?m)^\s*(?:contents|statuses|pull-requests|id-token)\s*:\s*write\b", job_body):
+                if INLINE_WRITE_RE.search(job_body):
                     if "github.event_name != 'pull_request'" not in job_body:
                         errors.append(
                             f"{path}: job '{job_name}' in pull_request workflow grants elevated write permission without excluding pull_request"
@@ -327,7 +442,8 @@ if errors:
     for e in errors:
         print(f"ERROR: {e}", file=sys.stderr)
     sys.exit(1)
-print(f"OK [workflows]: {len(workflows)} workflows verified ({checked} SHA-pinned actions, least-privilege PR gates).")
+parser_kind = "PyYAML" if yaml is not None else "fallback"
+print(f"OK [workflows]: {len(workflows)} workflows verified via {parser_kind} ({checked} SHA-pinned actions, least-privilege PR gates).")
 PY
 
 # 4. Verify Ed25519 manifest signer self-test

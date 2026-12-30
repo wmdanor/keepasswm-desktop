@@ -18,9 +18,11 @@
 #include "RemoteProcess.h"
 
 #include "config-keepassx.h"
-#if defined(KPXC_FEATURE_SSHAGENT) && !defined(Q_OS_WIN)
-#include "sshagent/SSHAgent.h"
+#if !defined(Q_OS_WIN)
 #include <QProcessEnvironment>
+#if defined(KPXC_FEATURE_SSHAGENT)
+#include "sshagent/SSHAgent.h"
+#endif
 #endif
 #include <QTemporaryDir>
 #include <QUuid>

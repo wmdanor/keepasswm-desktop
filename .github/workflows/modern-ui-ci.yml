@@ -30,7 +30,7 @@ jobs:
       - name: Install formatting & hygiene tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-format ripgrep
+          sudo apt-get install -y --no-install-recommends clang-format ripgrep python3-yaml
 
       - name: Determine diff base commit
         id: base

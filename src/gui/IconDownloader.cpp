@@ -89,6 +89,12 @@ bool IconDownloader::isPrivateOrLocalHost(const QString& host)
                 const quint32 embeddedV4 =
                     (quint32(raw[12]) << 24) | (quint32(raw[13]) << 16) | (quint32(raw[14]) << 8) | quint32(raw[15]);
                 address = QHostAddress(embeddedV4);
+            } else if (address.isInSubnet(QHostAddress(QStringLiteral("2002::")), 16)) {
+                // RFC 3056 6to4 prefix embeds IPv4 in bytes 2..5
+                const Q_IPV6ADDR raw = address.toIPv6Address();
+                const quint32 embeddedV4 =
+                    (quint32(raw[2]) << 24) | (quint32(raw[3]) << 16) | (quint32(raw[4]) << 8) | quint32(raw[5]);
+                address = QHostAddress(embeddedV4);
             }
         }
 
@@ -181,6 +187,9 @@ bool IconDownloader::isAllowedRedirect(const QUrl& fromUrl, const QUrl& toUrl)
         return false;
     }
 
+    // NOTE: This check inspects the redirect target's host string only and intentionally avoids synchronous
+    // DNS resolution (which would block the UI thread and could bypass configured HTTP proxies). A public
+    // hostname whose DNS record resolves to a private IP is therefore not caught here.
     if (isPrivateOrLocalHost(toUrl.host())) {
         if (!isPrivateOrLocalHost(fromUrl.host()) || toUrl.host().compare(fromUrl.host(), Qt::CaseInsensitive) != 0) {
             return false;
@@ -232,7 +241,11 @@ void IconDownloader::setUrl(const QString& entryUrl)
 
     // Determine if host portion of URL is an IP address. This must not resolve the
     // host name, as a blocking DNS lookup would freeze the UI.
-    const bool hostIsIp = UrlTools::isIpAddress(fullyQualifiedDomain);
+    QString strippedHost = fullyQualifiedDomain;
+    while (strippedHost.endsWith(QLatin1Char('.'))) {
+        strippedHost.chop(1);
+    }
+    const bool hostIsIp = UrlTools::isIpAddress(strippedHost);
 
     // Determine the second-level domain, if available
     QString secondLevelDomain;

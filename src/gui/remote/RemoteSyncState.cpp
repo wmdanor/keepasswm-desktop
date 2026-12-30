@@ -23,6 +23,7 @@
 #include "gui/MessageBox.h"
 #include "gui/remote/RemoteSettings.h"
 
+#include <QCheckBox>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDate>
@@ -33,6 +34,9 @@
 #include <QJsonObject>
 #include <QLocale>
 #include <QPair>
+#include <QPointer>
+#include <QScopeGuard>
+#include <QWidget>
 
 #include <algorithm>
 #include <vector>
@@ -120,6 +124,13 @@ namespace RemoteSyncState
                 record.approvedCommands.insert(it.key(), hash);
             }
         }
+        const QJsonObject sshAgentObj = dbObj.value(QStringLiteral("sshAgentApprovals")).toObject();
+        for (auto it = sshAgentObj.constBegin(); it != sshAgentObj.constEnd(); ++it) {
+            const QString hash = it.value().toString();
+            if (!it.key().isEmpty() && !hash.isEmpty()) {
+                record.sshAgentApprovals.insert(it.key(), hash);
+            }
+        }
         const QJsonObject profilesObj = dbObj.value(QStringLiteral("profiles")).toObject();
         for (auto it = profilesObj.constBegin(); it != profilesObj.constEnd(); ++it) {
             const QJsonObject pObj = it.value().toObject();
@@ -171,11 +182,19 @@ namespace RemoteSyncState
             }
         }
 
+        QJsonObject sshAgentObj;
+        for (auto it = record.sshAgentApprovals.constBegin(); it != record.sshAgentApprovals.constEnd(); ++it) {
+            if (!it.key().isEmpty() && !it.value().isEmpty()) {
+                sshAgentObj.insert(it.key(), it.value());
+            }
+        }
+
         QJsonObject dbObj;
         dbObj.insert(QStringLiteral("lastProfile"), record.lastProfile);
         dbObj.insert(QStringLiteral("mainTarget"), record.mainTarget);
         dbObj.insert(QStringLiteral("autoSyncApproval"), record.autoSyncApproval);
         dbObj.insert(QStringLiteral("approvedCommands"), approvedCmdsObj);
+        dbObj.insert(QStringLiteral("sshAgentApprovals"), sshAgentObj);
         dbObj.insert(QStringLiteral("profiles"), profilesObj);
         rootObj.insert(dbKey, dbObj);
 
@@ -246,7 +265,7 @@ namespace RemoteSyncState
 
     bool isCommandApproved(const DatabaseRecord& record, const RemoteParams& params, const QSharedPointer<Database>& db)
     {
-        if (params.useSftp) {
+        if (params.usesDirectSsh()) {
             return true;
         }
         const QString expected = approvalFor(params, db);
@@ -259,9 +278,30 @@ namespace RemoteSyncState
         return !record.autoSyncApproval.isEmpty() && record.autoSyncApproval == expected;
     }
 
-    void approveCommand(const QString& filePath, const RemoteParams& params, const QSharedPointer<Database>& db)
+    bool isSshAgentAllowed(const DatabaseRecord& record, const RemoteParams& params, const QSharedPointer<Database>& db)
     {
-        if (params.useSftp || params.name.isEmpty()) {
+        if (params.usesDirectSsh() || params.name.isEmpty()) {
+            return false;
+        }
+        const QString expected = approvalFor(params, db);
+        return !expected.isEmpty() && record.sshAgentApprovals.value(params.name) == expected;
+    }
+
+    bool isSshAgentAllowed(const QSharedPointer<Database>& db, const RemoteParams& params)
+    {
+        if (!db || db->filePath().isEmpty() || params.usesDirectSsh()) {
+            return false;
+        }
+        const DatabaseRecord record = loadForDatabase(db->filePath());
+        return isSshAgentAllowed(record, params, db);
+    }
+
+    void approveCommand(const QString& filePath,
+                        const RemoteParams& params,
+                        const QSharedPointer<Database>& db,
+                        bool allowSshAgent)
+    {
+        if (params.usesDirectSsh() || params.name.isEmpty() || filePath.isEmpty()) {
             return;
         }
         const QString approval = approvalFor(params, db);
@@ -270,6 +310,11 @@ namespace RemoteSyncState
         }
         DatabaseRecord record = loadForDatabase(filePath);
         record.approvedCommands.insert(params.name, approval);
+        if (allowSshAgent) {
+            record.sshAgentApprovals.insert(params.name, approval);
+        } else {
+            record.sshAgentApprovals.remove(params.name);
+        }
         saveForDatabase(filePath, record);
     }
 
@@ -277,20 +322,30 @@ namespace RemoteSyncState
                                      const QSharedPointer<Database>& db,
                                      const RemoteParams& params,
                                      bool allowPrompt,
-                                     bool* canceled)
+                                     bool* canceled,
+                                     bool* allowSshAgent,
+                                     bool defaultAllowSshAgent)
     {
         if (canceled) {
             *canceled = false;
         }
-        if (params.useSftp) {
+        if (allowSshAgent) {
+            *allowSshAgent = false;
+        }
+        if (params.usesDirectSsh()) {
             return true;
         }
-        if (!db) {
+        // Keep a local refcount because a vault lock during the modal can destroy the caller's widget and its m_db
+        const QSharedPointer<Database> dbRef = db;
+        if (!dbRef) {
             return false;
         }
 
-        const DatabaseRecord record = loadForDatabase(db->filePath());
-        if (isCommandApproved(record, params, db)) {
+        const DatabaseRecord record = loadForDatabase(dbRef->filePath());
+        if (isCommandApproved(record, params, dbRef)) {
+            if (allowSshAgent) {
+                *allowSshAgent = isSshAgentAllowed(record, params, dbRef);
+            }
             return true;
         }
         if (!allowPrompt) {
@@ -317,19 +372,55 @@ namespace RemoteSyncState
                    "input(s) above.")
                 .arg(params.name.toHtmlEscaped(), commandLines.join(QStringLiteral("\n")));
 
-        const auto answer = MessageBox::warning(parent,
+        // Parent the prompt to the top-level window rather than a child settings dialog: a vault lock deletes
+        // tracked settings dialogs synchronously after rejecting open modals, which would free a stack QMessageBox.
+        const QPointer<QWidget> asking(parent);
+        QPointer<QWidget> promptParent(parent);
+        while (promptParent && promptParent->parentWidget()) {
+            promptParent = promptParent->parentWidget();
+        }
+
+        bool sshAgentChecked = false;
+#if !defined(Q_OS_WIN)
+        sshAgentChecked = defaultAllowSshAgent;
+        auto* sshAgentCheckBox =
+            new QCheckBox(syncTr("Allow this command to access the SSH agent (SSH_AUTH_SOCK) on this computer"));
+        sshAgentCheckBox->setObjectName(QStringLiteral("allowSshAgentCheckBox"));
+        sshAgentCheckBox->setChecked(sshAgentChecked);
+        sshAgentCheckBox->setToolTip(
+            syncTr("Needed only for custom ssh, scp, or rsync commands that authenticate through an SSH agent. "
+                   "Stored only on this computer and cleared if the command changes."));
+        QObject::connect(
+            sshAgentCheckBox, &QCheckBox::toggled, [&sshAgentChecked](bool checked) { sshAgentChecked = checked; });
+        // MessageBox takes ownership when it shows a QMessageBox, but not when MessageBox::setNextAnswer short-circuits
+        const auto cleanupCheckBox =
+            qScopeGuard([guard = QPointer<QCheckBox>(sshAgentCheckBox)] { delete guard.data(); });
+        const auto answer = MessageBox::warning(promptParent,
+                                                syncTr("Approve Remote Sync Command"),
+                                                prompt,
+                                                MessageBox::Yes | MessageBox::Cancel,
+                                                MessageBox::Cancel,
+                                                MessageBox::None,
+                                                sshAgentCheckBox);
+#else
+        Q_UNUSED(defaultAllowSshAgent);
+        const auto answer = MessageBox::warning(promptParent,
                                                 syncTr("Approve Remote Sync Command"),
                                                 prompt,
                                                 MessageBox::Yes | MessageBox::Cancel,
                                                 MessageBox::Cancel);
-        if (answer != MessageBox::Yes) {
+#endif
+        if ((parent && !asking) || answer != MessageBox::Yes) {
             if (canceled) {
                 *canceled = true;
             }
             return false;
         }
 
-        approveCommand(db->filePath(), params, db);
+        approveCommand(dbRef->filePath(), params, dbRef, sshAgentChecked);
+        if (allowSshAgent) {
+            *allowSshAgent = sshAgentChecked;
+        }
         return true;
     }
 

@@ -706,10 +706,11 @@ namespace ClassicBridge
             return result;
         }
 
-        if (!params->useSftp) {
+        bool forwardSshAgent = false;
+        if (!directSsh) {
             bool approvalCanceled = false;
             if (!RemoteSyncState::ensureCustomCommandApproved(
-                    parent, db, *params, !automatic.has_value(), &approvalCanceled)) {
+                    parent, db, *params, !automatic.has_value(), &approvalCanceled, &forwardSshAgent)) {
                 result.canceled = approvalCanceled;
                 result.problem = automatic ? SyncProblem::NeedsUser : SyncProblem::None;
                 result.errorMessage =
@@ -740,6 +741,7 @@ namespace ClassicBridge
             return true;
         };
         RemoteHandler remoteHandler(parent);
+        remoteHandler.setForwardSshAgent(forwardSshAgent);
 
         if (!directSsh && params->downloadCommand.isEmpty()) {
             if (localUnchanged()) {

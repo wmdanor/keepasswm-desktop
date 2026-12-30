@@ -21,6 +21,7 @@
 #include "gui/dbsettings/DatabaseSettingsWidget.h"
 
 #include <QListWidgetItem>
+#include <QMap>
 #include <QPointer>
 #include <QSet>
 
@@ -81,6 +82,8 @@ private:
     QString m_mainTarget;
     QString m_autoSyncApproval;
     QSet<QString> m_locallySavedCommands;
+    QMap<QString, QString> m_sshAgentApprovals;
+    QMap<QString, bool> m_pendingSshAgentChoice;
     // The name field holds the name of a saved target
     bool m_autoSyncFieldsKnown = false;
 };
