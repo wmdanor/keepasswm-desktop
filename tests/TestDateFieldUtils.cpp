@@ -186,17 +186,31 @@ void TestDateFieldUtils::testDateToYearMonthUpgrade()
     QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("Custom Field"), QStringLiteral("Custom Field"), {}, QStringLiteral("202905")));
 
-    // Genuine full-date fields stay Date
+    // Genuine full-date fields stay Date even if legacy value looks like MM/YY or YYYY-MM
     QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
         QStringLiteral("ID Expiration Date"), QStringLiteral("ID Expiration Date"), QStringLiteral("Identity"), {}));
     QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("ID Expiration Date"),
                                                           QStringLiteral("ID Expiration Date"),
                                                           QStringLiteral("Identity"),
                                                           QStringLiteral("2029-05-15")));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("ID Expiration Date"),
+                                                          QStringLiteral("ID Expiration Date"),
+                                                          QStringLiteral("Identity"),
+                                                          QStringLiteral("2029-05")));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("Date of Birth"),
+                                                          QStringLiteral("Date of Birth"),
+                                                          QStringLiteral("Identity"),
+                                                          QStringLiteral("05/99")));
     QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("Passport Expiration Date"),
                                                           QStringLiteral("Passport Expiration Date"),
                                                           QStringLiteral("Passport"),
                                                           {}));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Valid From"), QStringLiteral("Valid From"), QStringLiteral("Passport"), {}));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Valid Thru"), QStringLiteral("Valid Thru"), QStringLiteral("Lease"), {}));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Exp Date"), QStringLiteral("Exp Date"), QStringLiteral("Contract"), {}));
     QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("License Expiration"),
                                                           QStringLiteral("License Expiration"),
                                                           QStringLiteral("Driver License"),

@@ -1688,9 +1688,7 @@ namespace
                 if (effectiveType && *effectiveType == VaultSession::FieldType::Date) {
                     const QString fieldLabel = schemaFieldLabels.value(write.key);
                     if (DateFieldUtils::shouldUpgradeDateToYearMonth(
-                            write.key, fieldLabel, resolvedTemplateName, *write.value)
-                        || (DateFieldUtils::isYearMonthOnlyValue(existingRaw)
-                            && !DateFieldUtils::parseLegacyDate(*write.value).has_value())) {
+                            write.key, fieldLabel, resolvedTemplateName, existingRaw)) {
                         effectiveType = VaultSession::FieldType::YearMonth;
                     }
                 }
@@ -2581,9 +2579,10 @@ namespace
                 if (field.type == VaultSession::FieldType::YearMonth) {
                     const auto parsed = DateFieldUtils::parseLegacyYearMonth(field.defaultValue);
                     if (!parsed) {
-                        setError(error,
-                                 VaultSession::tr("Default value for \"%1\" must be a valid card expiry (YYYY-MM).")
-                                     .arg(field.label));
+                        setError(
+                            error,
+                            VaultSession::tr("Default value for \"%1\" must be a valid card expiry (YYYY-MM or MM/YY).")
+                                .arg(field.label));
                         return false;
                     }
                     field.defaultValue = DateFieldUtils::formatCanonicalYearMonth(*parsed);

@@ -250,22 +250,13 @@ namespace DateFieldUtils
                                       const QString& templateName,
                                       const QString& rawValue)
     {
-        // 1. If the current non-empty value strictly parses as a year-month (e.g. 202905, 2029-05,
-        //    05/29, 05/2029) and NOT a full calendar date, always resolve as YearMonth.
-        if (isYearMonthOnlyValue(rawValue)) {
-            return true;
-        }
-
-        // 2. Never discard a real day component from an existing full calendar date.
-        if (!rawValue.trimmed().isEmpty() && parseLegacyDate(rawValue).has_value()) {
-            return false;
-        }
-
-        // 3. Keep genuine full-date document / identity / personal fields as Date.
+        // 1. Keep genuine full-date document / identity / personal fields as Date, even if a
+        //    legacy value looks like MM/YY (e.g. Date of Birth = "05/99" must not become 2099).
         static const QSet<QString> nonCardTokens = {
-            QStringLiteral("id"),           QStringLiteral("passport"), QStringLiteral("license"),
-            QStringLiteral("licence"),      QStringLiteral("driver"),   QStringLiteral("birth"),
-            QStringLiteral("dob"),          QStringLiteral("warranty"), QStringLiteral("contract"),
+            QStringLiteral("id"),           QStringLiteral("identity"), QStringLiteral("passport"),
+            QStringLiteral("license"),      QStringLiteral("licence"),  QStringLiteral("driver"),
+            QStringLiteral("birth"),        QStringLiteral("dob"),      QStringLiteral("warranty"),
+            QStringLiteral("contract"),     QStringLiteral("lease"),    QStringLiteral("insurance"),
             QStringLiteral("subscription"), QStringLiteral("domain"),   QStringLiteral("certificate"),
             QStringLiteral("cert"),         QStringLiteral("ssl"),      QStringLiteral("document"),
             QStringLiteral("policy"),       QStringLiteral("visa"),     QStringLiteral("permit"),
@@ -283,6 +274,41 @@ namespace DateFieldUtils
             if (nonCardTokens.contains(tok)) {
                 return false;
             }
+        }
+
+        const QStringList templateTokens = tokenizeFieldName(templateName);
+        static const QSet<QString> cardTemplateTokens = {
+            QStringLiteral("card"),
+            QStringLiteral("cards"),
+            QStringLiteral("creditcard"),
+            QStringLiteral("debitcard"),
+            QStringLiteral("paymentcard"),
+            QStringLiteral("bankcard"),
+        };
+        bool isCardTemplate = false;
+        for (const auto& tok : templateTokens) {
+            if (cardTemplateTokens.contains(tok)) {
+                isCardTemplate = true;
+                break;
+            }
+        }
+        if (!isCardTemplate) {
+            for (const auto& tok : templateTokens) {
+                if (nonCardTokens.contains(tok)) {
+                    return false;
+                }
+            }
+        }
+
+        // 2. Never discard a real day component from an existing full calendar date.
+        if (!rawValue.trimmed().isEmpty() && parseLegacyDate(rawValue).has_value()) {
+            return false;
+        }
+
+        // 3. If the current non-empty value strictly parses as a year-month (e.g. 202905, 2029-05,
+        //    05/29, 05/2029) and NOT a full calendar date, resolve as YearMonth.
+        if (isYearMonthOnlyValue(rawValue)) {
+            return true;
         }
 
         const QString normKey = keyTokens.join(QLatin1Char('_'));
@@ -311,10 +337,8 @@ namespace DateFieldUtils
             return true;
         }
 
-        // 5. Explicitly card-specific expiry / valid-from field names regardless of template name.
+        // 5. Unambiguously card-specific expiry field names regardless of template name.
         static const QSet<QString> explicitCardDateNames = {
-            QStringLiteral("exp_date"),
-            QStringLiteral("expdate"),
             QStringLiteral("card_expiry"),
             QStringLiteral("card_expiry_date"),
             QStringLiteral("card_expiration"),
@@ -322,11 +346,6 @@ namespace DateFieldUtils
             QStringLiteral("cc_exp"),
             QStringLiteral("cc_expiry"),
             QStringLiteral("cc_expiration"),
-            QStringLiteral("valid_from"),
-            QStringLiteral("validfrom"),
-            QStringLiteral("valid_thru"),
-            QStringLiteral("validthru"),
-            QStringLiteral("valid_through"),
         };
         if (explicitCardDateNames.contains(normKey) || explicitCardDateNames.contains(normLabel)) {
             return true;
@@ -334,22 +353,6 @@ namespace DateFieldUtils
 
         // 6. Card-like template (e.g. "Credit card", "Debit Card", "Payment Card", "Bank Card")
         //    with a generic expiry/valid-from field name.
-        const QStringList templateTokens = tokenizeFieldName(templateName);
-        static const QSet<QString> cardTemplateTokens = {
-            QStringLiteral("card"),
-            QStringLiteral("cards"),
-            QStringLiteral("creditcard"),
-            QStringLiteral("debitcard"),
-            QStringLiteral("paymentcard"),
-            QStringLiteral("bankcard"),
-        };
-        bool isCardTemplate = false;
-        for (const auto& tok : templateTokens) {
-            if (cardTemplateTokens.contains(tok)) {
-                isCardTemplate = true;
-                break;
-            }
-        }
         if (isCardTemplate && (cardGenericDateNames.contains(normKey) || cardGenericDateNames.contains(normLabel))) {
             return true;
         }

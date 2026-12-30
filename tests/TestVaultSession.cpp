@@ -3746,6 +3746,46 @@ void TestVaultSession::testDateAndYearMonthTemplateSchemaAndValidation()
         {QStringLiteral("@exp_date"), QStringLiteral("@exp_date"), QStringLiteral("2030-06"), false});
     QVERIFY2(session.updateEntry(importedCardId, updateImportedCard, &error), qPrintable(error));
     QCOMPARE(session.fieldValue(importedCardId, QStringLiteral("@exp_date")), QStringLiteral("2030-06"));
+
+    // 7. Genuine Date fields (Date of Birth, ID Expiration Date) must NOT accept year-month strings
+    //    like "2029-05" or "05/99" on create or update (no silent Date -> YearMonth validation bypass).
+    VaultSession::EntryEdit badIdentityEdit;
+    badIdentityEdit.templateId = Tools::uuidToHex(matIdentityId).toUpper();
+    badIdentityEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Identity Bad Date"));
+    badIdentityEdit.customFields.append(
+        {std::nullopt, QStringLiteral("ID Expiration Date"), QStringLiteral("2029-05"), false});
+    QVERIFY(session.createEntry(rootId, badIdentityEdit, &error).isNull());
+    QVERIFY(!error.isEmpty());
+
+    VaultSession::EntryEdit validIdentityEdit;
+    validIdentityEdit.templateId = Tools::uuidToHex(matIdentityId).toUpper();
+    validIdentityEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Identity Good Date"));
+    validIdentityEdit.customFields.append(
+        {std::nullopt, QStringLiteral("Date of Birth"), QStringLiteral("1990-05-15"), false});
+    const QUuid identityId = session.createEntry(rootId, validIdentityEdit, &error);
+    QVERIFY2(!identityId.isNull(), qPrintable(error));
+
+    VaultSession::EntryEdit downgradeAttempt;
+    downgradeAttempt.customFields.append(
+        {QStringLiteral("Date of Birth"), QStringLiteral("Date of Birth"), QStringLiteral("05/99"), false});
+    QVERIFY(!session.updateEntry(identityId, downgradeAttempt, &error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(session.fieldValue(identityId, QStringLiteral("Date of Birth")), QStringLiteral("1990-05-15"));
+
+    // Legacy "05/99" already stored on Date of Birth must stay FieldType::Date (never silently become 05 / 2099)
+    auto* rawIdentity = session.legacyEntry(identityId);
+    QVERIFY(rawIdentity);
+    rawIdentity->attributes()->set(QStringLiteral("Date of Birth"), QStringLiteral("05/99"), false);
+    const auto idDetails = session.details(identityId);
+    bool foundDob = false;
+    for (const auto& f : idDetails.fields) {
+        if (f.key == QLatin1String("Date of Birth")) {
+            foundDob = true;
+            QCOMPARE(f.fieldType, VaultSession::FieldType::Date);
+            QCOMPARE(f.value, QStringLiteral("05/99"));
+        }
+    }
+    QVERIFY(foundDob);
 }
 
 #include "TestVaultSession.moc"

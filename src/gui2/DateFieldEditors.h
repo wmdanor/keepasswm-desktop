@@ -102,13 +102,9 @@ public:
 signals:
     void valueChanged();
 
-protected:
-    void changeEvent(QEvent* event) override;
-
 private:
     void syncControlsState();
     void activatePickerWithDefaultDate();
-    void applyCalendarTheme();
 
     QStackedWidget* m_inputStack = nullptr;
     QPushButton* m_setDateButton = nullptr;

@@ -353,6 +353,14 @@ namespace
                     const QString current = m_yearMonthPicker
                                                 ? m_yearMonthPicker->rawValue()
                                                 : (m_datePicker ? m_datePicker->rawValue() : m_plain->toPlainText());
+                    if (m_yearMonthPicker) {
+                        const QSignalBlocker blockYm(m_yearMonthPicker);
+                        m_yearMonthPicker->clearValue();
+                    }
+                    if (m_datePicker) {
+                        const QSignalBlocker blockDate(m_datePicker);
+                        m_datePicker->clearValue();
+                    }
                     if (current.contains(QLatin1Char('\n'))) {
                         m_multilineSecret = true;
                         m_plain->setPlainText(current);
@@ -381,10 +389,12 @@ namespace
                     m_multilineSecret = false;
                     m_multilineHeader->setVisible(false);
                     if (m_yearMonthPicker) {
+                        m_plain->clear();
                         const QSignalBlocker blockYm(m_yearMonthPicker);
                         m_yearMonthPicker->setRawValue(current);
                         m_values->setCurrentWidget(m_structuredPage);
                     } else if (m_datePicker) {
+                        m_plain->clear();
                         const QSignalBlocker blockDate(m_datePicker);
                         m_datePicker->setRawValue(current);
                         m_values->setCurrentWidget(m_structuredPage);

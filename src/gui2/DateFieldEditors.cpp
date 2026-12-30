@@ -21,17 +21,14 @@
 #include "gui2/FlowLayout.h"
 #include "gui2/ModernTheme.h"
 
-#include <QApplication>
 #include <QComboBox>
 #include <QDateEdit>
-#include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QStackedWidget>
-#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -527,22 +524,5 @@ void IsoDatePickerWidget::syncControlsState()
         } else {
             m_legacyNotice->setVisible(false);
         }
-    }
-}
-
-void IsoDatePickerWidget::changeEvent(QEvent* event)
-{
-    QWidget::changeEvent(event);
-    if (event
-        && (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange
-            || event->type() == QEvent::StyleChange)) {
-        QTimer::singleShot(0, this, &IsoDatePickerWidget::applyCalendarTheme);
-    }
-}
-
-void IsoDatePickerWidget::applyCalendarTheme()
-{
-    if (m_dateEdit) {
-        ModernTheme::styleCalendarWidget(m_dateEdit->calendarWidget(), ModernTheme::colors(QApplication::palette()));
     }
 }
