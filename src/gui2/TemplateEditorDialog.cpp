@@ -576,10 +576,10 @@ void TemplateEditorDialog::addFieldRow(const VaultSession::TemplateField& field,
                                static_cast<int>(VaultSession::FieldType::ProtectedMultiline));
         row.typeCombo->addItem(tr("URL"), static_cast<int>(VaultSession::FieldType::Url));
         row.typeCombo->addItem(tr("Date (YYYY-MM-DD)"), static_cast<int>(VaultSession::FieldType::Date));
-        row.typeCombo->addItem(tr("Card Expiry (MM/YY)"), static_cast<int>(VaultSession::FieldType::YearMonth));
+        row.typeCombo->addItem(tr("Card Expiry (MM / YYYY)"), static_cast<int>(VaultSession::FieldType::YearMonth));
         const int typeIdx = row.typeCombo->findData(static_cast<int>(field.type));
         row.typeCombo->setCurrentIndex(typeIdx >= 0 ? typeIdx : 0);
-        row.typeCombo->setMinimumWidth(172);
+        row.typeCombo->setMinimumWidth(188);
         topRow->addWidget(row.typeCombo);
     }
 

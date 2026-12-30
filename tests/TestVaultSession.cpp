@@ -3697,6 +3697,55 @@ void TestVaultSession::testDateAndYearMonthTemplateSchemaAndValidation()
         {QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QString(), false});
     QVERIFY2(session.updateEntry(cardEntryId, clearUpdate, &error), qPrintable(error));
     QCOMPARE(session.fieldValue(cardEntryId, QStringLiteral("Expiration Date")), QString());
+
+    // 6. Imported Credit card template with legacy _etm_type_@exp_date = Date & _etm_title_@exp_date
+    //    resolves @exp_date as YearMonth in entryDetails and canonicalizes YYYYMM/YYYY-MM edits on save.
+    VaultSession::TemplateDefinitionEdit importedCardTmpl;
+    importedCardTmpl.name = QStringLiteral("Imported Credit card");
+    importedCardTmpl.fields = {
+        {QStringLiteral("Number"), QStringLiteral("Number"), VaultSession::FieldType::Inline, false, true, 0, {}},
+        {QStringLiteral("CVV"), QStringLiteral("CVV"), VaultSession::FieldType::ProtectedInline, true, true, 1, {}},
+        {QStringLiteral("@exp_date"), QStringLiteral("Expiry Date"), VaultSession::FieldType::Date, false, true, 2, {}},
+    };
+    const QUuid importedTmplId = session.createTemplate(importedCardTmpl, &error);
+    QVERIFY2(!importedTmplId.isNull(), qPrintable(error));
+    const auto* importedTmplEntry = session.legacyEntry(importedTmplId);
+    QVERIFY(importedTmplEntry);
+    QCOMPARE(importedTmplEntry->attributes()->value(QStringLiteral("_etm_title_@exp_date")),
+             QStringLiteral("Expiry Date"));
+    QCOMPARE(importedTmplEntry->attributes()->value(QStringLiteral("_etm_type_@exp_date")), QStringLiteral("Date"));
+
+    VaultSession::EntryEdit importedCardEdit;
+    importedCardEdit.templateId = Tools::uuidToHex(importedTmplId).toUpper();
+    importedCardEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Imported Visa"));
+    importedCardEdit.customFields.append({std::nullopt, QStringLiteral("@exp_date"), QStringLiteral("202905"), false});
+    const QUuid importedCardId = session.createEntry(rootId, importedCardEdit, &error);
+    QVERIFY2(!importedCardId.isNull(), qPrintable(error));
+    QCOMPARE(session.fieldValue(importedCardId, QStringLiteral("@exp_date")), QStringLiteral("2029-05"));
+
+    // Also test existing raw 202905 already stored in KDBX on open
+    auto* rawImportedCard = session.legacyEntry(importedCardId);
+    QVERIFY(rawImportedCard);
+    rawImportedCard->attributes()->set(QStringLiteral("@exp_date"), QStringLiteral("202905"), false);
+    const auto importedDetails = session.details(importedCardId);
+    QVERIFY(!importedDetails.fields.isEmpty());
+    bool foundExpField = false;
+    for (const auto& f : importedDetails.fields) {
+        if (f.key == QLatin1String("@exp_date")) {
+            foundExpField = true;
+            QCOMPARE(f.label, QStringLiteral("Expiry Date"));
+            QCOMPARE(f.fieldType, VaultSession::FieldType::YearMonth);
+            QCOMPARE(f.value, QStringLiteral("202905"));
+        }
+    }
+    QVERIFY(foundExpField);
+
+    // Updating @exp_date to canonical YYYY-MM succeeds even though template stores _etm_type_@exp_date = Date
+    VaultSession::EntryEdit updateImportedCard;
+    updateImportedCard.customFields.append(
+        {QStringLiteral("@exp_date"), QStringLiteral("@exp_date"), QStringLiteral("2030-06"), false});
+    QVERIFY2(session.updateEntry(importedCardId, updateImportedCard, &error), qPrintable(error));
+    QCOMPARE(session.fieldValue(importedCardId, QStringLiteral("@exp_date")), QStringLiteral("2030-06"));
 }
 
 #include "TestVaultSession.moc"

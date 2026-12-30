@@ -1614,13 +1614,18 @@ namespace
 
         QSet<QString> dividerKeys;
         QHash<QString, VaultSession::FieldType> schemaFieldTypes;
+        QHash<QString, QString> schemaFieldLabels;
         for (const auto& sf : resolution.schema) {
             if (sf.type == VaultSession::FieldType::Divider) {
                 dividerKeys.insert(sf.key);
             } else {
                 schemaFieldTypes.insert(sf.key, sf.type);
+                schemaFieldLabels.insert(sf.key, sf.label);
             }
         }
+        const QString resolvedTemplateName =
+            resolution.existingDef ? resolution.existingDef->title()
+                                   : (resolution.builtInToCreate ? resolution.builtInToCreate->name : QString());
 
         QSet<QString> originalKeys;
         QSet<QString> finalKeys;
@@ -1678,8 +1683,19 @@ namespace
                     }
                 }
 
-                const bool preservesExistingRaw =
-                    field.originalKey && attributes && attributes->value(*field.originalKey) == *write.value;
+                const QString existingRaw =
+                    (field.originalKey && attributes) ? attributes->value(*field.originalKey) : QString();
+                if (effectiveType && *effectiveType == VaultSession::FieldType::Date) {
+                    const QString fieldLabel = schemaFieldLabels.value(write.key);
+                    if (DateFieldUtils::shouldUpgradeDateToYearMonth(
+                            write.key, fieldLabel, resolvedTemplateName, *write.value)
+                        || (DateFieldUtils::isYearMonthOnlyValue(existingRaw)
+                            && !DateFieldUtils::parseLegacyDate(*write.value).has_value())) {
+                        effectiveType = VaultSession::FieldType::YearMonth;
+                    }
+                }
+
+                const bool preservesExistingRaw = field.originalKey && attributes && existingRaw == *write.value;
                 if (effectiveType && !preservesExistingRaw) {
                     if (*effectiveType == VaultSession::FieldType::YearMonth) {
                         const auto parsed = DateFieldUtils::parseLegacyYearMonth(*write.value);
@@ -1920,8 +1936,21 @@ namespace
             }
             const auto value = attributes->value(key);
             const auto masked = isMasked(attributes, key);
-            const auto fieldType =
-                schemaField ? schemaField->type : parseFieldType(QString(), attributes->isProtected(key), key);
+            VaultSession::FieldType fieldType = VaultSession::FieldType::Inline;
+            if (schemaField) {
+                fieldType = schemaField->type;
+            } else {
+                const QString typeKey = TemplateType + key;
+                const QString typeStr =
+                    (!result.isTemplateDefinition && attributes->hasKey(typeKey) && !attributes->isProtected(typeKey))
+                        ? attributes->value(typeKey)
+                        : QString();
+                fieldType = parseFieldType(typeStr, attributes->isProtected(key), key);
+            }
+            if (!result.isTemplateDefinition && !masked && fieldType == VaultSession::FieldType::Date
+                && DateFieldUtils::shouldUpgradeDateToYearMonth(key, name, result.templateName, value)) {
+                fieldType = VaultSession::FieldType::YearMonth;
+            }
             const bool fromTemplate = !result.isTemplateDefinition && (schemaField != nullptr);
             const int templatePos = schemaField ? schemaField->position : -1;
             const bool customAttr = !EntryAttributes::isDefaultAttribute(key);
@@ -1948,6 +1977,11 @@ namespace
                     continue;
                 }
                 emittedCustomKeys.insert(sf.key);
+                auto fieldType = sf.type;
+                if (!sf.protectedValue && fieldType == VaultSession::FieldType::Date
+                    && DateFieldUtils::shouldUpgradeDateToYearMonth(sf.key, sf.label, result.templateName, {})) {
+                    fieldType = VaultSession::FieldType::YearMonth;
+                }
                 result.fields.append({sf.key,
                                       sf.label,
                                       QString(),
@@ -1956,7 +1990,7 @@ namespace
                                       true,
                                       false,
                                       true,
-                                      sf.type,
+                                      fieldType,
                                       sf.position,
                                       false});
             }

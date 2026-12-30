@@ -178,6 +178,8 @@ namespace
             form->addRow(m_protect);
 
             m_values = new QStackedWidget(this);
+            m_values->setMinimumWidth(0);
+            m_values->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
             // Page 0: Multiline / plain editor (also used when a multiline protected value is revealed)
             m_plainPage = new QWidget(m_values);
@@ -574,7 +576,7 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
     auto* body = new QHBoxLayout;
     auto* listFrame = new QFrame(this);
     listFrame->setObjectName(QStringLiteral("customFieldsListFrame"));
-    listFrame->setMinimumWidth(130);
+    listFrame->setMinimumWidth(110);
     listFrame->setMaximumWidth(230);
     auto* listFrameLayout = new QVBoxLayout(listFrame);
     listFrameLayout->setContentsMargins(4, 4, 4, 4);
@@ -596,6 +598,7 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
     setFocusProxy(m_fields);
     body->addWidget(listFrame, 2);
     m_forms = new QStackedWidget(this);
+    m_forms->setMinimumWidth(0);
     auto* empty =
         makeLabel(tr("Add a field to store another value on this entry."), m_forms, QStringLiteral("infoText"));
     empty->setAlignment(Qt::AlignTop);

@@ -27,6 +27,7 @@ private slots:
     void testCanonicalYearMonthValidationAndFormatting();
     void testLegacyYearMonthParsing();
     void testYearMonthDisplayAndExpiry();
+    void testDateToYearMonthUpgrade();
     void testCanonicalDateValidationAndFormatting();
     void testLegacyDateParsing();
     void testMonthChoiceLabels();
@@ -51,6 +52,7 @@ void TestDateFieldUtils::testCanonicalYearMonthValidationAndFormatting()
         QStringLiteral("2029-9"),
         QStringLiteral("29-09"),
         QStringLiteral("09/29"),
+        QStringLiteral("202905"),
         QStringLiteral("2029/09"),
         QStringLiteral("2029-09-01"),
         QStringLiteral(" 2029-09"),
@@ -85,6 +87,12 @@ void TestDateFieldUtils::testLegacyYearMonthParsing()
     expectParsed(QStringLiteral("2029-09"), 2029, 9);
     expectParsed(QStringLiteral(" 2029-09 "), 2029, 9);
     expectParsed(QStringLiteral("2029/09"), 2029, 9);
+    // 1Password / KDBX imported 6-digit YYYYMM format
+    expectParsed(QStringLiteral("202905"), 2029, 5);
+    expectParsed(QStringLiteral(" 202905 "), 2029, 5);
+    expectParsed(QStringLiteral("199912"), 1999, 12);
+    expectParsed(QStringLiteral("190001"), 1900, 1);
+    expectParsed(QStringLiteral("219912"), 2199, 12);
     expectParsed(QStringLiteral("09/29"), 2029, 9);
     expectParsed(QStringLiteral("01/00"), 2000, 1);
     expectParsed(QStringLiteral("12/99"), 2099, 12);
@@ -101,6 +109,12 @@ void TestDateFieldUtils::testLegacyYearMonthParsing()
         QStringLiteral("00/29"),
         QStringLiteral("13/29"),
         QStringLiteral("9/29"),
+        QStringLiteral("202900"),
+        QStringLiteral("202913"),
+        QStringLiteral("189905"),
+        QStringLiteral("220001"),
+        QStringLiteral("20295"),
+        QStringLiteral("2029051"),
         QStringLiteral("2026-02-30"), // invalid calendar day must NOT silently become 2026-02
         QStringLiteral("2025-02-29"), // non-leap year
         QStringLiteral("1899-12"),
@@ -121,6 +135,7 @@ void TestDateFieldUtils::testYearMonthDisplayAndExpiry()
 {
     QCOMPARE(DateFieldUtils::formatDisplayYearMonth({2029, 9}), QStringLiteral("09 / 2029"));
     QCOMPARE(DateFieldUtils::formatDisplayYearMonthFromRaw(QStringLiteral("2029-09")), QStringLiteral("09 / 2029"));
+    QCOMPARE(DateFieldUtils::formatDisplayYearMonthFromRaw(QStringLiteral("202905")), QStringLiteral("05 / 2029"));
     QCOMPARE(DateFieldUtils::formatDisplayYearMonthFromRaw(QStringLiteral("09/28")), QStringLiteral("09 / 2028"));
     QCOMPARE(DateFieldUtils::formatDisplayYearMonthFromRaw(QStringLiteral("End of decade")),
              QStringLiteral("End of decade"));
@@ -134,11 +149,65 @@ void TestDateFieldUtils::testYearMonthDisplayAndExpiry()
     QVERIFY(!DateFieldUtils::isYearMonthExpired({0, 0}, refToday));
 
     QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Expiration Date")));
+    QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("@exp_date")));
+    QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("cc_exp")));
     QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Valid Thru")));
     QVERIFY(DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Card Expiry")));
     QVERIFY(!DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Valid From")));
     QVERIFY(!DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Issue Date")));
     QVERIFY(!DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Start Date")));
+    QVERIFY(!DateFieldUtils::isExpiryFieldSemantic(QStringLiteral("Expected Date")));
+}
+
+void TestDateFieldUtils::testDateToYearMonthUpgrade()
+{
+    // Year-month-only value detection
+    QVERIFY(DateFieldUtils::isYearMonthOnlyValue(QStringLiteral("202905")));
+    QVERIFY(DateFieldUtils::isYearMonthOnlyValue(QStringLiteral("2029-05")));
+    QVERIFY(DateFieldUtils::isYearMonthOnlyValue(QStringLiteral("05/29")));
+    QVERIFY(DateFieldUtils::isYearMonthOnlyValue(QStringLiteral("05/2029")));
+    QVERIFY(DateFieldUtils::isYearMonthOnlyValue(QStringLiteral("05 / 2029")));
+    QVERIFY(!DateFieldUtils::isYearMonthOnlyValue(QStringLiteral("2029-05-15")));
+    QVERIFY(!DateFieldUtils::isYearMonthOnlyValue(QStringLiteral("2029/05/15")));
+    QVERIFY(!DateFieldUtils::isYearMonthOnlyValue(QStringLiteral("03/04/2026")));
+    QVERIFY(!DateFieldUtils::isYearMonthOnlyValue(QString()));
+
+    // Imported Credit Card fields with legacy _etm_type_* = Date upgrade to YearMonth
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("@exp_date"),
+                                                         QStringLiteral("@exp_date"),
+                                                         QStringLiteral("Credit card"),
+                                                         QStringLiteral("202905")));
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("@exp_date"), QStringLiteral("@exp_date"), QStringLiteral("Credit card"), {}));
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Expiration Date"), QStringLiteral("Expiration Date"), QStringLiteral("Credit Card"), {}));
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Valid From"), QStringLiteral("Valid From"), QStringLiteral("Credit card"), {}));
+    QVERIFY(DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Custom Field"), QStringLiteral("Custom Field"), {}, QStringLiteral("202905")));
+
+    // Genuine full-date fields stay Date
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("ID Expiration Date"), QStringLiteral("ID Expiration Date"), QStringLiteral("Identity"), {}));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("ID Expiration Date"),
+                                                          QStringLiteral("ID Expiration Date"),
+                                                          QStringLiteral("Identity"),
+                                                          QStringLiteral("2029-05-15")));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("Passport Expiration Date"),
+                                                          QStringLiteral("Passport Expiration Date"),
+                                                          QStringLiteral("Passport"),
+                                                          {}));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("License Expiration"),
+                                                          QStringLiteral("License Expiration"),
+                                                          QStringLiteral("Driver License"),
+                                                          {}));
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(
+        QStringLiteral("Date of Birth"), QStringLiteral("Date of Birth"), QStringLiteral("Identity"), {}));
+    // Existing full ISO date value on a Date field preserves its day component
+    QVERIFY(!DateFieldUtils::shouldUpgradeDateToYearMonth(QStringLiteral("Expiration Date"),
+                                                          QStringLiteral("Expiration Date"),
+                                                          QStringLiteral("Credit Card"),
+                                                          QStringLiteral("2029-05-15")));
 }
 
 void TestDateFieldUtils::testCanonicalDateValidationAndFormatting()

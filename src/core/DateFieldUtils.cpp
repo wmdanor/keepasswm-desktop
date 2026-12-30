@@ -19,6 +19,8 @@
 
 #include <QDateTime>
 #include <QLocale>
+#include <QSet>
+#include <QStringList>
 
 namespace DateFieldUtils
 {
@@ -57,6 +59,25 @@ namespace DateFieldUtils
         bool isYearInBounds(int year)
         {
             return year >= MinYear && year <= MaxYear;
+        }
+
+        QStringList tokenizeFieldName(const QString& text)
+        {
+            QStringList tokens;
+            QString current;
+            const QString trimmed = text.trimmed();
+            for (const QChar ch : trimmed) {
+                if (ch.isLetterOrNumber()) {
+                    current.append(ch.toLower());
+                } else if (!current.isEmpty()) {
+                    tokens.append(current);
+                    current.clear();
+                }
+            }
+            if (!current.isEmpty()) {
+                tokens.append(current);
+            }
+            return tokens;
         }
 
         std::optional<QDate> parseStrictIsoDateView(QStringView view)
@@ -140,7 +161,12 @@ namespace DateFieldUtils
             return makeValidatedYearMonth(view.sliced(0, 4), view.sliced(5, 2));
         }
 
-        // 2. Legacy card expiry "MM/YY" or "MM-YY" (00..99 -> 2000..2099)
+        // 2. Compact 6-digit "YYYYMM" (1Password / KDBX imported format, e.g. "202905")
+        if (view.size() == 6 && isAsciiDigits(view)) {
+            return makeValidatedYearMonth(view.sliced(0, 4), view.sliced(4, 2));
+        }
+
+        // 3. Legacy card expiry "MM/YY" or "MM-YY" (00..99 -> 2000..2099)
         if (view.size() == 5 && (view[2] == QLatin1Char('/') || view[2] == QLatin1Char('-'))) {
             const QStringView mm = view.sliced(0, 2);
             const QStringView yy = view.sliced(3, 2);
@@ -151,18 +177,18 @@ namespace DateFieldUtils
             return makeValidatedYearMonth(fullYear, mm);
         }
 
-        // 3. Legacy "MM/YYYY" or "MM-YYYY"
+        // 4. Legacy "MM/YYYY" or "MM-YYYY"
         if (view.size() == 7 && (view[2] == QLatin1Char('/') || view[2] == QLatin1Char('-'))) {
             return makeValidatedYearMonth(view.sliced(3, 4), view.sliced(0, 2));
         }
 
-        // 4. Display round-trip "MM / YYYY" (single spaces around '/')
+        // 5. Display round-trip "MM / YYYY" (single spaces around '/')
         if (view.size() == 9 && view[2] == QLatin1Char(' ') && view[3] == QLatin1Char('/')
             && view[4] == QLatin1Char(' ')) {
             return makeValidatedYearMonth(view.sliced(5, 4), view.sliced(0, 2));
         }
 
-        // 5. Strict ISO full date "YYYY-MM-DD" (only valid calendar dates accepted)
+        // 6. Strict ISO full date "YYYY-MM-DD" (only valid calendar dates accepted)
         if (const auto fullDate = parseStrictIsoDateView(view)) {
             return YearMonth{fullDate->year(), fullDate->month()};
         }
@@ -209,6 +235,126 @@ namespace DateFieldUtils
         }
 
         return std::nullopt;
+    }
+
+    bool isYearMonthOnlyValue(const QString& raw)
+    {
+        if (raw.trimmed().isEmpty()) {
+            return false;
+        }
+        return !parseLegacyDate(raw).has_value() && parseLegacyYearMonth(raw).has_value();
+    }
+
+    bool shouldUpgradeDateToYearMonth(const QString& key,
+                                      const QString& label,
+                                      const QString& templateName,
+                                      const QString& rawValue)
+    {
+        // 1. If the current non-empty value strictly parses as a year-month (e.g. 202905, 2029-05,
+        //    05/29, 05/2029) and NOT a full calendar date, always resolve as YearMonth.
+        if (isYearMonthOnlyValue(rawValue)) {
+            return true;
+        }
+
+        // 2. Never discard a real day component from an existing full calendar date.
+        if (!rawValue.trimmed().isEmpty() && parseLegacyDate(rawValue).has_value()) {
+            return false;
+        }
+
+        // 3. Keep genuine full-date document / identity / personal fields as Date.
+        static const QSet<QString> nonCardTokens = {
+            QStringLiteral("id"),           QStringLiteral("passport"), QStringLiteral("license"),
+            QStringLiteral("licence"),      QStringLiteral("driver"),   QStringLiteral("birth"),
+            QStringLiteral("dob"),          QStringLiteral("warranty"), QStringLiteral("contract"),
+            QStringLiteral("subscription"), QStringLiteral("domain"),   QStringLiteral("certificate"),
+            QStringLiteral("cert"),         QStringLiteral("ssl"),      QStringLiteral("document"),
+            QStringLiteral("policy"),       QStringLiteral("visa"),     QStringLiteral("permit"),
+            QStringLiteral("membership"),   QStringLiteral("national"), QStringLiteral("tax"),
+        };
+
+        const QStringList keyTokens = tokenizeFieldName(key);
+        const QStringList labelTokens = tokenizeFieldName(label);
+        for (const auto& tok : keyTokens) {
+            if (nonCardTokens.contains(tok)) {
+                return false;
+            }
+        }
+        for (const auto& tok : labelTokens) {
+            if (nonCardTokens.contains(tok)) {
+                return false;
+            }
+        }
+
+        const QString normKey = keyTokens.join(QLatin1Char('_'));
+        const QString normLabel = labelTokens.join(QLatin1Char('_'));
+
+        // 4. Imported 1Password/KPEntryTemplates '@' card date keys (e.g. "@exp_date").
+        static const QSet<QString> cardGenericDateNames = {
+            QStringLiteral("exp"),
+            QStringLiteral("exp_date"),
+            QStringLiteral("expdate"),
+            QStringLiteral("expires"),
+            QStringLiteral("expiry"),
+            QStringLiteral("expiry_date"),
+            QStringLiteral("expiration"),
+            QStringLiteral("expiration_date"),
+            QStringLiteral("valid_from"),
+            QStringLiteral("validfrom"),
+            QStringLiteral("valid_thru"),
+            QStringLiteral("validthru"),
+            QStringLiteral("valid_through"),
+            QStringLiteral("valid_until"),
+            QStringLiteral("valid_to"),
+            QStringLiteral("start_date"),
+        };
+        if (key.trimmed().startsWith(QLatin1Char('@')) && cardGenericDateNames.contains(normKey)) {
+            return true;
+        }
+
+        // 5. Explicitly card-specific expiry / valid-from field names regardless of template name.
+        static const QSet<QString> explicitCardDateNames = {
+            QStringLiteral("exp_date"),
+            QStringLiteral("expdate"),
+            QStringLiteral("card_expiry"),
+            QStringLiteral("card_expiry_date"),
+            QStringLiteral("card_expiration"),
+            QStringLiteral("card_expiration_date"),
+            QStringLiteral("cc_exp"),
+            QStringLiteral("cc_expiry"),
+            QStringLiteral("cc_expiration"),
+            QStringLiteral("valid_from"),
+            QStringLiteral("validfrom"),
+            QStringLiteral("valid_thru"),
+            QStringLiteral("validthru"),
+            QStringLiteral("valid_through"),
+        };
+        if (explicitCardDateNames.contains(normKey) || explicitCardDateNames.contains(normLabel)) {
+            return true;
+        }
+
+        // 6. Card-like template (e.g. "Credit card", "Debit Card", "Payment Card", "Bank Card")
+        //    with a generic expiry/valid-from field name.
+        const QStringList templateTokens = tokenizeFieldName(templateName);
+        static const QSet<QString> cardTemplateTokens = {
+            QStringLiteral("card"),
+            QStringLiteral("cards"),
+            QStringLiteral("creditcard"),
+            QStringLiteral("debitcard"),
+            QStringLiteral("paymentcard"),
+            QStringLiteral("bankcard"),
+        };
+        bool isCardTemplate = false;
+        for (const auto& tok : templateTokens) {
+            if (cardTemplateTokens.contains(tok)) {
+                isCardTemplate = true;
+                break;
+            }
+        }
+        if (isCardTemplate && (cardGenericDateNames.contains(normKey) || cardGenericDateNames.contains(normLabel))) {
+            return true;
+        }
+
+        return false;
     }
 
     QString formatDisplayYearMonth(const YearMonth& ym)
@@ -262,11 +408,18 @@ namespace DateFieldUtils
             return false;
         }
         const auto isExpiryLike = [](const QString& text) {
-            return text.contains(QLatin1String("expir"), Qt::CaseInsensitive)
-                   || text.contains(QLatin1String("valid thru"), Qt::CaseInsensitive)
-                   || text.contains(QLatin1String("valid through"), Qt::CaseInsensitive)
-                   || text.contains(QLatin1String("valid until"), Qt::CaseInsensitive)
-                   || text.contains(QLatin1String("valid to"), Qt::CaseInsensitive);
+            if (text.contains(QLatin1String("expir"), Qt::CaseInsensitive)
+                || text.contains(QLatin1String("valid thru"), Qt::CaseInsensitive)
+                || text.contains(QLatin1String("valid through"), Qt::CaseInsensitive)
+                || text.contains(QLatin1String("valid until"), Qt::CaseInsensitive)
+                || text.contains(QLatin1String("valid to"), Qt::CaseInsensitive)) {
+                return true;
+            }
+            const QStringList tokens = tokenizeFieldName(text);
+            const QString norm = tokens.join(QLatin1Char('_'));
+            return norm == QLatin1String("exp_date") || norm == QLatin1String("expdate")
+                   || norm == QLatin1String("cc_exp") || norm == QLatin1String("valid_thru")
+                   || norm == QLatin1String("validthru") || tokens.contains(QStringLiteral("exp"));
         };
         return isExpiryLike(key) || isExpiryLike(label);
     }

@@ -17,7 +17,11 @@
 
 #include "ModernTheme.h"
 
+#include <QAbstractItemView>
 #include <QAction>
+#include <QApplication>
+#include <QCalendarWidget>
+#include <QDateTimeEdit>
 #include <QEvent>
 #include <QFontMetrics>
 #include <QGuiApplication>
@@ -33,7 +37,10 @@
 #include <QScreen>
 #include <QStyle>
 #include <QStyleOptionButton>
+#include <QTextCharFormat>
 #include <QTextDocument>
+#include <QTimer>
+#include <QToolButton>
 #include <QWidgetAction>
 
 #include <algorithm>
@@ -240,6 +247,224 @@ namespace
         QPointer<QMenu> m_subMenu;
         QPointer<QMenu> m_parentMenu;
         bool m_adjusting = false;
+    };
+
+    QString buildCalendarStylesheet(const ModernColors& c)
+    {
+        ensureModernResources();
+        const QString chevronDown = c.dark ? QStringLiteral(":/modern/icons/chevron-down-dark.svg")
+                                           : QStringLiteral(":/modern/icons/chevron-down-light.svg");
+        const QString chevronUp = c.dark ? QStringLiteral(":/modern/icons/chevron-up-dark.svg")
+                                         : QStringLiteral(":/modern/icons/chevron-up-light.svg");
+
+        return QStringLiteral(R"(
+            QCalendarWidget {
+                background-color: %1;
+                border: 1px solid %2;
+                border-radius: 0px;
+            }
+            QCalendarWidget QWidget#qt_calendar_navigationbar {
+                background-color: %1;
+                border-bottom: 1px solid %3;
+                border-radius: 0px;
+                padding: 4px 6px;
+            }
+            QCalendarWidget QToolButton {
+                color: %4;
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 6px;
+                padding: 4px 8px;
+                font-weight: 600;
+            }
+            QCalendarWidget QToolButton#qt_calendar_monthbutton {
+                padding-right: 20px;
+            }
+            QCalendarWidget QToolButton#qt_calendar_monthbutton::menu-indicator {
+                image: url(%11);
+                subcontrol-origin: padding;
+                subcontrol-position: right center;
+                width: 10px;
+                height: 10px;
+                right: 5px;
+            }
+            QCalendarWidget QToolButton#qt_calendar_prevmonth,
+            QCalendarWidget QToolButton#qt_calendar_nextmonth {
+                padding: 4px;
+                min-width: 24px;
+                min-height: 24px;
+            }
+            QCalendarWidget QToolButton:hover {
+                background-color: %5;
+                border: 1px solid %2;
+            }
+            QCalendarWidget QToolButton:pressed,
+            QCalendarWidget QToolButton:open {
+                background-color: %6;
+                border: 1px solid %2;
+            }
+            QCalendarWidget QSpinBox {
+                background-color: %7;
+                color: %4;
+                border: 1px solid %2;
+                border-radius: 6px;
+                padding: 2px 22px 2px 6px;
+                selection-background-color: %8;
+                selection-color: %9;
+            }
+            QCalendarWidget QSpinBox::up-button {
+                subcontrol-origin: border;
+                subcontrol-position: top right;
+                width: 18px;
+                border: none;
+                border-left: 1px solid %3;
+                border-top-right-radius: 5px;
+                background: transparent;
+            }
+            QCalendarWidget QSpinBox::down-button {
+                subcontrol-origin: border;
+                subcontrol-position: bottom right;
+                width: 18px;
+                border: none;
+                border-left: 1px solid %3;
+                border-bottom-right-radius: 5px;
+                background: transparent;
+            }
+            QCalendarWidget QSpinBox::up-button:hover,
+            QCalendarWidget QSpinBox::down-button:hover {
+                background-color: %5;
+            }
+            QCalendarWidget QSpinBox::up-arrow {
+                image: url(%12);
+                width: 9px;
+                height: 9px;
+            }
+            QCalendarWidget QSpinBox::down-arrow {
+                image: url(%11);
+                width: 9px;
+                height: 9px;
+            }
+            QCalendarWidget QMenu {
+                background-color: %1;
+                color: %4;
+                border: 1px solid %2;
+                border-radius: 8px;
+                padding: 4px;
+            }
+            QCalendarWidget QMenu::item {
+                padding: 5px 14px;
+                border-radius: 5px;
+                background: transparent;
+            }
+            QCalendarWidget QMenu::item:selected {
+                background-color: %5;
+                color: %4;
+            }
+            QCalendarWidget QAbstractItemView#qt_calendar_calendarview:enabled {
+                background-color: %7;
+                alternate-background-color: %1;
+                color: %4;
+                selection-background-color: %8;
+                selection-color: %9;
+                outline: 0;
+                border: none;
+                gridline-color: transparent;
+            }
+            QCalendarWidget QAbstractItemView#qt_calendar_calendarview:disabled {
+                color: %10;
+            }
+        )")
+            .arg(c.cardBg.name(),
+                 c.cardBorder.name(),
+                 c.divider.name(),
+                 c.primaryText.name(),
+                 c.hoverBg.name(),
+                 c.pillBg.name(),
+                 c.paneBg.name(),
+                 c.accent.name(),
+                 c.accentText.name(),
+                 c.infoText.name(),
+                 chevronDown,
+                 chevronUp);
+    }
+
+    class CalendarThemeWatcher final : public QObject
+    {
+    public:
+        explicit CalendarThemeWatcher(QDateTimeEdit* edit)
+            : QObject(edit)
+            , m_edit(edit)
+        {
+            setObjectName(QStringLiteral("modernCalendarThemeWatcher"));
+            if (edit) {
+                edit->installEventFilter(this);
+                attachCalendar();
+            }
+        }
+
+        void refresh()
+        {
+            m_refreshScheduled = false;
+            if (!m_edit || m_refreshing) {
+                return;
+            }
+            QScopedValueRollback<bool> guard(m_refreshing, true);
+            attachCalendar();
+            if (m_calendar) {
+                ModernTheme::styleCalendarWidget(m_calendar, ModernTheme::colors(QApplication::palette()));
+            }
+        }
+
+        void scheduleRefresh()
+        {
+            if (m_refreshScheduled || !m_edit) {
+                return;
+            }
+            m_refreshScheduled = true;
+            QTimer::singleShot(0, this, &CalendarThemeWatcher::refresh);
+        }
+
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (!event) {
+                return QObject::eventFilter(watched, event);
+            }
+            const auto type = event->type();
+            if (watched == m_edit
+                && (type == QEvent::PaletteChange || type == QEvent::ApplicationPaletteChange
+                    || type == QEvent::StyleChange)) {
+                scheduleRefresh();
+            } else if (watched == m_calendar) {
+                if (type == QEvent::Show) {
+                    refresh();
+                } else if (type == QEvent::PaletteChange || type == QEvent::ApplicationPaletteChange) {
+                    scheduleRefresh();
+                }
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        void attachCalendar()
+        {
+            if (!m_edit || !m_edit->calendarPopup()) {
+                return;
+            }
+            QCalendarWidget* cal = m_edit->calendarWidget();
+            if (cal && cal != m_calendar) {
+                if (m_calendar) {
+                    m_calendar->removeEventFilter(this);
+                }
+                m_calendar = cal;
+                m_calendar->installEventFilter(this);
+            }
+        }
+
+        QPointer<QDateTimeEdit> m_edit;
+        QPointer<QCalendarWidget> m_calendar;
+        bool m_refreshing = false;
+        bool m_refreshScheduled = false;
     };
 } // namespace
 
@@ -1183,57 +1408,6 @@ namespace ModernTheme
                 width: 10px;
                 height: 10px;
             }
-            QCalendarWidget {
-                background: %11;
-                border: 1px solid %4;
-                border-radius: 6px;
-            }
-            QCalendarWidget QWidget {
-                alternate-background-color: %6;
-                background: %11;
-                color: %3;
-            }
-            QCalendarWidget QWidget#qt_calendar_navigationbar {
-                background: %11;
-                border-bottom: 1px solid %4;
-                padding: 2px;
-            }
-            QCalendarWidget QAbstractItemView:enabled {
-                background: %6;
-                color: %3;
-                selection-background-color: %7;
-                selection-color: %10;
-                outline: 0;
-            }
-            QCalendarWidget QAbstractItemView:disabled {
-                color: %9;
-            }
-            QCalendarWidget QToolButton {
-                color: %3;
-                background: transparent;
-                border: 1px solid transparent;
-                border-radius: 6px;
-                padding: 4px 6px;
-            }
-            QCalendarWidget QToolButton:hover {
-                background: %8;
-            }
-            QCalendarWidget QMenu {
-                background: %11;
-                color: %3;
-                border: 1px solid %4;
-            }
-            QCalendarWidget QMenu::item:selected {
-                background: %7;
-                color: %10;
-            }
-            QCalendarWidget QSpinBox {
-                background: %6;
-                color: %3;
-                border: 1px solid %4;
-                border-radius: 6px;
-                padding: 2px 6px;
-            }
             QSpinBox {
                 padding: 4px 22px 4px 8px;
             }
@@ -2109,7 +2283,102 @@ namespace ModernTheme
                                             c.dangerText.name());
 
         return baseCss + menuCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss + syncCss
-               + templateCss + updateCss + dateFieldsCss;
+               + templateCss + updateCss + dateFieldsCss + buildCalendarStylesheet(c);
+    }
+
+    void styleCalendarWidget(QCalendarWidget* calendar, const ModernColors& c)
+    {
+        if (!calendar) {
+            return;
+        }
+        ensureModernResources();
+
+        calendar->setVerticalHeaderFormat(QCalendarWidget::NoVerticalHeader);
+        calendar->setGridVisible(false);
+
+        QTextCharFormat headerFmt;
+        headerFmt.setForeground(c.labelText);
+        headerFmt.setBackground(c.cardBg);
+        headerFmt.setFontWeight(QFont::DemiBold);
+        calendar->setHeaderTextFormat(headerFmt);
+
+        QTextCharFormat weekdayFmt;
+        weekdayFmt.setForeground(c.primaryText);
+        weekdayFmt.setBackground(c.paneBg);
+        for (const Qt::DayOfWeek day : {Qt::Monday, Qt::Tuesday, Qt::Wednesday, Qt::Thursday, Qt::Friday}) {
+            calendar->setWeekdayTextFormat(day, weekdayFmt);
+        }
+
+        // Override Qt's hardcoded red/orange weekend formatting with cohesive muted labelText
+        QTextCharFormat weekendFmt;
+        weekendFmt.setForeground(c.labelText);
+        weekendFmt.setBackground(c.paneBg);
+        calendar->setWeekdayTextFormat(Qt::Saturday, weekendFmt);
+        calendar->setWeekdayTextFormat(Qt::Sunday, weekendFmt);
+
+        QPalette pal = calendar->palette();
+        pal.setColor(QPalette::Window, c.cardBg);
+        pal.setColor(QPalette::Base, c.paneBg);
+        pal.setColor(QPalette::AlternateBase, c.cardBg);
+        pal.setColor(QPalette::Button, c.cardBg);
+        pal.setColor(QPalette::WindowText, c.primaryText);
+        pal.setColor(QPalette::Text, c.primaryText);
+        pal.setColor(QPalette::ButtonText, c.primaryText);
+        pal.setColor(QPalette::Disabled, QPalette::Text, c.infoText);
+        pal.setColor(QPalette::Disabled, QPalette::WindowText, c.infoText);
+        pal.setColor(QPalette::Active, QPalette::Highlight, c.accent);
+        pal.setColor(QPalette::Active, QPalette::HighlightedText, c.accentText);
+        pal.setColor(QPalette::Inactive, QPalette::Highlight, c.accent);
+        pal.setColor(QPalette::Inactive, QPalette::HighlightedText, c.accentText);
+        calendar->setPalette(pal);
+
+        if (auto* navBar = calendar->findChild<QWidget*>(QStringLiteral("qt_calendar_navigationbar"))) {
+            navBar->setAutoFillBackground(true);
+            navBar->setPalette(pal);
+        }
+        if (auto* view = calendar->findChild<QAbstractItemView*>(QStringLiteral("qt_calendar_calendarview"))) {
+            view->setPalette(pal);
+        }
+
+        const QString chevronLeft = c.dark ? QStringLiteral(":/modern/icons/chevron-left-dark.svg")
+                                           : QStringLiteral(":/modern/icons/chevron-left-light.svg");
+        const QString chevronRight = c.dark ? QStringLiteral(":/modern/icons/chevron-right-dark.svg")
+                                            : QStringLiteral(":/modern/icons/chevron-right-light.svg");
+        if (auto* prevBtn = calendar->findChild<QToolButton*>(QStringLiteral("qt_calendar_prevmonth"))) {
+            prevBtn->setIcon(QIcon(chevronLeft));
+            prevBtn->setIconSize(QSize(12, 12));
+        }
+        if (auto* nextBtn = calendar->findChild<QToolButton*>(QStringLiteral("qt_calendar_nextmonth"))) {
+            nextBtn->setIcon(QIcon(chevronRight));
+            nextBtn->setIconSize(QSize(12, 12));
+        }
+
+        QWidget* target =
+            (calendar->parentWidget() && calendar->parentWidget()->isWindow()) ? calendar->parentWidget() : calendar;
+        const QString css = (target != calendar) ? QStringLiteral("QWidget { background-color: %1; }\n"
+                                                                  "QCalendarWidget { border: 1px solid %2; }\n")
+                                                           .arg(c.cardBg.name(), c.cardBorder.name())
+                                                       + buildCalendarStylesheet(c)
+                                                 : buildCalendarStylesheet(c);
+        if (target->styleSheet() != css) {
+            target->setStyleSheet(css);
+        }
+        if (target != calendar && !calendar->styleSheet().isEmpty()) {
+            calendar->setStyleSheet({});
+        }
+    }
+
+    void configureDateEditCalendar(QDateTimeEdit* dateEdit)
+    {
+        if (!dateEdit || !dateEdit->calendarPopup()) {
+            return;
+        }
+        auto* watcher = dateEdit->findChild<CalendarThemeWatcher*>(QStringLiteral("modernCalendarThemeWatcher"),
+                                                                   Qt::FindDirectChildrenOnly);
+        if (!watcher) {
+            watcher = new CalendarThemeWatcher(dateEdit);
+        }
+        watcher->refresh();
     }
 } // namespace ModernTheme
 

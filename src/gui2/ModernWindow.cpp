@@ -10525,6 +10525,7 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     expiryEdit->setObjectName(QStringLiteral("groupExpiryEdit"));
     expiryEdit->setCalendarPopup(true);
     expiryEdit->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
+    ModernTheme::configureDateEditCalendar(expiryEdit);
     expiryEdit->setEnabled(group.expires);
     connect(expireCheck, &QCheckBox::toggled, expiryEdit, &QWidget::setEnabled);
     expireRow->addWidget(expireCheck);

@@ -413,12 +413,14 @@ void EntryEditorWidget::initUi(const QString& heading,
     }
     auto* panel = new QWidget(m_scroll);
     panel->setObjectName(QStringLiteral("entryDetails"));
+    panel->setMinimumWidth(0);
     auto* body = new QVBoxLayout(panel);
     body->setContentsMargins(4, 4, 2, 12);
     body->setSpacing(12);
 
     auto* fieldsCard = new QFrame(panel);
     fieldsCard->setObjectName(QStringLiteral("fieldCard"));
+    fieldsCard->setMinimumWidth(0);
     auto* fieldsCardLayout = new QVBoxLayout(fieldsCard);
     fieldsCardLayout->setContentsMargins(14, 12, 14, 12);
     fieldsCardLayout->setSpacing(10);
@@ -441,7 +443,8 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_groupCombo = new QComboBox(topFormHost);
     m_groupCombo->setObjectName(QStringLiteral("editorGroupCombo"));
     m_groupCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    m_groupCombo->setMinimumContentsLength(12);
+    m_groupCombo->setMinimumContentsLength(10);
+    m_groupCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QHash<QUuid, QString> pathById;
     for (const auto& group : groups) {
         if (group.isRecycleBin || group.isRecycled) {
@@ -470,7 +473,8 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_templateCombo = new QComboBox(topFormHost);
     m_templateCombo->setObjectName(QStringLiteral("editorTemplateCombo"));
     m_templateCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    m_templateCombo->setMinimumContentsLength(12);
+    m_templateCombo->setMinimumContentsLength(10);
+    m_templateCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_templateCombo->addItem(tr("Login (Default)"), QString());
     for (const auto& tmpl : m_templates) {
         m_templateCombo->addItem(tmpl.name, tmpl.id);
@@ -499,8 +503,9 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_templateFieldsLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     fieldsCardLayout->addWidget(m_templateFieldsHost);
 
-    m_showLoginFields = new QCheckBox(tr("Show login fields (Username, Password, URL, TOTP)"), fieldsCard);
+    m_showLoginFields = new QCheckBox(tr("Show login fields"), fieldsCard);
     m_showLoginFields->setObjectName(QStringLiteral("editorShowLoginFields"));
+    m_showLoginFields->setToolTip(tr("Show Username, Password, URL, and one-time password fields"));
     fieldsCardLayout->addWidget(m_showLoginFields);
 
     m_loginContainer = new QWidget(fieldsCard);
@@ -698,7 +703,10 @@ void EntryEditorWidget::initUi(const QString& heading,
                                         : Clock::currentDateTime().date().addDays(90);
     m_expiryDateTime->setDate(
         std::clamp(initialExpiryDate, QDate(DateFieldUtils::MinYear, 1, 1), QDate(DateFieldUtils::MaxYear, 12, 31)));
+    m_expiryDateTime->setMinimumWidth(115);
+    m_expiryDateTime->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_expiryDateTime->setEnabled(initialExpires);
+    ModernTheme::configureDateEditCalendar(m_expiryDateTime);
 
     expiryDateRow->addWidget(m_expiresCheck);
     expiryDateRow->addWidget(m_expiryDateTime, 1);
@@ -1346,7 +1354,8 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
         auto* controls = new QHBoxLayout;
         m_password = new QLineEdit(container);
         m_password->setObjectName(QStringLiteral("editorPassword"));
-        m_password->setMinimumWidth(80);
+        m_password->setMinimumWidth(60);
+        m_password->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         m_password->setEchoMode(QLineEdit::Password);
         m_password->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
         m_password->setPlaceholderText(tr("Enter password"));
@@ -1579,8 +1588,10 @@ void EntryEditorWidget::rebuildTemplateFields()
     }
 
     QList<VaultSession::TemplateField> schema;
+    QString activeTemplateName;
     if (const auto* active = findTemplateById(m_templates, m_selectedTemplateId)) {
         schema = active->fields;
+        activeTemplateName = active->name;
     } else if (!m_isNew && !m_templateChanged && !m_initialTemplateFields.isEmpty()) {
         auto existingList = m_initialTemplateFields.values();
         std::sort(
@@ -1644,6 +1655,12 @@ void EntryEditorWidget::rebuildTemplateFields()
                                  || (sf.type == VaultSession::FieldType::ProtectedInline
                                      || sf.type == VaultSession::FieldType::ProtectedMultiline);
         row.isProtected = isProtected;
+        auto effectiveType = sf.type;
+        if (!isProtected && effectiveType == VaultSession::FieldType::Date
+            && DateFieldUtils::shouldUpgradeDateToYearMonth(sf.key, sf.label, activeTemplateName, initialValue)) {
+            effectiveType = VaultSession::FieldType::YearMonth;
+        }
+        row.type = effectiveType;
         const QString fieldKey = sf.key;
 
         if (isProtected) {
@@ -1709,7 +1726,8 @@ void EntryEditorWidget::rebuildTemplateFields()
                 controls->setSpacing(6);
                 row.line = new QLineEdit(m_templateFieldsHost);
                 row.line->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
-                row.line->setMinimumWidth(80);
+                row.line->setMinimumWidth(60);
+                row.line->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
                 row.line->setEchoMode(QLineEdit::Password);
                 row.line->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
                 row.line->setPlaceholderText(tr("Enter value"));
@@ -1741,7 +1759,7 @@ void EntryEditorWidget::rebuildTemplateFields()
                 m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
                                                controls);
             }
-        } else if (sf.type == VaultSession::FieldType::YearMonth) {
+        } else if (effectiveType == VaultSession::FieldType::YearMonth) {
             row.yearMonthPicker = new YearMonthPickerWidget(m_templateFieldsHost);
             row.yearMonthPicker->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
             row.yearMonthPicker->setFieldAccessibleName(sf.label);
@@ -1752,7 +1770,7 @@ void EntryEditorWidget::rebuildTemplateFields()
                 m_editedTemplateKeys.insert(fieldKey);
                 markDirty();
             });
-        } else if (sf.type == VaultSession::FieldType::Date) {
+        } else if (effectiveType == VaultSession::FieldType::Date) {
             row.datePicker = new IsoDatePickerWidget(m_templateFieldsHost);
             row.datePicker->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
             row.datePicker->setFieldAccessibleName(sf.label);
@@ -1763,7 +1781,7 @@ void EntryEditorWidget::rebuildTemplateFields()
                 m_editedTemplateKeys.insert(fieldKey);
                 markDirty();
             });
-        } else if (sf.type == VaultSession::FieldType::Multiline || initialValue.contains(QLatin1Char('\n'))) {
+        } else if (effectiveType == VaultSession::FieldType::Multiline || initialValue.contains(QLatin1Char('\n'))) {
             row.text = new QPlainTextEdit(m_templateFieldsHost);
             row.text->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
             row.text->setPlainText(initialValue);
@@ -1850,7 +1868,8 @@ void EntryEditorWidget::updateLoginFieldsVisibility()
     if (isSshKey) {
         // Keep Passphrase accessible on SSH Key entries while tucking Username/URL/TOTP behind the toggle unless
         // populated.
-        m_showLoginFields->setText(tr("Show extra login fields (Username, URL, TOTP)"));
+        m_showLoginFields->setText(tr("Show extra login fields"));
+        m_showLoginFields->setToolTip(tr("Show Username, URL, and one-time password fields"));
         m_loginContainer->setVisible(true);
         const bool showExtras = hasExtraLoginValues || m_showLoginFields->isChecked();
         m_showLoginFields->setVisible(!hasExtraLoginValues);
@@ -1858,7 +1877,8 @@ void EntryEditorWidget::updateLoginFieldsVisibility()
         return;
     }
 
-    m_showLoginFields->setText(tr("Show login fields (Username, Password, URL, TOTP)"));
+    m_showLoginFields->setText(tr("Show login fields"));
+    m_showLoginFields->setToolTip(tr("Show Username, Password, URL, and one-time password fields"));
     setLoginExtrasVisible(true);
     if (templateHasLogin || hasEnteredLogin) {
         m_showLoginFields->setVisible(false);

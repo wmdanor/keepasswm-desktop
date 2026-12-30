@@ -63,13 +63,28 @@ namespace DateFieldUtils
     QString formatCanonicalDate(const QDate& date);
 
     // Non-destructive legacy parsing on open:
-    // - YearMonth accepts: YYYY-MM, YYYY/MM, MM/YY (00..99 -> 2000..2099), MM-YY,
-    //   MM/YYYY, MM-YYYY, MM / YYYY, and valid calendar YYYY-MM-DD (extracts year + month).
+    // - YearMonth accepts: YYYY-MM, YYYY/MM, 6-digit YYYYMM (1Password/KDBX, e.g. 202905),
+    //   MM/YY (00..99 -> 2000..2099), MM-YY, MM/YYYY, MM-YYYY, MM / YYYY, and valid calendar
+    //   YYYY-MM-DD (extracts year + month).
     // - Date accepts: strict ISO YYYY-MM-DD, unambiguous YYYY/MM/DD, and valid ISO-8601
     //   timestamps starting with YYYY-MM-DD (validated via QDateTime::fromString(..., Qt::ISODate)).
     //   Ambiguous numeric dates (e.g. 03/04/2026) and invalid/control-char strings return std::nullopt.
     std::optional<YearMonth> parseLegacyYearMonth(const QString& raw);
     std::optional<QDate> parseLegacyDate(const QString& raw);
+
+    // Returns true when a non-empty raw string strictly parses as a year-month value
+    // (YYYY-MM, YYYY/MM, YYYYMM, MM/YY, MM/YYYY, MM / YYYY) and NOT a full calendar date.
+    bool isYearMonthOnlyValue(const QString& raw);
+
+    // Determines whether a legacy/imported template field typed as Date should be resolved as
+    // YearMonth (e.g. imported Credit Card templates with _etm_type_@exp_date = Date or
+    // Date-typed fields holding a year-month-only value such as 202905), while keeping genuine
+    // full-date fields (e.g. ID Expiration Date, Passport Expiration Date, or full YYYY-MM-DD
+    // values) as Date.
+    bool shouldUpgradeDateToYearMonth(const QString& key,
+                                      const QString& label = {},
+                                      const QString& templateName = {},
+                                      const QString& rawValue = {});
 
     // Human-readable display formatting (non-destructive fallback to raw on unparseable strings):
     // - YearMonth -> "MM / YYYY" (e.g. "09 / 2029")

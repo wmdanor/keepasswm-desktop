@@ -19,15 +19,19 @@
 
 #include "core/Clock.h"
 #include "gui2/FlowLayout.h"
+#include "gui2/ModernTheme.h"
 
+#include <QApplication>
 #include <QComboBox>
 #include <QDateEdit>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QStackedWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -61,17 +65,19 @@ namespace
 YearMonthPickerWidget::YearMonthPickerWidget(QWidget* parent)
     : QWidget(parent)
 {
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(6);
 
     auto* rowHost = new QWidget(this);
+    rowHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto* rowFlow = new FlowLayout(6, 6, rowHost);
     rowFlow->setContentsMargins(0, 0, 0, 0);
 
     m_monthCombo = new QComboBox(rowHost);
     m_monthCombo->setObjectName(QStringLiteral("yearMonthMonthCombo"));
-    m_monthCombo->setMinimumWidth(112);
+    m_monthCombo->setMinimumWidth(104);
     m_monthCombo->addItem(tr("Month"), 0);
     for (int month = 1; month <= 12; ++month) {
         m_monthCombo->addItem(DateFieldUtils::monthChoiceLabel(month), month);
@@ -79,7 +85,7 @@ YearMonthPickerWidget::YearMonthPickerWidget(QWidget* parent)
 
     m_yearCombo = new QComboBox(rowHost);
     m_yearCombo->setObjectName(QStringLiteral("yearMonthYearCombo"));
-    m_yearCombo->setMinimumWidth(84);
+    m_yearCombo->setMinimumWidth(78);
     m_yearCombo->addItem(tr("Year"), 0);
     const int currentYear = clampedToday().year();
     const int startYear = std::max(DateFieldUtils::MinYear, currentYear - 15);
@@ -91,6 +97,7 @@ YearMonthPickerWidget::YearMonthPickerWidget(QWidget* parent)
     m_clearButton = new QPushButton(tr("Clear"), rowHost);
     m_clearButton->setObjectName(QStringLiteral("yearMonthClearButton"));
     m_clearButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_clearButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     m_clearButton->setAccessibleName(tr("Clear month and year"));
 
     rowFlow->addWidget(m_monthCombo);
@@ -304,6 +311,7 @@ void YearMonthPickerWidget::handleSelectionChanged()
 IsoDatePickerWidget::IsoDatePickerWidget(QWidget* parent)
     : QWidget(parent)
 {
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(6);
@@ -313,12 +321,16 @@ IsoDatePickerWidget::IsoDatePickerWidget(QWidget* parent)
     row->setSpacing(6);
 
     m_inputStack = new QStackedWidget(this);
+    m_inputStack->setMinimumWidth(0);
     m_inputStack->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
-    m_setDateButton = new QPushButton(tr("Select date… (YYYY-MM-DD)"), m_inputStack);
+    m_setDateButton = new QPushButton(tr("Select date…"), m_inputStack);
     m_setDateButton->setObjectName(QStringLiteral("isoDateSetButton"));
     m_setDateButton->setProperty("role", QStringLiteral("datePlaceholder"));
+    m_setDateButton->setToolTip(tr("Select date (YYYY-MM-DD)"));
     m_setDateButton->setAccessibleName(tr("Select date"));
+    m_setDateButton->setMinimumWidth(0);
+    m_setDateButton->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
 
     m_dateEdit = new QDateEdit(m_inputStack);
     m_dateEdit->setObjectName(QStringLiteral("isoDateEdit"));
@@ -327,6 +339,9 @@ IsoDatePickerWidget::IsoDatePickerWidget(QWidget* parent)
     m_dateEdit->setMinimumDate(QDate(DateFieldUtils::MinYear, 1, 1));
     m_dateEdit->setMaximumDate(QDate(DateFieldUtils::MaxYear, 12, 31));
     m_dateEdit->setDate(clampedToday());
+    m_dateEdit->setMinimumWidth(115);
+    m_dateEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    ModernTheme::configureDateEditCalendar(m_dateEdit);
 
     m_inputStack->addWidget(m_setDateButton);
     m_inputStack->addWidget(m_dateEdit);
@@ -334,6 +349,7 @@ IsoDatePickerWidget::IsoDatePickerWidget(QWidget* parent)
     m_clearButton = new QPushButton(tr("Clear"), this);
     m_clearButton->setObjectName(QStringLiteral("isoDateClearButton"));
     m_clearButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_clearButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     m_clearButton->setAccessibleName(tr("Clear date"));
 
     row->addWidget(m_inputStack, 1);
@@ -511,5 +527,22 @@ void IsoDatePickerWidget::syncControlsState()
         } else {
             m_legacyNotice->setVisible(false);
         }
+    }
+}
+
+void IsoDatePickerWidget::changeEvent(QEvent* event)
+{
+    QWidget::changeEvent(event);
+    if (event
+        && (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::StyleChange)) {
+        QTimer::singleShot(0, this, &IsoDatePickerWidget::applyCalendarTheme);
+    }
+}
+
+void IsoDatePickerWidget::applyCalendarTheme()
+{
+    if (m_dateEdit) {
+        ModernTheme::styleCalendarWidget(m_dateEdit->calendarWidget(), ModernTheme::colors(QApplication::palette()));
     }
 }

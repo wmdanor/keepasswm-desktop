@@ -25,6 +25,8 @@
 #include <QStringList>
 #include <QStyledItemDelegate>
 
+class QCalendarWidget;
+class QDateTimeEdit;
 class QFont;
 class QIcon;
 class QMenu;
@@ -130,6 +132,10 @@ namespace ModernTheme
     QWidgetAction* addMenuSectionHeader(QMenu* menu, const QString& title, const QString& objectName = {});
     // Render a crisp 2x HiDPI color-coded cloud status icon for the compact top-bar Sync button.
     QIcon syncStatusIcon(const QString& syncState, const ModernColors& c);
+    // Apply cohesive Light/Dark ModernTheme QSS, palette, and weekday/header QTextCharFormat to a QCalendarWidget.
+    void styleCalendarWidget(QCalendarWidget* calendar, const ModernColors& c);
+    // Configure a calendar-popup QDateEdit / QDateTimeEdit so its popup stays styled across theme switches.
+    void configureDateEditCalendar(QDateTimeEdit* dateEdit);
 } // namespace ModernTheme
 
 class SidebarDelegate : public QStyledItemDelegate
