@@ -28,6 +28,7 @@
 #include "config-keepassx.h"
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "SftpConnection.h"
+#include "SyncServerConnection.h"
 #endif
 #include "RemoteSyncState.h"
 #include "gui/MessageBox.h"
@@ -145,24 +146,51 @@ void DatabaseSettingsWidgetRemote::updateAutoSyncFields()
                                        && m_autoSyncApproval == RemoteSyncState::approvalFor(*params, m_db));
 }
 
-bool DatabaseSettingsWidgetRemote::useSftp() const
+RemoteTransport DatabaseSettingsWidgetRemote::selectedTransport() const
 {
-    return m_sftpEnabled && m_ui->connectionComboBox->currentIndex() == 0;
+    if (!m_sftpEnabled) {
+        return RemoteTransport::CustomCommand;
+    }
+    switch (m_ui->connectionComboBox->currentIndex()) {
+    case 0:
+        return RemoteTransport::Sftp;
+    case 1:
+        return RemoteTransport::KeepasswmServer;
+    default:
+        return RemoteTransport::CustomCommand;
+    }
+}
+
+bool DatabaseSettingsWidgetRemote::usesDirectSsh() const
+{
+    return selectedTransport() != RemoteTransport::CustomCommand;
 }
 
 void DatabaseSettingsWidgetRemote::updateConnectionType()
 {
+    const RemoteTransport transport = selectedTransport();
+    const bool directSsh = transport != RemoteTransport::CustomCommand;
     m_ui->connectionLabel->setVisible(m_sftpEnabled);
     m_ui->connectionComboBox->setVisible(m_sftpEnabled);
-    m_ui->sftpWidget->setVisible(useSftp());
-    m_ui->commandTabWidget->setVisible(!useSftp());
+    m_ui->sftpWidget->setVisible(directSsh);
+    m_ui->commandTabWidget->setVisible(!directSsh);
+    if (transport == RemoteTransport::KeepasswmServer) {
+        m_ui->sftpPathLabel->setText(tr("Vault filename:"));
+        m_ui->sftpPath->setPlaceholderText(tr("e.g.: Passwords.kdbx"));
+        m_ui->sftpPath->setAccessibleName(tr("Vault filename on the server"));
+    } else {
+        m_ui->sftpPathLabel->setText(tr("Path:"));
+        m_ui->sftpPath->setPlaceholderText(tr("e.g.: /keepass/Passwords.kdbx"));
+        m_ui->sftpPath->setAccessibleName(tr("Path of the database on the server"));
+    }
 }
 
 RemoteParams* DatabaseSettingsWidgetRemote::sftpParams() const
 {
     auto* params = new RemoteParams();
     params->name = m_ui->nameLineEdit->text();
-    params->useSftp = true;
+    params->transport = selectedTransport();
+    params->useSftp = params->usesDirectSsh();
     params->sftpHost = m_ui->sftpHost->text().trimmed();
     params->sftpPort = m_ui->sftpPort->value();
     params->sftpUser = m_ui->sftpUser->text().trimmed();
@@ -289,10 +317,11 @@ void DatabaseSettingsWidgetRemote::saveCurrentSettings()
         return;
     }
 
-    if (useSftp()) {
+    if (usesDirectSsh()) {
 #ifdef KPXC_FEATURE_SSHAGENT
         QScopedPointer<RemoteParams> sftp(sftpParams());
-        const auto missing = SftpConnection::missingSetting(*sftp);
+        const auto missing = sftp->usesKeepasswmServer() ? SyncServerConnection::missingSetting(*sftp)
+                                                         : SftpConnection::missingSetting(*sftp);
         if (!missing.isEmpty()) {
             m_ui->messageWidget->showMessage(missing, MessageWidget::Warning);
             return;
@@ -377,7 +406,17 @@ void DatabaseSettingsWidgetRemote::editCurrentSettings()
     }
 
     m_ui->nameLineEdit->setText(params->name);
-    m_ui->connectionComboBox->setCurrentIndex(params->useSftp ? 0 : 1);
+    switch (params->effectiveTransport()) {
+    case RemoteTransport::Sftp:
+        m_ui->connectionComboBox->setCurrentIndex(0);
+        break;
+    case RemoteTransport::KeepasswmServer:
+        m_ui->connectionComboBox->setCurrentIndex(1);
+        break;
+    case RemoteTransport::CustomCommand:
+        m_ui->connectionComboBox->setCurrentIndex(2);
+        break;
+    }
     loadSftpFields(*params);
     m_ui->downloadCommand->setText(params->downloadCommand);
     m_ui->inputForDownload->setPlainText(params->downloadInput);
@@ -393,7 +432,7 @@ void DatabaseSettingsWidgetRemote::updateSettingsList()
 {
     m_ui->settingsListWidget->clear();
     for (auto params : m_remoteSettings->getAllRemoteParams()) {
-        if (params->useSftp && !m_sftpEnabled) {
+        if (params->usesDirectSsh() && !m_sftpEnabled) {
             continue;
         }
         auto* item = new QListWidgetItem(m_ui->settingsListWidget);
@@ -469,7 +508,8 @@ void DatabaseSettingsWidgetRemote::testSftp()
 {
 #ifdef KPXC_FEATURE_SSHAGENT
     QScopedPointer<RemoteParams> params(sftpParams());
-    auto error = SftpConnection::missingSetting(*params);
+    auto error = params->usesKeepasswmServer() ? SyncServerConnection::missingSetting(*params)
+                                               : SftpConnection::missingSetting(*params);
     if (!error.isEmpty()) {
         m_ui->messageWidget->showMessage(error, MessageWidget::Warning);
         return;
@@ -477,19 +517,32 @@ void DatabaseSettingsWidgetRemote::testSftp()
 
     m_ui->testSftpButton->setEnabled(false);
     QPointer<DatabaseSettingsWidgetRemote> self(this);
-    QTemporaryDir tempDir;
-    SftpConnection connection(*params);
     const auto db = m_db;
-    const bool success = connection.open(this, db, &error)
-                         && connection.download(tempDir.filePath(QStringLiteral("RemoteDatabase.kdbx")), &error);
+    bool success = false;
+    bool vaultExists = true;
+    if (params->usesKeepasswmServer()) {
+        SyncServerConnection connection(*params);
+        SyncServerConnection::StatResult statRes;
+        success = connection.open(this, db, &error) && connection.stat(&statRes, &error);
+        vaultExists = statRes.exists;
+    } else {
+        QTemporaryDir tempDir;
+        SftpConnection connection(*params);
+        success = connection.open(this, db, &error)
+                  && connection.download(tempDir.filePath(QStringLiteral("RemoteDatabase.kdbx")), &error);
+    }
     // The database may have been locked in the meantime, which closes this window
     if (!self) {
         return;
     }
     m_ui->testSftpButton->setEnabled(true);
     if (success) {
-        m_ui->messageWidget->showMessage(tr("The connection works and the database was found."),
-                                         MessageWidget::Positive);
+        const QString okMsg =
+            vaultExists
+                ? tr("The connection works and the database was found.")
+                : tr("The connection works. The vault does not exist on the server yet and will be uploaded on first "
+                     "sync.");
+        m_ui->messageWidget->showMessage(okMsg, MessageWidget::Positive);
     } else {
         m_ui->messageWidget->showMessage(plainText(error), MessageWidget::Error);
     }

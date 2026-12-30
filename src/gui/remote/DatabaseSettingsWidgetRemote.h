@@ -26,6 +26,7 @@
 
 class Database;
 class RemoteSettings;
+enum class RemoteTransport;
 struct RemoteParams;
 
 namespace Ui
@@ -65,7 +66,8 @@ private:
     QListWidgetItem* findItemByName(const QString& name);
     void clearFields();
     void finishSaving(const QString& name);
-    bool useSftp() const;
+    RemoteTransport selectedTransport() const;
+    bool usesDirectSsh() const;
     RemoteParams* sftpParams() const;
     void loadSftpFields(const RemoteParams& params);
 

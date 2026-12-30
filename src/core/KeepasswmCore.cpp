@@ -80,6 +80,282 @@ namespace KeepasswmCore
             QByteArray copy(reinterpret_cast<const char*>(ownedBuffer.get()), static_cast<int>(outLen));
             return {Status::Ok, std::move(copy), {}};
         }
+        bool parseCanonicalUint64(const QJsonValue& value, quint64& out)
+        {
+            if (!value.isString()) {
+                return false;
+            }
+            const QString str = value.toString();
+            bool ok = false;
+            const quint64 parsed = str.toULongLong(&ok, 10);
+            if (!ok || QString::number(parsed) != str) {
+                return false;
+            }
+            out = parsed;
+            return true;
+        }
+
+        bool parseCanonicalInt64(const QJsonValue& value, qint64& out)
+        {
+            if (!value.isString()) {
+                return false;
+            }
+            const QString str = value.toString();
+            bool ok = false;
+            const qint64 parsed = str.toLongLong(&ok, 10);
+            if (!ok || QString::number(parsed) != str) {
+                return false;
+            }
+            out = parsed;
+            return true;
+        }
+
+        bool parseCanonicalSha256Hex(const QJsonValue& value, QByteArray& outRaw, QString& outHex)
+        {
+            if (!value.isString()) {
+                return false;
+            }
+            const QString hex = value.toString();
+            if (hex.size() != 64) {
+                return false;
+            }
+            const QByteArray raw = QByteArray::fromHex(hex.toLatin1());
+            if (raw.size() != 32 || QString::fromLatin1(raw.toHex()) != hex) {
+                return false;
+            }
+            outRaw = raw;
+            outHex = hex;
+            return true;
+        }
+
+        bool parseSyncVaultStat(const QJsonValue& value, SyncVaultStat& out)
+        {
+            if (!value.isObject()) {
+                return false;
+            }
+            const QJsonObject obj = value.toObject();
+            const QJsonValue existsVal = obj.value(QStringLiteral("exists"));
+            if (!existsVal.isBool()) {
+                return false;
+            }
+            out = {};
+            out.exists = existsVal.toBool();
+            if (!parseCanonicalUint64(obj.value(QStringLiteral("size")), out.size)
+                || !parseCanonicalInt64(obj.value(QStringLiteral("mtime")), out.mtime)) {
+                return false;
+            }
+            const QJsonValue shaVal = obj.value(QStringLiteral("sha256"));
+            if (!out.exists) {
+                if (!shaVal.isNull() && !shaVal.isUndefined()) {
+                    return false;
+                }
+                return out.size == 0 && out.mtime == 0;
+            }
+            return parseCanonicalSha256Hex(shaVal, out.sha256, out.sha256Hex);
+        }
+
+        QString syncClientOpName(SyncClientOp op)
+        {
+            switch (op) {
+            case SyncClientOp::Hello:
+                return QStringLiteral("hello");
+            case SyncClientOp::Ping:
+                return QStringLiteral("ping");
+            case SyncClientOp::Stat:
+                return QStringLiteral("stat");
+            case SyncClientOp::Get:
+                return QStringLiteral("get");
+            case SyncClientOp::Put:
+                return QStringLiteral("put");
+            case SyncClientOp::Subscribe:
+                return QStringLiteral("subscribe");
+            case SyncClientOp::Unsubscribe:
+                return QStringLiteral("unsubscribe");
+            }
+            return {};
+        }
+
+        SyncDecodeResult parseSyncDecodeOutput(const JsonCallResult& res)
+        {
+            if (!res.ok()) {
+                return {res.status, false, {}, {}, res.errorMessage};
+            }
+            const QJsonValue okVal = res.output.value(QStringLiteral("ok"));
+            if (!okVal.isBool()) {
+                return {Status::InternalError,
+                        false,
+                        {},
+                        {},
+                        QStringLiteral("keepasswm_core sync decode missing ok flag.")};
+            }
+            if (!okVal.toBool()) {
+                const QJsonValue errVal = res.output.value(QStringLiteral("error"));
+                if (!errVal.isString() || errVal.toString().isEmpty()) {
+                    return {Status::InternalError,
+                            false,
+                            {},
+                            {},
+                            QStringLiteral("keepasswm_core sync decode missing protocol error slug.")};
+                }
+                return {Status::Ok, false, {}, errVal.toString(), {}};
+            }
+
+            const QJsonValue msgVal = res.output.value(QStringLiteral("message"));
+            if (!msgVal.isObject()) {
+                return {Status::InternalError,
+                        false,
+                        {},
+                        {},
+                        QStringLiteral("keepasswm_core sync decode missing message object.")};
+            }
+            const QJsonObject msgObj = msgVal.toObject();
+            const QJsonValue kindVal = msgObj.value(QStringLiteral("kind"));
+            if (!kindVal.isString()) {
+                return {
+                    Status::InternalError, false, {}, {}, QStringLiteral("keepasswm_core sync decode missing kind.")};
+            }
+            const QString kind = kindVal.toString();
+            SyncServerMessage msg;
+
+            if (kind == QLatin1String("hello_ok")) {
+                msg.kind = SyncServerMessageKind::HelloOk;
+                quint64 id = 0;
+                const QJsonValue serverVerVal = msgObj.value(QStringLiteral("server_version"));
+                const QJsonValue featuresVal = msgObj.value(QStringLiteral("features"));
+                if (!parseCanonicalUint64(msgObj.value(QStringLiteral("id")), id)
+                    || !parseExactUint32(msgObj.value(QStringLiteral("protocol_version")), msg.protocolVersion)
+                    || !serverVerVal.isString()
+                    || !parseCanonicalUint64(msgObj.value(QStringLiteral("max_vault_bytes")), msg.maxVaultBytes)
+                    || !featuresVal.isArray()) {
+                    return {Status::InternalError,
+                            false,
+                            {},
+                            {},
+                            QStringLiteral("keepasswm_core hello_ok payload is malformed.")};
+                }
+                msg.id = id;
+                msg.serverVersion = serverVerVal.toString();
+                const QJsonArray featArr = featuresVal.toArray();
+                msg.features.reserve(featArr.size());
+                for (const QJsonValue& feat : featArr) {
+                    if (!feat.isString()) {
+                        return {Status::InternalError,
+                                false,
+                                {},
+                                {},
+                                QStringLiteral("keepasswm_core hello_ok feature entry is not a string.")};
+                    }
+                    msg.features.append(feat.toString());
+                }
+            } else if (kind == QLatin1String("pong")) {
+                msg.kind = SyncServerMessageKind::Pong;
+                quint64 id = 0;
+                if (!parseCanonicalUint64(msgObj.value(QStringLiteral("id")), id)) {
+                    return {Status::InternalError,
+                            false,
+                            {},
+                            {},
+                            QStringLiteral("keepasswm_core pong payload is malformed.")};
+                }
+                msg.id = id;
+            } else if (kind == QLatin1String("stat_ok")) {
+                msg.kind = SyncServerMessageKind::StatOk;
+                quint64 id = 0;
+                if (!parseCanonicalUint64(msgObj.value(QStringLiteral("id")), id)
+                    || !parseSyncVaultStat(msgObj.value(QStringLiteral("stat")), msg.stat)) {
+                    return {Status::InternalError,
+                            false,
+                            {},
+                            {},
+                            QStringLiteral("keepasswm_core stat_ok payload is malformed.")};
+                }
+                msg.id = id;
+            } else if (kind == QLatin1String("unsubscribe_ok")) {
+                msg.kind = SyncServerMessageKind::UnsubscribeOk;
+                quint64 id = 0;
+                if (!parseCanonicalUint64(msgObj.value(QStringLiteral("id")), id)) {
+                    return {Status::InternalError,
+                            false,
+                            {},
+                            {},
+                            QStringLiteral("keepasswm_core unsubscribe_ok payload is malformed.")};
+                }
+                msg.id = id;
+            } else if (kind == QLatin1String("get_ok")) {
+                msg.kind = SyncServerMessageKind::GetOk;
+                quint64 id = 0;
+                if (!parseCanonicalUint64(msgObj.value(QStringLiteral("id")), id)
+                    || !parseCanonicalSha256Hex(msgObj.value(QStringLiteral("sha256")), msg.sha256, msg.sha256Hex)
+                    || !parseCanonicalUint64(msgObj.value(QStringLiteral("size")), msg.size)
+                    || !parseCanonicalInt64(msgObj.value(QStringLiteral("mtime")), msg.mtime)
+                    || !parseCanonicalUint64(msgObj.value(QStringLiteral("body_bytes")), msg.bodyBytes)) {
+                    return {Status::InternalError,
+                            false,
+                            {},
+                            {},
+                            QStringLiteral("keepasswm_core get_ok payload is malformed.")};
+                }
+                msg.id = id;
+            } else if (kind == QLatin1String("error")) {
+                msg.kind = SyncServerMessageKind::Error;
+                const QJsonValue idVal = msgObj.value(QStringLiteral("id"));
+                if (!idVal.isNull() && !idVal.isUndefined()) {
+                    quint64 id = 0;
+                    if (!parseCanonicalUint64(idVal, id)) {
+                        return {Status::InternalError,
+                                false,
+                                {},
+                                {},
+                                QStringLiteral("keepasswm_core error payload id is malformed.")};
+                    }
+                    msg.id = id;
+                }
+                const QJsonValue codeVal = msgObj.value(QStringLiteral("code"));
+                const QJsonValue errMsgVal = msgObj.value(QStringLiteral("message"));
+                if (!codeVal.isString() || !errMsgVal.isString()) {
+                    return {Status::InternalError,
+                            false,
+                            {},
+                            {},
+                            QStringLiteral("keepasswm_core error payload is malformed.")};
+                }
+                msg.errorCode = codeVal.toString();
+                msg.errorMessage = errMsgVal.toString();
+                const QJsonValue curVal = msgObj.value(QStringLiteral("current"));
+                if (!curVal.isNull() && !curVal.isUndefined()) {
+                    SyncVaultStat currentStat;
+                    if (!parseSyncVaultStat(curVal, currentStat)) {
+                        return {Status::InternalError,
+                                false,
+                                {},
+                                {},
+                                QStringLiteral("keepasswm_core error current stat is malformed.")};
+                    }
+                    msg.current = std::move(currentStat);
+                }
+            } else if (kind == QLatin1String("changed")) {
+                msg.kind = SyncServerMessageKind::Changed;
+                const QJsonValue vaultVal = msgObj.value(QStringLiteral("vault"));
+                if (!vaultVal.isString() || !parseSyncVaultStat(msgObj.value(QStringLiteral("stat")), msg.stat)) {
+                    return {Status::InternalError,
+                            false,
+                            {},
+                            {},
+                            QStringLiteral("keepasswm_core changed payload is malformed.")};
+                }
+                msg.vault = vaultVal.toString();
+            } else if (kind == QLatin1String("heartbeat")) {
+                msg.kind = SyncServerMessageKind::Heartbeat;
+            } else {
+                return {Status::InternalError,
+                        false,
+                        {},
+                        {},
+                        QStringLiteral("keepasswm_core returned unknown server message kind.")};
+            }
+
+            return {Status::Ok, true, std::move(msg), {}, {}};
+        }
     } // namespace
 
     Status mapStatus(kpwm_status_t rawStatus)
@@ -259,6 +535,146 @@ namespace KeepasswmCore
         }
 
         return {Status::Ok, echoed, {}};
+    }
+
+    SyncEncodeResult syncEncodeClientRequest(const SyncClientRequest& request)
+    {
+        QJsonObject input;
+        input.insert(QStringLiteral("op"), syncClientOpName(request.op));
+        input.insert(QStringLiteral("id"), QString::number(request.id));
+
+        switch (request.op) {
+        case SyncClientOp::Hello:
+            input.insert(QStringLiteral("protocol_version"), static_cast<qint64>(request.protocolVersion));
+            break;
+        case SyncClientOp::Ping:
+            break;
+        case SyncClientOp::Stat:
+        case SyncClientOp::Get:
+        case SyncClientOp::Subscribe:
+        case SyncClientOp::Unsubscribe:
+            input.insert(QStringLiteral("vault"), request.vault);
+            break;
+        case SyncClientOp::Put:
+            input.insert(QStringLiteral("vault"), request.vault);
+            if (request.expectedSha256.has_value()) {
+                input.insert(QStringLiteral("expected_sha256"), QString::fromLatin1(request.expectedSha256->toHex()));
+            } else if (request.expectedSha256Hex.has_value()) {
+                input.insert(QStringLiteral("expected_sha256"), *request.expectedSha256Hex);
+            }
+            input.insert(QStringLiteral("body_bytes"), QString::number(request.bodyBytes));
+            break;
+        }
+
+        const JsonCallResult res =
+            callJson(QStringLiteral("sync.encode_client_request"), SyncProtocolRulesVersion, input);
+        if (!res.ok()) {
+            return {res.status, false, {}, {}, res.errorMessage};
+        }
+
+        const QJsonValue okVal = res.output.value(QStringLiteral("ok"));
+        if (!okVal.isBool()) {
+            return {Status::InternalError,
+                    false,
+                    {},
+                    {},
+                    QStringLiteral("keepasswm_core sync encode output is missing ok flag.")};
+        }
+        if (!okVal.toBool()) {
+            const QJsonValue errVal = res.output.value(QStringLiteral("error"));
+            if (!errVal.isString() || errVal.toString().isEmpty()) {
+                return {Status::InternalError,
+                        false,
+                        {},
+                        {},
+                        QStringLiteral("keepasswm_core sync encode output is missing error slug.")};
+            }
+            return {Status::Ok, false, {}, errVal.toString(), {}};
+        }
+
+        const QJsonValue frameVal = res.output.value(QStringLiteral("frame_b64"));
+        if (!frameVal.isString()) {
+            return {Status::InternalError,
+                    false,
+                    {},
+                    {},
+                    QStringLiteral("keepasswm_core sync encode output is missing frame_b64.")};
+        }
+        const auto decoded = QByteArray::fromBase64Encoding(
+            frameVal.toString().toLatin1(), QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
+        if (!decoded) {
+            return {Status::InternalError,
+                    false,
+                    {},
+                    {},
+                    QStringLiteral("keepasswm_core sync encode returned invalid base64 frame.")};
+        }
+        return {Status::Ok, true, decoded.decoded, {}, {}};
+    }
+
+    SyncDecodeResult syncDecodeServerPayload(const QByteArray& payload)
+    {
+        QJsonObject input;
+        input.insert(QStringLiteral("payload_b64"), QString::fromLatin1(payload.toBase64()));
+        return parseSyncDecodeOutput(
+            callJson(QStringLiteral("sync.decode_server_payload"), SyncProtocolRulesVersion, input));
+    }
+
+    SyncDecodeResult syncDecodeServerFrame(const QByteArray& frame)
+    {
+        QJsonObject input;
+        input.insert(QStringLiteral("frame_b64"), QString::fromLatin1(frame.toBase64()));
+        return parseSyncDecodeOutput(
+            callJson(QStringLiteral("sync.decode_server_frame"), SyncProtocolRulesVersion, input));
+    }
+
+    SyncValidateVaultNameResult syncValidateVaultName(const QString& vault)
+    {
+        QJsonObject input;
+        input.insert(QStringLiteral("vault"), vault);
+        const JsonCallResult res =
+            callJson(QStringLiteral("sync.validate_vault_name"), SyncProtocolRulesVersion, input);
+        if (!res.ok()) {
+            return {res.status, false, {}, res.errorMessage};
+        }
+        const QJsonValue validVal = res.output.value(QStringLiteral("valid"));
+        if (!validVal.isBool()) {
+            return {Status::InternalError,
+                    false,
+                    {},
+                    QStringLiteral("keepasswm_core validate_vault_name missing valid flag.")};
+        }
+        const bool valid = validVal.toBool();
+        QString protoErr;
+        if (!valid) {
+            const QJsonValue errVal = res.output.value(QStringLiteral("error"));
+            if (!errVal.isString() || errVal.toString().isEmpty()) {
+                return {Status::InternalError,
+                        false,
+                        {},
+                        QStringLiteral("keepasswm_core validate_vault_name missing error slug.")};
+            }
+            protoErr = errVal.toString();
+        }
+        return {Status::Ok, valid, protoErr, {}};
+    }
+
+    SyncValidateKdbxHeaderResult syncValidateKdbxHeader(const QByteArray& headerBytes)
+    {
+        QJsonObject input;
+        input.insert(QStringLiteral("header_b64"), QString::fromLatin1(headerBytes.toBase64()));
+        const JsonCallResult res =
+            callJson(QStringLiteral("sync.validate_kdbx_header"), SyncProtocolRulesVersion, input);
+        if (!res.ok()) {
+            return {res.status, false, res.errorMessage};
+        }
+        const QJsonValue validVal = res.output.value(QStringLiteral("valid"));
+        if (!validVal.isBool()) {
+            return {Status::InternalError,
+                    false,
+                    QStringLiteral("keepasswm_core validate_kdbx_header missing valid flag.")};
+        }
+        return {Status::Ok, validVal.toBool(), {}};
     }
 
     QString diagnosticSummary()

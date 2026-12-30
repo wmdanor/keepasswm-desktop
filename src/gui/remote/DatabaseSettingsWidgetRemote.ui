@@ -141,6 +141,11 @@
           </item>
           <item>
            <property name="text">
+            <string>KeePassWM Sync Server (SSH)</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
             <string>Custom commands</string>
            </property>
           </item>

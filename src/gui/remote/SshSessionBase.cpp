@@ -1,0 +1,693 @@
+/*
+ *  Copyright (C) 2026 KeePassWM Contributors
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 2 or (at your option)
+ *  version 3 of the License.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "SshSessionBase.h"
+
+#include "RemoteSettings.h"
+
+#include "core/Database.h"
+#include "core/Entry.h"
+#include "core/Group.h"
+#include "gui/MessageBox.h"
+#include "sshagent/KeeAgentSettings.h"
+#include "sshagent/OpenSSHKey.h"
+
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFile>
+#include <QFutureWatcher>
+#include <QPointer>
+#include <QScopeGuard>
+#include <QTimer>
+#include <QtConcurrent>
+
+#include <botan/mem_ops.h>
+
+#include <algorithm>
+#include <mutex>
+
+#ifdef Q_OS_WIN
+#include <winsock2.h>
+#else
+#include <poll.h>
+#include <sys/socket.h>
+#endif
+
+namespace
+{
+    template <typename T, void (*Free)(T*)> struct SshDeleter
+    {
+        void operator()(T* pointer) const
+        {
+            if (pointer) {
+                Free(pointer);
+            }
+        }
+    };
+    using StringPtr = std::unique_ptr<char, SshDeleter<char, ssh_string_free_char>>;
+
+    bool configureSessionOptions(ssh_session session,
+                                 const QString& host,
+                                 int port,
+                                 const QByteArray& user,
+                                 const QString& knownHostsPath,
+                                 QString* error)
+    {
+        const auto hostUtf8 = host.toUtf8();
+        const auto portUint = static_cast<unsigned int>(port);
+        const long timeout = SshSessionBase::TimeoutSeconds;
+        // Only the settings of the sync target count, not ~/.ssh/config
+        const bool processConfig = false;
+        ssh_options_set(session, SSH_OPTIONS_PROCESS_CONFIG, &processConfig);
+        ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout);
+        if (!knownHostsPath.isEmpty()) {
+            ssh_options_set(session, SSH_OPTIONS_KNOWNHOSTS, QFile::encodeName(knownHostsPath).constData());
+        }
+        if (ssh_options_set(session, SSH_OPTIONS_PORT, &portUint) != SSH_OK
+            || ssh_options_set(session, SSH_OPTIONS_HOST, hostUtf8.constData()) != SSH_OK
+            || ssh_options_set(session, SSH_OPTIONS_USER, user.constData()) != SSH_OK) {
+            if (error) {
+                *error = SshSessionBase::tr("The server, port or user name is not valid.");
+            }
+            return false;
+        }
+        return true;
+    }
+
+    std::mutex s_knownHostsMutex;
+
+    void waitForSessionIo(ssh_session session, int timeoutMs)
+    {
+        const socket_t fd = ssh_get_fd(session);
+        const int flags = ssh_get_poll_flags(session);
+        const bool wantRead = (flags & SSH_READ_PENDING) != 0;
+        const bool wantWrite = (flags & SSH_WRITE_PENDING) != 0;
+        if (fd == SSH_INVALID_SOCKET || (!wantRead && !wantWrite)) {
+            QThread::msleep(static_cast<unsigned long>(std::clamp(timeoutMs, 1, 50)));
+            return;
+        }
+#ifdef Q_OS_WIN
+        fd_set readSet;
+        fd_set writeSet;
+        FD_ZERO(&readSet);
+        FD_ZERO(&writeSet);
+        if (wantRead) {
+            FD_SET(fd, &readSet);
+        }
+        if (wantWrite) {
+            FD_SET(fd, &writeSet);
+        }
+        timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        ::select(0, wantRead ? &readSet : nullptr, wantWrite ? &writeSet : nullptr, nullptr, &tv);
+#else
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = static_cast<short>((wantRead ? POLLIN : 0) | (wantWrite ? POLLOUT : 0));
+        ::poll(&pfd, 1, timeoutMs);
+#endif
+    }
+
+    bool extractServerFingerprintAndKnownHost(ssh_session session,
+                                              const QString& host,
+                                              ssh_known_hosts_e* outKnownHost,
+                                              QString* outFingerprint,
+                                              QString* error)
+    {
+        ssh_key rawServerKey = nullptr;
+        if (ssh_get_server_publickey(session, &rawServerKey) != SSH_OK) {
+            if (error) {
+                *error = SshSessionBase::tr("Could not connect to %1: %2")
+                             .arg(host, QString::fromUtf8(ssh_get_error(session)));
+            }
+            return false;
+        }
+        const SshSessionBase::PreparedKey serverKey(rawServerKey);
+        unsigned char* hash = nullptr;
+        size_t hashSize = 0;
+        if (ssh_get_publickey_hash(serverKey.get(), SSH_PUBLICKEY_HASH_SHA256, &hash, &hashSize) == SSH_OK) {
+            const StringPtr text(ssh_get_fingerprint_hash(SSH_PUBLICKEY_HASH_SHA256, hash, hashSize));
+            if (outFingerprint && text) {
+                *outFingerprint = QString::fromUtf8(text.get());
+            }
+            ssh_clean_pubkey_hash(&hash);
+        }
+        const auto knownHost = ssh_session_is_known_server(session);
+        if (outKnownHost) {
+            *outKnownHost = knownHost;
+        }
+        if (knownHost == SSH_KNOWN_HOSTS_ERROR || !outFingerprint || outFingerprint->isEmpty()) {
+            if (error) {
+                *error = SshSessionBase::tr("Could not check the identity of %1: %2")
+                             .arg(host, QString::fromUtf8(ssh_get_error(session)));
+            }
+            return false;
+        }
+        return true;
+    }
+
+    bool authenticateWithKey(ssh_session session,
+                             const QString& host,
+                             const QByteArray& user,
+                             SshSessionBase::PreparedKey& key,
+                             bool* outAuthFailed,
+                             QString* error)
+    {
+        const auto scrubKey = qScopeGuard([&key] { key.reset(); });
+        const auto signedIn = ssh_userauth_publickey(session, nullptr, key.get());
+        // Release private key material immediately after public-key authentication completes.
+        key.reset();
+        if (signedIn == SSH_AUTH_PARTIAL) {
+            if (outAuthFailed) {
+                *outAuthFailed = true;
+            }
+            if (error) {
+                *error = SshSessionBase::tr("%1 asks for more than an SSH key, which is not supported.").arg(host);
+            }
+            return false;
+        }
+        if (signedIn != SSH_AUTH_SUCCESS) {
+            if (signedIn == SSH_AUTH_DENIED && outAuthFailed) {
+                *outAuthFailed = true;
+            }
+            if (error) {
+                *error = SshSessionBase::tr("%1 did not accept the SSH key for the user \"%2\".")
+                             .arg(host, QString::fromUtf8(user));
+            }
+            return false;
+        }
+        return true;
+    }
+} // namespace
+
+struct SshSessionBase::Private
+{
+    QString host;
+    int port = 22;
+    QByteArray user;
+    QUuid keyEntry;
+
+    ssh_session session = nullptr;
+    std::mutex socketMutex;
+    socket_t activeSocket = SSH_INVALID_SOCKET;
+    std::atomic<int> progress{0};
+    std::function<bool()> isSessionValid;
+    bool connected = false;
+    bool timedOut = false;
+    bool unreachable = false;
+    bool needsConfirmation = false;
+    bool authFailed = false;
+    bool hostKeyMismatch = false;
+
+    void setActiveSocket(socket_t fd)
+    {
+        std::lock_guard<std::mutex> lock(socketMutex);
+        activeSocket = fd;
+    }
+
+    void shutdownActiveSocket()
+    {
+        std::lock_guard<std::mutex> lock(socketMutex);
+        SshSessionBase::shutDownSocket(activeSocket);
+    }
+};
+
+QString SshSessionBase::s_knownHostsFile;
+
+void SshSessionBase::setKnownHostsFile(const QString& path)
+{
+    std::lock_guard<std::mutex> lock(s_knownHostsMutex);
+    s_knownHostsFile = path;
+}
+
+QString SshSessionBase::knownHostsFile()
+{
+    std::lock_guard<std::mutex> lock(s_knownHostsMutex);
+    return s_knownHostsFile;
+}
+
+void SshSessionBase::shutDownSocket(socket_t socket)
+{
+    if (socket == SSH_INVALID_SOCKET) {
+        return;
+    }
+#ifdef Q_OS_WIN
+    ::shutdown(socket, SD_BOTH);
+#else
+    ::shutdown(socket, SHUT_RDWR);
+#endif
+}
+
+QList<Entry*> SshSessionBase::keyEntries(const QSharedPointer<Database>& db)
+{
+    QList<Entry*> entries;
+    if (!db || !db->rootGroup()) {
+        return entries;
+    }
+    for (auto* entry : db->rootGroup()->entriesRecursive()) {
+        KeeAgentSettings settings;
+        if (!entry->isRecycled() && settings.fromEntry(entry) && settings.keyConfigured()) {
+            entries << entry;
+        }
+    }
+    std::sort(entries.begin(), entries.end(), [](const Entry* a, const Entry* b) {
+        return QString::localeAwareCompare(a->title(), b->title()) < 0;
+    });
+    return entries;
+}
+
+SshSessionBase::PreparedKey
+SshSessionBase::loadPrivateKey(const QSharedPointer<Database>& db, const QUuid& keyEntryUuid, QString* error)
+{
+    auto* entry = db && db->rootGroup() ? db->rootGroup()->findEntryByUuid(keyEntryUuid) : nullptr;
+    KeeAgentSettings settings;
+    OpenSSHKey entryKey;
+    if (!entry || entry->isRecycled() || !settings.fromEntry(entry)) {
+        if (error) {
+            *error = tr("The entry with the SSH key for this sync target was not found. "
+                        "Select it again in the Remote Sync settings.");
+        }
+        return nullptr;
+    }
+    if (!settings.toOpenSSHKey(entry, entryKey, true)) {
+        if (error) {
+            *error = tr("Could not read the SSH key of \"%1\": %2").arg(entry->title(), settings.errorString());
+        }
+        return nullptr;
+    }
+    ssh_key rawKey = nullptr;
+    auto keyText = entryKey.privateKey();
+    auto keyData = keyText.toLatin1();
+    Botan::secure_scrub_memory(keyText.data(), static_cast<size_t>(keyText.size()) * sizeof(QChar));
+    const auto imported = ssh_pki_import_privkey_base64(keyData.constData(), nullptr, nullptr, nullptr, &rawKey);
+    Botan::secure_scrub_memory(keyData.data(), static_cast<size_t>(keyData.size()));
+    if (imported != SSH_OK || !rawKey) {
+        if (error) {
+            *error = tr("The type of the SSH key of \"%1\" is not supported.").arg(entry->title());
+        }
+        return nullptr;
+    }
+    return PreparedKey(rawKey);
+}
+
+SshSessionBase::BackgroundConnectResult
+SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
+                                                 const QString& host,
+                                                 int port,
+                                                 const QByteArray& user,
+                                                 PreparedKey key,
+                                                 const std::atomic<bool>& stopRequested,
+                                                 const std::function<void(socket_t)>& onSocketReady)
+{
+    BackgroundConnectResult result;
+    const auto scrubKey = qScopeGuard([&key] { key.reset(); });
+
+    if (!session || !key) {
+        result.errorMessage = tr("Could not start an SSH connection.");
+        return result;
+    }
+    if (stopRequested.load(std::memory_order_seq_cst)) {
+        result.canceled = true;
+        return result;
+    }
+    if (!configureSessionOptions(session, host, port, user, knownHostsFile(), &result.errorMessage)) {
+        return result;
+    }
+
+    // Non-blocking connect so stopRequested can abort a slow or blackholed TCP connect within ~100 ms.
+    ssh_set_blocking(session, 0);
+    QElapsedTimer connectTimer;
+    connectTimer.start();
+    int rc = SSH_AGAIN;
+    while (rc == SSH_AGAIN) {
+        if (stopRequested.load(std::memory_order_seq_cst)) {
+            result.canceled = true;
+            return result;
+        }
+        rc = ssh_connect(session);
+        if (rc == SSH_AGAIN) {
+            if (connectTimer.hasExpired(TimeoutSeconds * 1000)) {
+                result.unreachable = true;
+                result.errorMessage = tr("The server %1 stopped answering.").arg(host);
+                return result;
+            }
+            waitForSessionIo(session, 100);
+        }
+    }
+    if (rc != SSH_OK) {
+        if (stopRequested.load(std::memory_order_seq_cst)) {
+            result.canceled = true;
+        } else {
+            result.unreachable = true;
+            result.errorMessage =
+                tr("Could not connect to %1: %2").arg(host, QString::fromUtf8(ssh_get_error(session)));
+        }
+        return result;
+    }
+    ssh_set_blocking(session, 1);
+    if (onSocketReady) {
+        onSocketReady(ssh_get_fd(session));
+    }
+    if (stopRequested.load(std::memory_order_seq_cst)) {
+        result.canceled = true;
+        return result;
+    }
+
+    ssh_known_hosts_e knownHost = SSH_KNOWN_HOSTS_ERROR;
+    QString fingerprint;
+    if (!extractServerFingerprintAndKnownHost(session, host, &knownHost, &fingerprint, &result.errorMessage)) {
+        if (!ssh_is_connected(session)) {
+            result.unreachable = true;
+        }
+        return result;
+    }
+    if (knownHost == SSH_KNOWN_HOSTS_CHANGED || knownHost == SSH_KNOWN_HOSTS_OTHER) {
+        result.hostKeyMismatch = true;
+        result.errorMessage =
+            tr("The identity of %1 has changed, so nothing was synced. Someone could be impersonating the server. "
+               "If you changed the server yourself, remove its old line from ~/.ssh/known_hosts and sync again.\n"
+               "New fingerprint: %2")
+                .arg(host, fingerprint);
+        return result;
+    }
+    if (knownHost != SSH_KNOWN_HOSTS_OK) {
+        result.needsConfirmation = true;
+        result.errorMessage =
+            tr("This computer does not know the server %1 yet. Sync once yourself to confirm it.").arg(host);
+        return result;
+    }
+    if (stopRequested.load(std::memory_order_seq_cst)) {
+        result.canceled = true;
+        return result;
+    }
+
+    if (!authenticateWithKey(session, host, user, key, &result.authFailed, &result.errorMessage)) {
+        if (stopRequested.load(std::memory_order_seq_cst)) {
+            result.canceled = true;
+        } else if (!result.authFailed && !ssh_is_connected(session)) {
+            result.unreachable = true;
+        }
+        return result;
+    }
+
+    result.ok = true;
+    return result;
+}
+
+SshSessionBase::SshSessionBase(const RemoteParams& params)
+    : d(new Private)
+{
+    d->host = params.sftpHost;
+    d->port = params.sftpPort;
+    d->user = params.sftpUser.toUtf8();
+    d->keyEntry = params.sftpKeyEntry;
+}
+
+SshSessionBase::~SshSessionBase()
+{
+    close();
+}
+
+void SshSessionBase::close()
+{
+    d->setActiveSocket(SSH_INVALID_SOCKET);
+    if (d->session) {
+        ssh_disconnect(d->session);
+        ssh_free(d->session);
+        d->session = nullptr;
+    }
+    d->connected = false;
+}
+
+ssh_session SshSessionBase::session() const
+{
+    return d->session;
+}
+
+const QString& SshSessionBase::host() const
+{
+    return d->host;
+}
+
+int SshSessionBase::port() const
+{
+    return d->port;
+}
+
+const QByteArray& SshSessionBase::user() const
+{
+    return d->user;
+}
+
+bool SshSessionBase::isConnected() const
+{
+    return d->connected && d->session != nullptr;
+}
+
+bool SshSessionBase::isServerUnreachable() const
+{
+    return d->unreachable;
+}
+
+bool SshSessionBase::needsConfirmation() const
+{
+    return d->needsConfirmation;
+}
+
+bool SshSessionBase::isAuthFailed() const
+{
+    return d->authFailed;
+}
+
+bool SshSessionBase::isHostKeyMismatch() const
+{
+    return d->hostKeyMismatch;
+}
+
+void SshSessionBase::noteProgress()
+{
+    ++d->progress;
+}
+
+void SshSessionBase::markServerUnreachable()
+{
+    d->unreachable = true;
+}
+
+bool SshSessionBase::run(const std::function<bool(QString*)>& task,
+                         QString* error,
+                         const std::function<bool()>& markUnreachableOnDisconnect)
+{
+    QString localError;
+    QString* errTarget = error ? error : &localError;
+
+    // libssh waits without a limit once it is connected, so end the connection if the server stops answering
+    QTimer timer;
+    QElapsedTimer silence;
+    QElapsedTimer total;
+    int lastProgress = d->progress.load(std::memory_order_relaxed);
+    bool locked = false;
+    // A dialog that the user opens meanwhile can keep this function waiting after the task is done
+    std::atomic<bool> finished{false};
+    silence.start();
+    total.start();
+    QObject::connect(&timer, &QTimer::timeout, &timer, [&] {
+        if (finished.load(std::memory_order_acquire)) {
+            timer.stop();
+        } else if (d->isSessionValid && !d->isSessionValid()) {
+            locked = true;
+            timer.stop();
+            d->shutdownActiveSocket();
+        } else if (total.hasExpired(MaxStepSeconds * 1000)) {
+            d->timedOut = true;
+            timer.stop();
+            d->shutdownActiveSocket();
+        } else if (d->progress.load(std::memory_order_relaxed) != lastProgress) {
+            lastProgress = d->progress.load(std::memory_order_relaxed);
+            silence.restart();
+        } else if (silence.hasExpired(TimeoutSeconds * 1000)) {
+            d->timedOut = true;
+            timer.stop();
+            d->shutdownActiveSocket();
+        }
+    });
+    if (d->connected) {
+        timer.start(100);
+    }
+
+    auto future = QtConcurrent::run([&] {
+        const bool result = task(errTarget);
+        finished.store(true, std::memory_order_release);
+        return result;
+    });
+    QEventLoop loop;
+    QFutureWatcher<bool> watcher;
+    QObject::connect(&watcher, &QFutureWatcher<bool>::finished, &loop, &QEventLoop::quit);
+    watcher.setFuture(future);
+    loop.exec();
+    if (d->connected && !finished.load(std::memory_order_acquire)) {
+        // Quitting the app ends every event loop, and with it the timer above, but the task can still wait for the
+        // server
+        locked = true;
+        d->shutdownActiveSocket();
+    }
+    const bool success = future.result();
+    if (!success && locked) {
+        d->unreachable = false;
+        *errTarget = tr("The connection was canceled.");
+    } else if (!success && d->timedOut) {
+        d->unreachable = true;
+        *errTarget = tr("The server %1 stopped answering.").arg(d->host);
+    } else if (!success && markUnreachableOnDisconnect && markUnreachableOnDisconnect() && d->session
+               && !ssh_is_connected(d->session)) {
+        d->unreachable = true;
+    }
+    return success;
+}
+
+bool SshSessionBase::open(QWidget* parent,
+                          const QSharedPointer<Database>& db,
+                          QString* error,
+                          const std::function<bool()>& isSessionValid,
+                          bool mayAsk,
+                          const std::function<bool(ssh_session, QString*)>& postAuthSetup)
+{
+    QString localError;
+    QString* errTarget = error ? error : &localError;
+
+    close();
+    d->isSessionValid = isSessionValid;
+    d->timedOut = false;
+    d->unreachable = false;
+    d->needsConfirmation = false;
+    d->authFailed = false;
+    d->hostKeyMismatch = false;
+
+    // The user can close the window that asked for the connection, or a lock closes it. The question below belongs to
+    // the main window, because a window that is deleted would take an open question with it.
+    const QPointer<QWidget> asking(parent);
+    QPointer<QWidget> mainWindow(parent);
+    while (mainWindow && mainWindow->parentWidget()) {
+        mainWindow = mainWindow->parentWidget();
+    }
+    const auto canceled = [&] {
+        if ((!parent || asking) && (!isSessionValid || isSessionValid())) {
+            return false;
+        }
+        *errTarget = tr("The connection was canceled.");
+        return true;
+    };
+
+    // Take the key first. The database could be locked while the connection starts.
+    PreparedKey key = loadPrivateKey(db, d->keyEntry, errTarget);
+    if (!key) {
+        return false;
+    }
+
+    ssh_init();
+    d->session = ssh_new();
+    if (!d->session) {
+        *errTarget = tr("Could not start an SSH connection.");
+        return false;
+    }
+    if (!configureSessionOptions(d->session, d->host, d->port, d->user, knownHostsFile(), errTarget)) {
+        return false;
+    }
+
+    auto knownHost = SSH_KNOWN_HOSTS_ERROR;
+    QString fingerprint;
+    d->connected = run(
+        [&](QString* taskError) {
+            if (ssh_connect(d->session) != SSH_OK) {
+                d->unreachable = true;
+                *taskError =
+                    tr("Could not connect to %1: %2").arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
+                return false;
+            }
+            d->setActiveSocket(ssh_get_fd(d->session));
+            if (!extractServerFingerprintAndKnownHost(d->session, d->host, &knownHost, &fingerprint, taskError)) {
+                if (!ssh_is_connected(d->session)) {
+                    d->unreachable = true;
+                }
+                return false;
+            }
+            return true;
+        },
+        errTarget);
+    if (!d->connected) {
+        return false;
+    }
+
+    if (knownHost == SSH_KNOWN_HOSTS_CHANGED || knownHost == SSH_KNOWN_HOSTS_OTHER) {
+        d->hostKeyMismatch = true;
+        *errTarget =
+            tr("The identity of %1 has changed, so nothing was synced. Someone could be impersonating the server. "
+               "If you changed the server yourself, remove its old line from ~/.ssh/known_hosts and sync again.\n"
+               "New fingerprint: %2")
+                .arg(d->host, fingerprint);
+        return false;
+    }
+    if (knownHost != SSH_KNOWN_HOSTS_OK) {
+        if (canceled()) {
+            return false;
+        }
+        if (!mayAsk) {
+            d->needsConfirmation = true;
+            *errTarget =
+                tr("This computer does not know the server %1 yet. Sync once yourself to confirm it.").arg(d->host);
+            return false;
+        }
+        const auto answer =
+            MessageBox::question(mainWindow,
+                                 tr("Unknown server"),
+                                 tr("This computer connects to %1 for the first time.\n\n"
+                                    "Fingerprint of the server:\n%2\n\n"
+                                    "Trust this server? Only continue if this is the fingerprint of your server.")
+                                     .arg(d->host.toHtmlEscaped(), fingerprint),
+                                 MessageBox::Yes | MessageBox::Cancel,
+                                 MessageBox::Cancel);
+        // The vault can lock while the question is open
+        if (canceled()) {
+            return false;
+        }
+        if (answer != MessageBox::Yes) {
+            *errTarget = tr("The server %1 is not trusted, so nothing was synced.").arg(d->host);
+            return false;
+        }
+        if (ssh_session_update_known_hosts(d->session) != SSH_OK) {
+            *errTarget = tr("Could not remember the identity of %1: %2")
+                             .arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
+            return false;
+        }
+    }
+    if (canceled()) {
+        return false;
+    }
+
+    return run(
+        [&](QString* taskError) {
+            if (!authenticateWithKey(d->session, d->host, d->user, key, &d->authFailed, taskError)) {
+                return false;
+            }
+            if (postAuthSetup) {
+                return postAuthSetup(d->session, taskError);
+            }
+            return true;
+        },
+        errTarget);
+}
