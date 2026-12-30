@@ -17,6 +17,7 @@
 
 #include "TemplateEditorDialog.h"
 
+#include "core/DateFieldUtils.h"
 #include "core/EntryAttributes.h"
 #include "core/Tools.h"
 #include "core/Totp.h"
@@ -574,10 +575,11 @@ void TemplateEditorDialog::addFieldRow(const VaultSession::TemplateField& field,
         row.typeCombo->addItem(tr("Protected Multiline"),
                                static_cast<int>(VaultSession::FieldType::ProtectedMultiline));
         row.typeCombo->addItem(tr("URL"), static_cast<int>(VaultSession::FieldType::Url));
-        row.typeCombo->addItem(tr("Date"), static_cast<int>(VaultSession::FieldType::Date));
+        row.typeCombo->addItem(tr("Date (YYYY-MM-DD)"), static_cast<int>(VaultSession::FieldType::Date));
+        row.typeCombo->addItem(tr("Card Expiry (MM / YYYY)"), static_cast<int>(VaultSession::FieldType::YearMonth));
         const int typeIdx = row.typeCombo->findData(static_cast<int>(field.type));
         row.typeCombo->setCurrentIndex(typeIdx >= 0 ? typeIdx : 0);
-        row.typeCombo->setMinimumWidth(148);
+        row.typeCombo->setMinimumWidth(188);
         topRow->addWidget(row.typeCombo);
     }
 
@@ -599,7 +601,13 @@ void TemplateEditorDialog::addFieldRow(const VaultSession::TemplateField& field,
 
         row.defaultEdit = new QLineEdit(field.defaultValue, row.frame);
         row.defaultEdit->setObjectName(QStringLiteral("templateFieldDefaultEdit"));
-        row.defaultEdit->setPlaceholderText(tr("Default value for new entries (optional)"));
+        if (field.type == VaultSession::FieldType::Date) {
+            row.defaultEdit->setPlaceholderText(tr("Default date (YYYY-MM-DD, optional)"));
+        } else if (field.type == VaultSession::FieldType::YearMonth) {
+            row.defaultEdit->setPlaceholderText(tr("Default expiry (YYYY-MM, optional)"));
+        } else {
+            row.defaultEdit->setPlaceholderText(tr("Default value for new entries (optional)"));
+        }
         row.defaultEdit->setAccessibleName(tr("Default value"));
         if (isProtectedFieldType(field.type)) {
             row.defaultEdit->setEchoMode(QLineEdit::Password);
@@ -716,6 +724,13 @@ void TemplateEditorDialog::updateTypeDependentUi(int index)
     }
     const auto type = static_cast<VaultSession::FieldType>(row.typeCombo->currentData().toInt());
     row.defaultEdit->setEchoMode(isProtectedFieldType(type) ? QLineEdit::Password : QLineEdit::Normal);
+    if (type == VaultSession::FieldType::Date) {
+        row.defaultEdit->setPlaceholderText(tr("Default date (YYYY-MM-DD, optional)"));
+    } else if (type == VaultSession::FieldType::YearMonth) {
+        row.defaultEdit->setPlaceholderText(tr("Default expiry (YYYY-MM, optional)"));
+    } else {
+        row.defaultEdit->setPlaceholderText(tr("Default value for new entries (optional)"));
+    }
 }
 
 bool TemplateEditorDialog::validateInput(VaultSession::TemplateDefinitionEdit& outEdit, QString* error) const
@@ -796,6 +811,30 @@ bool TemplateEditorDialog::validateInput(VaultSession::TemplateDefinitionEdit& o
         }
         field.protectedValue = isProtectedFieldType(field.type);
         field.defaultValue = row.defaultEdit ? row.defaultEdit->text() : QString();
+        if (!field.defaultValue.trimmed().isEmpty()) {
+            if (field.type == VaultSession::FieldType::Date) {
+                const auto parsed = DateFieldUtils::parseLegacyDate(field.defaultValue);
+                if (!parsed) {
+                    if (error) {
+                        *error = tr("Default value for \"%1\" must be a valid date (YYYY-MM-DD).").arg(field.label);
+                    }
+                    return false;
+                }
+                field.defaultValue = DateFieldUtils::formatCanonicalDate(*parsed);
+            } else if (field.type == VaultSession::FieldType::YearMonth) {
+                const auto parsed = DateFieldUtils::parseLegacyYearMonth(field.defaultValue);
+                if (!parsed) {
+                    if (error) {
+                        *error = tr("Default value for \"%1\" must be a valid card expiry (YYYY-MM or MM/YY).")
+                                     .arg(field.label);
+                    }
+                    return false;
+                }
+                field.defaultValue = DateFieldUtils::formatCanonicalYearMonth(*parsed);
+            }
+        } else if (field.type == VaultSession::FieldType::Date || field.type == VaultSession::FieldType::YearMonth) {
+            field.defaultValue.clear();
+        }
         edit.fields.append(field);
     }
 

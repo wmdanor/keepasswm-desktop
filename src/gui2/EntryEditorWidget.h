@@ -31,10 +31,11 @@
 #include <QWidget>
 
 class CustomFieldsEditor;
+class IsoDatePickerWidget;
 class PasswordGeneratorPanel;
 class QCheckBox;
 class QComboBox;
-class QDateTimeEdit;
+class QDateEdit;
 class QFormLayout;
 class QLabel;
 class QLineEdit;
@@ -47,6 +48,7 @@ class QRadioButton;
 class QScrollArea;
 class QSpinBox;
 class QVBoxLayout;
+class YearMonthPickerWidget;
 
 class EntryEditorWidget : public QWidget
 {
@@ -103,6 +105,7 @@ public:
     void setSshAgentDraft(const SshAgentDraft& draft);
     SshAgentDraft sshAgentDraft() const;
 #endif
+    bool validate(QString* errorOut = nullptr) const;
     VaultSession::EntryEdit buildEdit() const;
 
     void focusTitle();
@@ -129,9 +132,12 @@ private:
     struct TemplateRow
     {
         QString key;
+        QString label;
         VaultSession::FieldType type = VaultSession::FieldType::Inline;
         QLineEdit* line = nullptr;
         QPlainTextEdit* text = nullptr;
+        YearMonthPickerWidget* yearMonthPicker = nullptr;
+        IsoDatePickerWidget* datePicker = nullptr;
         QPushButton* show = nullptr;
         bool originallyProtected = false;
         bool isProtected = false;
@@ -270,7 +276,7 @@ private:
     QLabel* m_totpUriHint = nullptr;
 
     QCheckBox* m_expiresCheck = nullptr;
-    QDateTimeEdit* m_expiryDateTime = nullptr;
+    QDateEdit* m_expiryDateTime = nullptr;
     QCheckBox* m_autoTypeEnabled = nullptr;
     QLineEdit* m_autoTypeSequence = nullptr;
     QPushButton* m_autoTypeAssocToggle = nullptr;

@@ -24,6 +24,7 @@
 #include "core/CustomData.h"
 #include "core/Database.h"
 #include "core/DatabaseSave.h"
+#include "core/DateFieldUtils.h"
 #include "core/Entry.h"
 #include "core/EntryAttachments.h"
 #include "core/EntryPlaceholders.h"
@@ -367,6 +368,12 @@ namespace
             || trimmed.compare(QLatin1String("URL"), Qt::CaseInsensitive) == 0) {
             return VaultSession::FieldType::Url;
         }
+        if (trimmed.compare(QLatin1String("YearMonth"), Qt::CaseInsensitive) == 0
+            || trimmed.compare(QLatin1String("Year-Month"), Qt::CaseInsensitive) == 0
+            || trimmed.compare(QLatin1String("Year Month"), Qt::CaseInsensitive) == 0
+            || trimmed.compare(QLatin1String("Card Expiry"), Qt::CaseInsensitive) == 0) {
+            return VaultSession::FieldType::YearMonth;
+        }
         if (trimmed.compare(QLatin1String("Date"), Qt::CaseInsensitive) == 0
             || trimmed.compare(QLatin1String("Date Time"), Qt::CaseInsensitive) == 0) {
             return VaultSession::FieldType::Date;
@@ -401,7 +408,9 @@ namespace
         case VaultSession::FieldType::Url:
             return QStringLiteral("Inline URL");
         case VaultSession::FieldType::Date:
-            return QStringLiteral("Date Time");
+            return QStringLiteral("Date");
+        case VaultSession::FieldType::YearMonth:
+            return QStringLiteral("YearMonth");
         case VaultSession::FieldType::Divider:
             return QStringLiteral("Divider");
         }
@@ -529,33 +538,40 @@ namespace
                  true,
                  1,
                  {}},
-                {QStringLiteral("Expiration Date"),
-                 VaultSession::tr("Expiration Date"),
-                 VaultSession::FieldType::Inline,
+                {QStringLiteral("Valid From"),
+                 VaultSession::tr("Valid From"),
+                 VaultSession::FieldType::YearMonth,
                  false,
                  true,
                  2,
+                 {}},
+                {QStringLiteral("Expiration Date"),
+                 VaultSession::tr("Expiration Date"),
+                 VaultSession::FieldType::YearMonth,
+                 false,
+                 true,
+                 3,
                  {}},
                 {QStringLiteral("CVV"),
                  VaultSession::tr("CVV"),
                  VaultSession::FieldType::ProtectedInline,
                  true,
                  true,
-                 3,
+                 4,
                  {}},
                 {QStringLiteral("PIN"),
                  VaultSession::tr("PIN"),
                  VaultSession::FieldType::ProtectedInline,
                  true,
                  true,
-                 4,
+                 5,
                  {}},
                 {QStringLiteral("Issuer"),
                  VaultSession::tr("Issuer"),
                  VaultSession::FieldType::Inline,
                  false,
                  true,
-                 5,
+                 6,
                  {}},
             };
             list.append(std::move(card));
@@ -673,33 +689,47 @@ namespace
                  true,
                  0,
                  {}},
+                {QStringLiteral("Date of Birth"),
+                 VaultSession::tr("Date of Birth"),
+                 VaultSession::FieldType::Date,
+                 false,
+                 true,
+                 1,
+                 {}},
                 {QStringLiteral("Email"),
                  VaultSession::tr("Email"),
                  VaultSession::FieldType::Inline,
                  false,
                  true,
-                 1,
+                 2,
                  {}},
                 {QStringLiteral("Phone"),
                  VaultSession::tr("Phone"),
                  VaultSession::FieldType::Inline,
                  false,
                  true,
-                 2,
+                 3,
                  {}},
                 {QStringLiteral("Address"),
                  VaultSession::tr("Address"),
                  VaultSession::FieldType::Multiline,
                  false,
                  true,
-                 3,
+                 4,
                  {}},
                 {QStringLiteral("ID Number"),
                  VaultSession::tr("ID Number"),
                  VaultSession::FieldType::ProtectedInline,
                  true,
                  true,
-                 4,
+                 5,
+                 {}},
+                {QStringLiteral("ID Expiration Date"),
+                 VaultSession::tr("ID Expiration Date"),
+                 VaultSession::FieldType::Date,
+                 false,
+                 true,
+                 6,
                  {}},
             };
             list.append(std::move(identity));
@@ -1583,11 +1613,21 @@ namespace
         }
 
         QSet<QString> dividerKeys;
+        QHash<QString, VaultSession::FieldType> schemaFieldTypes;
+        QHash<QString, QString> schemaFieldLabels;
+        QHash<QString, QString> schemaFieldDefaults;
         for (const auto& sf : resolution.schema) {
             if (sf.type == VaultSession::FieldType::Divider) {
                 dividerKeys.insert(sf.key);
+            } else {
+                schemaFieldTypes.insert(sf.key, sf.type);
+                schemaFieldLabels.insert(sf.key, sf.label);
+                schemaFieldDefaults.insert(sf.key, sf.defaultValue);
             }
         }
+        const QString resolvedTemplateName =
+            resolution.existingDef ? resolution.existingDef->title()
+                                   : (resolution.builtInToCreate ? resolution.builtInToCreate->name : QString());
 
         QSet<QString> originalKeys;
         QSet<QString> finalKeys;
@@ -1631,6 +1671,61 @@ namespace
             if (!write.value) {
                 write.value = field.originalKey ? attributes->value(*field.originalKey) : QString();
             }
+
+            // Validate and canonicalize newly-edited Date / YearMonth fields while preserving
+            // untouched legacy strings non-destructively.
+            if (!write.protect && !write.value->isEmpty()) {
+                std::optional<VaultSession::FieldType> effectiveType;
+                if (const auto schemaIt = schemaFieldTypes.constFind(write.key); schemaIt != schemaFieldTypes.cend()) {
+                    effectiveType = *schemaIt;
+                } else if (attributes) {
+                    const QString typeKey = TemplateType + write.key;
+                    if (attributes->hasKey(typeKey) && !attributes->isProtected(typeKey)) {
+                        effectiveType = parseFieldType(attributes->value(typeKey), false, write.key);
+                    }
+                }
+
+                const QString existingRaw =
+                    (field.originalKey && attributes) ? attributes->value(*field.originalKey) : QString();
+                if (effectiveType && *effectiveType == VaultSession::FieldType::Date) {
+                    // Never reduce a submitted full calendar date to YearMonth when the schema type is Date.
+                    if (!DateFieldUtils::parseLegacyDate(*write.value).has_value()) {
+                        const QString baselineValue =
+                            (existingEntry && field.originalKey)
+                                ? existingRaw
+                                : (!existingEntry ? schemaFieldDefaults.value(write.key) : QString());
+                        effectiveType = VaultSession::resolveEffectiveFieldType(*effectiveType,
+                                                                                write.protect,
+                                                                                write.key,
+                                                                                schemaFieldLabels.value(write.key),
+                                                                                resolvedTemplateName,
+                                                                                baselineValue);
+                    }
+                }
+
+                const bool preservesExistingRaw = field.originalKey && attributes && existingRaw == *write.value;
+                if (effectiveType && !preservesExistingRaw) {
+                    if (*effectiveType == VaultSession::FieldType::YearMonth) {
+                        const auto parsed = DateFieldUtils::parseLegacyYearMonth(*write.value);
+                        if (!parsed) {
+                            setError(
+                                error,
+                                VaultSession::tr("Enter a valid month and year for \"%1\" (YYYY-MM).").arg(write.key));
+                            return false;
+                        }
+                        write.value = DateFieldUtils::formatCanonicalYearMonth(*parsed);
+                    } else if (*effectiveType == VaultSession::FieldType::Date) {
+                        const auto parsed = DateFieldUtils::parseLegacyDate(*write.value);
+                        if (!parsed) {
+                            setError(error,
+                                     VaultSession::tr("Enter a valid date for \"%1\" (YYYY-MM-DD).").arg(write.key));
+                            return false;
+                        }
+                        write.value = DateFieldUtils::formatCanonicalDate(*parsed);
+                    }
+                }
+            }
+
             prepared.writes.append(std::move(write));
         }
 
@@ -1849,8 +1944,21 @@ namespace
             }
             const auto value = attributes->value(key);
             const auto masked = isMasked(attributes, key);
-            const auto fieldType =
-                schemaField ? schemaField->type : parseFieldType(QString(), attributes->isProtected(key), key);
+            VaultSession::FieldType fieldType = VaultSession::FieldType::Inline;
+            if (schemaField) {
+                fieldType = schemaField->type;
+            } else {
+                const QString typeKey = TemplateType + key;
+                const QString typeStr =
+                    (!result.isTemplateDefinition && attributes->hasKey(typeKey) && !attributes->isProtected(typeKey))
+                        ? attributes->value(typeKey)
+                        : QString();
+                fieldType = parseFieldType(typeStr, attributes->isProtected(key), key);
+            }
+            if (!result.isTemplateDefinition) {
+                fieldType =
+                    VaultSession::resolveEffectiveFieldType(fieldType, masked, key, name, result.templateName, value);
+            }
             const bool fromTemplate = !result.isTemplateDefinition && (schemaField != nullptr);
             const int templatePos = schemaField ? schemaField->position : -1;
             const bool customAttr = !EntryAttributes::isDefaultAttribute(key);
@@ -1877,6 +1985,8 @@ namespace
                     continue;
                 }
                 emittedCustomKeys.insert(sf.key);
+                const auto fieldType = VaultSession::resolveEffectiveFieldType(
+                    sf.type, sf.protectedValue, sf.key, sf.label, result.templateName, {});
                 result.fields.append({sf.key,
                                       sf.label,
                                       QString(),
@@ -1885,7 +1995,7 @@ namespace
                                       true,
                                       false,
                                       true,
-                                      sf.type,
+                                      fieldType,
                                       sf.position,
                                       false});
             }
@@ -2393,6 +2503,20 @@ QList<VaultSession::TemplateInfo> VaultSession::templates() const
     return snap ? snap->templates : QList<TemplateInfo>{};
 }
 
+VaultSession::FieldType VaultSession::resolveEffectiveFieldType(FieldType baseType,
+                                                                bool isProtected,
+                                                                const QString& key,
+                                                                const QString& label,
+                                                                const QString& templateName,
+                                                                const QString& baselineValue)
+{
+    if (!isProtected && baseType == FieldType::Date
+        && DateFieldUtils::shouldUpgradeDateToYearMonth(key, label, templateName, baselineValue)) {
+        return FieldType::YearMonth;
+    }
+    return baseType;
+}
+
 QUuid VaultSession::defaultCreateGroup(const QUuid& preferredGroup) const
 {
     if (!m_database) {
@@ -2414,27 +2538,6 @@ QString VaultSession::defaultUserName() const
 
 namespace
 {
-    QString etmFieldTypeString(VaultSession::FieldType type)
-    {
-        switch (type) {
-        case VaultSession::FieldType::Inline:
-            return QStringLiteral("Inline");
-        case VaultSession::FieldType::ProtectedInline:
-            return QStringLiteral("Protected Inline");
-        case VaultSession::FieldType::Multiline:
-            return QStringLiteral("Multiline");
-        case VaultSession::FieldType::ProtectedMultiline:
-            return QStringLiteral("Protected Multiline");
-        case VaultSession::FieldType::Url:
-            return QStringLiteral("Inline URL");
-        case VaultSession::FieldType::Date:
-            return QStringLiteral("Date Time");
-        case VaultSession::FieldType::Divider:
-            return QStringLiteral("Divider");
-        }
-        return QStringLiteral("Inline");
-    }
-
     bool validateAndWriteTemplateEntry(Entry& entry, const VaultSession::TemplateDefinitionEdit& edit, QString* error)
     {
         const QString trimmedName = edit.name.trimmed();
@@ -2493,6 +2596,31 @@ namespace
             field.custom = !EntryAttributes::isDefaultAttribute(key);
             field.protectedValue = (field.type == VaultSession::FieldType::ProtectedInline
                                     || field.type == VaultSession::FieldType::ProtectedMultiline);
+            if (!field.defaultValue.trimmed().isEmpty()) {
+                if (field.type == VaultSession::FieldType::YearMonth) {
+                    const auto parsed = DateFieldUtils::parseLegacyYearMonth(field.defaultValue);
+                    if (!parsed) {
+                        setError(
+                            error,
+                            VaultSession::tr("Default value for \"%1\" must be a valid card expiry (YYYY-MM or MM/YY).")
+                                .arg(field.label));
+                        return false;
+                    }
+                    field.defaultValue = DateFieldUtils::formatCanonicalYearMonth(*parsed);
+                } else if (field.type == VaultSession::FieldType::Date) {
+                    const auto parsed = DateFieldUtils::parseLegacyDate(field.defaultValue);
+                    if (!parsed) {
+                        setError(error,
+                                 VaultSession::tr("Default value for \"%1\" must be a valid date (YYYY-MM-DD).")
+                                     .arg(field.label));
+                        return false;
+                    }
+                    field.defaultValue = DateFieldUtils::formatCanonicalDate(*parsed);
+                }
+            } else if (field.type == VaultSession::FieldType::YearMonth
+                       || field.type == VaultSession::FieldType::Date) {
+                field.defaultValue.clear();
+            }
             usedKeys.insert(field.key);
             normalized.append(field);
         }
@@ -2525,7 +2653,7 @@ namespace
         for (const auto& field : normalized) {
             attrs->set(TemplatePosition + field.key, QString::number(position++));
             attrs->set(TemplateTitle + field.key, field.label);
-            attrs->set(TemplateType + field.key, etmFieldTypeString(field.type));
+            attrs->set(TemplateType + field.key, fieldTypeString(field.type));
             if (field.type != VaultSession::FieldType::Divider && !field.defaultValue.isEmpty()) {
                 if (field.key == EntryAttributes::UserNameKey) {
                     entry.setUsername(field.defaultValue);

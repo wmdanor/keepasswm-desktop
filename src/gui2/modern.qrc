@@ -3,6 +3,8 @@
         <file alias="chevron-down-dark.svg">icons/chevron-down-dark.svg</file>
         <file alias="chevron-down-light.svg">icons/chevron-down-light.svg</file>
         <file alias="chevron-down-white.svg">icons/chevron-down-white.svg</file>
+        <file alias="chevron-left-dark.svg">icons/chevron-left-dark.svg</file>
+        <file alias="chevron-left-light.svg">icons/chevron-left-light.svg</file>
         <file alias="chevron-right-dark.svg">icons/chevron-right-dark.svg</file>
         <file alias="chevron-right-light.svg">icons/chevron-right-light.svg</file>
         <file alias="chevron-right-white.svg">icons/chevron-right-white.svg</file>
