@@ -542,8 +542,12 @@ void SyncServerSubscriber::onHostLookupFinished(quint64 generation,
 
 void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QList<QHostAddress>& resolvedAddresses)
 {
+    // Ignore stale DNS lookup results without tearing down a newer generation.
+    if (generation != m_generation) {
+        return;
+    }
     // Abort immediately if the subscriber was stopped, reconfigured, or locked during async DNS lookup.
-    if (generation != m_generation || !m_hasConfig || !m_db || (m_isSessionValid && !m_isSessionValid())) {
+    if (!m_hasConfig || !m_db || (m_isSessionValid && !m_isSessionValid())) {
         stop();
         return;
     }
@@ -586,12 +590,12 @@ void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QL
             });
         };
 
-        // Ensure libssh channel, session, and any pre-connected socket passed via SSH_OPTIONS_FD are cleaned up on
-        // every exit.
+        // Ensure libssh channel, session, and any pre-connected socket passed via SSH_OPTIONS_FD are cleaned up
+        // atomically on every exit without risking a double-close.
         ssh_init();
         ssh_session session = ssh_new();
         ssh_channel channel = nullptr;
-        socket_t ownedSocket = SSH_INVALID_SOCKET;
+        bool usedPreconnectedFd = false;
         const auto cleanup = qScopeGuard([&] {
             workerState->setActiveSocket(SSH_INVALID_SOCKET);
             if (channel) {
@@ -602,17 +606,10 @@ void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QL
                 ssh_channel_free(channel);
                 channel = nullptr;
             }
-            const bool mustCloseOwnedSocket =
-                (ownedSocket != SSH_INVALID_SOCKET && (!session || ssh_get_fd(session) == ownedSocket));
             if (session) {
-                ssh_disconnect(session);
-                ssh_free(session);
+                SshSessionBase::closeBackgroundSession(session, usedPreconnectedFd);
                 session = nullptr;
             }
-            if (mustCloseOwnedSocket) {
-                SshSessionBase::closeSocket(ownedSocket);
-            }
-            ownedSocket = SSH_INVALID_SOCKET;
         });
 
         if (!session) {
@@ -630,8 +627,8 @@ void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QL
             std::move(key),
             workerState->stopRequested,
             [workerState](socket_t fd) { workerState->setActiveSocket(fd); },
-            resolvedAddresses,
-            &ownedSocket);
+            resolvedAddresses);
+        usedPreconnectedFd = connRes.usedPreconnectedFd;
         if (connRes.canceled || workerState->stopRequested.load(std::memory_order_seq_cst)) {
             finish(EndReason::StopRequested, {});
             return;

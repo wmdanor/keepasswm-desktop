@@ -381,6 +381,18 @@ namespace
         }
         return true;
     }
+
+    void closeRawSocket(socket_t socket)
+    {
+        if (socket == SSH_INVALID_SOCKET) {
+            return;
+        }
+#ifdef Q_OS_WIN
+        ::closesocket(socket);
+#else
+        ::close(socket);
+#endif
+    }
 } // namespace
 
 struct SshSessionBase::Private
@@ -441,16 +453,20 @@ void SshSessionBase::shutDownSocket(socket_t socket)
 #endif
 }
 
-void SshSessionBase::closeSocket(socket_t socket)
+void SshSessionBase::closeBackgroundSession(ssh_session session, bool usedPreconnectedFd)
 {
-    if (socket == SSH_INVALID_SOCKET) {
+    if (!session) {
         return;
     }
-#ifdef Q_OS_WIN
-    ::closesocket(socket);
-#else
-    ::close(socket);
-#endif
+    // Sessions given a pre-connected socket via SSH_OPTIONS_FD must skip ssh_disconnect():
+    // ssh_disconnect() can close s->fd on write error (e.g. EPIPE after shutdown(SHUT_RDWR))
+    // while resetting s->fd to SSH_INVALID_SOCKET without closing on success, making caller-side
+    // close() racy. ssh_free() calls ssh_socket_free() -> ssh_socket_close(), which atomically
+    // closes s->fd iff libssh has not already closed it.
+    if (!usedPreconnectedFd) {
+        ssh_disconnect(session);
+    }
+    ssh_free(session);
 }
 
 QList<Entry*> SshSessionBase::keyEntries(const QSharedPointer<Database>& db)
@@ -513,14 +529,10 @@ SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
                                                  PreparedKey key,
                                                  const std::atomic<bool>& stopRequested,
                                                  const std::function<void(socket_t)>& onSocketReady,
-                                                 const QList<QHostAddress>& resolvedAddresses,
-                                                 socket_t* outOwnedSocket)
+                                                 const QList<QHostAddress>& resolvedAddresses)
 {
     BackgroundConnectResult result;
     const auto scrubKey = qScopeGuard([&key] { key.reset(); });
-    if (outOwnedSocket) {
-        *outOwnedSocket = SSH_INVALID_SOCKET;
-    }
 
     if (!session || !key) {
         result.errorMessage = tr("Could not start an SSH connection.");
@@ -536,7 +548,7 @@ SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
 
     socket_t preconnectedFd = SSH_INVALID_SOCKET;
 #ifndef Q_OS_WIN
-    if (!resolvedAddresses.isEmpty() && outOwnedSocket) {
+    if (!resolvedAddresses.isEmpty()) {
         bool tcpCanceled = false;
         QString tcpError;
         if (!connectTcpToResolvedAddresses(resolvedAddresses,
@@ -555,16 +567,15 @@ SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
             return result;
         }
         if (stopRequested.load(std::memory_order_seq_cst)) {
-            closeSocket(preconnectedFd);
+            closeRawSocket(preconnectedFd);
             result.canceled = true;
             return result;
         }
         if (ssh_options_set(session, SSH_OPTIONS_FD, &preconnectedFd) != SSH_OK) {
-            closeSocket(preconnectedFd);
+            closeRawSocket(preconnectedFd);
             result.errorMessage = tr("Could not start an SSH connection.");
             return result;
         }
-        *outOwnedSocket = preconnectedFd;
         if (onSocketReady) {
             onSocketReady(preconnectedFd);
         }
@@ -585,16 +596,32 @@ SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
                 if (onSocketReady) {
                     onSocketReady(SSH_INVALID_SOCKET);
                 }
-                closeSocket(preconnectedFd);
-                if (outOwnedSocket) {
-                    *outOwnedSocket = SSH_INVALID_SOCKET;
-                }
+                closeRawSocket(preconnectedFd);
+                preconnectedFd = SSH_INVALID_SOCKET;
             }
             result.canceled = true;
             return result;
         }
+        const bool wasFirstConnectCall = firstConnectCall;
         firstConnectCall = false;
         rc = ssh_connect(session);
+        if (wasFirstConnectCall && preconnectedFd != SSH_INVALID_SOCKET) {
+            // If ssh_connect() failed before attaching SSH_OPTIONS_FD to session->socket (e.g.
+            // ssh_options_apply() failed), close the fd here so it is not leaked; otherwise
+            // session->socket owns it and closeBackgroundSession() will close it atomically via ssh_free().
+            const bool libsshNeverAttachedFd =
+                (rc != SSH_OK && rc != SSH_AGAIN && ssh_get_fd(session) == SSH_INVALID_SOCKET
+                 && (ssh_get_status(session) & (SSH_CLOSED | SSH_CLOSED_ERROR)) == 0);
+            if (libsshNeverAttachedFd) {
+                if (onSocketReady) {
+                    onSocketReady(SSH_INVALID_SOCKET);
+                }
+                closeRawSocket(preconnectedFd);
+                preconnectedFd = SSH_INVALID_SOCKET;
+            } else {
+                result.usedPreconnectedFd = true;
+            }
+        }
         if (rc == SSH_AGAIN) {
             if (connectTimer.hasExpired(TimeoutSeconds * 1000)) {
                 if (stopRequested.load(std::memory_order_seq_cst)) {
@@ -627,6 +654,7 @@ SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
         return result;
     }
 
+    // Verify the server host key non-interactively against known_hosts (using original SSH_OPTIONS_HOST).
     ssh_known_hosts_e knownHost = SSH_KNOWN_HOSTS_ERROR;
     QString fingerprint;
     if (!extractServerFingerprintAndKnownHost(session, host, &knownHost, &fingerprint, &result.errorMessage)) {
@@ -658,6 +686,7 @@ SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
         return result;
     }
 
+    // Authenticate with the vault SSH private key; authenticateWithKey() scrubs and frees it immediately.
     if (!authenticateWithKey(session, host, user, key, &result.authFailed, &result.errorMessage)) {
         if (stopRequested.load(std::memory_order_seq_cst)) {
             result.canceled = true;

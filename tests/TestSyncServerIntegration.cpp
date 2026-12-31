@@ -92,6 +92,7 @@ private slots:
     void testLockReturnsPromptlyDuringStalledDnsLookup();
     void testLockReturnsPromptlyDuringStalledTcpAndSshHandshake();
     void testPreResolvedSshOptionsFdVerifiesKnownHostsByHostname();
+    void testPreResolvedSshOptionsFdShutdownNoDoubleClose();
 
 private:
     bool requireServerAndStartSshd(bool regenerateHostKey = false, const QString& customForceCommand = {});
@@ -185,7 +186,8 @@ void TestSyncServerIntegration::init()
     const bool needsServer = qstrcmp(testName, "testStallingTcpConnectDoesNotBusySpinAndAbortsPromptly") != 0
                              && qstrcmp(testName, "testLockReturnsPromptlyDuringStalledDnsLookup") != 0
                              && qstrcmp(testName, "testLockReturnsPromptlyDuringStalledTcpAndSshHandshake") != 0
-                             && qstrcmp(testName, "testPreResolvedSshOptionsFdVerifiesKnownHostsByHostname") != 0;
+                             && qstrcmp(testName, "testPreResolvedSshOptionsFdVerifiesKnownHostsByHostname") != 0
+                             && qstrcmp(testName, "testPreResolvedSshOptionsFdShutdownNoDoubleClose") != 0;
     if (needsServer && !m_envAvailable) {
         QSKIP(qPrintable(m_skipReason));
     }
@@ -1129,25 +1131,13 @@ void TestSyncServerIntegration::testPreResolvedSshOptionsFdVerifiesKnownHostsByH
         ssh_init();
         ssh_session session = ssh_new();
         QVERIFY(session != nullptr);
-        socket_t ownedSocket = SSH_INVALID_SOCKET;
-        const auto res = SshSessionBase::connectAndAuthenticateBackground(session,
-                                                                          aliasHost,
-                                                                          m_sshPort,
-                                                                          params.sftpUser.toUtf8(),
-                                                                          std::move(key),
-                                                                          stopRequested,
-                                                                          {},
-                                                                          preResolved,
-                                                                          &ownedSocket);
+        const auto res = SshSessionBase::connectAndAuthenticateBackground(
+            session, aliasHost, m_sshPort, params.sftpUser.toUtf8(), std::move(key), stopRequested, {}, preResolved);
         QVERIFY2(res.ok, qPrintable(res.errorMessage));
-        QVERIFY(ownedSocket != SSH_INVALID_SOCKET);
-        const socket_t savedFd = ownedSocket;
-        const bool mustClose = (ssh_get_fd(session) == ownedSocket);
-        ssh_disconnect(session);
-        ssh_free(session);
-        if (mustClose) {
-            SshSessionBase::closeSocket(ownedSocket);
-        }
+        QVERIFY(res.usedPreconnectedFd);
+        const socket_t savedFd = ssh_get_fd(session);
+        QVERIFY(savedFd != SSH_INVALID_SOCKET);
+        SshSessionBase::closeBackgroundSession(session, res.usedPreconnectedFd);
         // Verify fd was cleanly closed (no leak).
         errno = 0;
         QCOMPARE(::fcntl(savedFd, F_GETFD), -1);
@@ -1163,7 +1153,6 @@ void TestSyncServerIntegration::testPreResolvedSshOptionsFdVerifiesKnownHostsByH
         ssh_init();
         ssh_session session = ssh_new();
         QVERIFY(session != nullptr);
-        socket_t ownedSocket = SSH_INVALID_SOCKET;
         const auto res =
             SshSessionBase::connectAndAuthenticateBackground(session,
                                                              QStringLiteral("unknown-alias.example.invalid"),
@@ -1172,16 +1161,100 @@ void TestSyncServerIntegration::testPreResolvedSshOptionsFdVerifiesKnownHostsByH
                                                              std::move(key),
                                                              stopRequested,
                                                              {},
-                                                             preResolved,
-                                                             &ownedSocket);
+                                                             preResolved);
         QVERIFY(!res.ok);
         QVERIFY(res.needsConfirmation);
-        const bool mustClose = (ownedSocket != SSH_INVALID_SOCKET && ssh_get_fd(session) == ownedSocket);
-        ssh_disconnect(session);
-        ssh_free(session);
-        if (mustClose) {
-            SshSessionBase::closeSocket(ownedSocket);
+        QVERIFY(res.usedPreconnectedFd);
+        const socket_t savedFd = ssh_get_fd(session);
+        QVERIFY(savedFd != SSH_INVALID_SOCKET);
+        SshSessionBase::closeBackgroundSession(session, res.usedPreconnectedFd);
+        errno = 0;
+        QCOMPARE(::fcntl(savedFd, F_GETFD), -1);
+        QCOMPARE(errno, EBADF);
+    }
+}
+
+void TestSyncServerIntegration::testPreResolvedSshOptionsFdShutdownNoDoubleClose()
+{
+    // Regression test for SSH_OPTIONS_FD teardown: shutting down the pre-connected socket during a
+    // stalled SSH handshake must close the fd exactly once (never leaking it and never double-closing
+    // a reused fd number owned by another thread).
+    QTcpServer stallingServer;
+    QVERIFY(stallingServer.listen(QHostAddress::LocalHost, 0));
+    const int port = stallingServer.serverPort();
+    QList<QTcpSocket*> accepted;
+    connect(&stallingServer, &QTcpServer::newConnection, &stallingServer, [&stallingServer, &accepted] {
+        while (QTcpSocket* sock = stallingServer.nextPendingConnection()) {
+            accepted.append(sock);
         }
+    });
+    const auto cleanupAccepted = qScopeGuard([&accepted] { qDeleteAll(accepted); });
+
+    const QString localPath = m_dir.filePath(QStringLiteral("fd-shutdown-local.kdbx"));
+    auto db = createVault(localPath, QStringLiteral("Entry"));
+    QVERIFY(db);
+    const RemoteParams params = addServerTarget(db, QStringLiteral("Vault.kdbx"));
+
+    QString keyErr;
+    SshSessionBase::PreparedKey key = SshSessionBase::loadPrivateKey(db, params.sftpKeyEntry, &keyErr);
+    QVERIFY2(key != nullptr, qPrintable(keyErr));
+
+    ssh_init();
+    ssh_session session = ssh_new();
+    QVERIFY(session != nullptr);
+
+    std::atomic<bool> stopRequested{false};
+    std::atomic<socket_t> activeFd{SSH_INVALID_SOCKET};
+    const QList<QHostAddress> preResolved{QHostAddress(QHostAddress::LocalHost)};
+
+    SshSessionBase::BackgroundConnectResult connectRes;
+    std::thread worker([&] {
+        connectRes = SshSessionBase::connectAndAuthenticateBackground(
+            session,
+            QStringLiteral("stalling.example.invalid"),
+            port,
+            params.sftpUser.toUtf8(),
+            std::move(key),
+            stopRequested,
+            [&activeFd](socket_t fd) { activeFd.store(fd, std::memory_order_seq_cst); },
+            preResolved);
+    });
+
+    QTRY_VERIFY_WITH_TIMEOUT(activeFd.load(std::memory_order_seq_cst) != SSH_INVALID_SOCKET, 5000);
+    // Let ssh_connect() flush its client banner and enter the stalled handshake poll state.
+    QTest::qWait(80);
+
+    const socket_t trackedFd = activeFd.load(std::memory_order_seq_cst);
+    QVERIFY(trackedFd != SSH_INVALID_SOCKET);
+    stopRequested.store(true, std::memory_order_seq_cst);
+    SshSessionBase::shutDownSocket(trackedFd);
+    worker.join();
+
+    QVERIFY(connectRes.canceled);
+    QVERIFY(connectRes.usedPreconnectedFd);
+
+    const bool libsshAlreadyClosedFd = (ssh_get_fd(session) == SSH_INVALID_SOCKET);
+    if (libsshAlreadyClosedFd) {
+        // Place a live sentinel fd at the exact same descriptor slot to catch any double-close.
+        const int devNullFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        QVERIFY(devNullFd >= 0);
+        const int sentinelFd = (devNullFd == trackedFd) ? devNullFd : ::dup2(devNullFd, trackedFd);
+        if (devNullFd != trackedFd) {
+            ::close(devNullFd);
+        }
+        QCOMPARE(sentinelFd, trackedFd);
+        const auto closeSentinel = qScopeGuard([sentinelFd] { ::close(sentinelFd); });
+
+        SshSessionBase::closeBackgroundSession(session, connectRes.usedPreconnectedFd);
+        // Sentinel fd must still be open (proving closeBackgroundSession did not double-close it).
+        QVERIFY(::fcntl(sentinelFd, F_GETFD) != -1);
+    } else {
+        // libssh still owns trackedFd; closeBackgroundSession() must close it exactly once via ssh_free().
+        QCOMPARE(ssh_get_fd(session), trackedFd);
+        SshSessionBase::closeBackgroundSession(session, connectRes.usedPreconnectedFd);
+        errno = 0;
+        QCOMPARE(::fcntl(trackedFd, F_GETFD), -1);
+        QCOMPARE(errno, EBADF);
     }
 }
 
