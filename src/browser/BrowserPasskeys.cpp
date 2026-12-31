@@ -338,6 +338,10 @@ AttestationKeyPair BrowserPasskeys::buildCredentialPrivateKey(int alg, const Tes
 
     auto result = m_browserCbor.cborEncodePublicKey(alg, firstPart, secondPart);
     if (result.isEmpty()) {
+        if (!pem.isEmpty() && pem.isDetached()) {
+            Botan::secure_scrub_memory(pem.data(), static_cast<size_t>(pem.size()));
+        }
+        pem.clear();
         return {};
     }
 

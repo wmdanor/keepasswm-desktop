@@ -73,7 +73,7 @@ namespace
                 const int padding = value.bits() % 8 == 0 ? 1 : 0;
                 QByteArray integer(static_cast<int>(value.bytes()) + padding, '\0');
                 value.binary_encode(reinterpret_cast<uint8_t*>(integer.data()) + padding, value.bytes());
-                integers.append(integer);
+                integers.append(std::move(integer));
             }
             // Data after the sequence is allowed because decrypted keys still carry their cipher padding
             sequence.verify_end();

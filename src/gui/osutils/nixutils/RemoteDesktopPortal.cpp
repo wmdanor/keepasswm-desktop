@@ -27,13 +27,14 @@
 #include <QFile>
 #include <QTimer>
 
+#include <limits>
 #include <utility>
 
 namespace
 {
     constexpr int s_modifierSettleDelayMs = 8;
     constexpr int s_modifierKeyHoldDelayMs = 5;
-    constexpr int s_waitForSessionMarginMs = 5000;
+    constexpr qint64 s_waitForSessionMarginMs = 5000;
 } // namespace
 
 Q_GLOBAL_STATIC_WITH_ARGS(OrgFreedesktopPortalRemoteDesktopInterface,
@@ -127,7 +128,9 @@ void RemoteDesktopPortal::waitForSession()
             loop.quit();
         });
         // Cover all three sequential portal calls (CreateSession, SelectDevices, Start) plus slack.
-        failSafeTimer.start(qMax(1, requestTimeoutMs()) * 3 + s_waitForSessionMarginMs);
+        const qint64 waitMs = qMin<qint64>(qMax<qint64>(1, requestTimeoutMs()) * 3 + s_waitForSessionMarginMs,
+                                           std::numeric_limits<int>::max());
+        failSafeTimer.start(static_cast<int>(waitMs));
         loop.exec();
     }
 }
@@ -318,7 +321,11 @@ void RemoteDesktopPortal::onSessionClosed(const QVariantMap& details)
 
 QString RemoteDesktopPortal::request(const std::function<void(const QVariantMap&)>& handler)
 {
-    return portalRequest([this, handler](uint response, const QVariantMap& result) {
+    const auto expectedSessionPath = sessionPath();
+    return portalRequest([this, expectedSessionPath, handler](uint response, const QVariantMap& result) {
+        if (!isCurrentSession(expectedSessionPath)) {
+            return;
+        }
         switch (response) {
         case 0:
             handler(result);

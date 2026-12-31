@@ -87,6 +87,7 @@ DesktopPortal::~DesktopPortal()
 
 void DesktopPortal::closeSession()
 {
+    cancelActiveRequests();
     if (!m_session) {
         return;
     }
@@ -95,6 +96,23 @@ void DesktopPortal::closeSession()
     m_session->Close();
     m_session->deleteLater();
     m_session = nullptr;
+}
+
+void DesktopPortal::cancelActiveRequests()
+{
+    auto pending = std::move(m_activeRequests);
+    m_activeRequests.clear();
+    for (auto& entry : pending) {
+        if (entry.completed && !*entry.completed) {
+            *entry.completed = true;
+            if (entry.iface) {
+                entry.iface->Close();
+            }
+        }
+        if (entry.iface) {
+            entry.iface->deleteLater();
+        }
+    }
 }
 
 bool DesktopPortal::hasSession() const
@@ -133,9 +151,14 @@ QString DesktopPortal::portalRequest(const std::function<void(uint, const QVaria
     QStringList path;
     path << "" << "org" << "freedesktop" << "portal" << "desktop" << "request" << sender << token;
 
+    // Prune previously completed or destroyed request entries before tracking a new one.
+    m_activeRequests.removeIf(
+        [](const ActiveRequest& entry) { return !entry.iface || (entry.completed && *entry.completed); });
+
     auto req = new OrgFreedesktopPortalRequestInterface("org.freedesktop.portal.Desktop", path.join('/'), bus, this);
     const QPointer<OrgFreedesktopPortalRequestInterface> reqGuard(req);
     auto completed = std::make_shared<bool>(false);
+    m_activeRequests.append({reqGuard, completed});
 
     auto timer = new QTimer(req);
     timer->setSingleShot(true);

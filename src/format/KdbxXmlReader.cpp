@@ -88,6 +88,7 @@ void KdbxXmlReader::readDatabase(QIODevice* device, Database* db, KeePass2Random
 {
     m_error = false;
     m_errorStr.clear();
+    m_totalDecompressedBinaryBytes = 0;
 
     m_xml.clear();
     m_xml.setDevice(device);
@@ -1182,6 +1183,7 @@ QByteArray KdbxXmlReader::readBinary()
 QByteArray KdbxXmlReader::readCompressedBinary()
 {
     constexpr qint64 maxDecompressedBinaryBytes = 128LL * 1024 * 1024;
+    constexpr qint64 maxTotalDecompressedBinaryBytes = 256LL * 1024 * 1024;
 
     QByteArray rawData = readBinary();
     if (hasError()) {
@@ -1212,12 +1214,14 @@ QByteArray KdbxXmlReader::readCompressedBinary()
         if (readBytes == 0) {
             break;
         }
-        if (readBytes > maxDecompressedBinaryBytes - result.size()) {
+        if (readBytes > maxDecompressedBinaryBytes - result.size()
+            || readBytes > maxTotalDecompressedBinaryBytes - m_totalDecompressedBinaryBytes) {
             result.clear();
             raiseError(tr("Decompressed binary exceeds maximum allowed size"));
             return {};
         }
         result.append(chunk, static_cast<qsizetype>(readBytes));
+        m_totalDecompressedBinaryBytes += readBytes;
     }
     return result;
 }

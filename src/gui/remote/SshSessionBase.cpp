@@ -356,11 +356,15 @@ namespace
                              bool* outAuthFailed,
                              QString* error,
                              const std::atomic<bool>* stopRequested = nullptr,
-                             bool* outCanceled = nullptr)
+                             bool* outCanceled = nullptr,
+                             bool* outTimedOut = nullptr)
     {
         const auto scrubKey = qScopeGuard([&key] { key.reset(); });
         if (outCanceled) {
             *outCanceled = false;
+        }
+        if (outTimedOut) {
+            *outTimedOut = false;
         }
         int signedIn = SSH_AUTH_ERROR;
         if (stopRequested) {
@@ -382,6 +386,9 @@ namespace
                 signedIn = ssh_userauth_publickey(session, nullptr, key.get());
                 if (signedIn == SSH_AUTH_AGAIN) {
                     if (authTimer.hasExpired(SshSessionBase::TimeoutSeconds * 1000)) {
+                        if (outTimedOut) {
+                            *outTimedOut = true;
+                        }
                         if (error) {
                             *error = SshSessionBase::tr("The server %1 stopped answering.").arg(host);
                         }
@@ -894,7 +901,15 @@ bool SshSessionBase::run(const std::function<bool(QString*)>& task,
     });
     timer.start(100);
 
-    auto future = QtConcurrent::run([&] {
+    const bool attachWinCancelFd = d->session != nullptr && d->connected;
+    auto future = QtConcurrent::run([&, attachWinCancelFd] {
+#ifdef Q_OS_WIN
+        if (attachWinCancelFd) {
+            d->setCancelFd(ssh_get_fd(d->session));
+        }
+#else
+        Q_UNUSED(attachWinCancelFd);
+#endif
         const auto markFinished = qScopeGuard([&] {
 #ifdef Q_OS_WIN
             d->clearCancelFd();
@@ -1077,8 +1092,19 @@ bool SshSessionBase::open(QWidget* parent,
     return run(
         [&](QString* taskError) {
             bool authCanceled = false;
-            if (!authenticateWithKey(
-                    d->session, d->host, d->user, key, &d->authFailed, taskError, &d->cancelRequested, &authCanceled)) {
+            bool authTimedOut = false;
+            if (!authenticateWithKey(d->session,
+                                     d->host,
+                                     d->user,
+                                     key,
+                                     &d->authFailed,
+                                     taskError,
+                                     &d->cancelRequested,
+                                     &authCanceled,
+                                     &authTimedOut)) {
+                if (authTimedOut) {
+                    d->unreachable = true;
+                }
                 return false;
             }
             if (postAuthSetup) {

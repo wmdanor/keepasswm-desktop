@@ -687,6 +687,7 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
                 search,
                 [this](const QPair<Entry*, QString>& selected, bool virtualMode) {
                     if (isAborted()) {
+                        emit autotypeFinished();
                         return;
                     }
                     const AutoTypeMatch match(selected.first, selected.second);

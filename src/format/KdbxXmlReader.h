@@ -116,6 +116,7 @@ protected:
 
     bool m_error = false;
     QString m_errorStr = "";
+    qint64 m_totalDecompressedBinaryBytes = 0;
 };
 
 #endif // KEEPASSXC_KDBXXMLREADER_H

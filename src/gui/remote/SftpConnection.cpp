@@ -400,13 +400,25 @@ bool SftpConnection::upload(const QString& localPath, const QByteArray& remotePa
             d->ssh.noteProgress();
         }
     }
+    if (d->ssh.isCancelRequested()) {
+        *error = tr("The connection was canceled.");
+        return false;
+    }
     // The new file has to be on the disk of the server before it replaces the old one
     if (sftp_extension_supported(d->sftp, "fsync@openssh.com", "1") && sftp_fsync(remoteFile.get()) != 0) {
         *error = sftpError(action);
         return false;
     }
+    if (d->ssh.isCancelRequested()) {
+        *error = tr("The connection was canceled.");
+        return false;
+    }
     if (sftp_close(remoteFile.release()) != SSH_NO_ERROR) {
         *error = sftpError(action);
+        return false;
+    }
+    if (d->ssh.isCancelRequested()) {
+        *error = tr("The connection was canceled.");
         return false;
     }
     const AttributesPtr attributes(sftp_stat(d->sftp, d->path.constData()));

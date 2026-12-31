@@ -317,9 +317,10 @@ void GlobalShortcutsPortal::callBindShortcuts()
             }
         }
 
-        // Setting this unconditionally because if the config is out-of-sync with system settings this'll ensure we
-        // rebind them on startup
-        config()->set(Config::GUI_XDPGlobalShortcutsConfigured, true);
+        // Setting this unconditionally (except on cancellation/timeout) ensures out-of-sync bindings rebind on startup.
+        if (bindResponse != 2) {
+            config()->set(Config::GUI_XDPGlobalShortcutsConfigured, true);
+        }
     });
 
     auto reply =

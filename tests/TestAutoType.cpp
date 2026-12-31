@@ -737,6 +737,13 @@ void TestAutoType::testDesktopPortalRequestTimeout()
 
     QCOMPARE(calls, 1);
     QCOMPARE(lastResponse, 2u);
+
+    // Closing the session cancels any pending request so a stale timeout cannot affect a later session.
+    int canceledCalls = 0;
+    portal.portalRequest([&](uint, const QVariantMap&) { ++canceledCalls; });
+    portal.closeSession();
+    QTest::qWait(80);
+    QCOMPARE(canceledCalls, 0);
 }
 #endif
 

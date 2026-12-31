@@ -115,7 +115,9 @@ ShareObserver::Result ShareImport::containerInto(const QString& resolvedPath,
                         ShareImport::tr("Failed to read shared archive directory.")};
             }
             if (fileInfo.size_filename < sizeof(zipFileName)
-                && QString::fromUtf8(zipFileName).compare(KeeShare::containerFileName()) == 0) {
+                && QString::fromUtf8(zipFileName, static_cast<qsizetype>(fileInfo.size_filename))
+                           .compare(KeeShare::containerFileName())
+                       == 0) {
                 if (foundContainer) {
                     return {reference.path,
                             ShareObserver::Result::Error,
