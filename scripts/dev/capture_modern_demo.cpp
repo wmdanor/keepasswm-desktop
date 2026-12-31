@@ -498,6 +498,7 @@ namespace
         if (!db->saveAs(path, Database::Atomic, {}, &error)) {
             return error;
         }
+        RemoteSyncState::approveCommand(path, *params, db);
         return {};
     }
     void captureUpdateShots(ModernWindow& window,
@@ -812,9 +813,9 @@ int main(int argc, char* argv[])
         return 1;
     }
     {
-        RemoteSyncState::DatabaseRecord syncRec;
+        auto syncRec = RemoteSyncState::loadForDatabase(vaultPath);
         syncRec.lastProfile = QStringLiteral("Nextcloud");
-        RemoteSyncState::ProfileRecord profRec;
+        RemoteSyncState::ProfileRecord profRec = syncRec.profiles.value(QStringLiteral("Nextcloud"));
         profRec.lastSyncEpochSec = Clock::currentDateTimeUtc().toSecsSinceEpoch() - 300;
         profRec.syncedFileSha256 = RemoteSyncState::computeFileSha256(vaultPath);
         profRec.lastOutcome = QStringLiteral("pushed");

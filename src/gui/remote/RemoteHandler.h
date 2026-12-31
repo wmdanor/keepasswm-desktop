@@ -45,6 +45,7 @@ public:
     // Deletes a downloaded file and its folder, which otherwise stay until exit
     static void removeDownload(const QString& filePath);
     RemoteResult upload(const QString& filePath, const RemoteParams* params);
+    void setForwardSshAgent(bool forward);
 
     // Used for testing only
     static void setRemoteProcessFunc(std::function<QScopedPointer<RemoteProcess>(QObject*)> func);
@@ -52,6 +53,7 @@ public:
 private:
     static std::function<QScopedPointer<RemoteProcess>(QObject*)> m_createRemoteProcess;
     static QString m_tempFileLocation;
+    bool m_forwardSshAgent = false;
 
     Q_DISABLE_COPY(RemoteHandler)
 };

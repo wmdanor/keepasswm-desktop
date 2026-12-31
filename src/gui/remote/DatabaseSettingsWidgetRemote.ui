@@ -444,6 +444,16 @@ The command has to exit. In case of `sftp` as last command `exit` has to be sent
          </widget>
         </item>
         <item row="4" column="1">
+         <widget class="QCheckBox" name="allowSshAgentCheckBox">
+          <property name="toolTip">
+           <string>Passes SSH_AUTH_SOCK to this target's custom download and upload commands on this computer (needed for ssh, scp, or rsync with an SSH agent). Off by default, stored only on this computer, and reset if the command changes.</string>
+          </property>
+          <property name="text">
+           <string>Allow SSH agent access on this computer</string>
+          </property>
+         </widget>
+        </item>
+        <item row="5" column="1">
          <widget class="QWidget" name="autoSyncWidget" native="true">
           <layout class="QVBoxLayout" name="autoSyncLayout">
            <property name="leftMargin">

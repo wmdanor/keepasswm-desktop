@@ -97,6 +97,7 @@ DatabaseSettingsWidgetRemote::DatabaseSettingsWidgetRemote(QWidget* parent)
     connect(m_ui->sftpUser, &QLineEdit::textChanged, setModified);
     connect(m_ui->sftpPath, &QLineEdit::textChanged, setModified);
     connect(m_ui->sftpKey, &QComboBox::currentIndexChanged, setModified);
+    connect(m_ui->allowSshAgentCheckBox, &QCheckBox::clicked, setModified);
     connect(m_ui->mainTargetCheckBox, &QCheckBox::clicked, setModified);
     connect(m_ui->autoSyncCheckBox, &QCheckBox::clicked, setModified);
 }
@@ -174,6 +175,11 @@ void DatabaseSettingsWidgetRemote::updateConnectionType()
     m_ui->connectionComboBox->setVisible(m_sftpEnabled);
     m_ui->sftpWidget->setVisible(directSsh);
     m_ui->commandTabWidget->setVisible(!directSsh);
+#if !defined(Q_OS_WIN)
+    m_ui->allowSshAgentCheckBox->setVisible(!directSsh);
+#else
+    m_ui->allowSshAgentCheckBox->setVisible(false);
+#endif
     if (transport == RemoteTransport::KeepasswmServer) {
         m_ui->sftpPathLabel->setText(tr("Vault filename:"));
         m_ui->sftpPath->setPlaceholderText(tr("e.g.: Passwords.kdbx"));
@@ -223,14 +229,20 @@ void DatabaseSettingsWidgetRemote::loadSftpFields(const RemoteParams& params)
 void DatabaseSettingsWidgetRemote::initialize()
 {
     clearFields();
+    m_locallySavedCommands.clear();
+    m_sshAgentApprovals.clear();
+    m_pendingSshAgentChoice.clear();
     m_remoteSettings->setDatabase(m_db);
     // Without a file there is nothing on this computer that the settings could belong to
     const bool showAutoSync = m_autoSyncEnabled && m_db && !m_db->filePath().isEmpty();
     m_ui->autoSyncWidget->setVisible(showAutoSync);
-    if (showAutoSync) {
+    if (m_db && !m_db->filePath().isEmpty()) {
         const auto record = RemoteSyncState::loadForDatabase(m_db->filePath());
-        chooseMainTarget(record.mainTarget);
-        m_autoSyncApproval = record.autoSyncApproval;
+        m_sshAgentApprovals = record.sshAgentApprovals;
+        if (showAutoSync) {
+            chooseMainTarget(record.mainTarget);
+            m_autoSyncApproval = record.autoSyncApproval;
+        }
     }
     updateSettingsList();
     if (m_ui->settingsListWidget->count() > 0) {
@@ -275,11 +287,48 @@ bool DatabaseSettingsWidgetRemote::saveSettings()
     }
 
     m_remoteSettings->saveSettings();
-    if (!m_ui->autoSyncWidget->isHidden()) {
+    if (m_db && !m_db->filePath().isEmpty()) {
         auto record = RemoteSyncState::loadForDatabase(m_db->filePath());
-        if (record.mainTarget != m_mainTarget || record.autoSyncApproval != m_autoSyncApproval) {
+        bool recordChanged = false;
+        if (!m_ui->autoSyncWidget->isHidden()
+            && (record.mainTarget != m_mainTarget || record.autoSyncApproval != m_autoSyncApproval)) {
             record.mainTarget = m_mainTarget;
             record.autoSyncApproval = m_autoSyncApproval;
+            recordChanged = true;
+        }
+        for (const auto& savedName : asConst(m_locallySavedCommands)) {
+            if (const auto* savedParams = m_remoteSettings->getRemoteParams(savedName)) {
+                if (!savedParams->usesDirectSsh()) {
+                    const QString hash = RemoteSyncState::approvalFor(*savedParams, m_db);
+                    if (!hash.isEmpty() && record.approvedCommands.value(savedName) != hash) {
+                        record.approvedCommands.insert(savedName, hash);
+                        recordChanged = true;
+                    }
+                    if (!hash.isEmpty() && m_pendingSshAgentChoice.value(savedName, false)) {
+                        if (record.sshAgentApprovals.value(savedName) != hash) {
+                            record.sshAgentApprovals.insert(savedName, hash);
+                            recordChanged = true;
+                        }
+                    } else if (record.sshAgentApprovals.remove(savedName) > 0) {
+                        recordChanged = true;
+                    }
+                }
+            }
+        }
+        const auto pruneStale = [&](QMap<QString, QString>& approvals) {
+            for (auto it = approvals.begin(); it != approvals.end();) {
+                const auto* existing = m_remoteSettings->getRemoteParams(it.key());
+                if (!existing || existing->usesDirectSsh()) {
+                    it = approvals.erase(it);
+                    recordChanged = true;
+                } else {
+                    ++it;
+                }
+            }
+        };
+        pruneStale(record.approvedCommands);
+        pruneStale(record.sshAgentApprovals);
+        if (recordChanged) {
             RemoteSyncState::saveForDatabase(m_db->filePath(), record);
         }
     }
@@ -310,6 +359,8 @@ void DatabaseSettingsWidgetRemote::saveCurrentSettings()
             return;
         }
         m_remoteSettings->addRemoteParams(sftp.take());
+        m_locallySavedCommands.remove(name);
+        m_pendingSshAgentChoice.remove(name);
         finishSaving(name);
 #endif
         return;
@@ -325,6 +376,8 @@ void DatabaseSettingsWidgetRemote::saveCurrentSettings()
     params->uploadTimeoutMsec = m_ui->uploadTimeoutSec->value() * 1000;
 
     m_remoteSettings->addRemoteParams(params);
+    m_locallySavedCommands.insert(name);
+    m_pendingSshAgentChoice.insert(name, m_ui->allowSshAgentCheckBox->isChecked());
     finishSaving(name);
 }
 
@@ -359,8 +412,11 @@ void DatabaseSettingsWidgetRemote::removeCurrentSettings()
     if (!selected) {
         return;
     }
-    m_remoteSettings->removeRemoteParams(selected->text());
-    if (selected->text() == m_mainTarget) {
+    const QString removedName = selected->text();
+    m_remoteSettings->removeRemoteParams(removedName);
+    m_locallySavedCommands.remove(removedName);
+    m_pendingSshAgentChoice.remove(removedName);
+    if (removedName == m_mainTarget) {
         m_mainTarget.clear();
         m_autoSyncApproval.clear();
     }
@@ -406,6 +462,12 @@ void DatabaseSettingsWidgetRemote::editCurrentSettings()
     m_ui->uploadCommand->setText(params->uploadCommand);
     m_ui->inputForUpload->setPlainText(params->uploadInput);
     m_ui->uploadTimeoutSec->setValue(params->uploadTimeoutMsec / 1000);
+    const bool allowSshAgent =
+        m_pendingSshAgentChoice.contains(params->name)
+            ? m_pendingSshAgentChoice.value(params->name)
+            : (!params->usesDirectSsh() && !m_sshAgentApprovals.value(params->name).isEmpty()
+               && m_sshAgentApprovals.value(params->name) == RemoteSyncState::approvalFor(*params, m_db));
+    m_ui->allowSshAgentCheckBox->setChecked(allowSshAgent);
     updateAutoSyncFields();
     m_modified = false;
 }
@@ -434,6 +496,7 @@ void DatabaseSettingsWidgetRemote::clearFields()
     m_ui->uploadCommand->setText("");
     m_ui->inputForUpload->setPlainText("");
     m_ui->uploadTimeoutSec->setValue(10);
+    m_ui->allowSshAgentCheckBox->setChecked(false);
     updateAutoSyncFields();
     m_modified = false;
 }
@@ -445,15 +508,58 @@ void DatabaseSettingsWidgetRemote::testDownload()
     params->downloadCommand = m_ui->downloadCommand->text();
     params->downloadInput = m_ui->inputForDownload->toPlainText();
     params->downloadTimeoutMsec = m_ui->downloadTimeoutSec->value() * 1000;
+    params->uploadCommand = m_ui->uploadCommand->text();
+    params->uploadInput = m_ui->inputForUpload->toPlainText();
+    params->uploadTimeoutMsec = m_ui->uploadTimeoutSec->value() * 1000;
 
     if (params->downloadCommand.isEmpty()) {
         m_ui->messageWidget->showMessage(tr("Download command cannot be empty."), MessageWidget::Warning);
         return;
     }
 
+    const bool requestedSshAgent = m_ui->allowSshAgentCheckBox->isChecked();
     QPointer<DatabaseSettingsWidgetRemote> self(this);
+    const auto db = m_db;
+    const bool wasApproved =
+        db && !db->filePath().isEmpty()
+        && RemoteSyncState::isCommandApproved(RemoteSyncState::loadForDatabase(db->filePath()), *params, db);
+    bool forwardSshAgent = false;
+    if (!RemoteSyncState::ensureCustomCommandApproved(
+            this, db, *params, true, nullptr, &forwardSshAgent, requestedSshAgent)) {
+        return;
+    }
+    // The database may have been locked while the approval prompt was open, which closes this window
+    if (!self) {
+        return;
+    }
+    if (wasApproved) {
+        forwardSshAgent = requestedSshAgent;
+    } else {
+        m_ui->allowSshAgentCheckBox->setChecked(forwardSshAgent);
+        if (!params->name.isEmpty() && db) {
+            const QString hash = RemoteSyncState::approvalFor(*params, db);
+            if (forwardSshAgent && !hash.isEmpty()) {
+                m_sshAgentApprovals.insert(params->name, hash);
+            } else {
+                m_sshAgentApprovals.remove(params->name);
+            }
+            if (m_pendingSshAgentChoice.contains(params->name)) {
+                const auto* saved = m_remoteSettings->getRemoteParams(params->name);
+                if (saved && !saved->usesDirectSsh() && RemoteSyncState::approvalFor(*saved, db) == hash) {
+                    m_pendingSshAgentChoice.insert(params->name, forwardSshAgent);
+                }
+            }
+        }
+    }
+
     RemoteHandler remoteHandler;
+    remoteHandler.setForwardSshAgent(forwardSshAgent);
     RemoteHandler::RemoteResult result = remoteHandler.download(params.data());
+    const auto cleanupDownload = qScopeGuard([filePath = result.filePath] {
+        if (!filePath.isEmpty()) {
+            RemoteHandler::removeDownload(filePath);
+        }
+    });
     // The database may have been locked in the meantime, which closes this window
     if (!self) {
         return;
@@ -465,8 +571,9 @@ void DatabaseSettingsWidgetRemote::testDownload()
     }
 
     if (!QFile::exists(result.filePath)) {
-        m_ui->messageWidget->showMessage(tr("Download finished, but file %1 could not be found.").arg(result.filePath),
-                                         MessageWidget::Error);
+        m_ui->messageWidget->showMessage(
+            plainText(tr("Download finished, but file %1 could not be found.").arg(result.filePath)),
+            MessageWidget::Error);
         return;
     }
 

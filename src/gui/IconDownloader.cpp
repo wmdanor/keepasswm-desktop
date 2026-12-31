@@ -21,10 +21,32 @@
 #include "networking/NetworkManager.h"
 
 #include <QBuffer>
+#include <QHostAddress>
 #include <QImageReader>
 #include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QSet>
+
+#include <algorithm>
 
 #define MAX_REDIRECTS 5
+
+namespace
+{
+    bool isAllowedRasterFormat(const QByteArray& format)
+    {
+        static const QSet<QByteArray> allowedFormats = {
+            QByteArrayLiteral("ico"),
+            QByteArrayLiteral("png"),
+            QByteArrayLiteral("jpg"),
+            QByteArrayLiteral("jpeg"),
+            QByteArrayLiteral("gif"),
+            QByteArrayLiteral("bmp"),
+            QByteArrayLiteral("webp"),
+        };
+        return allowedFormats.contains(format.toLower());
+    }
+} // namespace
 
 IconDownloader::IconDownloader(QObject* parent)
     : QObject(parent)
@@ -38,6 +60,156 @@ IconDownloader::IconDownloader(QObject* parent)
 IconDownloader::~IconDownloader()
 {
     abortDownload();
+}
+
+bool IconDownloader::isPrivateOrLocalHost(const QString& host)
+{
+    QString normalized = host.trimmed().toLower();
+    while (normalized.endsWith(QLatin1Char('.'))) {
+        normalized.chop(1);
+    }
+    if (normalized.isEmpty()) {
+        return true;
+    }
+
+    if (normalized.startsWith(QLatin1Char('[')) && normalized.endsWith(QLatin1Char(']'))) {
+        normalized = normalized.mid(1, normalized.size() - 2);
+    }
+
+    QHostAddress address;
+    if (address.setAddress(normalized)) {
+        if (address.protocol() == QAbstractSocket::IPv6Protocol) {
+            bool converted = false;
+            const quint32 ipv4 = address.toIPv4Address(&converted);
+            if (converted) {
+                address = QHostAddress(ipv4);
+            } else if (address.isInSubnet(QHostAddress(QStringLiteral("64:ff9b::")), 96)) {
+                // RFC 6052 well-known NAT64 prefix embeds IPv4 in the final 32 bits
+                const Q_IPV6ADDR raw = address.toIPv6Address();
+                const quint32 embeddedV4 =
+                    (quint32(raw[12]) << 24) | (quint32(raw[13]) << 16) | (quint32(raw[14]) << 8) | quint32(raw[15]);
+                address = QHostAddress(embeddedV4);
+            } else if (address.isInSubnet(QHostAddress(QStringLiteral("2002::")), 16)) {
+                // RFC 3056 6to4 prefix embeds IPv4 in bytes 2..5
+                const Q_IPV6ADDR raw = address.toIPv6Address();
+                const quint32 embeddedV4 =
+                    (quint32(raw[2]) << 24) | (quint32(raw[3]) << 16) | (quint32(raw[4]) << 8) | quint32(raw[5]);
+                address = QHostAddress(embeddedV4);
+            }
+        }
+
+        if (!address.isGlobal() || address.isUniqueLocalUnicast() || address.isSiteLocal()) {
+            return true;
+        }
+
+        if (address.protocol() == QAbstractSocket::IPv4Protocol) {
+            // Block RFC 1918, CGNAT, loopback, link-local, documentation, benchmark, multicast, and reserved IPv4
+            // ranges.
+            static const QVector<QPair<QHostAddress, int>> nonGlobalV4 = {
+                {QHostAddress(QStringLiteral("0.0.0.0")), 8},
+                {QHostAddress(QStringLiteral("10.0.0.0")), 8},
+                {QHostAddress(QStringLiteral("100.64.0.0")), 10},
+                {QHostAddress(QStringLiteral("127.0.0.0")), 8},
+                {QHostAddress(QStringLiteral("169.254.0.0")), 16},
+                {QHostAddress(QStringLiteral("172.16.0.0")), 12},
+                {QHostAddress(QStringLiteral("192.0.0.0")), 24},
+                {QHostAddress(QStringLiteral("192.0.2.0")), 24},
+                {QHostAddress(QStringLiteral("192.168.0.0")), 16},
+                {QHostAddress(QStringLiteral("198.18.0.0")), 15},
+                {QHostAddress(QStringLiteral("198.51.100.0")), 24},
+                {QHostAddress(QStringLiteral("203.0.113.0")), 24},
+                {QHostAddress(QStringLiteral("224.0.0.0")), 4},
+                {QHostAddress(QStringLiteral("240.0.0.0")), 4},
+            };
+            for (const auto& subnet : nonGlobalV4) {
+                if (address.isInSubnet(subnet.first, subnet.second)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Block unspecified, loopback, local NAT64, ULA, link-local, deprecated site-local, and multicast IPv6 ranges.
+        static const QVector<QPair<QHostAddress, int>> nonGlobalV6 = {
+            {QHostAddress(QStringLiteral("::")), 128},
+            {QHostAddress(QStringLiteral("::1")), 128},
+            {QHostAddress(QStringLiteral("64:ff9b:1::")), 48},
+            {QHostAddress(QStringLiteral("fc00::")), 7},
+            {QHostAddress(QStringLiteral("fe80::")), 10},
+            {QHostAddress(QStringLiteral("fec0::")), 10},
+            {QHostAddress(QStringLiteral("ff00::")), 8},
+        };
+        for (const auto& subnet : nonGlobalV6) {
+            if (address.isInSubnet(subnet.first, subnet.second)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Reject single-label intranet hostnames and well-known private/local DNS suffixes.
+    if (!normalized.contains(QLatin1Char('.'))) {
+        return true;
+    }
+
+    static const QStringList localSuffixes = {
+        QStringLiteral(".local"),
+        QStringLiteral(".localhost"),
+        QStringLiteral(".internal"),
+        QStringLiteral(".lan"),
+        QStringLiteral(".home.arpa"),
+        QStringLiteral(".localdomain"),
+    };
+    if (normalized == QLatin1String("localhost")) {
+        return true;
+    }
+    for (const auto& suffix : localSuffixes) {
+        if (normalized.endsWith(suffix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IconDownloader::isAllowedRedirect(const QUrl& fromUrl, const QUrl& toUrl)
+{
+    if (!fromUrl.isValid() || !toUrl.isValid() || toUrl.isRelative() || toUrl.host().isEmpty()) {
+        return false;
+    }
+
+    const QString fromScheme = fromUrl.scheme().toLower();
+    const QString toScheme = toUrl.scheme().toLower();
+    if (fromScheme == QLatin1String("https")) {
+        if (toScheme != QLatin1String("https")) {
+            return false;
+        }
+    } else if (fromScheme == QLatin1String("http")) {
+        if (toScheme != QLatin1String("https") && toScheme != QLatin1String("http")) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // NOTE: This check inspects the redirect target's host string only and intentionally avoids synchronous
+    // DNS resolution (which would block the UI thread and could bypass configured HTTP proxies). A public
+    // hostname whose DNS record resolves to a private IP is therefore not caught here.
+    if (isPrivateOrLocalHost(toUrl.host())) {
+        if (!isPrivateOrLocalHost(fromUrl.host()) || toUrl.host().compare(fromUrl.host(), Qt::CaseInsensitive) != 0) {
+            return false;
+        }
+        const int fromDefaultPort = (fromScheme == QLatin1String("https")) ? 443 : 80;
+        const int toDefaultPort = (toScheme == QLatin1String("https")) ? 443 : 80;
+        const int fromPort = fromUrl.port(fromDefaultPort);
+        const int toPort = toUrl.port(toDefaultPort);
+        const bool isStandardHttpsUpgrade = (fromScheme == QLatin1String("http") && toScheme == QLatin1String("https")
+                                             && fromPort == 80 && toPort == 443);
+        if (!isStandardHttpsUpgrade && fromPort != toPort) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void IconDownloader::setUrl(const QString& entryUrl)
@@ -73,7 +245,11 @@ void IconDownloader::setUrl(const QString& entryUrl)
 
     // Determine if host portion of URL is an IP address. This must not resolve the
     // host name, as a blocking DNS lookup would freeze the UI.
-    const bool hostIsIp = UrlTools::isIpAddress(fullyQualifiedDomain);
+    QString strippedHost = fullyQualifiedDomain;
+    while (strippedHost.endsWith(QLatin1Char('.'))) {
+        strippedHost.chop(1);
+    }
+    const bool hostIsIp = UrlTools::isIpAddress(strippedHost);
 
     // Determine the second-level domain, if available
     QString secondLevelDomain;
@@ -81,14 +257,17 @@ void IconDownloader::setUrl(const QString& entryUrl)
         secondLevelDomain = UrlTools::getBaseDomainFromUrl(url.toString());
     }
 
-    // Start with the "fallback" url (if enabled) to try to get the best favicon
-    if (config()->get(Config::Security_IconDownloadFallback).toBool()) {
+    // Start with the "fallback" url (if enabled) for public domain names only;
+    // never leak raw IP addresses, single-label intranet hosts, or local domains to a third-party service.
+    if (config()->get(Config::Security_IconDownloadFallback).toBool() && !hostIsIp
+        && !isPrivateOrLocalHost(fullyQualifiedDomain)) {
         QUrl fallbackUrl = QUrl("https://icons.duckduckgo.com");
         fallbackUrl.setPath("/ip3/" + QUrl::toPercentEncoding(fullyQualifiedDomain) + ".ico");
         m_urlsToTry.append(fallbackUrl);
 
         // Also try a direct pull of the second-level domain (if possible)
-        if (!hostIsIp && fullyQualifiedDomain != secondLevelDomain) {
+        if (!secondLevelDomain.isEmpty() && fullyQualifiedDomain != secondLevelDomain
+            && !isPrivateOrLocalHost(secondLevelDomain)) {
             fallbackUrl.setPath("/ip3/" + QUrl::toPercentEncoding(secondLevelDomain) + ".ico");
             m_urlsToTry.append(fallbackUrl);
         }
@@ -149,6 +328,7 @@ void IconDownloader::fetchFavicon(const QUrl& url)
     m_fetchUrl = url;
 
     QNetworkRequest request(url);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     m_reply = getNetMgr()->get(request);
 
     connect(m_reply, &QNetworkReply::finished, this, &IconDownloader::fetchFinished);
@@ -157,7 +337,25 @@ void IconDownloader::fetchFavicon(const QUrl& url)
 
 void IconDownloader::fetchReadyRead()
 {
-    m_bytesReceived += m_reply->readAll();
+    if (!m_reply) {
+        return;
+    }
+
+    const qsizetype remaining = MAX_DOWNLOAD_BYTES - m_bytesReceived.size();
+    if (remaining <= 0) {
+        m_bytesReceived.clear();
+        abortDownload();
+        return;
+    }
+
+    const QByteArray chunk = m_reply->read(remaining + 1);
+    if (chunk.size() > remaining) {
+        m_bytesReceived.clear();
+        abortDownload();
+        return;
+    }
+
+    m_bytesReceived.append(chunk);
 }
 
 void IconDownloader::fetchFinished()
@@ -173,13 +371,12 @@ void IconDownloader::fetchFinished()
 
     if (!error) {
         if (redirectTarget.isValid()) {
-            // Redirected, we need to follow it, or fall through if we have
-            // done too many redirects already.
-            if (m_redirects < MAX_REDIRECTS) {
+            // Redirected, validate target scheme/host and follow up to MAX_REDIRECTS.
+            if (redirectTarget.isRelative()) {
+                redirectTarget = m_fetchUrl.resolved(redirectTarget);
+            }
+            if (m_redirects < MAX_REDIRECTS && isAllowedRedirect(m_fetchUrl, redirectTarget)) {
                 m_redirects++;
-                if (redirectTarget.isRelative()) {
-                    redirectTarget = m_fetchUrl.resolved(redirectTarget);
-                }
                 fetchFavicon(redirectTarget);
                 return;
             }
@@ -208,27 +405,63 @@ void IconDownloader::fetchFinished()
  * Parse fetched image bytes.
  *
  * Parses the given byte array into a QImage. Unlike QImage::loadFromData(), this method
- * tries to extract the highest resolution image from .ICO files.
+ * tries to extract the highest resolution image from .ICO files while rejecting non-raster
+ * formats (such as SVG) and oversized images.
  *
  * @param imageBytes raw image bytes
  * @return parsed image
  */
 QImage IconDownloader::parseImage(QByteArray& imageBytes) const
 {
+    if (imageBytes.isEmpty() || imageBytes.size() > MAX_DOWNLOAD_BYTES) {
+        return {};
+    }
+
     QBuffer buff(&imageBytes);
     buff.open(QIODevice::ReadOnly);
     QImageReader reader(&buff);
 
-    if (reader.imageCount() <= 0) {
-        return reader.read();
+    const QByteArray detectedFormat = reader.format();
+    if (!isAllowedRasterFormat(detectedFormat)) {
+        return {};
     }
 
-    QImage img;
-    for (int i = 0; i < reader.imageCount(); ++i) {
-        if (img.isNull() || reader.size().width() > img.size().width()) {
-            img = reader.read();
+    auto readBoundedFrame = [&]() -> QImage {
+        const QSize frameSize = reader.size();
+        if (frameSize.isValid()
+            && (frameSize.width() <= 0 || frameSize.height() <= 0 || frameSize.width() > MAX_IMAGE_DIMENSION
+                || frameSize.height() > MAX_IMAGE_DIMENSION)) {
+            return {};
         }
-        reader.jumpToNextImage();
+        QImage candidate = reader.read();
+        if (candidate.isNull() || candidate.width() > MAX_IMAGE_DIMENSION || candidate.height() > MAX_IMAGE_DIMENSION) {
+            return {};
+        }
+        return candidate;
+    };
+
+    const int frameCount = reader.imageCount();
+    if (frameCount <= 0) {
+        return readBoundedFrame();
+    }
+
+    const int boundedFrames = std::min(frameCount, MAX_IMAGE_FRAMES);
+    QImage img;
+    for (int i = 0; i < boundedFrames; ++i) {
+        const QSize frameSize = reader.size();
+        const bool withinBounds =
+            !frameSize.isValid()
+            || (frameSize.width() > 0 && frameSize.height() > 0 && frameSize.width() <= MAX_IMAGE_DIMENSION
+                && frameSize.height() <= MAX_IMAGE_DIMENSION);
+        if (withinBounds && (img.isNull() || frameSize.width() > img.size().width())) {
+            const QImage candidate = readBoundedFrame();
+            if (!candidate.isNull() && (img.isNull() || candidate.width() > img.size().width())) {
+                img = candidate;
+            }
+        }
+        if (!reader.jumpToNextImage()) {
+            break;
+        }
     }
 
     return img;

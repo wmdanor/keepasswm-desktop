@@ -25,6 +25,7 @@
 #include <QtGlobal>
 
 class Database;
+class QWidget;
 struct RemoteParams;
 
 namespace RemoteSyncState
@@ -86,6 +87,10 @@ namespace RemoteSyncState
         QString mainTarget;
         // Set while automatic sync is allowed on this computer, see approvalFor()
         QString autoSyncApproval;
+        // Per-profile exact custom-command approval hashes granted on this computer, see approvalFor()
+        QMap<QString, QString> approvedCommands;
+        // Per-profile exact custom-command hashes allowed to access SSH_AUTH_SOCK on this computer
+        QMap<QString, QString> sshAgentApprovals;
         QMap<QString, ProfileRecord> profiles;
     };
 
@@ -102,6 +107,28 @@ namespace RemoteSyncState
     /// run any program. Someone else who changes the database must not start such a command, so automatic sync only
     /// runs while this value is the one that the user allowed on this computer.
     QString approvalFor(const RemoteParams& params, const QSharedPointer<Database>& db);
+
+    /// Returns true if a custom command target has been approved on this computer (always true for direct SSH targets).
+    bool
+    isCommandApproved(const DatabaseRecord& record, const RemoteParams& params, const QSharedPointer<Database>& db);
+    /// Returns true if the exact custom command target has been explicitly allowed to access SSH_AUTH_SOCK locally.
+    bool
+    isSshAgentAllowed(const DatabaseRecord& record, const RemoteParams& params, const QSharedPointer<Database>& db);
+    bool isSshAgentAllowed(const QSharedPointer<Database>& db, const RemoteParams& params);
+    /// Persists local approval (and optional SSH agent forwarding opt-in) for the exact custom command settings.
+    void approveCommand(const QString& filePath,
+                        const RemoteParams& params,
+                        const QSharedPointer<Database>& db,
+                        bool allowSshAgent = false);
+    /// Centralized choke-point before running any custom sync command. Prompts with exact plain-text commands when
+    /// `allowPrompt` is true and the command is not yet locally approved (Cancel is the default button).
+    bool ensureCustomCommandApproved(QWidget* parent,
+                                     const QSharedPointer<Database>& db,
+                                     const RemoteParams& params,
+                                     bool allowPrompt,
+                                     bool* canceled = nullptr,
+                                     bool* allowSshAgent = nullptr,
+                                     bool defaultAllowSshAgent = false);
 
     /// Single source of truth for sync target status across button, status card, and target rows.
     TargetStatusResult evaluateTargetStatus(const TargetStatusInput& input);

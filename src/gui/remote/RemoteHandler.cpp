@@ -88,9 +88,15 @@ void RemoteHandler::removeDownload(const QString& filePath)
     std::erase_if(tempDirs, [&filePath](const auto& tempDir) { return downloadPath(*tempDir) == filePath; });
 }
 
+void RemoteHandler::setForwardSshAgent(bool forward)
+{
+    m_forwardSshAgent = forward;
+}
+
 RemoteHandler::RemoteResult RemoteHandler::download(const RemoteParams* params)
 {
-    return AsyncTask::runAndWaitForFuture([params] {
+    const bool forwardSshAgent = m_forwardSshAgent;
+    return AsyncTask::runAndWaitForFuture([params, forwardSshAgent] {
         RemoteResult result;
         if (!params) {
             result.success = false;
@@ -106,6 +112,7 @@ RemoteHandler::RemoteResult RemoteHandler::download(const RemoteParams* params)
         }
         auto remoteProcess = m_createRemoteProcess(nullptr); // use nullptr parent, otherwise there is a warning
         remoteProcess->setTempFileLocation(filePath);
+        remoteProcess->setForwardSshAgent(forwardSshAgent);
         remoteProcess->start(params->downloadCommand);
         if (!params->downloadInput.isEmpty()) {
             remoteProcess->write(params->downloadInput + "\n");
@@ -151,7 +158,8 @@ RemoteHandler::RemoteResult RemoteHandler::download(const RemoteParams* params)
 
 RemoteHandler::RemoteResult RemoteHandler::upload(const QString& filePath, const RemoteParams* params)
 {
-    return AsyncTask::runAndWaitForFuture([filePath, params] {
+    const bool forwardSshAgent = m_forwardSshAgent;
+    return AsyncTask::runAndWaitForFuture([filePath, params, forwardSshAgent] {
         RemoteResult result;
         if (!params) {
             result.success = false;
@@ -161,6 +169,7 @@ RemoteHandler::RemoteResult RemoteHandler::upload(const QString& filePath, const
 
         auto remoteProcess = m_createRemoteProcess(nullptr); // use nullptr parent, otherwise there is a warning
         remoteProcess->setTempFileLocation(filePath);
+        remoteProcess->setForwardSshAgent(forwardSshAgent);
         remoteProcess->start(params->uploadCommand);
         if (!params->uploadInput.isEmpty()) {
             remoteProcess->write(params->uploadInput + "\n");

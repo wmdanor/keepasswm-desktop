@@ -31,8 +31,8 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin
 - Syncing no longer overwrites a change that another device uploads at the same time. KeePassWM checks the file on the server again right before it replaces it, and merges again if it changed.
 - With a direct connection, an interrupted upload leaves the old file on the server intact. The new one is uploaded next to it and then replaces it in one step, with the same permissions.
 - Nothing is uploaded when the server already has everything.
-- Custom commands run exactly as before, with one more download before the upload.
-- This applies to the Modern interface. The Classic interface syncs like KeePassXC and only offers custom commands.
+- Custom sync commands stored inside a database now require one-time local approval on each computer (and again if the command or stdin input changes), and no longer receive `SSH_AUTH_SOCK` by default. For custom `ssh`/`scp`/`rsync` targets that authenticate through an SSH agent, enable **Allow SSH agent access on this computer** in the approval prompt or in **Database Settings > Remote Sync** (stored per computer and cleared automatically if the command changes), or **Allow SSH agent access** in the Remote Import Wizard.
+- This applies to the Modern interface. The Classic interface syncs like KeePassXC and only offers custom commands (with the same local approval and opt-in SSH agent protection).
 
 ### Modern interface
 - A new entry shows its details right after saving. Before, they could stay empty until another entry was selected, because the list was still loading when the automatic save started. Sorting, searching or selecting an entry during a save now also shows the right result.

@@ -22,6 +22,7 @@
 #include "browser/BrowserSettings.h"
 #include "browser/BrowserShared.h"
 #include "core/Group.h"
+#include "core/Metadata.h"
 #include "core/Tools.h"
 #include "crypto/Crypto.h"
 #include "gui/UrlTools.h"
@@ -1482,4 +1483,85 @@ void TestBrowser::testBrowserHostStaleSocketRecoveryAndCleanStop()
 #else
     QSKIP("Stale Unix socket test only runs on Unix platforms.");
 #endif
+}
+
+void TestBrowser::testBrowserHostRejectsMalformedFragmentRecursion()
+{
+    BrowserHost browserHost;
+
+    // 4-byte malformed sequence that previously triggered unbounded mutual recursion (DESK-004)
+    QVERIFY(browserHost.parseMessage(QByteArray("\""), 77).isEmpty());
+    QVERIFY(browserHost.parseMessage(QByteArray("\"\"x"), 77).isEmpty());
+    QVERIFY(browserHost.m_messageBuffer.isEmpty());
+
+    // Partial object followed by trailing garbage must also terminate cleanly without growing buffer
+    QVERIFY(browserHost.parseMessage(QByteArray(R"({"action":)"), 78).isEmpty());
+    QVERIFY(browserHost.parseMessage(QByteArray("\"\"xy"), 78).isEmpty());
+    QVERIFY(browserHost.m_messageBuffer.isEmpty());
+
+    // Oversized initial fragment must be rejected and never stored
+    const QByteArray oversized(128, 'a');
+    QVERIFY(browserHost.parseMessage(QByteArray(R"({"action":")") + oversized, 79, 64).isEmpty());
+    QVERIFY(browserHost.m_messageBuffer.isEmpty());
+}
+
+void TestBrowser::testPerDatabaseAssociationAndEntryVisibility()
+{
+    const auto dbA = QSharedPointer<Database>::create();
+    const auto dbB = QSharedPointer<Database>::create();
+
+    dbA->metadata()->customData()->set(CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, "id-a"), "secret-a");
+    dbB->metadata()->customData()->set(CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, "id-b"), "secret-b");
+
+    const StringPairList onlyA = {qMakePair(QStringLiteral("id-a"), QStringLiteral("secret-a"))};
+    const StringPairList wrongKeyA = {qMakePair(QStringLiteral("id-a"), QStringLiteral("wrong"))};
+
+    QVERIFY(BrowserService::verifyDatabaseAssociation(dbA, QStringLiteral("id-a"), QStringLiteral("secret-a")));
+    QVERIFY(!BrowserService::verifyDatabaseAssociation(dbA, QStringLiteral("id-a"), QStringLiteral("wrong")));
+    QVERIFY(!BrowserService::verifyDatabaseAssociation(dbB, QStringLiteral("id-a"), QStringLiteral("secret-a")));
+    QVERIFY(BrowserService::isDatabaseAuthorized(dbA, onlyA));
+    QVERIFY(!BrowserService::isDatabaseAuthorized(dbB, onlyA));
+    QVERIFY(!BrowserService::isDatabaseAuthorized(dbA, wrongKeyA));
+    QVERIFY(BrowserService::databaseHash(dbA) != BrowserService::databaseHash(dbB));
+
+    // Entry visibility filter must hide recycled entries, nested recycled subgroups, and OPTION_HIDE_ENTRY items
+    auto* root = dbA->rootGroup();
+    auto* visibleEntry = new Entry();
+    visibleEntry->setUuid(QUuid::createUuid());
+    visibleEntry->setGroup(root);
+    QVERIFY(BrowserService::isEntryVisibleToBrowser(visibleEntry));
+
+    auto* hiddenEntry = new Entry();
+    hiddenEntry->setUuid(QUuid::createUuid());
+    hiddenEntry->setGroup(root);
+    hiddenEntry->customData()->set(BrowserService::OPTION_HIDE_ENTRY, TRUE_STR);
+    QVERIFY(!BrowserService::isEntryVisibleToBrowser(hiddenEntry));
+
+    auto* hiddenGroup = new Group();
+    hiddenGroup->setUuid(QUuid::createUuid());
+    hiddenGroup->setParent(root);
+    hiddenGroup->setCustomDataTriState(BrowserService::OPTION_HIDE_ENTRY, Group::Enable);
+    auto* hiddenGroupEntry = new Entry();
+    hiddenGroupEntry->setUuid(QUuid::createUuid());
+    hiddenGroupEntry->setGroup(hiddenGroup);
+    QVERIFY(!BrowserService::isEntryVisibleToBrowser(hiddenGroupEntry));
+
+    auto* recycleBin = new Group();
+    recycleBin->setUuid(QUuid::createUuid());
+    recycleBin->setParent(root);
+    dbA->metadata()->setRecycleBin(recycleBin);
+    auto* recycledSubgroup = new Group();
+    recycledSubgroup->setUuid(QUuid::createUuid());
+    recycledSubgroup->setParent(recycleBin);
+    auto* recycledSubgroupEntry = new Entry();
+    recycledSubgroupEntry->setUuid(QUuid::createUuid());
+    recycledSubgroupEntry->setGroup(recycledSubgroup);
+    QVERIFY(!BrowserService::isEntryVisibleToBrowser(recycledSubgroupEntry));
+
+    // Association map is cleared on clearAssociations()
+    BrowserAction action;
+    action.m_associatedDatabases.insert(BrowserService::databaseHash(dbA), onlyA.first());
+    QCOMPARE(action.m_associatedDatabases.size(), 1);
+    action.clearAssociations();
+    QVERIFY(action.m_associatedDatabases.isEmpty());
 }

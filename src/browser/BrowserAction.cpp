@@ -74,6 +74,70 @@ QJsonObject BrowserAction::processClientMessage(QLocalSocket* socket, const QJso
     return handleAction(socket, json);
 }
 
+void BrowserAction::clearAssociations()
+{
+    m_associatedDatabases.clear();
+}
+
+bool BrowserAction::isAssociatedWithActiveDatabase() const
+{
+    const auto db = browserService()->getDatabase();
+    if (!db) {
+        return false;
+    }
+
+    const auto hash = BrowserService::databaseHash(db);
+    if (hash.isEmpty()) {
+        return false;
+    }
+
+    const auto it = m_associatedDatabases.constFind(hash);
+    if (it == m_associatedDatabases.constEnd()) {
+        return false;
+    }
+
+    return BrowserService::verifyDatabaseAssociation(db, it.value().first, it.value().second);
+}
+
+void BrowserAction::recordVerifiedAssociations(const StringPairList& keyList)
+{
+    if (keyList.isEmpty()) {
+        return;
+    }
+
+    for (const auto& db : browserService()->getOpenDatabases()) {
+        if (!db) {
+            continue;
+        }
+        const auto hash = BrowserService::databaseHash(db);
+        if (hash.isEmpty()) {
+            continue;
+        }
+        for (const auto& keyPair : keyList) {
+            if (BrowserService::verifyDatabaseAssociation(db, keyPair.first, keyPair.second)) {
+                m_associatedDatabases.insert(hash, keyPair);
+                break;
+            }
+        }
+    }
+}
+
+StringPairList BrowserAction::authorizedKeys(const StringPairList& requestKeys) const
+{
+    StringPairList result;
+    for (auto it = m_associatedDatabases.constBegin(); it != m_associatedDatabases.constEnd(); ++it) {
+        if (!result.contains(it.value())) {
+            result.append(it.value());
+        }
+    }
+    for (const auto& keyPair : requestKeys) {
+        if (!keyPair.first.isEmpty() && !keyPair.second.isEmpty() && !result.contains(keyPair)) {
+            result.append(keyPair);
+        }
+    }
+    return result;
+}
+
 // Private functions
 ///////////////////////
 
@@ -130,7 +194,7 @@ QJsonObject BrowserAction::handleChangePublicKeys(const QJsonObject& json, const
         return getErrorReply(action, ERROR_KEEPASS_CLIENT_PUBLIC_KEY_NOT_RECEIVED);
     }
 
-    m_associated = false;
+    clearAssociations();
     auto keyPair = browserMessageBuilder()->getKeyPair();
     if (keyPair.first.isEmpty() || keyPair.second.isEmpty()) {
         return getErrorReply(action, ERROR_KEEPASS_ENCRYPTION_KEY_UNRECOGNIZED);
@@ -183,14 +247,18 @@ QJsonObject BrowserAction::handleAssociate(const QJsonObject& json, const QStrin
         // Check for identification key. If it's not found, ensure backwards compatibility and use the current public
         // key
         const auto idKey = browserRequest.getString("idKey");
-        const auto id = browserService()->storeKey((idKey.isEmpty() ? key : idKey));
+        const auto storedKey = idKey.isEmpty() ? key : idKey;
+        const auto id = browserService()->storeKey(storedKey);
         if (id.isEmpty()) {
             return getErrorReply(action, ERROR_KEEPASS_ACTION_CANCELLED_OR_DENIED);
         }
 
-        m_associated = true;
+        const auto currentHash = browserService()->getDatabaseHash();
+        if (!currentHash.isEmpty()) {
+            m_associatedDatabases.insert(currentHash, qMakePair(id, storedKey));
+        }
 
-        const Parameters params{{"hash", browserRequest.hash}, {"id", id}};
+        const Parameters params{{"hash", currentHash.isEmpty() ? browserRequest.hash : currentHash}, {"id", id}};
         return buildResponse(action, browserRequest.incrementedNonce, params);
     }
 
@@ -210,20 +278,23 @@ QJsonObject BrowserAction::handleTestAssociate(const QJsonObject& json, const QS
         return getErrorReply(action, ERROR_KEEPASS_DATABASE_NOT_OPENED);
     }
 
-    const auto key = browserService()->getKey(id);
-    if (key.isEmpty() || key.compare(responseKey) != 0) {
+    const auto db = browserService()->getDatabase();
+    if (!BrowserService::verifyDatabaseAssociation(db, id, responseKey)) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
-    m_associated = true;
+    const auto currentHash = BrowserService::databaseHash(db);
+    if (!currentHash.isEmpty()) {
+        m_associatedDatabases.insert(currentHash, qMakePair(id, responseKey));
+    }
 
-    const Parameters params{{"hash", browserRequest.hash}, {"id", id}};
+    const Parameters params{{"hash", currentHash.isEmpty() ? browserRequest.hash : currentHash}, {"id", id}};
     return buildResponse(action, browserRequest.incrementedNonce, params);
 }
 
 QJsonObject BrowserAction::handleGetLogins(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -242,6 +313,7 @@ QJsonObject BrowserAction::handleGetLogins(const QJsonObject& json, const QStrin
     const auto auth = browserRequest.getString("httpAuth");
     const bool httpAuth = auth.compare(TRUE_STR) == 0;
     const auto keyList = getConnectionKeys(browserRequest);
+    recordVerifiedAssociations(keyList);
 
     EntryParameters entryParameters;
     entryParameters.dbid = id;
@@ -292,7 +364,7 @@ QJsonObject BrowserAction::handleGeneratePassword(QLocalSocket* socket, const QJ
 
 QJsonObject BrowserAction::handleSetLogin(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -328,16 +400,17 @@ QJsonObject BrowserAction::handleSetLogin(const QJsonObject& json, const QString
     entryParameters.formUrl = submitUrl;
     entryParameters.realm = realm;
 
+    const auto authKeys = authorizedKeys();
     bool result = true;
     if (uuid.isEmpty()) {
         auto dlFavicon = !downloadFavicon.isEmpty() && downloadFavicon.compare(TRUE_STR) == 0;
-        browserService()->addEntry(entryParameters, group, groupUuid, dlFavicon);
+        browserService()->addEntry(entryParameters, group, groupUuid, dlFavicon, {}, &authKeys);
     } else {
         if (!Tools::isValidUuid(uuid)) {
             return getErrorReply(action, ERROR_KEEPASS_NO_VALID_UUID_PROVIDED);
         }
 
-        result = browserService()->updateEntry(entryParameters, uuid);
+        result = browserService()->updateEntry(entryParameters, uuid, &authKeys);
     }
 
     const Parameters params{{"count", QJsonValue::Null},
@@ -369,7 +442,7 @@ QJsonObject BrowserAction::handleLockDatabase(const QJsonObject& json, const QSt
 
 QJsonObject BrowserAction::handleGetDatabaseGroups(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -383,7 +456,8 @@ QJsonObject BrowserAction::handleGetDatabaseGroups(const QJsonObject& json, cons
         return getErrorReply(action, ERROR_KEEPASS_INCORRECT_ACTION);
     }
 
-    const auto groups = browserService()->getDatabaseGroups();
+    const auto authKeys = authorizedKeys();
+    const auto groups = browserService()->getDatabaseGroups(&authKeys);
     if (groups.isEmpty()) {
         return getErrorReply(action, ERROR_KEEPASS_NO_GROUPS_FOUND);
     }
@@ -394,7 +468,7 @@ QJsonObject BrowserAction::handleGetDatabaseGroups(const QJsonObject& json, cons
 
 QJsonObject BrowserAction::handleGetDatabaseEntries(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -412,7 +486,8 @@ QJsonObject BrowserAction::handleGetDatabaseEntries(const QJsonObject& json, con
         return getErrorReply(action, ERROR_KEEPASS_ACCESS_TO_ALL_ENTRIES_DENIED);
     }
 
-    const QJsonArray entries = browserService()->getDatabaseEntries();
+    const auto authKeys = authorizedKeys();
+    const QJsonArray entries = browserService()->getDatabaseEntries(&authKeys);
     if (entries.isEmpty()) {
         return getErrorReply(action, ERROR_KEEPASS_NO_GROUPS_FOUND);
     }
@@ -424,7 +499,7 @@ QJsonObject BrowserAction::handleGetDatabaseEntries(const QJsonObject& json, con
 
 QJsonObject BrowserAction::handleCreateNewGroup(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -439,7 +514,8 @@ QJsonObject BrowserAction::handleCreateNewGroup(const QJsonObject& json, const Q
     }
 
     const auto group = browserRequest.getString("groupName");
-    const auto newGroup = browserService()->createNewGroup(group);
+    const auto authKeys = authorizedKeys();
+    const auto newGroup = browserService()->createNewGroup(group, {}, false, &authKeys);
     if (newGroup.isEmpty() || newGroup["name"].toString().isEmpty() || newGroup["uuid"].toString().isEmpty()) {
         return getErrorReply(action, ERROR_KEEPASS_CANNOT_CREATE_NEW_GROUP);
     }
@@ -450,7 +526,7 @@ QJsonObject BrowserAction::handleCreateNewGroup(const QJsonObject& json, const Q
 
 QJsonObject BrowserAction::handleGetTotp(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -469,13 +545,14 @@ QJsonObject BrowserAction::handleGetTotp(const QJsonObject& json, const QString&
         return getErrorReply(action, ERROR_KEEPASS_NO_VALID_UUID_PROVIDED);
     }
 
-    const Parameters params{{"totp", browserService()->getCurrentTotp(uuid)}};
+    const auto authKeys = authorizedKeys();
+    const Parameters params{{"totp", browserService()->getCurrentTotp(uuid, &authKeys)}};
     return buildResponse(action, browserRequest.incrementedNonce, params);
 }
 
 QJsonObject BrowserAction::handleDeleteEntry(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -494,7 +571,8 @@ QJsonObject BrowserAction::handleDeleteEntry(const QJsonObject& json, const QStr
         return getErrorReply(action, ERROR_KEEPASS_NO_VALID_UUID_PROVIDED);
     }
 
-    const auto result = browserService()->deleteEntry(uuid);
+    const auto authKeys = authorizedKeys();
+    const auto result = browserService()->deleteEntry(uuid, &authKeys);
 
     const Parameters params{{"success", result ? TRUE_STR : FALSE_STR}};
     return buildResponse(action, browserRequest.incrementedNonce, params);
@@ -502,7 +580,7 @@ QJsonObject BrowserAction::handleDeleteEntry(const QJsonObject& json, const QStr
 
 QJsonObject BrowserAction::handleOpenEntry(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -521,7 +599,8 @@ QJsonObject BrowserAction::handleOpenEntry(const QJsonObject& json, const QStrin
         return getErrorReply(action, ERROR_KEEPASS_NO_VALID_UUID_PROVIDED);
     }
 
-    const auto result = browserService()->openEntry(uuid);
+    const auto authKeys = authorizedKeys();
+    const auto result = browserService()->openEntry(uuid, &authKeys);
     if (!result) {
         return getErrorReply(action, ERROR_KEEPASS_NO_LOGINS_FOUND);
     }
@@ -554,7 +633,7 @@ QJsonObject BrowserAction::handleGlobalAutoType(const QJsonObject& json, const Q
 
 QJsonObject BrowserAction::handlePasskeysGet(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -579,7 +658,9 @@ QJsonObject BrowserAction::handlePasskeysGet(const QJsonObject& json, const QStr
     }
 
     const auto keyList = getConnectionKeys(browserRequest);
-    const auto response = browserService()->showPasskeysAuthenticationPrompt(publicKey, origin, keyList);
+    recordVerifiedAssociations(keyList);
+    const auto response =
+        browserService()->showPasskeysAuthenticationPrompt(publicKey, origin, authorizedKeys(keyList));
 
     const Parameters params{{"response", response}};
     return buildResponse(action, browserRequest.incrementedNonce, params);
@@ -587,7 +668,7 @@ QJsonObject BrowserAction::handlePasskeysGet(const QJsonObject& json, const QStr
 
 QJsonObject BrowserAction::handlePasskeysRegister(const QJsonObject& json, const QString& action)
 {
-    if (!m_associated) {
+    if (!isAssociatedWithActiveDatabase()) {
         return getErrorReply(action, ERROR_KEEPASS_ASSOCIATION_FAILED);
     }
 
@@ -613,7 +694,9 @@ QJsonObject BrowserAction::handlePasskeysRegister(const QJsonObject& json, const
 
     const auto groupName = browserRequest.getString("groupName");
     const auto keyList = getConnectionKeys(browserRequest);
-    const auto response = browserService()->showPasskeysRegisterPrompt(publicKey, origin, groupName, keyList);
+    recordVerifiedAssociations(keyList);
+    const auto response =
+        browserService()->showPasskeysRegisterPrompt(publicKey, origin, groupName, authorizedKeys(keyList));
 
     const Parameters params{{"response", response}};
     return buildResponse(action, browserRequest.incrementedNonce, params);

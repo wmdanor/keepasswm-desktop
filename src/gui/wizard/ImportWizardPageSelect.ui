@@ -94,14 +94,14 @@
       <property name="sizeConstraint">
        <enum>QLayout::SetMinimumSize</enum>
       </property>
-      <item row="3" column="0">
+      <item row="4" column="0">
        <widget class="QLabel" name="importFileLabel">
         <property name="text">
          <string>Import File:</string>
         </property>
        </widget>
       </item>
-      <item row="3" column="1">
+      <item row="4" column="1">
        <layout class="QHBoxLayout" name="importFileLayout">
         <item>
          <widget class="QLineEdit" name="importFileEdit"/>
@@ -115,24 +115,24 @@
         </item>
        </layout>
       </item>
-      <item row="4" column="0">
+      <item row="5" column="0">
        <widget class="QLabel" name="passwordLabel">
         <property name="text">
          <string>Password:</string>
         </property>
        </widget>
       </item>
-      <item row="4" column="1">
+      <item row="5" column="1">
        <widget class="PasswordWidget" name="passwordEdit" native="true"/>
       </item>
-      <item row="5" column="0">
+      <item row="6" column="0">
        <widget class="QLabel" name="keyFileLabel">
         <property name="text">
          <string>Key File:</string>
         </property>
        </widget>
       </item>
-      <item row="5" column="1">
+      <item row="6" column="1">
        <layout class="QHBoxLayout" name="keyFileLayout">
         <item>
          <widget class="QLineEdit" name="keyFileEdit"/>
@@ -146,7 +146,7 @@
         </item>
        </layout>
       </item>
-      <item row="6" column="1">
+      <item row="7" column="1">
        <spacer name="verticalSpacer_3">
         <property name="orientation">
          <enum>Qt::Vertical</enum>
@@ -162,7 +162,7 @@
         </property>
        </spacer>
       </item>
-      <item row="7" column="0">
+      <item row="8" column="0">
        <widget class="QLabel" name="importIntoLabel">
         <property name="text">
          <string>Import Into:</string>
@@ -172,7 +172,7 @@
         </property>
        </widget>
       </item>
-      <item row="7" column="1">
+      <item row="8" column="1">
        <widget class="QGroupBox" name="importIntoGroupBox">
         <property name="sizePolicy">
          <sizepolicy hsizetype="Preferred" vsizetype="MinimumExpanding">
@@ -294,6 +294,16 @@ exit
 {TEMP_DATABASE} is used as placeholder to store the database in a temporary location
 The command has to exit. In case of `sftp` as last commend `exit` has to be sent
          </string>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="1">
+       <widget class="QCheckBox" name="allowSshAgentCheckBox">
+        <property name="toolTip">
+         <string>Passes SSH_AUTH_SOCK to this download command (needed for ssh, scp, or rsync with an SSH agent). Off by default.</string>
+        </property>
+        <property name="text">
+         <string>Allow SSH agent access</string>
         </property>
        </widget>
       </item>

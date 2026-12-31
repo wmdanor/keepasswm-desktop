@@ -22,21 +22,100 @@
 #include "core/Tools.h"
 #include "gui/UrlTools.h"
 
+#include <QJsonDocument>
 #include <QList>
 #include <QUrl>
 
 Q_GLOBAL_STATIC(PasskeyUtils, s_passkeyUtils);
+
+namespace
+{
+    constexpr qsizetype MaxChallengeEncodedLength = 65536;
+    constexpr qsizetype MinChallengeDecodedBytes = 16;
+    constexpr qsizetype MaxOriginLength = 2048;
+
+    bool isAsciiBase64UrlChar(const QChar ch)
+    {
+        const ushort c = ch.unicode();
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+    }
+
+    QString jsonEncodeString(const QString& value)
+    {
+        const QByteArray encoded = QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact);
+        return QString::fromUtf8(encoded.mid(1, encoded.size() - 2));
+    }
+
+    bool parseStrictOriginUrl(const QString& origin, QUrl* outUrl)
+    {
+        if (origin.isEmpty() || origin.size() > MaxOriginLength) {
+            return false;
+        }
+        for (const QChar ch : origin) {
+            const ushort c = ch.unicode();
+            if (c <= 0x20 || c >= 0x7F || c == '"' || c == '\\' || c == '@') {
+                return false;
+            }
+        }
+        const QUrl url(origin, QUrl::StrictMode);
+        if (!url.isValid() || url.isRelative() || !url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment()) {
+            return false;
+        }
+        const int schemeSep = origin.indexOf(QLatin1String("://"));
+        if (schemeSep < 0) {
+            return false;
+        }
+        const int authStart = schemeSep + 3;
+        const int pathStart = origin.indexOf(QLatin1Char('/'), authStart);
+        const QStringView rawAuthority = (pathStart < 0) ? QStringView(origin).mid(authStart)
+                                                         : QStringView(origin).mid(authStart, pathStart - authStart);
+        if (rawAuthority.endsWith(QLatin1Char(':'))) {
+            return false;
+        }
+        if (outUrl) {
+            *outUrl = url;
+        }
+        return true;
+    }
+} // namespace
 
 PasskeyUtils* PasskeyUtils::instance()
 {
     return s_passkeyUtils;
 }
 
+bool PasskeyUtils::isValidChallenge(const QString& challenge, bool requireMinLength) const
+{
+    if (challenge.isEmpty() || challenge.size() > MaxChallengeEncodedLength) {
+        return false;
+    }
+
+    for (const QChar ch : challenge) {
+        if (!isAsciiBase64UrlChar(ch)) {
+            return false;
+        }
+    }
+
+    const auto decoded = QByteArray::fromBase64Encoding(
+        challenge.toLatin1(), QByteArray::Base64UrlEncoding | QByteArray::AbortOnBase64DecodingErrors);
+    const qsizetype minBytes = requireMinLength ? MinChallengeDecodedBytes : 1;
+    return decoded.decodingStatus == QByteArray::Base64DecodingStatus::Ok && decoded.decoded.size() >= minBytes;
+}
+
+int PasskeyUtils::checkChallenge(const QJsonObject& pkOptions, bool requireMinLength) const
+{
+    const auto challengeValue = pkOptions.value(QStringLiteral("challenge"));
+    if (!challengeValue.isString() || !isValidChallenge(challengeValue.toString(), requireMinLength)) {
+        return ERROR_PASSKEYS_INVALID_CHALLENGE;
+    }
+    return PASSKEYS_SUCCESS;
+}
+
 int PasskeyUtils::checkLimits(const QJsonObject& pkOptions) const
 {
-    const auto challenge = pkOptions["challenge"].toString();
-    if (challenge.isEmpty() || challenge.length() < 16) {
-        return ERROR_PASSKEYS_INVALID_CHALLENGE;
+    const auto challengeResult = checkChallenge(pkOptions, true);
+    if (challengeResult != PASSKEYS_SUCCESS) {
+        return challengeResult;
     }
 
     const auto userIdBase64 = pkOptions["user"]["id"].toString();
@@ -91,11 +170,17 @@ int PasskeyUtils::getEffectiveDomain(const QString& origin, QString* result) con
         return ERROR_PASSKEYS_ORIGIN_NOT_ALLOWED;
     }
 
-    if (origin.isEmpty()) {
+    QUrl url;
+    if (!parseStrictOriginUrl(origin, &url) || !url.path().isEmpty()) {
         return ERROR_PASSKEYS_ORIGIN_NOT_ALLOWED;
     }
 
-    const auto effectiveDomain = QUrl::fromUserInput(origin).host(QUrl::FullyEncoded);
+    const auto scheme = url.scheme();
+    if (scheme != QLatin1String("https") && scheme != QLatin1String("http")) {
+        return ERROR_PASSKEYS_ORIGIN_NOT_ALLOWED;
+    }
+
+    const auto effectiveDomain = url.host(QUrl::FullyEncoded);
     if (!isDomain(effectiveDomain)) {
         return ERROR_PASSKEYS_DOMAIN_IS_NOT_VALID;
     }
@@ -270,16 +355,35 @@ bool PasskeyUtils::isUserVerificationValid(const QString& userVerification) cons
 
 bool PasskeyUtils::isOriginAllowedWithLocalhost(bool allowLocalhostWithPasskeys, const QString& origin) const
 {
-    if (origin.startsWith("https://") || (allowLocalhostWithPasskeys && origin.startsWith("file://"))) {
-        return true;
-    }
-
-    if (!allowLocalhostWithPasskeys) {
+    QUrl url;
+    if (!parseStrictOriginUrl(origin, &url)) {
         return false;
     }
 
-    const auto host = QUrl::fromUserInput(origin).host();
-    return host == "localhost" || host == "localhost." || host.endsWith(".localhost") || host.endsWith(".localhost.");
+    const auto scheme = url.scheme();
+    if (allowLocalhostWithPasskeys && scheme == QLatin1String("file")) {
+        return url.host().isEmpty() && (url.path().isEmpty() || url.path() == QLatin1String("/"));
+    }
+
+    if (!url.path().isEmpty() || origin.endsWith(QLatin1Char('/'))) {
+        return false;
+    }
+
+    const auto host = url.host(QUrl::FullyEncoded);
+    if (host.isEmpty()) {
+        return false;
+    }
+
+    if (scheme == QLatin1String("https")) {
+        return true;
+    }
+
+    if (!allowLocalhostWithPasskeys || scheme != QLatin1String("http")) {
+        return false;
+    }
+
+    return host == QLatin1String("localhost") || host == QLatin1String("localhost.")
+           || host.endsWith(QLatin1String(".localhost")) || host.endsWith(QLatin1String(".localhost."));
 }
 
 bool PasskeyUtils::isResidentKeyRequired(const QJsonObject& authenticatorSelection) const
@@ -356,8 +460,10 @@ ExtensionResult PasskeyUtils::buildExtensionData(QJsonObject& extensionObject) c
 // Serialization order: https://w3c.github.io/webauthn/#clientdatajson-serialization
 QString PasskeyUtils::buildClientDataJson(const QJsonObject& publicKey, const QString& origin, bool get) const
 {
-    return QString("{\"type\":\"%1\",\"challenge\":\"%2\",\"origin\":\"%3\",\"crossOrigin\":false}")
-        .arg((get ? QString("webauthn.get") : QString("webauthn.create")), publicKey["challenge"].toString(), origin);
+    const QString type = get ? QStringLiteral("webauthn.get") : QStringLiteral("webauthn.create");
+    const QString challenge = publicKey.value(QStringLiteral("challenge")).toString();
+    return QStringLiteral("{\"type\":%1,\"challenge\":%2,\"origin\":%3,\"crossOrigin\":false}")
+        .arg(jsonEncodeString(type), jsonEncodeString(challenge), jsonEncodeString(origin));
 }
 
 QStringList PasskeyUtils::getAllowedCredentialsFromAssertionOptions(const QJsonObject& assertionOptions) const

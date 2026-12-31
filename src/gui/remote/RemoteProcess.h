@@ -27,6 +27,7 @@ public:
     virtual ~RemoteProcess();
 
     virtual void setTempFileLocation(const QString& tempFile);
+    virtual void setForwardSshAgent(bool forward);
 
     virtual void start(const QString& command);
     virtual qint64 write(const QString& input);
@@ -40,6 +41,7 @@ public:
 
 protected:
     QString m_tempFileLocation;
+    bool m_forwardSshAgent = false;
 
 private:
     QString resolveTemplateVariables(const QString& input) const;

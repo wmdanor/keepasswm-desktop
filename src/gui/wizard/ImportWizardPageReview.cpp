@@ -35,6 +35,7 @@
 #include <QBoxLayout>
 #include <QDir>
 #include <QHeaderView>
+#include <QScopeGuard>
 #include <QTableWidget>
 
 #include "gui/remote/RemoteSettings.h"
@@ -93,7 +94,8 @@ void ImportWizardPageReview::initializePage()
         m_db = importRemote(field("DownloadCommand").toString(),
                             field("DownloadInput").toString(),
                             field("ImportPassword").toString(),
-                            field("ImportKeyFile").toString());
+                            field("ImportKeyFile").toString(),
+                            field("AllowSshAgent").toBool());
         break;
     default:
         break;
@@ -244,16 +246,37 @@ bool ImportWizardPageReview::isCsvImport() const
 QSharedPointer<Database> ImportWizardPageReview::importRemote(const QString& downloadCommand,
                                                               const QString& downloadInput,
                                                               const QString& password,
-                                                              const QString& keyfile)
+                                                              const QString& keyfile,
+                                                              bool allowSshAgent)
 {
-    auto* params = new RemoteParams();
+    if (!m_remoteHandler) {
+        m_remoteHandler = new RemoteHandler(this);
+    }
+    m_remoteHandler->setForwardSshAgent(allowSshAgent);
+
+    QScopedPointer<RemoteParams> params(new RemoteParams());
     params->downloadCommand = downloadCommand;
     params->downloadInput = downloadInput;
 
-    auto result = m_remoteHandler->download(params);
+    const bool keepOnSuccess = (field("ImportIntoType").toInt() == ImportWizard::TEMPORARY_DATABASE);
+    QPointer<ImportWizardPageReview> self(this);
+    auto result = m_remoteHandler->download(params.data());
+    bool keepDownload = false;
+    const auto cleanupDownload = qScopeGuard([filePath = result.filePath, &keepDownload] {
+        if (!keepDownload && !filePath.isEmpty()) {
+            RemoteHandler::removeDownload(filePath);
+        }
+    });
+    if (!self) {
+        return {};
+    }
 
     if (!result.success) {
-        m_ui->messageWidget->showMessage(result.errorMessage, KMessageWidget::Error, -1);
+        const QString escapedError =
+            QStringLiteral("<span>%1</span>")
+                .arg(result.errorMessage.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+        m_ui->messageWidget->showMessage(escapedError, KMessageWidget::Error, -1);
+        return {};
     }
 
     auto key = QSharedPointer<CompositeKey>::create();
@@ -267,6 +290,7 @@ QSharedPointer<Database> ImportWizardPageReview::importRemote(const QString& dow
             key->addKey(fileKey);
         } else {
             m_ui->messageWidget->showMessage(tr("Could not load key file."), KMessageWidget::Error, -1);
+            return {};
         }
     }
 
@@ -276,7 +300,9 @@ QSharedPointer<Database> ImportWizardPageReview::importRemote(const QString& dow
     if (!remoteDb->open(result.filePath, key, &error)) {
         m_ui->messageWidget->showMessage(
             tr("Could not open remote database. Password or key file may be incorrect."), KMessageWidget::Error, -1);
+        return {};
     }
 
+    keepDownload = keepOnSuccess;
     return remoteDb;
 }

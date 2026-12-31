@@ -62,9 +62,6 @@ private:
     QJsonObject parseMessage(const QByteArray& socketData,
                              const int socketDesc,
                              const qsizetype maxLength = BrowserShared::SOCKET_BUFFER_SIZE);
-    QJsonObject parseFragmentedMessage(const QByteArray& message,
-                                       const int socketDesc,
-                                       const qsizetype maxLength = BrowserShared::SOCKET_BUFFER_SIZE);
 
 private:
     QPointer<QLocalServer> m_localServer;

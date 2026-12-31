@@ -53,6 +53,8 @@
 #include <QStringView>
 #include <QUrl>
 
+#include <botan/mem_ops.h>
+
 const QString BrowserService::KEEPASSXCBROWSER_NAME = QStringLiteral("KeePassXC-Browser Settings");
 const QString BrowserService::KEEPASSXCBROWSER_OLD_NAME = QStringLiteral("keepassxc-browser Settings");
 static const QString KEEPASSXCBROWSER_GROUP_NAME = QStringLiteral("KeePassXC-Browser Passwords");
@@ -221,6 +223,80 @@ void BrowserService::connectCloseSignals(const QDialog& dialog)
     }
 }
 
+QString BrowserService::databaseHash(const QSharedPointer<Database>& db, bool legacy)
+{
+    if (!db || !db->rootGroup()) {
+        return {};
+    }
+
+    const QString rootUuid = db->rootGroup()->uuidToHex();
+    if (legacy) {
+        Group* recycleBin = db->metadata() ? db->metadata()->recycleBin() : nullptr;
+        const QString recycleUuid = recycleBin ? recycleBin->uuidToHex() : QString();
+        return QCryptographicHash::hash((rootUuid + recycleUuid).toUtf8(), QCryptographicHash::Sha256).toHex();
+    }
+
+    return QCryptographicHash::hash(rootUuid.toUtf8(), QCryptographicHash::Sha256).toHex();
+}
+
+bool BrowserService::verifyDatabaseAssociation(const QSharedPointer<Database>& db,
+                                               const QString& id,
+                                               const QString& key)
+{
+    if (!db || !db->metadata() || !db->metadata()->customData() || id.isEmpty() || key.isEmpty()) {
+        return false;
+    }
+
+    const QString storedKey =
+        db->metadata()->customData()->value(CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, id));
+    if (storedKey.isEmpty()) {
+        return false;
+    }
+
+    const QByteArray storedBytes = storedKey.toUtf8();
+    const QByteArray suppliedBytes = key.toUtf8();
+    if (storedBytes.size() != suppliedBytes.size()) {
+        return false;
+    }
+
+    return Botan::constant_time_compare(reinterpret_cast<const uint8_t*>(storedBytes.constData()),
+                                        reinterpret_cast<const uint8_t*>(suppliedBytes.constData()),
+                                        static_cast<size_t>(storedBytes.size()));
+}
+
+bool BrowserService::isDatabaseAuthorized(const QSharedPointer<Database>& db, const StringPairList& authorizedKeys)
+{
+    if (!db) {
+        return false;
+    }
+
+    for (const auto& keyPair : authorizedKeys) {
+        if (verifyDatabaseAssociation(db, keyPair.first, keyPair.second)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool BrowserService::isEntryVisibleToBrowser(const Entry* entry)
+{
+    if (!entry || !entry->group() || entry->isRecycled() || entry->group()->isRecycled()) {
+        return false;
+    }
+
+    const auto groupOptionHideEntry = entry->group()->resolveCustomDataTriState(BrowserService::OPTION_HIDE_ENTRY);
+    if (groupOptionHideEntry == Group::Enable) {
+        return false;
+    }
+
+    if (groupOptionHideEntry == Group::Inherit && entry->customData()->contains(BrowserService::OPTION_HIDE_ENTRY)
+        && entry->customData()->value(BrowserService::OPTION_HIDE_ENTRY) == TRUE_STR) {
+        return false;
+    }
+
+    return true;
+}
+
 QString BrowserService::getDatabaseHash(bool legacy)
 {
     if (legacy) {
@@ -270,7 +346,7 @@ QJsonArray BrowserService::getChildrenFromGroup(Group* group)
     }
 
     for (const auto& c : group->children()) {
-        if (c == group->database()->metadata()->recycleBin()) {
+        if (c == group->database()->metadata()->recycleBin() || c->isRecycled()) {
             continue;
         }
 
@@ -283,10 +359,10 @@ QJsonArray BrowserService::getChildrenFromGroup(Group* group)
     return groupList;
 }
 
-QJsonObject BrowserService::getDatabaseGroups()
+QJsonObject BrowserService::getDatabaseGroups(const StringPairList* authorizedKeys)
 {
     auto db = getDatabase();
-    if (!db) {
+    if (!db || (authorizedKeys && !isDatabaseAuthorized(db, *authorizedKeys))) {
         return {};
     }
 
@@ -326,10 +402,10 @@ QString BrowserService::listedUrl(const Entry* entry) const
     return url;
 }
 
-QJsonArray BrowserService::getDatabaseEntries()
+QJsonArray BrowserService::getDatabaseEntries(const StringPairList* authorizedKeys)
 {
     auto db = getDatabase();
-    if (!db) {
+    if (!db || (authorizedKeys && !isDatabaseAuthorized(db, *authorizedKeys))) {
         return {};
     }
 
@@ -340,11 +416,15 @@ QJsonArray BrowserService::getDatabaseEntries()
 
     QJsonArray entries;
     for (const auto& group : rootGroup->groupsRecursive(true)) {
-        if (group == db->metadata()->recycleBin()) {
+        const auto groupOptionHideEntry = group->resolveCustomDataTriState(BrowserService::OPTION_HIDE_ENTRY);
+        if (group->isRecycled() || groupOptionHideEntry == Group::Enable) {
             continue;
         }
 
         for (const auto& entry : group->entries()) {
+            if (!isEntryVisibleToBrowser(entry)) {
+                continue;
+            }
             QJsonObject jentry;
             jentry["title"] = entry->resolveMultiplePlaceholders(entry->title());
             jentry["uuid"] = entry->resolveMultiplePlaceholders(entry->uuidToHex());
@@ -357,14 +437,15 @@ QJsonArray BrowserService::getDatabaseEntries()
 
 QJsonObject BrowserService::createNewGroup(const QString& groupName,
                                            const QSharedPointer<Database>& selectedDb,
-                                           bool isPasskeysGroup)
+                                           bool isPasskeysGroup,
+                                           const StringPairList* authorizedKeys)
 {
     if (groupName.isEmpty() || m_dialogActive) {
         return {};
     }
 
     auto db = selectedDb ? selectedDb : getDatabase();
-    if (!db) {
+    if (!db || (authorizedKeys && !isDatabaseAuthorized(db, *authorizedKeys))) {
         return {};
     }
 
@@ -444,7 +525,7 @@ QJsonObject BrowserService::createNewGroup(const QString& groupName,
     return result;
 }
 
-QString BrowserService::getCurrentTotp(const QString& uuid)
+QString BrowserService::getCurrentTotp(const QString& uuid, const StringPairList* authorizedKeys)
 {
     QList<QSharedPointer<Database>> databases;
     if (browserSettings()->searchInAllDatabases()) {
@@ -458,8 +539,11 @@ QString BrowserService::getCurrentTotp(const QString& uuid)
         if (!db || !db->rootGroup()) {
             continue;
         }
+        if (authorizedKeys && !isDatabaseAuthorized(db, *authorizedKeys)) {
+            continue;
+        }
         auto entry = db->rootGroup()->findEntryByUuid(entryUuid, true);
-        if (entry) {
+        if (entry && isEntryVisibleToBrowser(entry)) {
             return entry->totp();
         }
     }
@@ -467,7 +551,7 @@ QString BrowserService::getCurrentTotp(const QString& uuid)
     return {};
 }
 
-bool BrowserService::openEntry(const QString& uuid)
+bool BrowserService::openEntry(const QString& uuid, const StringPairList* authorizedKeys)
 {
     QList<QSharedPointer<Database>> databases;
     if (browserSettings()->searchInAllDatabases()) {
@@ -481,8 +565,11 @@ bool BrowserService::openEntry(const QString& uuid)
         if (!db || !db->rootGroup()) {
             continue;
         }
+        if (authorizedKeys && !isDatabaseAuthorized(db, *authorizedKeys)) {
+            continue;
+        }
         auto* entry = db->rootGroup()->findEntryByUuid(entryUuid, true);
-        if (entry) {
+        if (entry && isEntryVisibleToBrowser(entry)) {
             emit requestOpenEntry(entryUuid);
             return true;
         }
@@ -785,7 +872,7 @@ QJsonObject BrowserService::showPasskeysRegisterPrompt(const QJsonObject& public
         return getPasskeyError(ERROR_PASSKEYS_REQUEST_CANCELED);
     }
 
-    auto db = selectedDatabase();
+    auto db = selectedDatabase(&keyList);
     if (!db) {
         return getPasskeyError(ERROR_KEEPASS_DATABASE_NOT_OPENED);
     }
@@ -1050,11 +1137,12 @@ void BrowserService::addEntry(const EntryParameters& entryParameters,
                               const QString& group,
                               const QString& groupUuid,
                               const bool downloadFavicon,
-                              const QSharedPointer<Database>& selectedDb)
+                              const QSharedPointer<Database>& selectedDb,
+                              const StringPairList* authorizedKeys)
 {
     // TODO: select database based on this key id
-    auto db = selectedDb ? selectedDb : selectedDatabase();
-    if (!db) {
+    auto db = selectedDb ? selectedDb : selectedDatabase(authorizedKeys);
+    if (!db || (authorizedKeys && !isDatabaseAuthorized(db, *authorizedKeys))) {
         return;
     }
 
@@ -1098,19 +1186,24 @@ void BrowserService::addEntry(const EntryParameters& entryParameters,
     }
 }
 
-bool BrowserService::updateEntry(const EntryParameters& entryParameters, const QString& uuid)
+bool BrowserService::updateEntry(const EntryParameters& entryParameters,
+                                 const QString& uuid,
+                                 const StringPairList* authorizedKeys)
 {
     // TODO: select database based on this key id
-    auto db = selectedDatabase();
-    if (!db || m_dialogActive) {
+    auto db = selectedDatabase(authorizedKeys);
+    if (!db || m_dialogActive || (authorizedKeys && !isDatabaseAuthorized(db, *authorizedKeys))) {
         return false;
     }
 
     auto entry = db->rootGroup()->findEntryByUuid(Tools::hexToUuid(uuid));
     if (!entry) {
         // If entry is not found for update, add a new one to the selected database
-        addEntry(entryParameters, "", "", false, db);
+        addEntry(entryParameters, "", "", false, db, authorizedKeys);
         return true;
+    }
+    if (!isEntryVisibleToBrowser(entry)) {
+        return false;
     }
 
     // Check if the entry password is a reference. If so, update the original entry instead
@@ -1118,7 +1211,7 @@ bool BrowserService::updateEntry(const EntryParameters& entryParameters, const Q
         const QUuid referenceUuid = entry->attributes()->referenceUuid(EntryAttributes::PasswordKey);
         if (!referenceUuid.isNull()) {
             entry = db->rootGroup()->findEntryByUuid(referenceUuid);
-            if (!entry) {
+            if (!entry || !isEntryVisibleToBrowser(entry)) {
                 return false;
             }
         }
@@ -1164,19 +1257,19 @@ bool BrowserService::updateEntry(const EntryParameters& entryParameters, const Q
     return result;
 }
 
-bool BrowserService::deleteEntry(const QString& uuid)
+bool BrowserService::deleteEntry(const QString& uuid, const StringPairList* authorizedKeys)
 {
     if (m_dialogActive) {
         return false;
     }
 
-    auto db = selectedDatabase();
-    if (!db) {
+    auto db = selectedDatabase(authorizedKeys);
+    if (!db || (authorizedKeys && !isDatabaseAuthorized(db, *authorizedKeys))) {
         return false;
     }
 
     auto* entry = db->rootGroup()->findEntryByUuid(Tools::hexToUuid(uuid));
-    if (!entry) {
+    if (!entry || !isEntryVisibleToBrowser(entry)) {
         return false;
     }
 
@@ -1238,10 +1331,7 @@ QList<Entry*> BrowserService::searchEntries(const QSharedPointer<Database>& db,
             group->resolveCustomDataTriState(BrowserService::OPTION_OMIT_WWW) == Group::Enable;
 
         for (auto* entry : group->entries()) {
-            if (entry->isRecycled()
-                || (groupOptionHideEntry == Group::Inherit
-                    && entry->customData()->contains(BrowserService::OPTION_HIDE_ENTRY)
-                    && entry->customData()->value(BrowserService::OPTION_HIDE_ENTRY) == TRUE_STR)) {
+            if (!isEntryVisibleToBrowser(entry)) {
                 continue;
             }
 
@@ -1272,9 +1362,7 @@ QList<Entry*> BrowserService::searchEntries(const QString& siteUrl,
     // Check if database is connected with KeePassXC-Browser. If so, return browser key (otherwise empty)
     auto databaseConnected = [&](const QSharedPointer<Database>& db) {
         for (const StringPair& keyPair : keyList) {
-            const auto key = db->metadata()->customData()->value(
-                CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, keyPair.first));
-            if (!key.isEmpty() && keyPair.second == key) {
+            if (verifyDatabaseAssociation(db, keyPair.first, keyPair.second)) {
                 return keyPair.first;
             }
         }
@@ -1858,15 +1946,20 @@ QList<QSharedPointer<Database>> BrowserService::getOpenDatabases()
     return databaseList;
 }
 
-QSharedPointer<Database> BrowserService::selectedDatabase()
+QSharedPointer<Database> BrowserService::selectedDatabase(const StringPairList* authorizedKeys)
 {
     if (auto* mw = getMainWindow()) {
         QList<DatabaseWidget*> databaseWidgets;
         for (auto dbWidget : mw->getOpenDatabases()) {
-            // Add only open databases
-            if (dbWidget && !dbWidget->isLocked()) {
+            // Add only open (and, when restricted, associated) databases
+            if (dbWidget && !dbWidget->isLocked()
+                && (!authorizedKeys || isDatabaseAuthorized(dbWidget->database(), *authorizedKeys))) {
                 databaseWidgets << dbWidget;
             }
+        }
+
+        if (authorizedKeys && databaseWidgets.isEmpty()) {
+            return {};
         }
 
         BrowserEntrySaveDialog browserEntrySaveDialog(m_currentDatabaseWidget);
@@ -1882,11 +1975,17 @@ QSharedPointer<Database> BrowserService::selectedDatabase()
             } else {
                 return {};
             }
+        } else if (databaseWidgets.size() == 1) {
+            return databaseWidgets.first()->database();
         }
     }
 
     // Return current database
-    return getDatabase();
+    auto db = getDatabase();
+    if (authorizedKeys && !isDatabaseAuthorized(db, *authorizedKeys)) {
+        return {};
+    }
+    return db;
 }
 
 void BrowserService::hideWindow() const
@@ -1998,8 +2097,18 @@ void BrowserService::updateWindowState()
 #endif
 }
 
+void BrowserService::clearClientAssociations()
+{
+    for (const auto& client : m_browserClients) {
+        if (client) {
+            client->clearAssociations();
+        }
+    }
+}
+
 void BrowserService::databaseLocked(DatabaseWidget* dbWidget)
 {
+    clearClientAssociations();
     if (dbWidget) {
         QJsonObject msg;
         msg["action"] = QString("database-locked");
@@ -2023,6 +2132,7 @@ void BrowserService::databaseUnlocked(DatabaseWidget* dbWidget)
 
 void BrowserService::activeDatabaseChanged(DatabaseWidget* dbWidget)
 {
+    clearClientAssociations();
     emit databaseChanged();
     if (dbWidget) {
         if (dbWidget->isLocked()) {
@@ -2046,6 +2156,7 @@ void BrowserService::handleDatabaseUnlockDialogFinished(bool accepted, DatabaseW
 
 void BrowserService::frontendDatabaseLocked()
 {
+    clearClientAssociations();
     QJsonObject msg;
     msg["action"] = QString("database-locked");
     m_browserHost->broadcastClientMessage(msg);
@@ -2065,6 +2176,7 @@ void BrowserService::frontendDatabaseUnlocked()
 
 void BrowserService::frontendActiveDatabaseChanged()
 {
+    clearClientAssociations();
     emit databaseChanged();
     if (!m_frontendHost) {
         return;

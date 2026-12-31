@@ -21,6 +21,7 @@
 #include "BrowserMessageBuilder.h"
 #include "BrowserService.h"
 
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
@@ -67,6 +68,7 @@ public:
     ~BrowserAction() = default;
 
     QJsonObject processClientMessage(QLocalSocket* socket, const QJsonObject& json);
+    void clearAssociations();
 
 private:
     QJsonObject handleAction(QLocalSocket* socket, const QJsonObject& json);
@@ -93,13 +95,16 @@ private:
     QJsonObject decryptMessage(const QString& message, const QString& nonce);
     BrowserRequest decodeRequest(const QJsonObject& json);
     StringPairList getConnectionKeys(const BrowserRequest& browserRequest);
+    bool isAssociatedWithActiveDatabase() const;
+    void recordVerifiedAssociations(const StringPairList& keyList);
+    StringPairList authorizedKeys(const StringPairList& requestKeys = {}) const;
 
     static const int MaxUrlLength;
 
     QString m_clientPublicKey;
     QString m_publicKey;
     QString m_secretKey;
-    bool m_associated = false;
+    QHash<QString, StringPair> m_associatedDatabases;
 
     friend class TestBrowser;
 };

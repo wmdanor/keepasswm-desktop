@@ -62,6 +62,8 @@ private slots:
     void testBrowserHostCoalescedMessaging();
     void testTakeCompleteMessages();
     void testBrowserHostStaleSocketRecoveryAndCleanStop();
+    void testBrowserHostRejectsMalformedFragmentRecursion();
+    void testPerDatabaseAssociationAndEntryVisibility();
 
 private:
     QList<Entry*> createEntries(QStringList& urls, Group* root, bool additionalUrl = false) const;
