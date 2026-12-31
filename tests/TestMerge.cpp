@@ -3217,9 +3217,9 @@ void TestMerge::testMetadataCustomDataTombstonesAndBrowserPairings()
             QStringLiteral("not json"),
             QStringLiteral("[1,2,3]"),
             QStringLiteral("\"str\""),
-            QStringLiteral(
-                "{\"k\":1.5,\"k2\":true,\"k3\":\"123\",\"k4\":null,\"k5\":{},\"k6\":[],\"k7\":-62135596801,\"_LAST_"
-                "MODIFIED\":1700000000,\"KPXC_RANDOM_SLUG\":1700000000,\"KEEPASSWM_DELETED_CUSTOM_DATA\":1700000000}"),
+            QStringLiteral("{\"k\":1.5,\"k2\":true,\"k3\":\"123\",\"k4\":null,\"k5\":{},\"k6\":[],\"k7\":-62135596801,"
+                           "\"k8\":253402300800,\"k9\":9007199254740991,\"_LAST_MODIFIED\":1700000000,"
+                           "\"KPXC_RANDOM_SLUG\":1700000000,\"KEEPASSWM_DELETED_CUSTOM_DATA\":1700000000}"),
         };
         for (const QString& bad : badPayloads) {
             QVERIFY(CustomData::parseDeletedCustomData(bad).isEmpty());
@@ -3229,12 +3229,71 @@ void TestMerge::testMetadataCustomDataTombstonesAndBrowserPairings()
             a->metadata()->customData()->setLoadedItem(QStringLiteral("k"), {QStringLiteral("keep"), {}});
             a->metadata()->customData()->setLoadedItem(QStringLiteral("k2"), {QStringLiteral("keep"), {}});
             a->metadata()->customData()->setLoadedItem(QStringLiteral("k7"), {QStringLiteral("keep"), {}});
+            a->metadata()->customData()->setLoadedItem(QStringLiteral("k8"), {QStringLiteral("keep"), {}});
+            a->metadata()->customData()->setLoadedItem(QStringLiteral("k9"), {QStringLiteral("keep"), {}});
             b->metadata()->customData()->setLoadedItem(CustomData::DeletedCustomData, {bad, {}});
             syncPair(b.data(), a.data());
             QCOMPARE(a->metadata()->customData()->value(QStringLiteral("k")), QStringLiteral("keep"));
             QCOMPARE(a->metadata()->customData()->value(QStringLiteral("k2")), QStringLiteral("keep"));
             QCOMPARE(a->metadata()->customData()->value(QStringLiteral("k7")), QStringLiteral("keep"));
+            QCOMPARE(a->metadata()->customData()->value(QStringLiteral("k8")), QStringLiteral("keep"));
+            QCOMPARE(a->metadata()->customData()->value(QStringLiteral("k9")), QStringLiteral("keep"));
         }
+
+        // Verify upper bound enforcement in serializeDeletedCustomData() and exact boundary acceptance.
+        constexpr qint64 kMaxTime = 253402300799LL;
+        QMap<QString, qint64> outOfRange;
+        outOfRange.insert(QStringLiteral("tooHigh"), 253402300800LL);
+        outOfRange.insert(QStringLiteral("maxJsonInt"), 9007199254740991LL);
+        QVERIFY(CustomData::serializeDeletedCustomData(outOfRange).isEmpty());
+        outOfRange.insert(QStringLiteral("atMax"), kMaxTime);
+        const QString serializedMax = CustomData::serializeDeletedCustomData(outOfRange);
+        const auto parsedMax = CustomData::parseDeletedCustomData(serializedMax);
+        QCOMPARE(parsedMax.size(), 1);
+        QCOMPARE(parsedMax.value(QStringLiteral("atMax")), kMaxTime);
+
+        // Verify set(), remove(), and rename() saturate cleanly at kMaxTime without overflow.
+        QScopedPointer<Database> satDb(createTestDatabase());
+        const QDateTime maxDt = QDateTime::fromSecsSinceEpoch(kMaxTime, Qt::UTC);
+        satDb->metadata()->customData()->set(QStringLiteral("satKey"), QStringLiteral("v1"), maxDt);
+        satDb->metadata()->customData()->set(QStringLiteral("satKey"), QStringLiteral("v2"));
+        QCOMPARE(satDb->metadata()->customData()->lastModified(QStringLiteral("satKey")).toUTC().toSecsSinceEpoch(),
+                 kMaxTime);
+        satDb->metadata()->customData()->remove(QStringLiteral("satKey"));
+        QCOMPARE(
+            CustomData::parseDeletedCustomData(satDb->metadata()->customData()->value(CustomData::DeletedCustomData))
+                .value(QStringLiteral("satKey")),
+            kMaxTime);
+        satDb->metadata()->customData()->set(QStringLiteral("satKey"), QStringLiteral("v3"));
+        QCOMPARE(satDb->metadata()->customData()->lastModified(QStringLiteral("satKey")).toUTC().toSecsSinceEpoch(),
+                 kMaxTime);
+        QVERIFY(!satDb->metadata()->customData()->contains(CustomData::DeletedCustomData));
+        satDb->metadata()->customData()->rename(QStringLiteral("satKey"), QStringLiteral("satRenamed"));
+        QCOMPARE(
+            CustomData::parseDeletedCustomData(satDb->metadata()->customData()->value(CustomData::DeletedCustomData))
+                .value(QStringLiteral("satKey")),
+            kMaxTime);
+        satDb->metadata()->customData()->set(QStringLiteral("satTarget"), QStringLiteral("v1"), maxDt);
+        satDb->metadata()->customData()->remove(QStringLiteral("satTarget"));
+        satDb->metadata()->customData()->rename(QStringLiteral("satRenamed"), QStringLiteral("satTarget"));
+        QCOMPARE(satDb->metadata()->customData()->lastModified(QStringLiteral("satTarget")).toUTC().toSecsSinceEpoch(),
+                 kMaxTime);
+
+        // Verify rename() ignores volatile keys when deletion tracking is enabled.
+        satDb->metadata()->customData()->setLoadedItem(CustomData::DeletedCustomData,
+                                                       {QStringLiteral("{\"satKey\":253402300799}"), {}});
+        satDb->metadata()->customData()->rename(CustomData::DeletedCustomData, QStringLiteral("stolen"));
+        QVERIFY(satDb->metadata()->customData()->contains(CustomData::DeletedCustomData));
+        QVERIFY(!satDb->metadata()->customData()->contains(QStringLiteral("stolen")));
+        satDb->metadata()->customData()->rename(QStringLiteral("satTarget"), CustomData::LastModified);
+        QVERIFY(satDb->metadata()->customData()->contains(QStringLiteral("satTarget")));
+
+        // Verify caller-supplied non-UTC valid timestamp is normalized to Qt::UTC.
+        const QDateTime nonUtc(QDate(2026, 5, 1), QTime(12, 0, 0), Qt::OffsetFromUTC, 3600);
+        satDb->metadata()->customData()->set(QStringLiteral("tzKey"), QStringLiteral("tzVal"), nonUtc);
+        const QDateTime storedTz = satDb->metadata()->customData()->lastModified(QStringLiteral("tzKey"));
+        QCOMPARE(storedTz.timeSpec(), Qt::UTC);
+        QCOMPARE(storedTz.toSecsSinceEpoch(), nonUtc.toUTC().toSecsSinceEpoch());
     }
 
     // 8. setSkipDatabaseCustomData(true) leaves target pairings, sync settings, and existing icons untouched.
