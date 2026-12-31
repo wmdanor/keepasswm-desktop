@@ -23,6 +23,8 @@
 #include <QCoreApplication>
 #include <QDebug>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -44,6 +46,8 @@ namespace
     const QString KEEPASSWM_EXTENSION = QStringLiteral("keepasswm@wmdanor.dev");
     // Follows from the key in the manifest of the extension for Chromium-based browsers
     const QString KEEPASSWM_ORIGIN = QStringLiteral("chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/");
+    // Follows from the preview signing key in the manifest of the extension for Chromium-based browsers
+    const QString KEEPASSWM_PREVIEW_ORIGIN = QStringLiteral("chrome-extension://niboalddkefeefggmblpkhnkijcfmmoa/");
     const QStringList ALLOWED_EXTENSIONS = QStringList() << QStringLiteral("keepassxc-browser@keepassxc.org");
     const QStringList ALLOWED_ORIGINS = QStringList()
                                         << QStringLiteral("chrome-extension://pdffhmdngciaglkoonimfcmckehcpafo/")
@@ -82,6 +86,52 @@ namespace
     // Brave Origin is a separate edition of Brave with its own profile folder
     const QString PROFILE_DIR_BRAVE = QStringLiteral("/BraveSoftware/Brave-Browser/");
     const QString PROFILE_DIR_BRAVE_ORIGIN = QStringLiteral("/BraveSoftware/Brave-Origin/");
+#endif
+
+#ifndef Q_OS_WIN
+    constexpr qint64 MAX_NATIVE_MESSAGE_MANIFEST_BYTES = 65536;
+
+    /**
+     * Checks whether an existing KeePassWM native messaging manifest explicitly lists the pinned Preview origin.
+     *
+     * @param manifestPath Path to io.github.wmdanor.keepasswm.json
+     * @return bool True iff manifestPath is a regular non-symlink file within size limits listing
+     *              KEEPASSWM_PREVIEW_ORIGIN
+     */
+    bool hasPreviewExtensionOrigin(const QString& manifestPath)
+    {
+        const QFileInfo info(manifestPath);
+        if (!info.exists() || info.isSymLink() || !info.isFile() || info.size() <= 0
+            || info.size() > MAX_NATIVE_MESSAGE_MANIFEST_BYTES) {
+            return false;
+        }
+
+        QFile file(manifestPath);
+        if (!file.open(QIODevice::ReadOnly)) {
+            return false;
+        }
+
+        const QByteArray raw = file.read(MAX_NATIVE_MESSAGE_MANIFEST_BYTES + 1);
+        if (raw.isEmpty() || raw.size() > MAX_NATIVE_MESSAGE_MANIFEST_BYTES) {
+            return false;
+        }
+
+        QJsonParseError parseError;
+        const QJsonDocument doc = QJsonDocument::fromJson(raw, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+            return false;
+        }
+
+        const QJsonValue originsValue = doc.object().value(QStringLiteral("allowed_origins"));
+        if (!originsValue.isArray()) {
+            return false;
+        }
+
+        const QJsonArray origins = originsValue.toArray();
+        return std::any_of(origins.cbegin(), origins.cend(), [](const QJsonValue& origin) {
+            return origin.isString() && origin.toString() == KEEPASSWM_PREVIEW_ORIGIN;
+        });
+    }
 #endif
 } // namespace
 
@@ -130,15 +180,20 @@ void NativeMessageInstaller::setBrowserEnabled(SupportedBrowsers browser, bool e
             saved = createNativeMessageFile(path, script) && saved;
 #ifndef Q_OS_WIN
             if (browser != SupportedBrowsers::TOR_BROWSER) {
+                const QString keepasswmPath = getKeePassWMMessagePath(path);
                 auto keepasswmScript = script;
                 keepasswmScript["name"] = KEEPASSWM_HOST_NAME;
                 keepasswmScript["description"] = QStringLiteral("KeePassWM integration with native messaging support");
                 if (keepasswmScript.contains("allowed_extensions")) {
                     keepasswmScript["allowed_extensions"] = QJsonArray{KEEPASSWM_EXTENSION};
                 } else {
-                    keepasswmScript["allowed_origins"] = QJsonArray{KEEPASSWM_ORIGIN};
+                    QJsonArray allowedOrigins{KEEPASSWM_ORIGIN};
+                    if (hasPreviewExtensionOrigin(keepasswmPath)) {
+                        allowedOrigins.append(KEEPASSWM_PREVIEW_ORIGIN);
+                    }
+                    keepasswmScript["allowed_origins"] = allowedOrigins;
                 }
-                saved = createNativeMessageFile(getKeePassWMMessagePath(path), keepasswmScript) && saved;
+                saved = createNativeMessageFile(keepasswmPath, keepasswmScript) && saved;
             }
 #endif
         }
