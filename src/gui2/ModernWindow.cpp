@@ -4823,7 +4823,14 @@ void ModernWindow::syncWithRemote(const QString& profileName)
         const qint64 nowSec = record.lastSyncEpochSec;
         const QString outcomeText = RemoteSyncState::formatOutcomeText(record.lastOutcome);
         const QString absTime = RemoteSyncState::formatAbsoluteTime(nowSec, nowSec);
-        const QString detail = outcomeText.isEmpty() ? absTime : QStringLiteral("%1 · %2").arg(outcomeText, absTime);
+        QString detail = outcomeText.isEmpty() ? absTime : QStringLiteral("%1 · %2").arg(outcomeText, absTime);
+        if (result.localKeyUpdated) {
+            const QString keyNote = tr("Local master key updated");
+            detail = detail.isEmpty() ? keyNote : QStringLiteral("%1 · %2").arg(detail, keyNote);
+        } else if (result.remoteKeyUpdated) {
+            const QString keyNote = tr("Remote master key updated");
+            detail = detail.isEmpty() ? keyNote : QStringLiteral("%1 · %2").arg(detail, keyNote);
+        }
         showSyncBanner(
             QStringLiteral("success"), tr("Synced '%1'").arg(targetProfile), detail, false, false, {}, 15000);
     } else if (result.canceled) {

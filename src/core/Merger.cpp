@@ -514,7 +514,7 @@ namespace
         hash.addData(reinterpret_cast<const char*>(&be), sizeof(be));
     }
 
-    QByteArray computeGroupCanonicalDigest(const Group* group)
+    QByteArray computeGroupCanonicalDigest(const Group* group, bool includeCustomData = true)
     {
         QCryptographicHash hash(QCryptographicHash::Sha256);
         constexpr char DomainSeparator[] = "kpwm-group-digest-v1";
@@ -540,23 +540,27 @@ namespace
         hashAddU32(hash, static_cast<quint32>(group->searchingEnabled()));
         hashAddBytes(hash, normalizeCanonicalUtf8(group->tags()));
 
-        QList<QPair<QByteArray, QString>> customFields;
-        if (const auto* cd = group->customData()) {
-            for (const QString& key : cd->keys()) {
-                if (CustomData::isVolatileKey(key)) {
-                    continue;
+        if (includeCustomData) {
+            QList<QPair<QByteArray, QString>> customFields;
+            if (const auto* cd = group->customData()) {
+                for (const QString& key : cd->keys()) {
+                    if (CustomData::isVolatileKey(key)) {
+                        continue;
+                    }
+                    customFields.append({key.toUtf8(), key});
                 }
-                customFields.append({key.toUtf8(), key});
-            }
-            std::sort(customFields.begin(),
-                      customFields.end(),
-                      [](const QPair<QByteArray, QString>& a, const QPair<QByteArray, QString>& b) {
-                          return compareBytesUnsigned(a.first, b.first) < 0;
-                      });
-            hashAddU32(hash, static_cast<quint32>(customFields.size()));
-            for (const auto& field : asConst(customFields)) {
-                hashAddBytes(hash, field.first);
-                hashAddBytes(hash, normalizeCanonicalUtf8(cd->value(field.second)));
+                std::sort(customFields.begin(),
+                          customFields.end(),
+                          [](const QPair<QByteArray, QString>& a, const QPair<QByteArray, QString>& b) {
+                              return compareBytesUnsigned(a.first, b.first) < 0;
+                          });
+                hashAddU32(hash, static_cast<quint32>(customFields.size()));
+                for (const auto& field : asConst(customFields)) {
+                    hashAddBytes(hash, field.first);
+                    hashAddBytes(hash, normalizeCanonicalUtf8(cd->value(field.second)));
+                }
+            } else {
+                hashAddU32(hash, 0u);
             }
         } else {
             hashAddU32(hash, 0u);
@@ -661,6 +665,30 @@ quint64 Merger::entryContentSize(const Entry* entry)
     return computeEntryCanonicalFingerprint(entry, /*computeDigest=*/false).size;
 }
 
+Merger::MasterKeySyncDecision
+Merger::planMasterKeySync(const Database* localDb, const Database* remoteDb, bool keysKnownDifferent)
+{
+    if (!localDb || !remoteDb) {
+        return MasterKeySyncDecision::KeepSame;
+    }
+
+    const bool differs = keysKnownDifferent || !compositeKeysEqual(localDb->key(), remoteDb->key());
+    if (!differs) {
+        return MasterKeySyncDecision::KeepSame;
+    }
+
+    const QDateTime localDt = Clock::serialized(localDb->metadata()->databaseKeyChanged());
+    const QDateTime remoteDt = Clock::serialized(remoteDb->metadata()->databaseKeyChanged());
+    const bool localValid = localDt.isValid();
+    const bool remoteValid = remoteDt.isValid();
+    const qint64 localSec = localValid ? localDt.toUTC().toSecsSinceEpoch() : 0;
+    const qint64 remoteSec = remoteValid ? remoteDt.toUTC().toSecsSinceEpoch() : 0;
+
+    // Local strictly newer propagates local -> remote; remote newer or equal propagates remote -> local.
+    const bool localWins = localValid && (!remoteValid || localSec > remoteSec);
+    return localWins ? MasterKeySyncDecision::UseLocal : MasterKeySyncDecision::UseRemote;
+}
+
 bool Merger::synchronizeMasterKeys(Database* localDb,
                                    Database* remoteDb,
                                    bool keysKnownDifferent,
@@ -678,20 +706,12 @@ bool Merger::synchronizeMasterKeys(Database* localDb,
         return false;
     }
 
-    const bool differs = keysKnownDifferent || !compositeKeysEqual(localDb->key(), remoteDb->key());
-    if (!differs) {
+    const MasterKeySyncDecision decision = planMasterKeySync(localDb, remoteDb, keysKnownDifferent);
+    if (decision == MasterKeySyncDecision::KeepSame) {
         return true;
     }
 
-    const QDateTime localDt = Clock::serialized(localDb->metadata()->databaseKeyChanged());
-    const QDateTime remoteDt = Clock::serialized(remoteDb->metadata()->databaseKeyChanged());
-    const bool localValid = localDt.isValid();
-    const bool remoteValid = remoteDt.isValid();
-    const qint64 localSec = localValid ? localDt.toUTC().toSecsSinceEpoch() : 0;
-    const qint64 remoteSec = remoteValid ? remoteDt.toUTC().toSecsSinceEpoch() : 0;
-
-    // Local strictly newer propagates local -> remote; remote newer or equal propagates remote -> local.
-    const bool localWins = localValid && (!remoteValid || localSec > remoteSec);
+    const bool localWins = (decision == MasterKeySyncDecision::UseLocal);
     Database* sourceDb = localWins ? localDb : remoteDb;
     Database* targetDb = localWins ? remoteDb : localDb;
 
@@ -707,10 +727,11 @@ bool Merger::synchronizeMasterKeys(Database* localDb,
     const quint32 oldFormatVersion = targetDb->formatVersion();
     const QDateTime oldKeyChanged = targetDb->metadata()->databaseKeyChanged();
 
-    if (sourceDb->kdf()) {
+    // Preserve targetDb's existing KDF and cipher (avoiding KDF downgrade from older-format vaults).
+    if (!targetDb->kdf() && sourceDb->kdf()) {
         targetDb->setKdf(sourceDb->kdf()->clone());
     }
-    if (!sourceDb->cipher().isNull()) {
+    if (targetDb->cipher().isNull() && !sourceDb->cipher().isNull()) {
         targetDb->setCipher(sourceDb->cipher());
     }
     if (!targetDb->setKey(sourceDb->key(),
@@ -1325,8 +1346,8 @@ Merger::resolveGroupConflict(const MergeContext& context, const Group* sourceChi
     const int timeCmp = compare(timeExisting, timeOther, CompareItemIgnoreMilliseconds);
     bool sourceWins = (timeCmp < 0);
     if (timeCmp == 0) {
-        const QByteArray targetDigest = computeGroupCanonicalDigest(targetChildGroup);
-        const QByteArray sourceDigest = computeGroupCanonicalDigest(sourceChildGroup);
+        const QByteArray targetDigest = computeGroupCanonicalDigest(targetChildGroup, !m_skipCustomData);
+        const QByteArray sourceDigest = computeGroupCanonicalDigest(sourceChildGroup, !m_skipCustomData);
         sourceWins = (compareBytesUnsigned(targetDigest, sourceDigest) < 0);
     }
 
@@ -1409,39 +1430,42 @@ Merger::resolveGroupConflict(const MergeContext& context, const Group* sourceChi
             [&](auto&& newValue) { targetChildGroup->setTags(newValue); },
             tr("Tags"));
 
-        // Mirror non-volatile group custom data from the winning group (matching Android PwGroup.AssignProperties).
-        if (auto* targetCd = targetChildGroup->customData()) {
-            const auto* sourceCd = sourceChildGroup->customData();
-            bool customDataChanged = false;
-            const QList<QString> targetKeys = targetCd->keys();
-            for (const QString& key : targetKeys) {
-                if (CustomData::isVolatileKey(key)) {
-                    continue;
-                }
-                if (!sourceCd || !sourceCd->contains(key)) {
-                    customDataChanged = true;
-                    if (!m_dryRun) {
-                        targetCd->removeSilent(key);
-                    }
-                }
-            }
-            if (sourceCd) {
-                const QList<QString> sourceKeys = sourceCd->keys();
-                for (const QString& key : sourceKeys) {
+        // Mirror non-volatile group custom data from the winning group (matching Android PwGroup.AssignProperties),
+        // unless custom data is excluded (e.g., KeeShare ShareImport).
+        if (!m_skipCustomData) {
+            if (auto* targetCd = targetChildGroup->customData()) {
+                const auto* sourceCd = sourceChildGroup->customData();
+                bool customDataChanged = false;
+                const QList<QString> targetKeys = targetCd->keys();
+                for (const QString& key : targetKeys) {
                     if (CustomData::isVolatileKey(key)) {
                         continue;
                     }
-                    const QString sourceVal = sourceCd->value(key);
-                    if (!targetCd->contains(key) || targetCd->value(key) != sourceVal) {
+                    if (!sourceCd || !sourceCd->contains(key)) {
                         customDataChanged = true;
                         if (!m_dryRun) {
-                            targetCd->setLoadedItem(key, {sourceVal, QDateTime()});
+                            targetCd->removeSilent(key);
                         }
                     }
                 }
-            }
-            if (customDataChanged) {
-                modifications << tr("Custom data");
+                if (sourceCd) {
+                    const QList<QString> sourceKeys = sourceCd->keys();
+                    for (const QString& key : sourceKeys) {
+                        if (CustomData::isVolatileKey(key)) {
+                            continue;
+                        }
+                        const QString sourceVal = sourceCd->value(key);
+                        if (!targetCd->contains(key) || targetCd->value(key) != sourceVal) {
+                            customDataChanged = true;
+                            if (!m_dryRun) {
+                                targetCd->setLoadedItem(key, {sourceVal, QDateTime()});
+                            }
+                        }
+                    }
+                }
+                if (customDataChanged) {
+                    modifications << tr("Custom data");
+                }
             }
         }
 

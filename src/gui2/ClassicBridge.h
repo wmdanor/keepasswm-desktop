@@ -98,6 +98,8 @@ namespace ClassicBridge
         bool canceled = false;
         bool localChanged = false;
         bool remoteChanged = false;
+        bool localKeyUpdated = false;
+        bool remoteKeyUpdated = false;
         bool downloaded = false;
         bool uploaded = false;
         /// True when a lightweight stat check verified the remote file was unchanged and skipped download.

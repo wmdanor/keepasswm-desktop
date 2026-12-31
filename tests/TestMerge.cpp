@@ -23,6 +23,7 @@
 #include "core/Metadata.h"
 #include "crypto/Crypto.h"
 #include "crypto/kdf/Kdf.h"
+#include "format/KdbxXmlReader.h"
 #include "format/KeePass2.h"
 #include "format/KeePass2Reader.h"
 #include "format/KeePass2Writer.h"
@@ -3503,6 +3504,69 @@ void TestMerge::testMasterKeySyncPropagation()
         QVERIFY(!remoteUpdated);
         QCOMPARE(localDb->key()->rawKey(), keyNew->rawKey());
     }
+
+    // Merger::planMasterKeySync() returns KeepSame, UseLocal, or UseRemote consistently.
+    {
+        QScopedPointer<Database> localDb(createTestDatabase());
+        QScopedPointer<Database> remoteDb(
+            createTestDatabaseStructureClone(localDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        localDb->changeKdf(fastAes4());
+        remoteDb->changeKdf(fastAes4());
+        const QDateTime tBase = Clock::serialized(m_clock->advanceSecond(10));
+        QVERIFY(localDb->setKey(keyOld, false, true));
+        QVERIFY(remoteDb->setKey(keyOld, false, true));
+        localDb->metadata()->setDatabaseKeyChanged(tBase);
+        remoteDb->metadata()->setDatabaseKeyChanged(tBase);
+        QCOMPARE(Merger::planMasterKeySync(localDb.data(), remoteDb.data(), false),
+                 Merger::MasterKeySyncDecision::KeepSame);
+        QCOMPARE(Merger::planMasterKeySync(localDb.data(), remoteDb.data(), true),
+                 Merger::MasterKeySyncDecision::UseRemote);
+
+        const QDateTime tNewer = tBase.addSecs(5);
+        localDb->metadata()->setDatabaseKeyChanged(tNewer);
+        QCOMPARE(Merger::planMasterKeySync(localDb.data(), remoteDb.data(), true),
+                 Merger::MasterKeySyncDecision::UseLocal);
+
+        QVERIFY(remoteDb->setKey(keyNew, false, true));
+        QCOMPARE(Merger::planMasterKeySync(localDb.data(), remoteDb.data(), false),
+                 Merger::MasterKeySyncDecision::UseLocal);
+
+        remoteDb->metadata()->setDatabaseKeyChanged(tNewer.addSecs(5));
+        QCOMPARE(Merger::planMasterKeySync(localDb.data(), remoteDb.data(), false),
+                 Merger::MasterKeySyncDecision::UseRemote);
+    }
+
+    // Local Argon2 KDBX 4 vault preserves its KDF and cipher when adopting a newer key from an AES-KDF KDBX 3.1 vault.
+    {
+        QScopedPointer<Database> localDb(createTestDatabase());
+        QScopedPointer<Database> remoteDb(
+            createTestDatabaseStructureClone(localDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        auto argon2 = KeePass2::uuidToKdf(KeePass2::KDF_ARGON2D);
+        argon2->setRounds(2);
+        localDb->changeKdf(argon2);
+        QVERIFY(localDb->setKey(keyOld, false, true));
+        localDb->setFormatVersion(KeePass2::FILE_VERSION_4);
+        const QUuid localCipher = localDb->cipher();
+
+        auto aes3 = KeePass2::uuidToKdf(KeePass2::KDF_AES_KDBX3);
+        aes3->setRounds(1000);
+        remoteDb->changeKdf(aes3);
+        QVERIFY(remoteDb->setKey(keyNew, false, true));
+        remoteDb->setFormatVersion(KeePass2::FILE_VERSION_3_1);
+
+        const QDateTime tOld = Clock::serialized(m_clock->advanceSecond(10));
+        localDb->metadata()->setDatabaseKeyChanged(tOld);
+        remoteDb->metadata()->setDatabaseKeyChanged(tOld.addSecs(5));
+
+        bool localUpdated = false;
+        bool remoteUpdated = false;
+        QVERIFY(Merger::synchronizeMasterKeys(localDb.data(), remoteDb.data(), false, localUpdated, remoteUpdated));
+        QVERIFY(localUpdated);
+        QVERIFY(!remoteUpdated);
+        QCOMPARE(localDb->key()->rawKey(), keyNew->rawKey());
+        QCOMPARE(localDb->kdf()->uuid(), KeePass2::KDF_ARGON2D);
+        QCOMPARE(localDb->cipher(), localCipher);
+    }
 }
 
 void TestMerge::testGroupConflictFullFieldSync()
@@ -3613,6 +3677,32 @@ void TestMerge::testGroupConflictFullFieldSync()
         syncPair(y.data(), x.data());
         QVERIFY(x->rootGroup()->findGroupByUuid(g1Uuid) != nullptr);
     }
+
+    // ShareImport (setSkipDatabaseCustomData(true)) preserves recipient group custom data and avoids
+    // injecting KeeShare/Reference onto existing groups when the sender group wins or ties.
+    {
+        QScopedPointer<Database> recipient(createTestDatabase());
+        QScopedPointer<Database> sender(
+            createTestDatabaseStructureClone(recipient.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        Group* rg = recipient->rootGroup()->findChildByName(QStringLiteral("group1"));
+        Group* sg = sender->rootGroup()->findChildByName(QStringLiteral("group1"));
+        rg->customData()->set(QStringLiteral("KPXC_BROWSER_RESTRICT_KEY"), QStringLiteral("rec-key"));
+        rg->customData()->set(QStringLiteral("KPXC_BROWSER_HIDE"), QStringLiteral("true"));
+        sg->customData()->set(QStringLiteral("KeeShare/Reference"), QStringLiteral("sender-ref"));
+
+        m_clock->advanceSecond(5);
+        sg->setName(QStringLiteral("group1-renamed"));
+
+        Merger importMerge(sender.data(), recipient.data());
+        importMerge.setForcedMergeMode(Group::Synchronize);
+        importMerge.setSkipDatabaseCustomData(true);
+        importMerge.merge();
+
+        QCOMPARE(rg->name(), QStringLiteral("group1-renamed"));
+        QCOMPARE(rg->customData()->value(QStringLiteral("KPXC_BROWSER_RESTRICT_KEY")), QStringLiteral("rec-key"));
+        QCOMPARE(rg->customData()->value(QStringLiteral("KPXC_BROWSER_HIDE")), QStringLiteral("true"));
+        QVERIFY(!rg->customData()->contains(QStringLiteral("KeeShare/Reference")));
+    }
 }
 
 void TestMerge::testCustomIconAndVaultMetadataSync()
@@ -3716,6 +3806,76 @@ void TestMerge::testCustomIconAndVaultMetadataSync()
         QCOMPARE(a->metadata()->name(), b->metadata()->name());
         QCOMPARE(a->metadata()->color(), b->metadata()->color());
         QCOMPARE(syncPair(a.data(), b.data()), 0);
+    }
+
+    // F4: Absent SettingsChanged / MasterKeyChanged in KDBX 3.1 XML defaults to 0001-01-01T00:00:00Z so
+    // local edits and explicit MasterKeyChanged timestamps are preserved even when the server copy is opened later.
+    {
+        const QDateTime minEpoch = QDateTime::fromSecsSinceEpoch(-62135596800LL, Qt::UTC);
+        const QByteArray kdbx31Xml = QByteArrayLiteral(
+            "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>"
+            "<KeePassFile><Meta><DatabaseName>Legacy</DatabaseName><Color>#000000</Color>"
+            "<MemoryProtection><ProtectTitle>False</ProtectTitle><ProtectUserName>False</ProtectUserName>"
+            "<ProtectPassword>True</ProtectPassword><ProtectURL>False</ProtectURL><ProtectNotes>False</ProtectNotes>"
+            "</MemoryProtection></Meta><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name>"
+            "</Group></Root></KeePassFile>");
+        QBuffer xmlBuf;
+        xmlBuf.setData(kdbx31Xml);
+        xmlBuf.open(QIODevice::ReadOnly);
+        Database serverLegacy;
+        KdbxXmlReader xmlReader(KeePass2::FILE_VERSION_3_1);
+        xmlReader.readDatabase(&xmlBuf, &serverLegacy);
+        QVERIFY(!xmlReader.hasError());
+        QCOMPARE(serverLegacy.metadata()->settingsChanged().toUTC(), minEpoch);
+        QCOMPARE(serverLegacy.metadata()->databaseKeyChanged().toUTC(), minEpoch);
+
+        QScopedPointer<Database> localEdited(
+            createTestDatabaseStructureClone(&serverLegacy, Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        localEdited->metadata()->setColor(QStringLiteral("#224466"));
+        localEdited->metadata()->setProtectNotes(true);
+        localEdited->metadata()->setDatabaseKeyChanged(Clock::serialized(m_clock->advanceSecond(5)));
+
+        QVERIFY(syncPair(localEdited.data(), &serverLegacy) > 0);
+        QCOMPARE(serverLegacy.metadata()->color(), QStringLiteral("#224466"));
+        QCOMPARE(serverLegacy.metadata()->protectNotes(), true);
+        QCOMPARE(localEdited->metadata()->color(), QStringLiteral("#224466"));
+        QCOMPARE(localEdited->metadata()->protectNotes(), true);
+
+        auto keyOld = QSharedPointer<CompositeKey>::create();
+        keyOld->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("pw-old")));
+        auto keyNew = QSharedPointer<CompositeKey>::create();
+        keyNew->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("pw-new")));
+        auto fastAes = KeePass2::uuidToKdf(KeePass2::KDF_AES_KDBX4);
+        fastAes->setRounds(1);
+        localEdited->changeKdf(fastAes);
+        QVERIFY(localEdited->setKey(keyOld, false, true));
+        localEdited->metadata()->setDatabaseKeyChanged(Clock::serialized(m_clock->advanceSecond(5)));
+        QVERIFY(serverLegacy.setKey(keyNew, false, true));
+        serverLegacy.metadata()->setDatabaseKeyChanged(minEpoch);
+        QCOMPARE(Merger::planMasterKeySync(localEdited.data(), &serverLegacy, false),
+                 Merger::MasterKeySyncDecision::UseLocal);
+    }
+
+    // F5: Syncing a freshly created database does not blank established description, default username, or color.
+    {
+        QScopedPointer<Database> established(createTestDatabase());
+        m_clock->advanceSecond(5);
+        established->metadata()->setDescription(QStringLiteral("Established description"));
+        established->metadata()->setDefaultUserName(QStringLiteral("alice"));
+        established->metadata()->setColor(QStringLiteral("#336699"));
+
+        m_clock->advanceSecond(60);
+        QScopedPointer<Database> fresh(
+            createTestDatabaseStructureClone(established.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        fresh->metadata()->clear();
+
+        QVERIFY(syncPair(fresh.data(), established.data()) > 0);
+        QCOMPARE(established->metadata()->description(), QStringLiteral("Established description"));
+        QCOMPARE(established->metadata()->defaultUserName(), QStringLiteral("alice"));
+        QCOMPARE(established->metadata()->color(), QStringLiteral("#336699"));
+        QCOMPARE(fresh->metadata()->description(), QStringLiteral("Established description"));
+        QCOMPARE(fresh->metadata()->defaultUserName(), QStringLiteral("alice"));
+        QCOMPARE(fresh->metadata()->color(), QStringLiteral("#336699"));
     }
 }
 

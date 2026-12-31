@@ -119,7 +119,7 @@ QMap<QString, qint64> CustomData::parseDeletedCustomData(const QString& json)
             continue;
         }
         const double d = val.toDouble();
-        if (!std::isfinite(d) || d < -MaxExactJsonInt || d > MaxExactJsonInt || std::trunc(d) != d) {
+        if (!std::isfinite(d) || d < -MaxExactJsonInt || d > MaxExactJsonInt || std::fabs(d - std::trunc(d)) > 0.0) {
             continue;
         }
         const qint64 sec = static_cast<qint64>(std::llround(d));

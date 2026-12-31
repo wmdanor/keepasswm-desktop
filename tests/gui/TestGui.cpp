@@ -19,6 +19,7 @@
 #include "TestGui.h"
 #include "gui/Application.h"
 
+#include <QAbstractButton>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -27,6 +28,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMessageBox>
 #include <QMimeData>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -36,6 +38,7 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimer>
 #include <QToolBar>
 
 #include "autotype/AutoType.h"
@@ -486,10 +489,28 @@ void TestGui::testRemoteSyncDatabaseRequiresPassword()
     QTRY_VERIFY((editPasswordSync = QApplication::focusWidget()) && editPasswordSync->objectName() == "passwordEdit");
     QVERIFY(editPasswordSync->isVisible());
 
+    bool sawConfirm = false;
+    QTimer confirmTimer;
+    confirmTimer.setInterval(10);
+    connect(&confirmTimer, &QTimer::timeout, this, [&] {
+        if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            sawConfirm = true;
+            QCOMPARE(box->textFormat(), Qt::PlainText);
+            QCOMPARE(box->defaultButton(), box->button(QMessageBox::Cancel));
+            confirmTimer.stop();
+            if (auto* okBtn = box->button(QMessageBox::Ok)) {
+                okBtn->click();
+            }
+        }
+    });
+    confirmTimer.start();
+
     QTest::keyClicks(editPasswordSync, "b");
     QTest::keyClick(editPasswordSync, Qt::Key_Enter);
 
     QTRY_COMPARE(dbSyncSpy.count(), 1);
+    confirmTimer.stop();
+    QVERIFY(sawConfirm);
     m_db = m_tabWidget->currentDatabaseWidget()->database();
 
     // there are seven child groups of the root group

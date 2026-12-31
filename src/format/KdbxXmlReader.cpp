@@ -254,6 +254,9 @@ void KdbxXmlReader::parseMeta()
 {
     Q_ASSERT(m_xml.isStartElement() && m_xml.name() == qsv(u"Meta"));
 
+    bool sawSettingsChanged = false;
+    bool sawMasterKeyChanged = false;
+
     while (!m_xml.hasError() && m_xml.readNextStartElement()) {
         auto name = m_xml.name();
         if (name == qsv(u"Generator")) {
@@ -277,6 +280,7 @@ void KdbxXmlReader::parseMeta()
         } else if (name == qsv(u"Color")) {
             m_meta->setColor(readColor());
         } else if (name == qsv(u"MasterKeyChanged")) {
+            sawMasterKeyChanged = true;
             m_meta->setDatabaseKeyChanged(readDateTime());
         } else if (name == qsv(u"MasterKeyChangeRec")) {
             m_meta->setMasterKeyChangeRec(readNumber());
@@ -319,10 +323,19 @@ void KdbxXmlReader::parseMeta()
         } else if (name == qsv(u"CustomData")) {
             parseCustomData(m_meta->customData());
         } else if (name == qsv(u"SettingsChanged")) {
+            sawSettingsChanged = true;
             m_meta->setSettingsChanged(readDateTime());
         } else {
             skipCurrentElement();
         }
+    }
+
+    const QDateTime minEpoch = QDateTime::fromSecsSinceEpoch(-62135596800LL, Qt::UTC);
+    if (!sawSettingsChanged) {
+        m_meta->setSettingsChanged(minEpoch);
+    }
+    if (!sawMasterKeyChanged) {
+        m_meta->setDatabaseKeyChanged(minEpoch);
     }
 }
 

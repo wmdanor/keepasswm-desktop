@@ -1548,6 +1548,27 @@ void DatabaseWidget::syncUnlockedDatabase(bool accepted)
 
 bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, QString& error, bool keysKnownDifferent)
 {
+    const auto keyDecision = Merger::planMasterKeySync(m_db.data(), otherDb.data(), keysKnownDifferent);
+    if (keyDecision != Merger::MasterKeySyncDecision::KeepSame) {
+        const bool updatingRemote = (keyDecision == Merger::MasterKeySyncDecision::UseLocal);
+        const QString text = updatingRemote
+                                 ? tr("This database and the remote server copy use different master keys.\n\n"
+                                      "Continuing will replace the master key on the remote server copy with "
+                                      "the master key of this local database. Other devices will need the new "
+                                      "master key to open the server copy.")
+                                 : tr("This database and the remote server copy use different master keys.\n\n"
+                                      "Continuing will replace the master key of this local database with "
+                                      "the master key from the remote server copy.");
+        QMessageBox msgBox(
+            QMessageBox::Warning, tr("Update master key?"), text, QMessageBox::Ok | QMessageBox::Cancel, this);
+        msgBox.setTextFormat(Qt::PlainText);
+        msgBox.setDefaultButton(QMessageBox::Cancel);
+        if (msgBox.exec() != QMessageBox::Ok) {
+            error = tr("Master key update canceled.");
+            return false;
+        }
+    }
+
     emit updateSyncProgress(50, tr("Syncing..."));
     const auto shadowPre =
         MergeShadowCheck::capturePreMerge(m_db.data(), otherDb.data(), MergeShadowCheck::SyncMode::Synchronize);
@@ -1591,6 +1612,11 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
     }
     if (MergeShadowCheck::shouldRecordSyncResult(shadowResult, hasSyncChanges)) {
         MergeShadowCheck::recordSyncResult(shadowResult);
+    }
+    if (localKeyUpdated) {
+        showMessage(tr("Local master key updated."), MessageWidget::Information);
+    } else if (remoteKeyUpdated) {
+        showMessage(tr("Remote master key updated."), MessageWidget::Information);
     }
     return true;
 }

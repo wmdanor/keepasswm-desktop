@@ -62,14 +62,15 @@ void Metadata::init()
     m_data.protectUrl = false;
     m_data.protectNotes = false;
 
-    QDateTime now = Clock::currentDateTimeUtc();
+    const QDateTime now = Clock::currentDateTimeUtc();
+    const QDateTime minEpoch = QDateTime::fromSecsSinceEpoch(-62135596800LL, Qt::UTC);
     m_data.nameChanged = now;
-    m_data.descriptionChanged = now;
-    m_data.defaultUserNameChanged = now;
+    m_data.descriptionChanged = minEpoch;
+    m_data.defaultUserNameChanged = minEpoch;
     m_recycleBinChanged = now;
     m_entryTemplatesGroupChanged = now;
     m_masterKeyChanged = now;
-    m_settingsChanged = now;
+    m_settingsChanged = minEpoch;
 }
 
 void Metadata::clear()
