@@ -542,11 +542,14 @@ void SyncServerSubscriber::onHostLookupFinished(quint64 generation,
 
 void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QList<QHostAddress>& resolvedAddresses)
 {
+    // Abort immediately if the subscriber was stopped, reconfigured, or locked during async DNS lookup.
     if (generation != m_generation || !m_hasConfig || !m_db || (m_isSessionValid && !m_isSessionValid())) {
         stop();
         return;
     }
 
+    // Load the SSH private key on the GUI thread right before spawning the worker so failed DNS never retains key
+    // material.
     QString keyError;
     SshSessionBase::PreparedKey key = SshSessionBase::loadPrivateKey(m_db, m_params.sftpKeyEntry, &keyError);
     if (!key) {
@@ -564,6 +567,7 @@ void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QL
     const QString vaultName = m_params.sftpPath;
     const int heartbeatTimeoutMs = m_heartbeatTimeoutMs;
 
+    // Self-owned WorkerState allows stop() to detach without blocking the GUI thread or risking use-after-free.
     auto workerState = std::make_shared<WorkerState>(this, m_knownServerSha256);
     m_activeWorker = workerState;
 
@@ -582,6 +586,8 @@ void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QL
             });
         };
 
+        // Ensure libssh channel, session, and any pre-connected socket passed via SSH_OPTIONS_FD are cleaned up on
+        // every exit.
         ssh_init();
         ssh_session session = ssh_new();
         ssh_channel channel = nullptr;
@@ -643,6 +649,7 @@ void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QL
             return;
         }
 
+        // Open the SSH session channel and exec the KeePassWM Sync Server protocol handler.
         channel = ssh_channel_new(session);
         if (!channel || ssh_channel_open_session(channel) != SSH_OK
             || ssh_channel_request_exec(channel, ProtocolExecCommand) != SSH_OK) {
@@ -656,7 +663,7 @@ void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QL
             return;
         }
 
-        // Send Hello (id=1, v=1)
+        // Send Hello (id=1, v=1) and wait for a matching protocol version acknowledgement.
         KeepasswmCore::SyncClientRequest helloReq;
         helloReq.op = KeepasswmCore::SyncClientOp::Hello;
         helloReq.id = 1;
@@ -696,7 +703,7 @@ void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QL
             return;
         }
 
-        // Send Subscribe (id=2, vault)
+        // Send Subscribe (id=2, vault) and read the initial StatOk snapshot for the vault.
         KeepasswmCore::SyncClientRequest subReq;
         subReq.op = KeepasswmCore::SyncClientOp::Subscribe;
         subReq.id = 2;
@@ -732,12 +739,14 @@ void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QL
             return;
         }
 
+        // Notify the GUI thread that subscription succeeded along with the initial remote digest.
         const bool initialExists = subResp.stat.exists;
         const QString initialSha = subResp.stat.sha256Hex;
         workerState->postToReceiver([generation, initialExists, initialSha](SyncServerSubscriber* sub) {
             sub->onWorkerSubscribed(generation, initialExists, initialSha);
         });
 
+        // Main push loop: enforce heartbeat liveness and forward vault change notifications whose digest differs.
         QElapsedTimer livenessTimer;
         livenessTimer.start();
         while (!workerState->stopRequested.load(std::memory_order_seq_cst)) {

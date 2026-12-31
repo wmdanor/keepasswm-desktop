@@ -153,6 +153,7 @@ namespace
             return false;
         }
 
+        // Keep only IPv4/IPv6 addresses from async DNS resolution before attempting TCP connects.
         QList<QHostAddress> ipAddresses;
         ipAddresses.reserve(addresses.size());
         for (const QHostAddress& addr : addresses) {
@@ -167,6 +168,7 @@ namespace
             return false;
         }
 
+        // Split the overall connect timeout across candidate addresses (at least 2 s per address while budget remains).
         QElapsedTimer totalTimer;
         totalTimer.start();
         int lastErrno = 0;
@@ -187,6 +189,7 @@ namespace
             const qint64 perAddrBudget = std::max<qint64>(std::min<qint64>(remainingTotal, 2000),
                                                           remainingTotal / std::max<qsizetype>(1, addressesLeft));
 
+            // Populate the protocol-specific sockaddr_storage (including IPv6 link-local scope ID if set).
             const QHostAddress& addr = ipAddresses.at(i);
             sockaddr_storage storage{};
             socklen_t addrLen = 0;
@@ -212,6 +215,7 @@ namespace
                 family = AF_INET6;
             }
 
+            // Create a close-on-exec non-blocking socket so connect() can be canceled promptly.
             const int fd = ::socket(family, SOCK_STREAM, 0);
             if (fd < 0) {
                 lastErrno = errno;
@@ -241,6 +245,7 @@ namespace
                 continue;
             }
 
+            // Poll in <= 50 ms slices until writable or canceled, then verify completion via SO_ERROR.
             QElapsedTimer addrTimer;
             addrTimer.start();
             bool connected = false;
@@ -297,6 +302,7 @@ namespace
             ::close(fd);
         }
 
+        // All candidate addresses failed or timed out; report the last observed OS error.
         if (error) {
             const int errCode = lastErrno != 0 ? lastErrno : ETIMEDOUT;
             *error = QString::fromStdString(std::error_code(errCode, std::generic_category()).message());
