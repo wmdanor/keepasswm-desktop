@@ -18,6 +18,7 @@
 
 #include "TestOpenSSHKey.h"
 #include "crypto/Crypto.h"
+#include "sshagent/ASN1Key.h"
 #include "sshagent/BinaryStream.h"
 #include "sshagent/OpenSSHKey.h"
 
@@ -565,4 +566,40 @@ void TestOpenSSHKey::testParseED25519SecurityKey()
     QCOMPARE(key.comment(), QString("opensshkey-test-ed25519-sk@keepassxc"));
     QCOMPARE(key.fingerprint(), QString("SHA256:PGtS5WvbnYmNqFIeRbzO6cVP9GLh8eEzENgkHp02XIA"));
     QCOMPARE(keyString, key.privateKey());
+}
+
+void TestOpenSSHKey::testClearPrivateAndCopyIsolation()
+{
+    const QString keyString = QString("-----BEGIN OPENSSH PRIVATE KEY-----\n"
+                                      "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAASgAAABpzay1zc2\n"
+                                      "gtZWQyNTUxOUBvcGVuc3NoLmNvbQAAACCSIfzsjUBlhsVBfHHlQCUpj1Yt+404RetvfTnd\n"
+                                      "DJIIqgAAAARzc2g6AAABCN1MUOzdTFDsAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY2\n"
+                                      "9tAAAAIJIh/OyNQGWGxUF8ceVAJSmPVi37jThF6299Od0MkgiqAAAABHNzaDoBAAAAgF+0\n"
+                                      "UB3uNf48T/u9eSHmhfTfqgZZZxQ81UQmlw9Xw1eNZ2F+y+JwbQYK3gLMxro2cv2PHgYqIW\n"
+                                      "MAHFxdJjUn62D88bywmHaFT7ftu8/4bh38G+aQsmTFW38li97FiLz+Ytz0X9oSCo1jerkC\n"
+                                      "fYe8pcZZ7zWWSMzRnZKP11QMEkEQAAAAAAAAACRvcGVuc3Noa2V5LXRlc3QtZWQyNTUxOS\n"
+                                      "1za0BrZWVwYXNzeGMBAgMEBQ==\n"
+                                      "-----END OPENSSH PRIVATE KEY-----\n");
+
+    OpenSSHKey key;
+    QVERIFY(key.parsePKCS1PEM(keyString.toLatin1()));
+
+    // Clearing a copy must not disturb the original key's shared private buffer.
+    OpenSSHKey keyCopy(key);
+    keyCopy.clearPrivate();
+    QVERIFY(!keyCopy.openKey());
+    QCOMPARE(key.privateKey(), keyString);
+
+    // Clearing the owning key removes private payloads and fails subsequent operations.
+    key.clearPrivate();
+    QVERIFY(!key.openKey());
+    QByteArray out;
+    BinaryStream stream(&out);
+    QVERIFY(!key.writePrivate(stream));
+
+    // Malformed ASN.1 private key payloads must fail cleanly.
+    QByteArray badAsn1 = QByteArray::fromHex("3006020100020100");
+    OpenSSHKey badKey;
+    QVERIFY(!ASN1Key::parseDSA(badAsn1, badKey));
+    QVERIFY(!ASN1Key::parseRSA(badAsn1, badKey));
 }

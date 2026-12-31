@@ -43,6 +43,12 @@ public:
     virtual void finishAutoType()
     {
     }
+    virtual void abortAutoType()
+    {
+    }
+    virtual void resetAbort()
+    {
+    }
 
     virtual AutoTypeExecutor& executor() const = 0;
 

@@ -20,7 +20,11 @@
 
 #include <QApplication>
 #include <QDebug>
+#include <QElapsedTimer>
 #include <QRegularExpression>
+#include <QScopeGuard>
+
+#include <algorithm>
 
 #include "config-keepassx.h"
 
@@ -231,6 +235,45 @@ bool AutoType::usesDesktopPortal() const
 #endif
 }
 
+bool AutoType::isAborted() const
+{
+    return m_aborted.load(std::memory_order_acquire);
+}
+
+bool AutoType::isAutoTypeInProgress() const
+{
+    return m_autoTypeActive.load(std::memory_order_acquire);
+}
+
+void AutoType::abort()
+{
+    m_aborted.store(true, std::memory_order_release);
+    m_lastMatch = {nullptr, QString()};
+    m_lastMatchRetypeTimer.stop();
+    m_windowForGlobal = 0;
+    m_windowTitleForGlobal.clear();
+    if (m_platform) {
+        m_platform->abortAutoType();
+    }
+}
+
+void AutoType::waitInterruptibly(int ms) const
+{
+    if (ms <= 0 || isAborted()) {
+        return;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    constexpr int sliceMs = 25;
+    while (!isAborted()) {
+        const qint64 remaining = ms - timer.elapsed();
+        if (remaining <= 0) {
+            break;
+        }
+        Tools::wait(static_cast<int>(std::min<qint64>(remaining, sliceMs)));
+    }
+}
+
 void AutoType::unload()
 {
     if (m_platform) {
@@ -293,15 +336,45 @@ void AutoType::unregisterGlobalShortcut()
 void AutoType::executeAutoTypeActions(const Entry* entry,
                                       const QString& sequence,
                                       WId window,
-                                      AutoTypeExecutor::Mode mode)
+                                      AutoTypeExecutor::Mode mode,
+                                      bool resetAbort)
 {
     if (!m_platform) {
         qWarning() << "Auto-Type platform not available, cannot perform Auto-Type.";
         return;
     }
 
+    if (!m_inAutoType.tryLock()) {
+        return;
+    }
+    m_autoTypeActive.store(true, std::memory_order_release);
+    bool unlocked = false;
+    auto unlock = [&] {
+        if (!unlocked) {
+            unlocked = true;
+            m_autoTypeActive.store(false, std::memory_order_release);
+            m_inAutoType.unlock();
+        }
+    };
+    const auto unlockGuard = qScopeGuard(unlock);
+
+    if (resetAbort) {
+        m_aborted.store(false, std::memory_order_release);
+        m_platform->resetAbort();
+    } else if (isAborted()) {
+        unlock();
+        emit autotypeFinished();
+        return;
+    }
+
     QString error;
     auto actions = parseSequence(sequence, entry, error);
+
+    if (isAborted()) {
+        unlock();
+        emit autotypeFinished();
+        return;
+    }
 
     if (!error.isEmpty()) {
         auto errorMsg = tr("The requested Auto-Type sequence cannot be used due to an error:");
@@ -310,11 +383,8 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
             MessageBox::critical(parentWindow, tr("Auto-Type Error"), errorMsg);
         }
         qWarning() << errorMsg;
+        unlock();
         emit autotypeFinished();
-        return;
-    }
-
-    if (!m_inAutoType.tryLock()) {
         return;
     }
 
@@ -344,6 +414,11 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
         // Restore window state (macOS only) then raise the target window
         restoreWindowState();
         QCoreApplication::processEvents();
+        if (isAborted()) {
+            unlock();
+            emit autotypeFinished();
+            return;
+        }
         m_platform->raiseWindow(window);
     }
 
@@ -351,7 +426,13 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
     m_platform->executor().mode = mode;
 
     // Initial Auto-Type delay to allow window to come to foreground
-    Tools::wait(qBound(s_minWaitDelay, config()->get(Config::AutoTypeStartDelay).toInt(), s_maxWaitDelay));
+    waitInterruptibly(qBound(s_minWaitDelay, config()->get(Config::AutoTypeStartDelay).toInt(), s_maxWaitDelay));
+
+    if (isAborted()) {
+        unlock();
+        emit autotypeFinished();
+        return;
+    }
 
     // Grab the current active window after everything settles
     if (window == 0) {
@@ -359,18 +440,37 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
     }
 
     for (const auto& action : asConst(actions)) {
+        if (isAborted()) {
+            break;
+        }
+
         // Cancel Auto-Type if the active window changed
         if (m_platform->activeWindow() != window) {
             qWarning("Active window changed, interrupting auto-type.");
             break;
         }
 
+        if (const auto* delay = dynamic_cast<const AutoTypeDelay*>(action.data()); delay && !delay->setExecDelay) {
+            waitInterruptibly(delay->delayMs);
+            continue;
+        }
+
         bool failed = false;
         constexpr int max_retries = 5;
         for (int i = 1; i <= max_retries; i++) {
+            if (isAborted()) {
+                failed = true;
+                break;
+            }
+
             auto result = action->exec(m_platform->executor());
 
             QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+
+            if (isAborted()) {
+                failed = true;
+                break;
+            }
 
             if (result.isOk()) {
                 break;
@@ -385,7 +485,7 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
             }
 
             // Retry wait delay
-            Tools::wait(100);
+            waitInterruptibly(100);
         }
 
         // Last action failed to complete, cancel the rest of the sequence
@@ -394,7 +494,7 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
         }
     }
 
-    m_inAutoType.unlock();
+    unlock();
     emit autotypeFinished();
 }
 
@@ -410,7 +510,7 @@ void AutoType::performAutoType(const Entry* entry)
 
     auto sequences = entry->autoTypeSequences();
     if (!sequences.isEmpty()) {
-        executeAutoTypeActions(entry, sequences.first());
+        executeAutoTypeActions(entry, sequences.first(), 0, AutoTypeExecutor::Mode::NORMAL, true);
     }
 }
 
@@ -424,7 +524,7 @@ void AutoType::performAutoTypeWithSequence(const Entry* entry, const QString& se
         return;
     }
 
-    executeAutoTypeActions(entry, sequence);
+    executeAutoTypeActions(entry, sequence, 0, AutoTypeExecutor::Mode::NORMAL, true);
 }
 
 void AutoType::startGlobalAutoType(const QString& search)
@@ -489,6 +589,12 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
         return;
     }
 
+    if (m_inAutoType.tryLock()) {
+        m_aborted.store(false, std::memory_order_release);
+        m_platform->resetAbort();
+        m_inAutoType.unlock();
+    }
+
     QList<AutoTypeMatch> matchList;
     // Generate entry/sequence match list if there is a valid window title
     if (!m_windowTitleForGlobal.isEmpty()) {
@@ -546,13 +652,18 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
                 &AutoTypeSelectDialog::matchActivated,
                 this,
                 [this](const AutoTypeMatch& match, bool virtualMode) {
+                    if (isAborted()) {
+                        emit autotypeFinished();
+                        return;
+                    }
                     m_lastMatch = match;
                     m_lastMatchRetypeTimer.start(config()->get(Config::GlobalAutoTypeRetypeTime).toInt() * 1000);
                     executeAutoTypeActions(match.first,
                                            match.second,
                                            m_windowForGlobal,
                                            virtualMode ? AutoTypeExecutor::Mode::VIRTUAL
-                                                       : AutoTypeExecutor::Mode::NORMAL);
+                                                       : AutoTypeExecutor::Mode::NORMAL,
+                                           false);
                 },
                 Qt::QueuedConnection);
             connect(selectDialog, &QDialog::rejected, this, [this] {
@@ -582,6 +693,10 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
                 m_windowTitleForGlobal,
                 search,
                 [this](const QPair<Entry*, QString>& selected, bool virtualMode) {
+                    if (isAborted()) {
+                        emit autotypeFinished();
+                        return;
+                    }
                     const AutoTypeMatch match(selected.first, selected.second);
                     m_lastMatch = match;
                     m_lastMatchRetypeTimer.start(config()->get(Config::GlobalAutoTypeRetypeTime).toInt() * 1000);
@@ -592,7 +707,8 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
                                                    match.second,
                                                    m_windowForGlobal,
                                                    virtualMode ? AutoTypeExecutor::Mode::VIRTUAL
-                                                               : AutoTypeExecutor::Mode::NORMAL);
+                                                               : AutoTypeExecutor::Mode::NORMAL,
+                                                   false);
                         },
                         Qt::QueuedConnection);
                 });
@@ -617,7 +733,8 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
         }
     } else if (!matchList.isEmpty()) {
         // Only one match and not asking, do it!
-        executeAutoTypeActions(matchList.first().first, matchList.first().second, m_windowForGlobal);
+        executeAutoTypeActions(
+            matchList.first().first, matchList.first().second, m_windowForGlobal, AutoTypeExecutor::Mode::NORMAL, true);
     } else {
         // We should never get here
         emit autotypeFinished();

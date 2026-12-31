@@ -38,6 +38,8 @@
 #include <QTest>
 #include <QToolBar>
 
+#include "autotype/AutoType.h"
+#include "autotype/test/AutoTypeTest.h"
 #include "config-keepassx-tests.h"
 #include "core/PasswordHealth.h"
 #include "core/Tools.h"
@@ -45,6 +47,7 @@
 #include "gui/ActionCollection.h"
 #include "gui/ApplicationSettingsWidget.h"
 #include "gui/CategoryListWidget.h"
+#include "gui/Clipboard.h"
 #include "gui/CloneDialog.h"
 #include "gui/DatabaseTabWidget.h"
 #include "gui/EntryPreviewWidget.h"
@@ -105,6 +108,7 @@ void TestGui::initTestCase()
 
     QLocale::setDefault(QLocale::c());
     Application::bootstrap();
+    AutoType::createTestInstance();
 
     m_mainWindow.reset(new MainWindow());
     m_tabWidget = m_mainWindow->findChild<DatabaseTabWidget*>("tabWidget");
@@ -2941,4 +2945,65 @@ void TestGui::testManagedSettingsWidgetsRoundTrip()
     config()->set(Config::AutoTypeDelay, oldDelay);
     config()->set(Config::AutoTypeStartDelay, oldStartDelay);
     config()->set(Config::GlobalAutoTypeRetypeTime, oldRetype);
+}
+
+void TestGui::testAutoTypeLockOnMinimize()
+{
+    auto* testPlatform = dynamic_cast<AutoTypePlatformTest*>(autoType()->platform());
+    QVERIFY(testPlatform);
+
+    const bool oldLockMin = config()->get(Config::Security_LockDatabaseMinimize).toBool();
+    const bool oldAsk = config()->get(Config::Security_AutoTypeAsk).toBool();
+    const int oldDelay = config()->get(Config::AutoTypeDelay).toInt();
+    const int oldStartDelay = config()->get(Config::AutoTypeStartDelay).toInt();
+    const auto restore = qScopeGuard([&] {
+        config()->set(Config::Security_LockDatabaseMinimize, oldLockMin);
+        config()->set(Config::Security_AutoTypeAsk, oldAsk);
+        config()->set(Config::AutoTypeDelay, oldDelay);
+        config()->set(Config::AutoTypeStartDelay, oldStartDelay);
+        if (m_mainWindow) {
+            m_mainWindow->showNormal();
+            m_mainWindow->activateWindow();
+        }
+    });
+
+    config()->set(Config::Security_LockDatabaseMinimize, true);
+    config()->set(Config::Security_AutoTypeAsk, false);
+    config()->set(Config::AutoTypeDelay, 1);
+    config()->set(Config::AutoTypeStartDelay, 100);
+    clipboard()->clearCopiedText();
+    QCOMPARE(clipboard()->secondsToClear(), 0);
+
+    auto* entry = new Entry();
+    entry->setTitle(QStringLiteral("Lock Min Entry"));
+    entry->setGroup(m_db->rootGroup());
+    QVERIFY(m_dbWidget->save());
+
+    // 1. Delayed minimize lock (1s) firing during Auto-Type defers locking until the sequence finishes.
+    testPlatform->clearActions();
+    m_tabWidget->lockDatabasesDelayed();
+    autoType()->performAutoTypeWithSequence(entry, QStringLiteral("a{DELAY 1400}b"));
+    QCOMPARE(testPlatform->actionChars(), QStringLiteral("ab"));
+    QTRY_VERIFY_WITH_TIMEOUT(m_dbWidget->isLocked(), 1000);
+
+    // 2. Explicit lockDatabases() during an active Auto-Type aborts immediately.
+    m_mainWindow->showNormal();
+    m_mainWindow->activateWindow();
+    auto* unlockWidget = m_dbWidget->findChild<QWidget*>(QStringLiteral("databaseOpenWidget"));
+    QVERIFY(unlockWidget);
+    auto* pwEdit = unlockWidget->findChild<PasswordWidget*>(QStringLiteral("editPassword"))
+                       ->findChild<QLineEdit*>(QStringLiteral("passwordEdit"));
+    QVERIFY(pwEdit);
+    QTest::keyClicks(pwEdit, QStringLiteral("a"));
+    QTest::keyClick(pwEdit, Qt::Key_Enter);
+    QTRY_VERIFY(!m_dbWidget->isLocked());
+
+    entry = m_dbWidget->database()->rootGroup()->entries().last();
+    QVERIFY(entry);
+    testPlatform->clearActions();
+    QTimer::singleShot(250, m_tabWidget, [this] { m_tabWidget->lockDatabases(); });
+    autoType()->performAutoTypeWithSequence(entry, QStringLiteral("{DELAY 1200}hello"));
+    QVERIFY(autoType()->isAborted());
+    QVERIFY(testPlatform->actionChars().isEmpty());
+    QVERIFY(m_dbWidget->isLocked());
 }

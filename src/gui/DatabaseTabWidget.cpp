@@ -68,7 +68,13 @@ DatabaseTabWidget::DatabaseTabWidget(QWidget* parent)
 #endif
 
     m_lockDelayTimer.setSingleShot(true);
-    connect(&m_lockDelayTimer, &QTimer::timeout, this, [this] { lockDatabases(); });
+    connect(&m_lockDelayTimer, &QTimer::timeout, this, [this] {
+        if (autoType()->isAutoTypeInProgress()) {
+            m_lockAfterAutoType = true;
+            return;
+        }
+        lockDatabases();
+    });
 }
 
 DatabaseTabWidget::DatabaseTabWidget(HeadlessBridgeTag, BridgeHandlers handlers, QWidget* parent)
@@ -755,6 +761,7 @@ DatabaseWidget* DatabaseTabWidget::currentDatabaseWidget()
  */
 bool DatabaseTabWidget::lockDatabases()
 {
+    m_lockAfterAutoType = false;
     int numLocked = 0;
     int c = count();
     for (int i = 0; i < c; ++i) {
@@ -920,6 +927,14 @@ void DatabaseTabWidget::handleDatabaseUnlockDialogFinished(bool accepted, Databa
  */
 void DatabaseTabWidget::relockPendingDatabase()
 {
+    const bool lockAfterMinimize = m_lockAfterAutoType && config()->get(Config::Security_LockDatabaseMinimize).toBool();
+    m_lockAfterAutoType = false;
+    if (lockAfterMinimize) {
+        m_dbWidgetPendingLock = nullptr;
+        lockDatabases();
+        return;
+    }
+
     if (!m_dbWidgetPendingLock || !config()->get(Config::Security_RelockAutoType).toBool()) {
         return;
     }

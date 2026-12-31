@@ -24,13 +24,11 @@
 #include <QDBusMessage>
 #include <QDebug>
 #include <QFile>
+#include <QPointer>
 #include <QRandomGenerator>
 #include <QTimer>
 
-namespace
-{
-    constexpr int s_portalRequestTimeoutMs = 30000;
-} // namespace
+#include <memory>
 
 bool DesktopPortal::registerHostAppId(const QString& appId, bool force)
 {
@@ -89,6 +87,7 @@ DesktopPortal::~DesktopPortal()
 
 void DesktopPortal::closeSession()
 {
+    cancelActiveRequests();
     if (!m_session) {
         return;
     }
@@ -97,6 +96,23 @@ void DesktopPortal::closeSession()
     m_session->Close();
     m_session->deleteLater();
     m_session = nullptr;
+}
+
+void DesktopPortal::cancelActiveRequests()
+{
+    auto pending = std::move(m_activeRequests);
+    m_activeRequests.clear();
+    for (auto& entry : pending) {
+        if (entry.completed && !*entry.completed) {
+            *entry.completed = true;
+            if (entry.iface) {
+                entry.iface->Close();
+            }
+        }
+        if (entry.iface) {
+            entry.iface->deleteLater();
+        }
+    }
 }
 
 bool DesktopPortal::hasSession() const
@@ -114,8 +130,19 @@ bool DesktopPortal::isCurrentSession(const QDBusObjectPath& sessionHandle) const
     return m_session && sessionHandle.path() == m_session->path();
 }
 
+int DesktopPortal::requestTimeoutMs() const
+{
+    return m_requestTimeoutMs;
+}
+
+void DesktopPortal::setRequestTimeoutMs(int timeoutMs)
+{
+    m_requestTimeoutMs = qMax(1, timeoutMs);
+}
+
 // Implements only 0.9+ requests where the path is known before making the call
-QString DesktopPortal::portalRequest(const std::function<void(uint, const QVariantMap&)>& handler)
+QString DesktopPortal::portalRequest(const std::function<void(uint, const QVariantMap&)>& handler,
+                                     const std::function<void()>& onTimeout)
 {
     static uint next;
     auto bus = QDBusConnection::sessionBus();
@@ -125,19 +152,51 @@ QString DesktopPortal::portalRequest(const std::function<void(uint, const QVaria
     QStringList path;
     path << "" << "org" << "freedesktop" << "portal" << "desktop" << "request" << sender << token;
 
+    // Prune previously completed or destroyed request entries before tracking a new one.
+    m_activeRequests.removeIf(
+        [](const ActiveRequest& entry) { return !entry.iface || (entry.completed && *entry.completed); });
+
     auto req = new OrgFreedesktopPortalRequestInterface("org.freedesktop.portal.Desktop", path.join('/'), bus, this);
-    connect(req, &OrgFreedesktopPortalRequestInterface::Response, req, handler);
-    connect(req, &OrgFreedesktopPortalRequestInterface::Response, req, &QObject::deleteLater);
+    const QPointer<OrgFreedesktopPortalRequestInterface> reqGuard(req);
+    auto completed = std::make_shared<bool>(false);
+    m_activeRequests.append({reqGuard, completed});
 
     auto timer = new QTimer(req);
     timer->setSingleShot(true);
-    connect(timer, &QTimer::timeout, req, [req]() {
+
+    connect(req,
+            &OrgFreedesktopPortalRequestInterface::Response,
+            req,
+            [reqGuard, timer, handler, completed](uint response, const QVariantMap& results) {
+                if (*completed) {
+                    return;
+                }
+                *completed = true;
+                timer->stop();
+                handler(response, results);
+                if (reqGuard) {
+                    reqGuard->deleteLater();
+                }
+            });
+    connect(timer, &QTimer::timeout, req, [reqGuard, handler, onTimeout, completed]() {
+        if (*completed) {
+            return;
+        }
+        *completed = true;
         qWarning() << "DesktopPortal::portalRequest: timed out waiting for portal response, closing request";
-        req->Close();
-        req->deleteLater();
+        if (reqGuard) {
+            reqGuard->Close();
+        }
+        if (onTimeout) {
+            onTimeout();
+        }
+        // Portal response code 2 signals cancellation/timeout to callers awaiting completion.
+        handler(2, {});
+        if (reqGuard) {
+            reqGuard->deleteLater();
+        }
     });
-    connect(req, &OrgFreedesktopPortalRequestInterface::Response, timer, &QTimer::stop);
-    timer->start(s_portalRequestTimeoutMs);
+    timer->start(m_requestTimeoutMs);
 
     return token;
 }

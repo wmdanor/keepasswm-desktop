@@ -320,7 +320,11 @@ bool SftpConnection::fetch(const QString& localPath, QString* error)
     }
     QByteArray buffer(BufferSize, Qt::Uninitialized);
     ssize_t size = 0;
-    while ((size = sftp_read(remoteFile.get(), buffer.data(), buffer.size())) > 0) {
+    while (!d->ssh.isCancelRequested() && (size = sftp_read(remoteFile.get(), buffer.data(), buffer.size())) > 0) {
+        if (d->ssh.isCancelRequested()) {
+            *error = tr("The connection was canceled.");
+            return false;
+        }
         d->ssh.noteProgress();
         if (localFile.write(buffer.constData(), size) != size) {
             *error = QStringLiteral("%1 %2").arg(action, localFile.errorString());
@@ -331,6 +335,10 @@ bool SftpConnection::fetch(const QString& localPath, QString* error)
             *error = tooLarge;
             return false;
         }
+    }
+    if (d->ssh.isCancelRequested()) {
+        *error = tr("The connection was canceled.");
+        return false;
     }
     if (size < 0) {
         *error = sftpError(action);
@@ -369,12 +377,20 @@ bool SftpConnection::upload(const QString& localPath, const QByteArray& remotePa
         return false;
     }
     while (!localFile.atEnd()) {
+        if (d->ssh.isCancelRequested()) {
+            *error = tr("The connection was canceled.");
+            return false;
+        }
         const auto data = localFile.read(BufferSize);
         if (data.isEmpty()) {
             *error = localFile.errorString();
             return false;
         }
         for (qsizetype written = 0; written < data.size();) {
+            if (d->ssh.isCancelRequested()) {
+                *error = tr("The connection was canceled.");
+                return false;
+            }
             const auto size = sftp_write(remoteFile.get(), data.constData() + written, data.size() - written);
             if (size <= 0) {
                 *error = sftpError(action);
@@ -384,13 +400,25 @@ bool SftpConnection::upload(const QString& localPath, const QByteArray& remotePa
             d->ssh.noteProgress();
         }
     }
+    if (d->ssh.isCancelRequested()) {
+        *error = tr("The connection was canceled.");
+        return false;
+    }
     // The new file has to be on the disk of the server before it replaces the old one
     if (sftp_extension_supported(d->sftp, "fsync@openssh.com", "1") && sftp_fsync(remoteFile.get()) != 0) {
         *error = sftpError(action);
         return false;
     }
+    if (d->ssh.isCancelRequested()) {
+        *error = tr("The connection was canceled.");
+        return false;
+    }
     if (sftp_close(remoteFile.release()) != SSH_NO_ERROR) {
         *error = sftpError(action);
+        return false;
+    }
+    if (d->ssh.isCancelRequested()) {
+        *error = tr("The connection was canceled.");
         return false;
     }
     const AttributesPtr attributes(sftp_stat(d->sftp, d->path.constData()));
@@ -420,6 +448,9 @@ void SftpConnection::removeOldUploads(const QByteArray& uploadPath)
     }
     QList<QByteArray> oldUploads;
     for (int count = 0; count < MaxFolderEntries; ++count) {
+        if (d->ssh.isCancelRequested()) {
+            return;
+        }
         const AttributesPtr file(sftp_readdir(d->sftp, dir.get()));
         if (!file) {
             break;
@@ -432,6 +463,9 @@ void SftpConnection::removeOldUploads(const QByteArray& uploadPath)
         }
     }
     for (const auto& path : oldUploads) {
+        if (d->ssh.isCancelRequested()) {
+            return;
+        }
         sftp_unlink(d->sftp, path.constData());
         d->ssh.noteProgress();
     }

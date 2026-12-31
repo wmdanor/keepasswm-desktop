@@ -23,12 +23,14 @@
 #include "crypto/Random.h"
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QtEndian>
 
 #include <botan/data_src.h>
 #include <botan/ec_group.h>
 #include <botan/ecdsa.h>
 #include <botan/ed25519.h>
+#include <botan/mem_ops.h>
 #include <botan/pkcs8.h>
 #include <botan/pubkey.h>
 #include <botan/rsa.h>
@@ -271,6 +273,8 @@ AttestationKeyPair BrowserPasskeys::buildCredentialPrivateKey(int alg, const Tes
                 spki = browserMessageBuilder()->getQByteArray(publicKeySpki.data(), publicKeySpki.size());
 
                 auto privateKeyPem = Botan::PKCS8::PEM_encode(privateKey);
+                const auto scrubPem = qScopeGuard(
+                    [&privateKeyPem] { Botan::secure_scrub_memory(privateKeyPem.data(), privateKeyPem.size()); });
                 pem = QByteArray::fromStdString(privateKeyPem);
             } catch (std::exception& e) {
                 qWarning("BrowserWebAuthn::buildCredentialPrivateKey: Could not create EC2 private key: %s", e.what());
@@ -289,6 +293,8 @@ AttestationKeyPair BrowserPasskeys::buildCredentialPrivateKey(int alg, const Tes
                 spki = browserMessageBuilder()->getQByteArray(publicKeySpki.data(), publicKeySpki.size());
 
                 auto privateKeyPem = Botan::PKCS8::PEM_encode(privateKey);
+                const auto scrubPem = qScopeGuard(
+                    [&privateKeyPem] { Botan::secure_scrub_memory(privateKeyPem.data(), privateKeyPem.size()); });
                 pem = QByteArray::fromStdString(privateKeyPem);
             } catch (std::exception& e) {
                 qWarning("BrowserWebAuthn::buildCredentialPrivateKey: Could not create RSA private key: %s", e.what());
@@ -312,6 +318,8 @@ AttestationKeyPair BrowserPasskeys::buildCredentialPrivateKey(int alg, const Tes
                 spki = browserMessageBuilder()->getQByteArray(publicKeySpki.data(), publicKeySpki.size());
 
                 auto privateKeyPem = Botan::PKCS8::PEM_encode(privateKey);
+                const auto scrubPem = qScopeGuard(
+                    [&privateKeyPem] { Botan::secure_scrub_memory(privateKeyPem.data(), privateKeyPem.size()); });
                 pem = QByteArray::fromStdString(privateKeyPem);
             } catch (std::exception& e) {
                 qWarning("BrowserWebAuthn::buildCredentialPrivateKey: Could not create EdDSA private key: %s",
@@ -321,8 +329,19 @@ AttestationKeyPair BrowserPasskeys::buildCredentialPrivateKey(int alg, const Tes
         }
     }
 
+    const auto scrubEdDsaSecondPart = qScopeGuard([alg, &secondPart] {
+        if (alg == WebAuthnAlgorithms::EDDSA && !secondPart.isEmpty() && secondPart.isDetached()) {
+            Botan::secure_scrub_memory(secondPart.data(), static_cast<size_t>(secondPart.size()));
+            secondPart.clear();
+        }
+    });
+
     auto result = m_browserCbor.cborEncodePublicKey(alg, firstPart, secondPart);
     if (result.isEmpty()) {
+        if (!pem.isEmpty() && pem.isDetached()) {
+            Botan::secure_scrub_memory(pem.data(), static_cast<size_t>(pem.size()));
+        }
+        pem.clear();
         return {};
     }
 
@@ -341,11 +360,20 @@ QByteArray BrowserPasskeys::buildSignature(const QByteArray& authenticatorData,
     const auto attToBeSigned = authenticatorData + clientDataHash;
 
     try {
-        const auto privateKeyArray = privateKeyPem.toUtf8();
+        auto privateKeyArray = privateKeyPem.toUtf8();
+        const auto scrubPrivateKeyArray = qScopeGuard([&privateKeyArray] {
+            if (!privateKeyArray.isEmpty() && privateKeyArray.isDetached()) {
+                Botan::secure_scrub_memory(privateKeyArray.data(), static_cast<size_t>(privateKeyArray.size()));
+            }
+            privateKeyArray.clear();
+        });
         Botan::DataSource_Memory dataSource(reinterpret_cast<const uint8_t*>(privateKeyArray.constData()),
                                             privateKeyArray.size());
 
-        const auto key = Botan::PKCS8::load_key(dataSource).release();
+        const auto key = Botan::PKCS8::load_key(dataSource);
+        if (!key) {
+            return {};
+        }
         const auto privateKeyBytes = key->private_key_bits();
         const auto algName = key->algo_name();
         const auto algId = key->algorithm_identifier();

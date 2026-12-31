@@ -19,10 +19,14 @@
 #define KEEPASSXC_DESKTOPPORTAL_H
 
 #include <QDBusObjectPath>
+#include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QVariant>
 #include <functional>
+#include <memory>
 
+class OrgFreedesktopPortalRequestInterface;
 class OrgFreedesktopPortalSessionInterface;
 
 class DesktopPortal : public QObject
@@ -38,16 +42,30 @@ public:
     bool isCurrentSession(const QDBusObjectPath& sessionHandle) const;
 
 protected:
+    static constexpr int DefaultRequestTimeoutMs = 30000;
+
     explicit DesktopPortal(QObject* parent = nullptr);
     ~DesktopPortal() override;
 
-    QString portalRequest(const std::function<void(uint, const QVariantMap&)>& handler);
+    QString portalRequest(const std::function<void(uint, const QVariantMap&)>& handler,
+                          const std::function<void()>& onTimeout = {});
     QString prepareSession();
+    int requestTimeoutMs() const;
+    void setRequestTimeoutMs(int timeoutMs);
+    void cancelActiveRequests();
 
     virtual void onSessionClosed(const QVariantMap& details);
 
 private:
+    struct ActiveRequest
+    {
+        QPointer<OrgFreedesktopPortalRequestInterface> iface;
+        std::shared_ptr<bool> completed;
+    };
+
     OrgFreedesktopPortalSessionInterface* m_session = nullptr;
+    int m_requestTimeoutMs = DefaultRequestTimeoutMs;
+    QList<ActiveRequest> m_activeRequests;
 };
 
 #endif // KEEPASSXC_DESKTOPPORTAL_H

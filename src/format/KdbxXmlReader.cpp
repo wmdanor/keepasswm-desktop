@@ -88,6 +88,7 @@ void KdbxXmlReader::readDatabase(QIODevice* device, Database* db, KeePass2Random
 {
     m_error = false;
     m_errorStr.clear();
+    m_totalDecompressedBinaryBytes = 0;
 
     m_xml.clear();
     m_xml.setDevice(device);
@@ -110,6 +111,10 @@ void KdbxXmlReader::readDatabase(QIODevice* device, Database* db, KeePass2Random
 
     if (m_xml.readNextStartElement() && m_xml.name() == qsv(u"KeePassFile")) {
         rootGroupParsed = parseKeePassFile();
+    }
+
+    if (m_error) {
+        return;
     }
 
     if (!rootGroupParsed) {
@@ -172,6 +177,12 @@ bool KdbxXmlReader::strictMode() const
 void KdbxXmlReader::setStrictMode(bool strictMode)
 {
     m_strictMode = strictMode;
+}
+
+void KdbxXmlReader::setBinaryDecompressionLimits(qint64 maxSingleBytes, qint64 maxTotalBytes)
+{
+    m_maxDecompressedBinaryBytes = maxSingleBytes;
+    m_maxTotalDecompressedBinaryBytes = maxTotalBytes;
 }
 
 bool KdbxXmlReader::hasError() const
@@ -402,6 +413,9 @@ void KdbxXmlReader::parseBinaries()
         QXmlStreamAttributes attr = m_xml.attributes();
         QString id = attr.value("ID").toString();
         QByteArray data = isTrueValue(attr.value("Compressed")) ? readCompressedBinary() : readBinary();
+        if (hasError()) {
+            break;
+        }
 
         if (m_binaryPool.contains(id)) {
             qWarning("KdbxXmlReader::parseBinaries: overwriting binary item \"%s\"", qPrintable(id));
@@ -1032,6 +1046,11 @@ QString KdbxXmlReader::readString(bool& isProtected, bool& protectInMemory)
     QString value = m_xml.readElementText();
 
     if (isProtected && !value.isEmpty()) {
+        if (!m_randomStream) {
+            value.clear();
+            raiseError(tr("Missing random stream for protected XML value"));
+            return value;
+        }
         QByteArray ciphertext = QByteArray::fromBase64(value.toLatin1());
         bool ok;
         QByteArray plaintext = m_randomStream->process(ciphertext, &ok);
@@ -1148,6 +1167,11 @@ QByteArray KdbxXmlReader::readBinary()
     QByteArray data = QByteArray::fromBase64(value.toLatin1());
 
     if (isProtected && !data.isEmpty()) {
+        if (!m_randomStream) {
+            data.clear();
+            raiseError(tr("Missing random stream for protected XML binary"));
+            return data;
+        }
         bool ok;
         QByteArray plaintext = m_randomStream->process(data, &ok);
         if (!ok) {
@@ -1165,18 +1189,45 @@ QByteArray KdbxXmlReader::readBinary()
 QByteArray KdbxXmlReader::readCompressedBinary()
 {
     QByteArray rawData = readBinary();
+    if (hasError()) {
+        return {};
+    }
 
     QBuffer buffer(&rawData);
     buffer.open(QIODevice::ReadOnly);
 
     QtIOCompressor compressor(&buffer);
     compressor.setStreamFormat(QtIOCompressor::GzipFormat);
-    compressor.open(QIODevice::ReadOnly);
-
-    QByteArray result;
-    if (!Tools::readAllFromDevice(&compressor, result)) {
+    if (!compressor.open(QIODevice::ReadOnly)) {
         //: Translator meant is a binary data inside an entry
         raiseError(tr("Unable to decompress binary"));
+        return {};
+    }
+
+    QByteArray result;
+    char chunk[16384];
+    while (true) {
+        const qint64 readBytes = compressor.read(chunk, sizeof(chunk));
+        if (readBytes < 0) {
+            result.clear();
+            //: Translator meant is a binary data inside an entry
+            raiseError(tr("Unable to decompress binary"));
+            return {};
+        }
+        if (readBytes == 0) {
+            break;
+        }
+        if ((m_maxDecompressedBinaryBytes > 0 && readBytes > m_maxDecompressedBinaryBytes - result.size())
+            || (m_maxTotalDecompressedBinaryBytes > 0
+                && readBytes > m_maxTotalDecompressedBinaryBytes - m_totalDecompressedBinaryBytes)) {
+            result.clear();
+            raiseError(tr("Decompressed binary exceeds maximum allowed size"));
+            return {};
+        }
+        result.append(chunk, static_cast<qsizetype>(readBytes));
+        if (m_maxTotalDecompressedBinaryBytes > 0) {
+            m_totalDecompressedBinaryBytes += readBytes;
+        }
     }
     return result;
 }

@@ -27,8 +27,11 @@
 #include <QDebug>
 #include <QDir>
 #include <QProcessEnvironment>
+#include <QScopeGuard>
 #include <QStringConverter>
 #include <QXmlStreamReader>
+
+#include <botan/mem_ops.h>
 
 KeeAgentSettings::KeeAgentSettings()
 {
@@ -428,6 +431,12 @@ bool KeeAgentSettings::toOpenSSHKey(const QString& username,
 {
     QString fileName;
     QByteArray privateKeyData;
+    const auto scrubPrivateKeyData = qScopeGuard([&privateKeyData] {
+        if (!privateKeyData.isEmpty() && privateKeyData.isDetached()) {
+            Botan::secure_scrub_memory(privateKeyData.data(), static_cast<size_t>(privateKeyData.size()));
+        }
+        privateKeyData.clear();
+    });
 
     if (m_selectedType == "attachment") {
         if (!attachments) {

@@ -113,6 +113,22 @@ void AutoTypePlatformWayland::finishAutoType()
     nixUtils()->remoteDesktopPortal()->finishSession();
 }
 
+void AutoTypePlatformWayland::abortAutoType()
+{
+    m_aborted.store(true, std::memory_order_release);
+    nixUtils()->remoteDesktopPortal()->closeSession();
+}
+
+void AutoTypePlatformWayland::resetAbort()
+{
+    m_aborted.store(false, std::memory_order_release);
+}
+
+bool AutoTypePlatformWayland::isAborted() const
+{
+    return m_aborted.load(std::memory_order_acquire);
+}
+
 void AutoTypePlatformWayland::refreshKeymap()
 {
     m_keymapResolver.refreshFromKWin();
@@ -213,12 +229,24 @@ AutoTypeAction::Result AutoTypeExecutorWayland::execBegin(const AutoTypeBegin* a
 {
     Q_UNUSED(action);
 
+    if (m_platform->isAborted()) {
+        return AutoTypeAction::Result::Failed(QObject::tr("Auto-Type canceled"));
+    }
+
     auto* portal = nixUtils()->remoteDesktopPortal();
     portal->waitForSession();
+
+    if (m_platform->isAborted()) {
+        return AutoTypeAction::Result::Failed(QObject::tr("Auto-Type canceled"));
+    }
 
     auto error = portal->errorString();
     if (!error.isEmpty()) {
         return AutoTypeAction::Result::Failed(error);
+    }
+
+    if (!portal->hasSession()) {
+        return AutoTypeAction::Result::Failed(QObject::tr("Remote desktop session is not active"));
     }
 
     m_platform->refreshKeymap();
@@ -227,9 +255,13 @@ AutoTypeAction::Result AutoTypeExecutorWayland::execBegin(const AutoTypeBegin* a
 
 AutoTypeAction::Result AutoTypeExecutorWayland::execType(const AutoTypeKey* action)
 {
+    if (m_platform->isAborted()) {
+        return AutoTypeAction::Result::Failed(QObject::tr("Auto-Type canceled"));
+    }
+
     auto result = m_platform->sendKey(action);
 
-    if (result.isOk()) {
+    if (result.isOk() && !m_platform->isAborted()) {
         Tools::sleep(execDelayMs);
     }
 
@@ -242,8 +274,14 @@ AutoTypeAction::Result AutoTypeExecutorWayland::execClearField(const AutoTypeCle
     AutoTypeKey home(Qt::Key_Home);
     AutoTypeKey end(Qt::Key_End, Qt::ShiftModifier);
     AutoTypeKey backspace(Qt::Key_Backspace);
-    execType(&home);
-    execType(&end);
-    execType(&backspace);
+    for (const auto* key : {&home, &end, &backspace}) {
+        if (m_platform->isAborted()) {
+            return AutoTypeAction::Result::Failed(QObject::tr("Auto-Type canceled"));
+        }
+        auto result = execType(key);
+        if (!result.isOk()) {
+            return result;
+        }
+    }
     return AutoTypeAction::Result::Ok();
 }

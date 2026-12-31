@@ -17,6 +17,9 @@
 
 #include "TestSharing.h"
 
+#include <QBuffer>
+#include <QFile>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QXmlStreamReader>
@@ -29,8 +32,10 @@
 #include "crypto/Crypto.h"
 #include "crypto/Random.h"
 #include "crypto/kdf/AesKdf.h"
+#include "format/KeePass2Writer.h"
 #include "keeshare/KeeShare.h"
 #include "keeshare/KeeShareSettings.h"
+#include "keeshare/ShareImport.h"
 #include "keeshare/ShareObserver.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
@@ -369,4 +374,131 @@ const QSharedPointer<Botan::RSA_PrivateKey> TestSharing::stubkey(int index)
                     QSharedPointer<Botan::RSA_PrivateKey>(new Botan::RSA_PrivateKey(*randomGen()->getRng(), 2048)));
     }
     return keys[index];
+}
+
+void TestSharing::testShareImportZipHardening()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    auto makeValidKdbxBytes = [](const QString& password, const QString& entryTitle) {
+        Database sourceDb;
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(password));
+        sourceDb.setKey(key);
+        auto* entry = new Entry();
+        entry->setGroup(sourceDb.rootGroup());
+        entry->setTitle(entryTitle);
+        QByteArray bytes;
+        QBuffer buf(&bytes);
+        buf.open(QIODevice::WriteOnly);
+        KeePass2Writer writer;
+        writer.writeDatabase(&buf, &sourceDb);
+        return bytes;
+    };
+
+    auto runPythonZip = [](const QStringList& args) {
+        QProcess proc;
+        proc.start(QStringLiteral("python3"), args);
+        return proc.waitForFinished(15000) && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+    };
+
+    const QString password = QStringLiteral("share-pw");
+    const QString containerName = KeeShare::containerFileName();
+    const QString validKdbxPath = dir.filePath(QStringLiteral("source.kdbx"));
+    {
+        QFile f(validKdbxPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        const auto bytes = makeValidKdbxBytes(password, QStringLiteral("ImportedEntry"));
+        QVERIFY(!bytes.isEmpty());
+        QCOMPARE(f.write(bytes), bytes.size());
+    }
+
+    KeeShareSettings::Reference ref;
+    ref.path = QStringLiteral("share.kdbx.share");
+    ref.password = password;
+    ref.type = KeeShareSettings::ImportFrom;
+
+    // 1. Valid archive at a Unicode path (verifies QFile::encodeName handling).
+    const QString unicodeZip = dir.filePath(QStringLiteral("café-share.kdbx.share"));
+    QVERIFY(runPythonZip({QStringLiteral("-c"),
+                          QStringLiteral("import sys, zipfile\n"
+                                         "with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n"
+                                         "    z.write(sys.argv[2], sys.argv[3])\n"),
+                          unicodeZip,
+                          validKdbxPath,
+                          containerName}));
+    {
+        Database targetDb;
+        const auto res = ShareImport::containerInto(unicodeZip, ref, targetDb.rootGroup());
+        QVERIFY2(!res.isError(), qPrintable(res.message));
+        QCOMPARE(targetDb.rootGroup()->entries().size(), 1);
+    }
+
+    // 2. Archive missing the expected database entry fails cleanly.
+    const QString missingZip = dir.filePath(QStringLiteral("missing.kdbx.share"));
+    QVERIFY(runPythonZip({QStringLiteral("-c"),
+                          QStringLiteral("import sys, zipfile\n"
+                                         "with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n"
+                                         "    z.writestr('other.bin', b'hello')\n"),
+                          missingZip}));
+    {
+        Database targetDb;
+        const auto res = ShareImport::containerInto(missingZip, ref, targetDb.rootGroup());
+        QVERIFY(res.isError());
+    }
+
+    // 3. Archive containing duplicate container entries fails cleanly.
+    const QString dupZip = dir.filePath(QStringLiteral("dup.kdbx.share"));
+    QVERIFY(runPythonZip({QStringLiteral("-c"),
+                          QStringLiteral("import sys, zipfile\n"
+                                         "with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n"
+                                         "    z.write(sys.argv[2], sys.argv[3])\n"
+                                         "    z.write(sys.argv[2], sys.argv[3])\n"),
+                          dupZip,
+                          validKdbxPath,
+                          containerName}));
+    {
+        Database targetDb;
+        const auto res = ShareImport::containerInto(dupZip, ref, targetDb.rootGroup());
+        QVERIFY(res.isError());
+    }
+
+    // 4. Archive whose container entry exceeds the 128 MiB decompressed cap fails cleanly.
+    const QString bombZip = dir.filePath(QStringLiteral("oversized.kdbx.share"));
+    QVERIFY(runPythonZip({QStringLiteral("-c"),
+                          QStringLiteral("import sys, zipfile\n"
+                                         "with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n"
+                                         "    with z.open(sys.argv[2], 'w') as fh:\n"
+                                         "        chunk = b'\\x00' * (1024 * 1024)\n"
+                                         "        for _ in range(129):\n"
+                                         "            fh.write(chunk)\n"),
+                          bombZip,
+                          containerName}));
+    {
+        Database targetDb;
+        const auto res = ShareImport::containerInto(bombZip, ref, targetDb.rootGroup());
+        QVERIFY(res.isError());
+    }
+
+    // 5. Archive with a tampered CRC fails integrity verification on close.
+    const QString badCrcZip = dir.filePath(QStringLiteral("badcrc.kdbx.share"));
+    QVERIFY(runPythonZip({QStringLiteral("-c"),
+                          QStringLiteral("import sys, zipfile, struct\n"
+                                         "with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n"
+                                         "    z.write(sys.argv[2], sys.argv[3])\n"
+                                         "data = bytearray(open(sys.argv[1], 'rb').read())\n"
+                                         "lfh_crc_off = 14\n"
+                                         "data[lfh_crc_off] ^= 0xff\n"
+                                         "cd_off = data.find(b'PK\\x01\\x02')\n"
+                                         "data[cd_off + 16] ^= 0xff\n"
+                                         "open(sys.argv[1], 'wb').write(data)\n"),
+                          badCrcZip,
+                          validKdbxPath,
+                          containerName}));
+    {
+        Database targetDb;
+        const auto res = ShareImport::containerInto(badCrcZip, ref, targetDb.rootGroup());
+        QVERIFY(res.isError());
+    }
 }

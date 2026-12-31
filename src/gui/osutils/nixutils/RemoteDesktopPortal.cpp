@@ -27,10 +27,14 @@
 #include <QFile>
 #include <QTimer>
 
+#include <limits>
+#include <utility>
+
 namespace
 {
     constexpr int s_modifierSettleDelayMs = 8;
     constexpr int s_modifierKeyHoldDelayMs = 5;
+    constexpr qint64 s_waitForSessionMarginMs = 5000;
 } // namespace
 
 Q_GLOBAL_STATIC_WITH_ARGS(OrgFreedesktopPortalRemoteDesktopInterface,
@@ -94,10 +98,16 @@ void RemoteDesktopPortal::finishSession()
 
 void RemoteDesktopPortal::closeSession()
 {
+    const bool wasStarting = std::exchange(m_sessionStarting, false);
     m_closeSessionTimer->stop();
     resetClipboard();
-    m_sessionStarting = false;
     DesktopPortal::closeSession();
+    if (wasStarting) {
+        if (m_error.isEmpty()) {
+            m_error = tr("Session closed");
+        }
+        emit sessionStartupFinished();
+    }
 }
 
 void RemoteDesktopPortal::waitForSession()
@@ -106,7 +116,21 @@ void RemoteDesktopPortal::waitForSession()
 
     if (m_sessionStarting) {
         QEventLoop loop;
+        QTimer failSafeTimer;
+        failSafeTimer.setSingleShot(true);
         connect(this, &RemoteDesktopPortal::sessionStartupFinished, &loop, &QEventLoop::quit);
+        connect(&failSafeTimer, &QTimer::timeout, &loop, [this, &loop]() {
+            if (m_sessionStarting) {
+                qWarning() << "RemoteDesktopPortal::waitForSession: fail-safe timeout waiting for session startup";
+                m_error = tr("Timed out waiting for remote desktop session");
+                closeSession();
+            }
+            loop.quit();
+        });
+        // Cover all three sequential portal calls (CreateSession, SelectDevices, Start) plus slack.
+        const qint64 waitMs = qMin<qint64>(qMax<qint64>(1, requestTimeoutMs()) * 3 + s_waitForSessionMarginMs,
+                                           std::numeric_limits<int>::max());
+        failSafeTimer.start(static_cast<int>(waitMs));
         loop.exec();
     }
 }
@@ -297,7 +321,11 @@ void RemoteDesktopPortal::onSessionClosed(const QVariantMap& details)
 
 QString RemoteDesktopPortal::request(const std::function<void(const QVariantMap&)>& handler)
 {
-    return portalRequest([this, handler](uint response, const QVariantMap& result) {
+    const auto expectedSessionPath = sessionPath();
+    return portalRequest([this, expectedSessionPath, handler](uint response, const QVariantMap& result) {
+        if (!isCurrentSession(expectedSessionPath)) {
+            return;
+        }
         switch (response) {
         case 0:
             handler(result);
@@ -311,7 +339,7 @@ QString RemoteDesktopPortal::request(const std::function<void(const QVariantMap&
         }
 
         closeSession();
-        emit sessionStartupFinished();
+        finishStartup();
     });
 }
 
@@ -383,7 +411,7 @@ void RemoteDesktopPortal::selectDevices()
     if (reply.isError()) {
         m_error = "Failed to select remote desktop devices: " + reply.error().message();
         closeSession();
-        emit sessionStartupFinished();
+        finishStartup();
     }
 }
 
@@ -439,7 +467,7 @@ void RemoteDesktopPortal::startSession()
     if (reply.isError()) {
         m_error = "Failed to start remote desktop session: " + reply.error().message();
         closeSession();
-        emit sessionStartupFinished();
+        finishStartup();
     }
 }
 
@@ -465,8 +493,9 @@ void RemoteDesktopPortal::scheduleCloseSession()
 
 void RemoteDesktopPortal::finishStartup()
 {
-    m_sessionStarting = false;
-    emit sessionStartupFinished();
+    if (std::exchange(m_sessionStarting, false)) {
+        emit sessionStartupFinished();
+    }
 }
 
 void RemoteDesktopPortal::handleSelectionTransfer(const QDBusObjectPath& sessionHandle,

@@ -197,6 +197,7 @@ MainWindow::MainWindow()
     }
 
     connect(m_ui->tabWidget, &DatabaseTabWidget::databaseLocked, this, &MainWindow::databaseLocked);
+    connect(this, &MainWindow::databaseLocked, autoType(), &AutoType::abort);
     connect(m_ui->tabWidget, &DatabaseTabWidget::databaseUnlocked, this, &MainWindow::databaseUnlocked);
     connect(m_ui->tabWidget, &DatabaseTabWidget::activeDatabaseChanged, this, &MainWindow::activeDatabaseChanged);
     connect(m_ui->tabWidget,
@@ -1907,6 +1908,7 @@ bool MainWindow::isMinimizedToSystemTray()
 void MainWindow::handleScreenLock()
 {
     if (config()->get(Config::Security_LockDatabaseScreenLock).toBool()) {
+        autoType()->abort();
         lockAllDatabases();
     }
 }

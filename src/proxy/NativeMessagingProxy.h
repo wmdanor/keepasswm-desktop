@@ -20,6 +20,8 @@
 
 #include <QLocalSocket>
 
+#include <iosfwd>
+
 class QWinEventNotifier;
 class QSocketNotifier;
 
@@ -29,6 +31,8 @@ class NativeMessagingProxy : public QObject
 public:
     NativeMessagingProxy();
     ~NativeMessagingProxy() override = default;
+
+    static bool readStdinMessage(std::istream& in, QByteArray& msg);
 
 signals:
     void stdinMessage(QByteArray msg);

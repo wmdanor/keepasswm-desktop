@@ -45,6 +45,29 @@ NativeMessagingProxy::NativeMessagingProxy()
     setupLocalSocket();
 }
 
+bool NativeMessagingProxy::readStdinMessage(std::istream& in, QByteArray& msg)
+{
+    msg.clear();
+    quint32 length = 0;
+    in.read(reinterpret_cast<char*>(&length), sizeof(length));
+    if (!in.good() || in.gcount() != static_cast<std::streamsize>(sizeof(length))) {
+        return false;
+    }
+
+    if (length == 0 || length > static_cast<quint32>(BrowserShared::SOCKET_BUFFER_SIZE)) {
+        return false;
+    }
+
+    msg = QByteArray(static_cast<qsizetype>(length), '\0');
+    in.read(msg.data(), msg.size());
+    if (!in.good() || in.gcount() != static_cast<std::streamsize>(msg.size())) {
+        msg.clear();
+        return false;
+    }
+
+    return true;
+}
+
 void NativeMessagingProxy::setupStandardInput()
 {
 #ifdef Q_OS_WIN
@@ -60,16 +83,12 @@ void NativeMessagingProxy::setupStandardInput()
     auto res = QtConcurrent::run([this] {
         while (std::cin.good()) {
             if (std::cin.peek() != EOF) {
-                quint32 length = 0;
-                std::cin.read(reinterpret_cast<char*>(&length), sizeof(length));
-
-                QByteArray msg(length, '\0');
-                std::cin.read(msg.data(), msg.size());
-
-                // Drop a message that was cut off because the browser closed the connection
-                if (std::cin.good() && !msg.isEmpty()) {
-                    emit stdinMessage(msg);
+                QByteArray msg;
+                // Drop truncated or invalid frames and close the proxy cleanly.
+                if (!readStdinMessage(std::cin, msg)) {
+                    break;
                 }
+                emit stdinMessage(msg);
             }
             QThread::msleep(100);
         }

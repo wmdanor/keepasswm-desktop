@@ -191,6 +191,7 @@ private:
                                const QSharedPointer<ChallengeResponseKey>& crKey,
                                bool fromQuickDialog = false);
     void lock();
+    void lockOrDeferForAutoType();
     void dismissVaultDialogsOnLock();
     void closeCurrentDatabase();
     bool closeStaleDatabaseDialogs();
@@ -391,6 +392,7 @@ private:
     bool m_wasUnlocked = false;
     bool m_pendingGlobalAutoType = false;
     bool m_relockAfterAutoType = false;
+    bool m_lockAfterAutoType = false;
     QString m_pendingGlobalAutoTypeSearch;
     bool m_pendingBrowserUnlock = false;
     bool m_suppressExternalRefresh = false;

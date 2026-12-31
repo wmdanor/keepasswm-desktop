@@ -25,10 +25,31 @@
 #include "crypto/SymmetricCipher.h"
 
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QStringList>
 #include <QStringView>
 
+#include <botan/mem_ops.h>
 #include <botan/pwdhash.h>
+
+namespace
+{
+    void scrubByteArray(QByteArray& bytes)
+    {
+        if (!bytes.isEmpty() && bytes.isDetached()) {
+            Botan::secure_scrub_memory(bytes.data(), static_cast<size_t>(bytes.size()));
+        }
+        bytes.clear();
+    }
+
+    void scrubString(QString& str)
+    {
+        if (!str.isEmpty() && str.isDetached()) {
+            Botan::secure_scrub_memory(str.data(), static_cast<size_t>(str.size()) * sizeof(QChar));
+        }
+        str.clear();
+    }
+} // namespace
 
 const QString OpenSSHKey::TYPE_DSA_PRIVATE = "DSA PRIVATE KEY";
 const QString OpenSSHKey::TYPE_RSA_PRIVATE = "RSA PRIVATE KEY";
@@ -65,6 +86,11 @@ OpenSSHKey::OpenSSHKey(const OpenSSHKey& other)
     , m_comment(other.m_comment)
     , m_error(other.m_error)
 {
+}
+
+OpenSSHKey::~OpenSSHKey()
+{
+    clearPrivate();
 }
 
 bool OpenSSHKey::operator==(const OpenSSHKey& other) const
@@ -134,6 +160,7 @@ const QString OpenSSHKey::publicKey() const
 const QString OpenSSHKey::privateKey()
 {
     QByteArray sshKey;
+    const auto scrubSshKey = qScopeGuard([&sshKey] { scrubByteArray(sshKey); });
     BinaryStream stream(&sshKey);
 
     // magic
@@ -160,6 +187,7 @@ const QString OpenSSHKey::privateKey()
 
     // string wrapper private key
     QByteArray privateKey;
+    const auto scrubPrivateKey = qScopeGuard([&privateKey] { scrubByteArray(privateKey); });
     BinaryStream privateStream(&privateKey);
 
     // integrity check value
@@ -179,7 +207,10 @@ const QString OpenSSHKey::privateKey()
     QString out;
     out += "-----BEGIN OPENSSH PRIVATE KEY-----\n";
 
-    auto base64Key = QString::fromUtf8(sshKey.toBase64());
+    QByteArray b64Bytes = sshKey.toBase64();
+    const auto scrubB64Bytes = qScopeGuard([&b64Bytes] { scrubByteArray(b64Bytes); });
+    auto base64Key = QString::fromUtf8(b64Bytes);
+    const auto scrubBase64Key = qScopeGuard([&base64Key] { scrubString(base64Key); });
     for (int i = 0; i < base64Key.size(); i += 70) {
         out += QStringView{base64Key}.mid(i, 70);
         out += "\n";
@@ -211,6 +242,7 @@ void OpenSSHKey::setPublicData(const QByteArray& data)
 
 void OpenSSHKey::setPrivateData(const QByteArray& data)
 {
+    scrubByteArray(m_rawPrivateData);
     m_rawPrivateData = data;
 }
 
@@ -221,14 +253,21 @@ void OpenSSHKey::setComment(const QString& comment)
 
 void OpenSSHKey::clearPrivate()
 {
-    m_rawData.clear();
-    m_rawPrivateData.clear();
+    scrubByteArray(m_rawData);
+    scrubByteArray(m_rawPrivateData);
 }
 
 bool OpenSSHKey::extractPEM(const QByteArray& in, QByteArray& out)
 {
     QString pem = QString::fromLatin1(in);
+    const auto scrubPem = qScopeGuard([&pem] { scrubString(pem); });
     QStringList rows = pem.split(QRegularExpression("(?:\r?\n|\r)"), Qt::SkipEmptyParts);
+    const auto scrubRows = qScopeGuard([&rows] {
+        for (auto& row : rows) {
+            scrubString(row);
+        }
+        rows.clear();
+    });
 
     if (rows.length() < 3) {
         m_error = tr("Invalid key file, expecting an OpenSSH key");
@@ -277,7 +316,11 @@ bool OpenSSHKey::extractPEM(const QByteArray& in, QByteArray& out)
         m_cipherIV = QByteArray::fromHex(pemOptions.value("DEK-Info").section(",", 1, 1).toLatin1());
     }
 
-    out = QByteArray::fromBase64(rows.join("").toLatin1());
+    QString joined = rows.join("");
+    const auto scrubJoined = qScopeGuard([&joined] { scrubString(joined); });
+    QByteArray base64Bytes = joined.toLatin1();
+    const auto scrubBase64Bytes = qScopeGuard([&base64Bytes] { scrubByteArray(base64Bytes); });
+    out = QByteArray::fromBase64(base64Bytes);
 
     if (out.isEmpty()) {
         m_error = tr("Base64 decoding failed");
@@ -290,12 +333,14 @@ bool OpenSSHKey::extractPEM(const QByteArray& in, QByteArray& out)
 bool OpenSSHKey::parsePKCS1PEM(const QByteArray& in)
 {
     QByteArray data;
+    const auto scrubData = qScopeGuard([&data] { scrubByteArray(data); });
 
     if (!extractPEM(in, data)) {
         return false;
     }
 
     if (m_rawType == TYPE_DSA_PRIVATE || m_rawType == TYPE_RSA_PRIVATE) {
+        scrubByteArray(m_rawData);
         m_rawData = data;
     } else if (m_rawType == TYPE_OPENSSH_PRIVATE) {
         BinaryStream stream(&data);
@@ -342,6 +387,7 @@ bool OpenSSHKey::parsePKCS1PEM(const QByteArray& in)
         }
 
         // padded list of keys
+        scrubByteArray(m_rawData);
         if (!stream.readString(m_rawData)) {
             m_error = tr("Corrupted key file, reading private key failed");
             return false;
@@ -380,6 +426,7 @@ bool OpenSSHKey::openKey(const QString& passphrase)
     }
 
     QByteArray rawData = m_rawData;
+    const auto scrubRawData = qScopeGuard([&rawData] { scrubByteArray(rawData); });
 
     if (m_cipherName != "none") {
         QString l_cipherName(m_cipherName);
@@ -396,6 +443,10 @@ bool OpenSSHKey::openKey(const QString& passphrase)
         }
 
         QByteArray keyData, ivData;
+        const auto scrubKeyMaterial = qScopeGuard([&] {
+            scrubByteArray(keyData);
+            scrubByteArray(ivData);
+        });
 
         if (m_kdfName == "bcrypt") {
             if (passphrase.isEmpty()) {
@@ -415,8 +466,10 @@ bool OpenSSHKey::openKey(const QString& passphrase)
             optionStream.read(rounds);
 
             QByteArray decryptKey(keySize + ivSize, '\0');
+            const auto scrubDecryptKey = qScopeGuard([&decryptKey] { scrubByteArray(decryptKey); });
             try {
                 auto baPass = passphrase.toUtf8();
+                const auto scrubPass = qScopeGuard([&baPass] { scrubByteArray(baPass); });
                 auto pwhash = Botan::PasswordHashFamily::create_or_throw("Bcrypt-PBKDF")->from_iterations(rounds);
                 pwhash->derive_key(reinterpret_cast<uint8_t*>(decryptKey.data()),
                                    decryptKey.size(),
@@ -439,12 +492,16 @@ bool OpenSSHKey::openKey(const QString& passphrase)
 
             int keySize = cipher->keySize(cipherMode);
 
+            auto baPass = passphrase.toUtf8();
+            const auto scrubPass = qScopeGuard([&baPass] { scrubByteArray(baPass); });
             QByteArray mdBuf;
+            const auto scrubMdBuf = qScopeGuard([&mdBuf] { scrubByteArray(mdBuf); });
             do {
                 QCryptographicHash hash(QCryptographicHash::Md5);
                 hash.addData(mdBuf);
-                hash.addData(passphrase.toUtf8());
+                hash.addData(baPass);
                 hash.addData(m_cipherIV.data(), 8);
+                scrubByteArray(mdBuf);
                 mdBuf = hash.result();
                 keyData.append(mdBuf);
             } while (keyData.size() < keySize);
@@ -515,6 +572,7 @@ bool OpenSSHKey::readKeyParts(BinaryStream& in, const QList<KeyPart> parts, Bina
         switch (part) {
         case STR_PART: {
             QByteArray t;
+            const auto scrubPart = qScopeGuard([&t] { scrubByteArray(t); });
 
             if (!in.readString(t)) {
                 m_error = tr("Unexpected EOF while reading key");
@@ -590,7 +648,7 @@ bool OpenSSHKey::readPrivate(BinaryStream& stream)
     };
     // clang-format on
 
-    m_rawPrivateData.clear();
+    scrubByteArray(m_rawPrivateData);
     BinaryStream rawPrivateDataStream(&m_rawPrivateData);
 
     if (!stream.readString(m_type)) {

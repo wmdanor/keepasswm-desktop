@@ -20,17 +20,42 @@
 #include "BinaryStream.h"
 #include "OpenSSHKey.h"
 
+#include <QScopeGuard>
+
 #include <botan/ber_dec.h>
 #include <botan/bigint.h>
+#include <botan/mem_ops.h>
 
 namespace
 {
+    void scrubByteArray(QByteArray& bytes)
+    {
+        if (!bytes.isEmpty() && bytes.isDetached()) {
+            Botan::secure_scrub_memory(bytes.data(), static_cast<size_t>(bytes.size()));
+        }
+        bytes.clear();
+    }
+
+    void scrubByteArrayList(QList<QByteArray>& items)
+    {
+        for (auto& item : items) {
+            scrubByteArray(item);
+        }
+        items.clear();
+    }
+
     // Decode SEQUENCE { INTEGER 0, INTEGER... } and return the integers as SSH mpint payloads.
     // Returns an empty list if the data is truncated, malformed, or does not hold exactly count integers.
     QList<QByteArray> readIntegers(const QByteArray& ba, int count)
     {
+        QList<QByteArray> integers;
+        bool ok = false;
+        const auto scrubOnFailure = qScopeGuard([&] {
+            if (!ok) {
+                scrubByteArrayList(integers);
+            }
+        });
         try {
-            QList<QByteArray> integers;
             Botan::BER_Decoder decoder(reinterpret_cast<const uint8_t*>(ba.constData()), ba.size());
 #ifdef WITH_BOTAN3
             auto sequence = decoder.start_sequence();
@@ -48,10 +73,11 @@ namespace
                 const int padding = value.bits() % 8 == 0 ? 1 : 0;
                 QByteArray integer(static_cast<int>(value.bytes()) + padding, '\0');
                 value.binary_encode(reinterpret_cast<uint8_t*>(integer.data()) + padding, value.bytes());
-                integers.append(integer);
+                integers.append(std::move(integer));
             }
             // Data after the sequence is allowed because decrypted keys still carry their cipher padding
             sequence.verify_end();
+            ok = true;
             return integers;
         } catch (const std::exception&) {
             return {};
@@ -61,7 +87,8 @@ namespace
 
 bool ASN1Key::parseDSA(QByteArray& ba, OpenSSHKey& key)
 {
-    const auto integers = readIntegers(ba, 5);
+    auto integers = readIntegers(ba, 5);
+    const auto scrubIntegers = qScopeGuard([&integers] { scrubByteArrayList(integers); });
     if (integers.isEmpty()) {
         return false;
     }
@@ -75,6 +102,7 @@ bool ASN1Key::parseDSA(QByteArray& ba, OpenSSHKey& key)
     publicDataStream.writeString(y);
 
     QByteArray privateData;
+    const auto scrubPrivateData = qScopeGuard([&privateData] { scrubByteArray(privateData); });
     BinaryStream privateDataStream(&privateData);
     privateDataStream.writeString(p);
     privateDataStream.writeString(q);
@@ -92,7 +120,8 @@ bool ASN1Key::parseDSA(QByteArray& ba, OpenSSHKey& key)
 bool ASN1Key::parseRSA(QByteArray& ba, OpenSSHKey& key)
 {
     // n, e, d, p, q, d mod (p - 1), d mod (q - 1), q^-1 mod p
-    const auto integers = readIntegers(ba, 8);
+    auto integers = readIntegers(ba, 8);
+    const auto scrubIntegers = qScopeGuard([&integers] { scrubByteArrayList(integers); });
     if (integers.isEmpty()) {
         return false;
     }
@@ -106,6 +135,7 @@ bool ASN1Key::parseRSA(QByteArray& ba, OpenSSHKey& key)
     publicDataStream.writeString(n);
 
     QByteArray privateData;
+    const auto scrubPrivateData = qScopeGuard([&privateData] { scrubByteArray(privateData); });
     BinaryStream privateDataStream(&privateData);
     privateDataStream.writeString(n);
     privateDataStream.writeString(e);

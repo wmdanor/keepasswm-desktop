@@ -29,6 +29,9 @@
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QLocalSocket>
+#include <QScopeGuard>
+
+#include <botan/mem_ops.h>
 
 #ifdef Q_OS_WIN
 #include <QtEndian>
@@ -365,6 +368,7 @@ bool SSHAgent::sendMessagePageant(const QByteArray& in, QByteArray& out)
         m_error = tr("Agent protocol error.");
     }
 
+    Botan::secure_scrub_memory(requestData, static_cast<size_t>(in.length()));
     UnmapViewOfFile(ptr);
     CloseHandle(handle);
 
@@ -401,6 +405,12 @@ bool SSHAgent::addIdentity(OpenSSHKey& key, const KeeAgentSettings& settings, co
     }
 
     QByteArray requestData;
+    const auto scrubRequest = qScopeGuard([&requestData] {
+        if (!requestData.isEmpty() && requestData.isDetached()) {
+            Botan::secure_scrub_memory(requestData.data(), static_cast<size_t>(requestData.size()));
+        }
+        requestData.clear();
+    });
     BinaryStream request(&requestData);
     bool isSecurityKey = key.type().startsWith("sk-");
 

@@ -56,6 +56,11 @@ public:
     bool strictMode() const;
     void setStrictMode(bool strictMode);
 
+    static constexpr qint64 DefaultImportMaxBinaryBytes = 128LL * 1024 * 1024;
+    static constexpr qint64 DefaultImportMaxTotalBinaryBytes = 256LL * 1024 * 1024;
+    // Defaults to 0 (uncapped) for authenticated KDBX vaults; untrusted XML imports must set explicit limits.
+    void setBinaryDecompressionLimits(qint64 maxSingleBytes, qint64 maxTotalBytes);
+
 protected:
     typedef QPair<QString, QString> StringPair;
 
@@ -116,6 +121,9 @@ protected:
 
     bool m_error = false;
     QString m_errorStr = "";
+    qint64 m_maxDecompressedBinaryBytes = 0;
+    qint64 m_maxTotalDecompressedBinaryBytes = 0;
+    qint64 m_totalDecompressedBinaryBytes = 0;
 };
 
 #endif // KEEPASSXC_KDBXXMLREADER_H
