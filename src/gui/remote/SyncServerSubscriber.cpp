@@ -24,13 +24,18 @@
 #include "crypto/Random.h"
 
 #include <QElapsedTimer>
+#include <QHostInfo>
 #include <QMetaObject>
+#include <QPointer>
 #include <QScopeGuard>
+#include <QThread>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 namespace
 {
@@ -41,6 +46,20 @@ namespace
     std::atomic<quint64> s_changedEventCount{0};
     std::atomic<quint64> s_heartbeatCount{0};
     std::atomic<quint64> s_connectAttemptCount{0};
+
+    QHostAddress parseIpLiteral(const QString& host)
+    {
+        QString candidate = host.trimmed();
+        if (candidate.startsWith(QLatin1Char('[')) && candidate.endsWith(QLatin1Char(']')) && candidate.size() > 2) {
+            candidate = candidate.mid(1, candidate.size() - 2);
+        }
+        QHostAddress addr;
+        if (addr.setAddress(candidate)
+            && (addr.protocol() == QAbstractSocket::IPv4Protocol || addr.protocol() == QAbstractSocket::IPv6Protocol)) {
+            return addr;
+        }
+        return {};
+    }
 
     enum class ReadStatus
     {
@@ -159,6 +178,77 @@ namespace
     }
 } // namespace
 
+struct SyncServerSubscriber::WorkerState
+{
+    std::atomic<bool> stopRequested{false};
+
+    std::mutex socketMutex;
+    socket_t activeSocket = SSH_INVALID_SOCKET;
+
+    std::mutex shaMutex;
+    QString knownServerSha256;
+
+    std::mutex callbackMutex;
+    SyncServerSubscriber* receiver = nullptr;
+
+    WorkerState(SyncServerSubscriber* owner, QString initialSha)
+        : knownServerSha256(std::move(initialSha))
+        , receiver(owner)
+    {
+    }
+
+    void setActiveSocket(socket_t fd)
+    {
+        std::lock_guard<std::mutex> lock(socketMutex);
+        activeSocket = fd;
+        if (fd != SSH_INVALID_SOCKET && stopRequested.load(std::memory_order_seq_cst)) {
+            SshSessionBase::shutDownSocket(fd);
+        }
+    }
+
+    void requestStop()
+    {
+        stopRequested.store(true, std::memory_order_seq_cst);
+        std::lock_guard<std::mutex> lock(socketMutex);
+        SshSessionBase::shutDownSocket(activeSocket);
+    }
+
+    void detachReceiver()
+    {
+        std::lock_guard<std::mutex> lock(callbackMutex);
+        receiver = nullptr;
+    }
+
+    void setKnownServerSha256(const QString& sha)
+    {
+        std::lock_guard<std::mutex> lock(shaMutex);
+        knownServerSha256 = sha;
+    }
+
+    QString knownServerSha256Copy()
+    {
+        std::lock_guard<std::mutex> lock(shaMutex);
+        return knownServerSha256;
+    }
+
+    template <typename Fn> void postToReceiver(Fn&& fn)
+    {
+        std::lock_guard<std::mutex> lock(callbackMutex);
+        if (!receiver || stopRequested.load(std::memory_order_seq_cst)) {
+            return;
+        }
+        QPointer<SyncServerSubscriber> guard(receiver);
+        QMetaObject::invokeMethod(
+            receiver,
+            [guard, callback = std::forward<Fn>(fn)]() mutable {
+                if (guard) {
+                    callback(guard.data());
+                }
+            },
+            Qt::QueuedConnection);
+    }
+};
+
 int SyncServerSubscriber::nextBackoffDelayMs(int attempt, double jitterUnit)
 {
     static constexpr std::array<int, 7> ScheduleMs = {1000, 2000, 4000, 8000, 16000, 30000, 60000};
@@ -195,6 +285,13 @@ SyncServerSubscriber::SyncServerSubscriber(QObject* parent)
             launchAttempt();
         }
     });
+
+    m_stabilityTimer.setSingleShot(true);
+    connect(&m_stabilityTimer, &QTimer::timeout, this, [this] {
+        if (m_state == State::Subscribed) {
+            m_backoffAttempt = 0;
+        }
+    });
 }
 
 SyncServerSubscriber::~SyncServerSubscriber()
@@ -222,36 +319,57 @@ QString SyncServerSubscriber::activeProfile() const
     return m_profileName;
 }
 
+int SyncServerSubscriber::backoffAttempt() const
+{
+    return m_backoffAttempt;
+}
+
 void SyncServerSubscriber::setHeartbeatTimeoutMs(int timeoutMs)
 {
     m_heartbeatTimeoutMs = std::max(1000, timeoutMs);
 }
 
-void SyncServerSubscriber::updateKnownServerSha256(const QString& sha256Hex)
+void SyncServerSubscriber::setStabilityResetMs(int resetMs)
 {
-    std::lock_guard<std::mutex> lock(m_shaMutex);
-    m_knownServerSha256 = sha256Hex;
+    m_stabilityResetMs = std::max(10, resetMs);
 }
 
-void SyncServerSubscriber::setActiveSocket(socket_t fd)
+void SyncServerSubscriber::setHostLookupHookForTest(HostLookupStartFn startFn, HostLookupAbortFn abortFn)
 {
-    std::lock_guard<std::mutex> lock(m_socketMutex);
-    m_activeSocket = fd;
-    if (fd != SSH_INVALID_SOCKET && m_stopRequested.load(std::memory_order_seq_cst)) {
-        SshSessionBase::shutDownSocket(fd);
+    m_hostLookupStartFn = std::move(startFn);
+    m_hostLookupAbortFn = std::move(abortFn);
+}
+
+void SyncServerSubscriber::updateKnownServerSha256(const QString& sha256Hex)
+{
+    m_knownServerSha256 = sha256Hex;
+    if (m_activeWorker) {
+        m_activeWorker->setKnownServerSha256(sha256Hex);
     }
 }
 
-void SyncServerSubscriber::shutdownActiveSocket()
+void SyncServerSubscriber::cancelHostLookup()
 {
-    std::lock_guard<std::mutex> lock(m_socketMutex);
-    SshSessionBase::shutDownSocket(m_activeSocket);
+    if (m_hostLookupId >= 0) {
+        const int id = m_hostLookupId;
+        m_hostLookupId = -1;
+        if (m_hostLookupAbortFn) {
+            m_hostLookupAbortFn(id);
+        } else {
+            QHostInfo::abortHostLookup(id);
+        }
+    }
 }
 
-void SyncServerSubscriber::joinWorker()
+void SyncServerSubscriber::detachActiveWorker()
 {
+    if (m_activeWorker) {
+        m_activeWorker->requestStop();
+        m_activeWorker->detachReceiver();
+        m_activeWorker.reset();
+    }
     if (m_worker.joinable()) {
-        m_worker.join();
+        m_worker.detach();
     }
 }
 
@@ -310,6 +428,7 @@ void SyncServerSubscriber::resetBackoffAndReconnect(bool resumeFromHalt)
     }
     if (m_state == State::Backoff || (resumeFromHalt && m_state == State::Halted)) {
         m_backoffTimer.stop();
+        m_stabilityTimer.stop();
         m_backoffAttempt = 0;
         m_haltReason = HaltReason::None;
         launchAttempt();
@@ -320,10 +439,9 @@ void SyncServerSubscriber::stop()
 {
     ++m_generation;
     m_backoffTimer.stop();
-    m_stopRequested.store(true, std::memory_order_seq_cst);
-    shutdownActiveSocket();
-    joinWorker();
-    setActiveSocket(SSH_INVALID_SOCKET);
+    m_stabilityTimer.stop();
+    cancelHostLookup();
+    detachActiveWorker();
 
     m_state = State::Stopped;
     m_haltReason = HaltReason::None;
@@ -333,17 +451,109 @@ void SyncServerSubscriber::stop()
     m_approval.clear();
     m_isSessionValid = {};
     m_backoffAttempt = 0;
-    updateKnownServerSha256({});
+    m_knownServerSha256.clear();
 }
 
 void SyncServerSubscriber::launchAttempt()
 {
-    joinWorker();
+    m_stabilityTimer.stop();
+    cancelHostLookup();
+    detachActiveWorker();
     if (!m_hasConfig || !m_db || (m_isSessionValid && !m_isSessionValid())) {
         stop();
         return;
     }
 
+    const quint64 generation = ++m_generation;
+    m_state = State::Connecting;
+
+    const QHostAddress literal = parseIpLiteral(m_params.sftpHost);
+    if (!literal.isNull()) {
+        startWorkerWithAddresses(generation, {literal});
+        return;
+    }
+
+    // Resolve DNS asynchronously before extracting the SSH private key or spawning a worker thread,
+    // so a slow or dead resolver never blocks lock()/stop() and never holds key material in memory.
+    auto completed = std::make_shared<std::atomic<bool>>(false);
+    QPointer<SyncServerSubscriber> self(this);
+    auto deliverLookup = [self, generation, completed](const QList<QHostAddress>& addresses, const QString& errMsg) {
+        completed->store(true, std::memory_order_release);
+        if (!self) {
+            return;
+        }
+        if (QThread::currentThread() == self->thread()) {
+            self->onHostLookupFinished(generation, addresses, errMsg);
+        } else {
+            QMetaObject::invokeMethod(
+                self.data(),
+                [self, generation, addresses, errMsg] {
+                    if (self) {
+                        self->onHostLookupFinished(generation, addresses, errMsg);
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    };
+
+    int lookupId = -1;
+    if (m_hostLookupStartFn) {
+        lookupId = m_hostLookupStartFn(m_params.sftpHost, std::move(deliverLookup));
+    } else {
+        lookupId = QHostInfo::lookupHost(
+            m_params.sftpHost, this, [deliverLookup = std::move(deliverLookup)](const QHostInfo& info) {
+                const QString err = (info.error() == QHostInfo::NoError) ? QString() : info.errorString();
+                deliverLookup(info.addresses(), err);
+            });
+    }
+    if (!completed->load(std::memory_order_acquire) && generation == m_generation && m_state == State::Connecting) {
+        m_hostLookupId = lookupId;
+    }
+}
+
+void SyncServerSubscriber::onHostLookupFinished(quint64 generation,
+                                                const QList<QHostAddress>& addresses,
+                                                const QString& errorMessage)
+{
+    if (generation != m_generation || !m_hasConfig) {
+        return;
+    }
+    m_hostLookupId = -1;
+    if (m_isSessionValid && !m_isSessionValid()) {
+        stop();
+        return;
+    }
+
+    QList<QHostAddress> validAddresses;
+    validAddresses.reserve(addresses.size());
+    for (const QHostAddress& addr : addresses) {
+        if (addr.protocol() == QAbstractSocket::IPv4Protocol || addr.protocol() == QAbstractSocket::IPv6Protocol) {
+            validAddresses.append(addr);
+        }
+    }
+    if (!errorMessage.isEmpty() || validAddresses.isEmpty()) {
+        const QString detail = errorMessage.isEmpty() ? tr("Host not found.") : errorMessage;
+        scheduleReconnect(tr("Could not resolve %1: %2").arg(m_params.sftpHost, detail));
+        return;
+    }
+
+    startWorkerWithAddresses(generation, validAddresses);
+}
+
+void SyncServerSubscriber::startWorkerWithAddresses(quint64 generation, const QList<QHostAddress>& resolvedAddresses)
+{
+    // Ignore stale DNS lookup results without tearing down a newer generation.
+    if (generation != m_generation) {
+        return;
+    }
+    // Abort immediately if the subscriber was stopped, reconfigured, or locked during async DNS lookup.
+    if (!m_hasConfig || !m_db || (m_isSessionValid && !m_isSessionValid())) {
+        stop();
+        return;
+    }
+
+    // Load the SSH private key on the GUI thread right before spawning the worker so failed DNS never retains key
+    // material.
     QString keyError;
     SshSessionBase::PreparedKey key = SshSessionBase::loadPrivateKey(m_db, m_params.sftpKeyEntry, &keyError);
     if (!key) {
@@ -353,9 +563,6 @@ void SyncServerSubscriber::launchAttempt()
         return;
     }
 
-    m_stopRequested.store(false, std::memory_order_seq_cst);
-    const quint64 generation = ++m_generation;
-    m_state = State::Connecting;
     s_connectAttemptCount.fetch_add(1, std::memory_order_relaxed);
 
     const QString host = m_params.sftpHost;
@@ -364,215 +571,250 @@ void SyncServerSubscriber::launchAttempt()
     const QString vaultName = m_params.sftpPath;
     const int heartbeatTimeoutMs = m_heartbeatTimeoutMs;
 
-    m_worker = std::thread(
-        [this, generation, host, port, user, vaultName, heartbeatTimeoutMs, key = std::move(key)]() mutable {
-            auto finish = [this, generation](EndReason reason, const QString& errMsg) {
-                QMetaObject::invokeMethod(
-                    this,
-                    [this, generation, reason, errMsg] {
-                        onWorkerFinished(generation, static_cast<int>(reason), errMsg);
-                    },
-                    Qt::QueuedConnection);
-            };
+    // Self-owned WorkerState allows stop() to detach without blocking the GUI thread or risking use-after-free.
+    auto workerState = std::make_shared<WorkerState>(this, m_knownServerSha256);
+    m_activeWorker = workerState;
 
-            ssh_init();
-            ssh_session session = ssh_new();
-            ssh_channel channel = nullptr;
-            const auto cleanup = qScopeGuard([&] {
-                setActiveSocket(SSH_INVALID_SOCKET);
-                if (channel) {
-                    if (ssh_channel_is_open(channel)) {
-                        ssh_channel_send_eof(channel);
-                        ssh_channel_close(channel);
-                    }
-                    ssh_channel_free(channel);
-                    channel = nullptr;
-                }
-                if (session) {
-                    ssh_disconnect(session);
-                    ssh_free(session);
-                    session = nullptr;
-                }
+    m_worker = std::thread([workerState,
+                            generation,
+                            host,
+                            port,
+                            user,
+                            vaultName,
+                            heartbeatTimeoutMs,
+                            resolvedAddresses,
+                            key = std::move(key)]() mutable {
+        auto finish = [workerState, generation](EndReason reason, const QString& errMsg) {
+            workerState->postToReceiver([generation, reason, errMsg](SyncServerSubscriber* sub) {
+                sub->onWorkerFinished(generation, static_cast<int>(reason), errMsg);
             });
+        };
 
-            if (!session) {
-                key.reset();
-                finish(EndReason::Disconnected, tr("Could not start an SSH connection."));
-                return;
-            }
-
-            // Key is moved into connectAndAuthenticateBackground and freed immediately after ssh_userauth_publickey.
-            const auto connRes = SshSessionBase::connectAndAuthenticateBackground(
-                session, host, port, user, std::move(key), m_stopRequested, [this](socket_t fd) {
-                    setActiveSocket(fd);
-                });
-            if (connRes.canceled || m_stopRequested.load(std::memory_order_seq_cst)) {
-                finish(EndReason::StopRequested, {});
-                return;
-            }
-            if (!connRes.ok) {
-                if (connRes.hostKeyMismatch) {
-                    finish(EndReason::HostKeyMismatch, connRes.errorMessage);
-                } else if (connRes.needsConfirmation) {
-                    finish(EndReason::NeedsConfirmation, connRes.errorMessage);
-                } else if (connRes.authFailed) {
-                    finish(EndReason::AuthFailed, connRes.errorMessage);
-                } else {
-                    finish(EndReason::Disconnected, connRes.errorMessage);
+        // Ensure libssh channel, session, and any pre-connected socket passed via SSH_OPTIONS_FD are cleaned up
+        // atomically on every exit without risking a double-close.
+        ssh_init();
+        ssh_session session = ssh_new();
+        ssh_channel channel = nullptr;
+        bool usedPreconnectedFd = false;
+        const auto cleanup = qScopeGuard([&] {
+            workerState->setActiveSocket(SSH_INVALID_SOCKET);
+            if (channel) {
+                if (ssh_channel_is_open(channel)) {
+                    ssh_channel_send_eof(channel);
+                    ssh_channel_close(channel);
                 }
-                return;
+                ssh_channel_free(channel);
+                channel = nullptr;
             }
-
-            channel = ssh_channel_new(session);
-            if (!channel || ssh_channel_open_session(channel) != SSH_OK
-                || ssh_channel_request_exec(channel, ProtocolExecCommand) != SSH_OK) {
-                if (m_stopRequested.load(std::memory_order_seq_cst)) {
-                    finish(EndReason::StopRequested, {});
-                } else {
-                    finish(EndReason::Disconnected,
-                           tr("Could not start KeePassWM Sync Server channel on %1: %2")
-                               .arg(host, QString::fromUtf8(ssh_get_error(session))));
-                }
-                return;
+            if (session) {
+                SshSessionBase::closeBackgroundSession(session, usedPreconnectedFd);
+                session = nullptr;
             }
-
-            // Send Hello (id=1, v=1)
-            KeepasswmCore::SyncClientRequest helloReq;
-            helloReq.op = KeepasswmCore::SyncClientOp::Hello;
-            helloReq.id = 1;
-            helloReq.protocolVersion = KeepasswmCore::SyncProtocolVersion;
-            const auto helloEncoded = KeepasswmCore::syncEncodeClientRequest(helloReq);
-            if (!helloEncoded.ok() || !writeAllToChannel(channel, helloEncoded.frame, m_stopRequested)) {
-                finish(m_stopRequested.load(std::memory_order_seq_cst) ? EndReason::StopRequested
-                                                                       : EndReason::Disconnected,
-                       tr("Could not send handshake to %1.").arg(host));
-                return;
-            }
-
-            QElapsedTimer handshakeTimer;
-            handshakeTimer.start();
-            KeepasswmCore::SyncServerMessage helloResp;
-            bool protoErr = false;
-            QString readErr;
-            const ReadStatus helloStatus = readServerMessageWithWatchdog(
-                session, channel, m_stopRequested, handshakeTimer, HandshakeTimeoutMs, &helloResp, &protoErr, &readErr);
-            if (helloStatus == ReadStatus::Stopped) {
-                finish(EndReason::StopRequested, {});
-                return;
-            }
-            if (helloStatus != ReadStatus::Ok || helloResp.kind != KeepasswmCore::SyncServerMessageKind::HelloOk
-                || !helloResp.id.has_value() || *helloResp.id != 1
-                || helloResp.protocolVersion != KeepasswmCore::SyncProtocolVersion) {
-                finish(protoErr ? EndReason::ProtocolError : EndReason::Disconnected,
-                       readErr.isEmpty() ? tr("Incompatible KeePassWM Sync Server handshake from %1.").arg(host)
-                                         : readErr);
-                return;
-            }
-
-            // Send Subscribe (id=2, vault)
-            KeepasswmCore::SyncClientRequest subReq;
-            subReq.op = KeepasswmCore::SyncClientOp::Subscribe;
-            subReq.id = 2;
-            subReq.vault = vaultName;
-            const auto subEncoded = KeepasswmCore::syncEncodeClientRequest(subReq);
-            if (!subEncoded.ok() || !writeAllToChannel(channel, subEncoded.frame, m_stopRequested)) {
-                finish(m_stopRequested.load(std::memory_order_seq_cst) ? EndReason::StopRequested
-                                                                       : EndReason::Disconnected,
-                       tr("Could not send subscribe request to %1.").arg(host));
-                return;
-            }
-
-            handshakeTimer.restart();
-            KeepasswmCore::SyncServerMessage subResp;
-            const ReadStatus subStatus = readServerMessageWithWatchdog(
-                session, channel, m_stopRequested, handshakeTimer, HandshakeTimeoutMs, &subResp, &protoErr, &readErr);
-            if (subStatus == ReadStatus::Stopped) {
-                finish(EndReason::StopRequested, {});
-                return;
-            }
-            if (subStatus != ReadStatus::Ok || subResp.kind != KeepasswmCore::SyncServerMessageKind::StatOk
-                || !subResp.id.has_value() || *subResp.id != 2) {
-                finish(protoErr ? EndReason::ProtocolError : EndReason::Disconnected,
-                       readErr.isEmpty() ? tr("Unexpected subscribe response from %1.").arg(host) : readErr);
-                return;
-            }
-
-            const bool initialExists = subResp.stat.exists;
-            const QString initialSha = subResp.stat.sha256Hex;
-            QMetaObject::invokeMethod(
-                this,
-                [this, generation, initialExists, initialSha] {
-                    onWorkerSubscribed(generation, initialExists, initialSha);
-                },
-                Qt::QueuedConnection);
-
-            QElapsedTimer livenessTimer;
-            livenessTimer.start();
-            while (!m_stopRequested.load(std::memory_order_seq_cst)) {
-                KeepasswmCore::SyncServerMessage eventMsg;
-                bool eventProtoErr = false;
-                QString eventErr;
-                const ReadStatus status = readServerMessageWithWatchdog(session,
-                                                                        channel,
-                                                                        m_stopRequested,
-                                                                        livenessTimer,
-                                                                        heartbeatTimeoutMs,
-                                                                        &eventMsg,
-                                                                        &eventProtoErr,
-                                                                        &eventErr);
-                if (status == ReadStatus::Stopped) {
-                    finish(EndReason::StopRequested, {});
-                    return;
-                }
-                if (status == ReadStatus::TimedOut) {
-                    finish(EndReason::TimedOut, tr("The sync server %1 stopped sending heartbeats.").arg(host));
-                    return;
-                }
-                if (status == ReadStatus::Eof || status == ReadStatus::Error) {
-                    finish(eventProtoErr ? EndReason::ProtocolError : EndReason::Disconnected,
-                           eventErr.isEmpty() ? tr("Lost push connection to %1.").arg(host) : eventErr);
-                    return;
-                }
-
-                livenessTimer.restart();
-                if (eventMsg.kind == KeepasswmCore::SyncServerMessageKind::Heartbeat) {
-                    s_heartbeatCount.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                if (eventMsg.kind == KeepasswmCore::SyncServerMessageKind::Changed) {
-                    if (eventMsg.vault != vaultName) {
-                        finish(EndReason::ProtocolError,
-                               tr("The sync server %1 sent a change event for an unexpected vault.").arg(host));
-                        return;
-                    }
-                    s_changedEventCount.fetch_add(1, std::memory_order_relaxed);
-                    const bool exists = eventMsg.stat.exists;
-                    const QString newSha = eventMsg.stat.sha256Hex;
-                    bool differs = false;
-                    {
-                        std::lock_guard<std::mutex> lock(m_shaMutex);
-                        if (exists) {
-                            differs = !newSha.isEmpty() && newSha != m_knownServerSha256;
-                        } else {
-                            differs = !m_knownServerSha256.isEmpty();
-                        }
-                    }
-                    if (differs) {
-                        QMetaObject::invokeMethod(
-                            this,
-                            [this, generation, exists, newSha] { onWorkerChanged(generation, exists, newSha); },
-                            Qt::QueuedConnection);
-                    }
-                    continue;
-                }
-
-                finish(EndReason::ProtocolError,
-                       tr("The sync server %1 sent an unexpected message on the push channel.").arg(host));
-                return;
-            }
-
-            finish(EndReason::StopRequested, {});
         });
+
+        if (!session) {
+            key.reset();
+            finish(EndReason::Disconnected, tr("Could not start an SSH connection."));
+            return;
+        }
+
+        // Key is moved into connectAndAuthenticateBackground and freed immediately after ssh_userauth_publickey.
+        const auto connRes = SshSessionBase::connectAndAuthenticateBackground(
+            session,
+            host,
+            port,
+            user,
+            std::move(key),
+            workerState->stopRequested,
+            [workerState](socket_t fd) { workerState->setActiveSocket(fd); },
+            resolvedAddresses);
+        usedPreconnectedFd = connRes.usedPreconnectedFd;
+        if (connRes.canceled || workerState->stopRequested.load(std::memory_order_seq_cst)) {
+            finish(EndReason::StopRequested, {});
+            return;
+        }
+        if (!connRes.ok) {
+            if (connRes.hostKeyMismatch) {
+                finish(EndReason::HostKeyMismatch, connRes.errorMessage);
+            } else if (connRes.needsConfirmation) {
+                finish(EndReason::NeedsConfirmation, connRes.errorMessage);
+            } else if (connRes.authFailed) {
+                finish(EndReason::AuthFailed, connRes.errorMessage);
+            } else {
+                finish(EndReason::Disconnected, connRes.errorMessage);
+            }
+            return;
+        }
+
+        // Open the SSH session channel and exec the KeePassWM Sync Server protocol handler.
+        channel = ssh_channel_new(session);
+        if (!channel || ssh_channel_open_session(channel) != SSH_OK
+            || ssh_channel_request_exec(channel, ProtocolExecCommand) != SSH_OK) {
+            if (workerState->stopRequested.load(std::memory_order_seq_cst)) {
+                finish(EndReason::StopRequested, {});
+            } else {
+                finish(EndReason::Disconnected,
+                       tr("Could not start KeePassWM Sync Server channel on %1: %2")
+                           .arg(host, QString::fromUtf8(ssh_get_error(session))));
+            }
+            return;
+        }
+
+        // Send Hello (id=1, v=1) and wait for a matching protocol version acknowledgement.
+        KeepasswmCore::SyncClientRequest helloReq;
+        helloReq.op = KeepasswmCore::SyncClientOp::Hello;
+        helloReq.id = 1;
+        helloReq.protocolVersion = KeepasswmCore::SyncProtocolVersion;
+        const auto helloEncoded = KeepasswmCore::syncEncodeClientRequest(helloReq);
+        if (!helloEncoded.ok() || !writeAllToChannel(channel, helloEncoded.frame, workerState->stopRequested)) {
+            if (workerState->stopRequested.load(std::memory_order_seq_cst)) {
+                finish(EndReason::StopRequested, {});
+            } else {
+                finish(EndReason::Disconnected, tr("Could not send handshake to %1.").arg(host));
+            }
+            return;
+        }
+
+        QElapsedTimer handshakeTimer;
+        handshakeTimer.start();
+        KeepasswmCore::SyncServerMessage helloResp;
+        bool protoErr = false;
+        QString readErr;
+        const ReadStatus helloStatus = readServerMessageWithWatchdog(session,
+                                                                     channel,
+                                                                     workerState->stopRequested,
+                                                                     handshakeTimer,
+                                                                     HandshakeTimeoutMs,
+                                                                     &helloResp,
+                                                                     &protoErr,
+                                                                     &readErr);
+        if (helloStatus == ReadStatus::Stopped) {
+            finish(EndReason::StopRequested, {});
+            return;
+        }
+        if (helloStatus != ReadStatus::Ok || helloResp.kind != KeepasswmCore::SyncServerMessageKind::HelloOk
+            || !helloResp.id.has_value() || *helloResp.id != 1
+            || helloResp.protocolVersion != KeepasswmCore::SyncProtocolVersion) {
+            finish(protoErr ? EndReason::ProtocolError : EndReason::Disconnected,
+                   readErr.isEmpty() ? tr("Incompatible KeePassWM Sync Server handshake from %1.").arg(host) : readErr);
+            return;
+        }
+
+        // Send Subscribe (id=2, vault) and read the initial StatOk snapshot for the vault.
+        KeepasswmCore::SyncClientRequest subReq;
+        subReq.op = KeepasswmCore::SyncClientOp::Subscribe;
+        subReq.id = 2;
+        subReq.vault = vaultName;
+        const auto subEncoded = KeepasswmCore::syncEncodeClientRequest(subReq);
+        if (!subEncoded.ok() || !writeAllToChannel(channel, subEncoded.frame, workerState->stopRequested)) {
+            if (workerState->stopRequested.load(std::memory_order_seq_cst)) {
+                finish(EndReason::StopRequested, {});
+            } else {
+                finish(EndReason::Disconnected, tr("Could not send subscribe request to %1.").arg(host));
+            }
+            return;
+        }
+
+        handshakeTimer.restart();
+        KeepasswmCore::SyncServerMessage subResp;
+        const ReadStatus subStatus = readServerMessageWithWatchdog(session,
+                                                                   channel,
+                                                                   workerState->stopRequested,
+                                                                   handshakeTimer,
+                                                                   HandshakeTimeoutMs,
+                                                                   &subResp,
+                                                                   &protoErr,
+                                                                   &readErr);
+        if (subStatus == ReadStatus::Stopped) {
+            finish(EndReason::StopRequested, {});
+            return;
+        }
+        if (subStatus != ReadStatus::Ok || subResp.kind != KeepasswmCore::SyncServerMessageKind::StatOk
+            || !subResp.id.has_value() || *subResp.id != 2) {
+            finish(protoErr ? EndReason::ProtocolError : EndReason::Disconnected,
+                   readErr.isEmpty() ? tr("Unexpected subscribe response from %1.").arg(host) : readErr);
+            return;
+        }
+
+        // Notify the GUI thread that subscription succeeded along with the initial remote digest.
+        const bool initialExists = subResp.stat.exists;
+        const QString initialSha = subResp.stat.sha256Hex;
+        workerState->postToReceiver([generation, initialExists, initialSha](SyncServerSubscriber* sub) {
+            sub->onWorkerSubscribed(generation, initialExists, initialSha);
+        });
+
+        // Main push loop: enforce heartbeat liveness and forward vault change notifications whose digest differs.
+        QElapsedTimer livenessTimer;
+        livenessTimer.start();
+        while (!workerState->stopRequested.load(std::memory_order_seq_cst)) {
+            KeepasswmCore::SyncServerMessage eventMsg;
+            bool eventProtoErr = false;
+            QString eventErr;
+            const ReadStatus status = readServerMessageWithWatchdog(session,
+                                                                    channel,
+                                                                    workerState->stopRequested,
+                                                                    livenessTimer,
+                                                                    heartbeatTimeoutMs,
+                                                                    &eventMsg,
+                                                                    &eventProtoErr,
+                                                                    &eventErr);
+            if (status == ReadStatus::Stopped) {
+                finish(EndReason::StopRequested, {});
+                return;
+            }
+            if (status == ReadStatus::TimedOut) {
+                finish(EndReason::TimedOut, tr("The sync server %1 stopped sending heartbeats.").arg(host));
+                return;
+            }
+            if (status == ReadStatus::Eof || status == ReadStatus::Error) {
+                finish(eventProtoErr ? EndReason::ProtocolError : EndReason::Disconnected,
+                       eventErr.isEmpty() ? tr("Lost push connection to %1.").arg(host) : eventErr);
+                return;
+            }
+
+            livenessTimer.restart();
+            if (eventMsg.kind == KeepasswmCore::SyncServerMessageKind::Heartbeat) {
+                s_heartbeatCount.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (eventMsg.kind == KeepasswmCore::SyncServerMessageKind::Changed) {
+                if (eventMsg.vault != vaultName) {
+                    finish(EndReason::ProtocolError,
+                           tr("The sync server %1 sent a change event for an unexpected vault.").arg(host));
+                    return;
+                }
+                s_changedEventCount.fetch_add(1, std::memory_order_relaxed);
+                const bool exists = eventMsg.stat.exists;
+                const QString newSha = eventMsg.stat.sha256Hex;
+                const QString knownSha = workerState->knownServerSha256Copy();
+                const bool differs = exists ? (!newSha.isEmpty() && newSha != knownSha) : !knownSha.isEmpty();
+                if (differs) {
+                    workerState->postToReceiver([generation, exists, newSha](SyncServerSubscriber* sub) {
+                        sub->onWorkerChanged(generation, exists, newSha);
+                    });
+                }
+                continue;
+            }
+
+            finish(EndReason::ProtocolError,
+                   tr("The sync server %1 sent an unexpected message on the push channel.").arg(host));
+            return;
+        }
+
+        finish(EndReason::StopRequested, {});
+    });
+}
+
+void SyncServerSubscriber::scheduleReconnect(const QString& errorMessage)
+{
+    constexpr quint32 JitterBuckets = 10000;
+    const double jitterUnit =
+        static_cast<double>(randomGen()->randomUInt(JitterBuckets)) / static_cast<double>(JitterBuckets);
+    const int delayMs = nextBackoffDelayMs(m_backoffAttempt, jitterUnit);
+    m_backoffAttempt = std::min(m_backoffAttempt + 1, 16);
+    m_state = State::Backoff;
+    m_backoffTimer.start(delayMs);
+    emit reconnecting(m_profileName, delayMs, errorMessage);
 }
 
 void SyncServerSubscriber::onWorkerSubscribed(quint64 generation, bool exists, const QString& sha256Hex)
@@ -586,18 +828,15 @@ void SyncServerSubscriber::onWorkerSubscribed(quint64 generation, bool exists, c
     }
 
     m_state = State::Subscribed;
-    m_backoffAttempt = 0;
     m_haltReason = HaltReason::None;
+    // Only reset reconnect backoff after the subscription stays healthy for the stability window
+    // so immediate drops after Subscribe still back off exponentially.
+    m_stabilityTimer.start(m_stabilityResetMs);
     emit subscribed(m_profileName);
 
-    QString knownSha;
-    {
-        std::lock_guard<std::mutex> lock(m_shaMutex);
-        knownSha = m_knownServerSha256;
-    }
-    if (exists && !sha256Hex.isEmpty() && sha256Hex != knownSha) {
+    if (exists && !sha256Hex.isEmpty() && sha256Hex != m_knownServerSha256) {
         emit remoteVaultChanged(m_profileName, sha256Hex);
-    } else if (!exists && !knownSha.isEmpty()) {
+    } else if (!exists && !m_knownServerSha256.isEmpty()) {
         emit remoteVaultChanged(m_profileName, {});
     }
 }
@@ -619,8 +858,8 @@ void SyncServerSubscriber::onWorkerFinished(quint64 generation, int endReasonInt
     if (generation != m_generation) {
         return;
     }
-    joinWorker();
-    setActiveSocket(SSH_INVALID_SOCKET);
+    m_stabilityTimer.stop();
+    detachActiveWorker();
 
     const auto reason = static_cast<EndReason>(endReasonInt);
     if (reason == EndReason::StopRequested || !m_hasConfig) {
@@ -646,12 +885,5 @@ void SyncServerSubscriber::onWorkerFinished(quint64 generation, int endReasonInt
         return;
     }
 
-    constexpr quint32 JitterBuckets = 10000;
-    const double jitterUnit =
-        static_cast<double>(randomGen()->randomUInt(JitterBuckets)) / static_cast<double>(JitterBuckets);
-    const int delayMs = nextBackoffDelayMs(m_backoffAttempt, jitterUnit);
-    m_backoffAttempt = std::min(m_backoffAttempt + 1, 16);
-    m_state = State::Backoff;
-    m_backoffTimer.start(delayMs);
-    emit reconnecting(m_profileName, delayMs, errorMessage);
+    scheduleReconnect(errorMessage);
 }

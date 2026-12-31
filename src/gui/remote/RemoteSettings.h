@@ -19,6 +19,8 @@
 #define KEEPASSXC_REMOTESETTINGS_H
 
 #include <QHash>
+#include <QJsonObject>
+#include <QList>
 #include <QObject>
 #include <QSharedPointer>
 #include <QUuid>
@@ -95,6 +97,7 @@ private:
     QString toSftpConfig() const;
 
     QHash<QString, RemoteParams*> m_remoteParams;
+    QList<QJsonObject> m_preservedSftpObjects;
     QSharedPointer<Database> m_db;
 };
 

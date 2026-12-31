@@ -20,6 +20,7 @@
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QHostAddress>
 #include <QList>
 #include <QSharedPointer>
 #include <QString>
@@ -70,6 +71,7 @@ public:
         bool needsConfirmation = false;
         bool hostKeyMismatch = false;
         bool authFailed = false;
+        bool usedPreconnectedFd = false;
         QString errorMessage;
     };
 
@@ -82,12 +84,19 @@ public:
     /// Shuts down an active socket to unblock any pending libssh call.
     static void shutDownSocket(socket_t socket);
 
+    /// Closes and frees a background SSH session safely without double-closing an SSH_OPTIONS_FD socket.
+    static void closeBackgroundSession(ssh_session session, bool usedPreconnectedFd);
+
     /// Used for testing only. The default is ~/.ssh/known_hosts, which ssh uses as well.
     static void setKnownHostsFile(const QString& path);
     static QString knownHostsFile();
 
     /// Connects, verifies known_hosts (strictly non-interactive: mayAsk=false), authenticates with `key`,
     /// and immediately frees `key` before returning. Safe to run on a dedicated background thread.
+    /// When `resolvedAddresses` is provided on POSIX, connects TCP directly to the pre-resolved addresses
+    /// (checking `stopRequested` throughout) and passes the socket via SSH_OPTIONS_FD while keeping
+    /// `host`/`port` in SSH_OPTIONS_HOST/SSH_OPTIONS_PORT for known_hosts verification.
+    /// Always tear down `session` with `closeBackgroundSession(session, result.usedPreconnectedFd)`.
     static BackgroundConnectResult
     connectAndAuthenticateBackground(ssh_session session,
                                      const QString& host,
@@ -95,7 +104,8 @@ public:
                                      const QByteArray& user,
                                      PreparedKey key,
                                      const std::atomic<bool>& stopRequested,
-                                     const std::function<void(socket_t)>& onSocketReady = {});
+                                     const std::function<void(socket_t)>& onSocketReady = {},
+                                     const QList<QHostAddress>& resolvedAddresses = {});
 
     explicit SshSessionBase(const RemoteParams& params);
     ~SshSessionBase();

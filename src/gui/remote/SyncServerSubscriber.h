@@ -20,6 +20,8 @@
 
 #include "gui/remote/RemoteSettings.h"
 
+#include <QHostAddress>
+#include <QList>
 #include <QObject>
 #include <QSharedPointer>
 #include <QString>
@@ -27,21 +29,23 @@
 
 #include <libssh/libssh.h>
 
-#include <atomic>
 #include <functional>
-#include <mutex>
+#include <memory>
 #include <thread>
 
 class Database;
+class TestSyncProtocol;
 
 /**
  * Persistent background SSH push subscriber (`Subscribe` on `kpwm-sync-v1`).
  *
- * Lives on the GUI thread and owns a single background worker thread per active connection.
- * Private keys are extracted on the GUI thread only at connect time and immediately freed right
- * after `ssh_userauth_publickey` — never held in memory during the subscribe loop or backoff waits.
- * Teardown (`stop()`) sets an atomic flag, shuts down the active socket, and joins the worker
- * thread without ever blocking the worker on the GUI thread.
+ * Lives on the GUI thread, resolves non-IP hostnames asynchronously via QHostInfo before extracting
+ * any SSH private key, and spawns a self-owned background worker thread (`std::shared_ptr<WorkerState>`)
+ * per active connection. Private keys are extracted on the GUI thread only after DNS succeeds and
+ * immediately freed right after `ssh_userauth_publickey` — never held in memory during DNS waits,
+ * the subscribe loop, or backoff waits. Teardown (`stop()`) cancels any pending DNS lookup, marks
+ * the worker state stopped, shuts down any active socket, detaches the receiver and worker thread,
+ * and returns immediately without blocking the GUI thread.
  */
 class SyncServerSubscriber : public QObject
 {
@@ -67,6 +71,11 @@ public:
     };
 
     static constexpr int DefaultHeartbeatTimeoutMs = 90 * 1000;
+    static constexpr int DefaultStabilityResetMs = 30 * 1000;
+
+    using HostLookupCallback = std::function<void(const QList<QHostAddress>& addresses, const QString& errorMessage)>;
+    using HostLookupStartFn = std::function<int(const QString& host, HostLookupCallback onDone)>;
+    using HostLookupAbortFn = std::function<void(int lookupId)>;
 
     /// Pure deterministic exponential backoff helper: 1s -> 2s -> 4s -> 8s -> 16s -> 30s -> cap 60s
     /// with +/- 20% jitter driven by `jitterUnit` in [0.0, 1.0).
@@ -91,17 +100,24 @@ public:
     /// Halted states (auth failure, host-key mismatch, unknown host) are only resumed when `resumeFromHalt` is true.
     void resetBackoffAndReconnect(bool resumeFromHalt = false);
 
-    /// Immediately stops the subscriber, shuts down any active socket, joins the worker thread,
-    /// and clears all database references.
+    /// Immediately stops the subscriber without blocking the GUI thread: cancels any pending DNS lookup,
+    /// shuts down any active socket, detaches the self-owned worker, and clears all database references.
     void stop();
 
     State state() const;
     bool isHealthy() const;
     HaltReason haltReason() const;
     QString activeProfile() const;
+    int backoffAttempt() const;
 
     /// Overrides the 90s heartbeat liveness timeout (for tests).
     void setHeartbeatTimeoutMs(int timeoutMs);
+
+    /// Overrides the 30s subscribed stability window before resetting reconnect backoff (for tests).
+    void setStabilityResetMs(int resetMs);
+
+    /// Installs a custom asynchronous host lookup hook (for tests simulating stalled DNS without external binaries).
+    void setHostLookupHookForTest(HostLookupStartFn startFn, HostLookupAbortFn abortFn);
 
     /// Process-wide monotonic counters used by tests.
     static quint64 changedEventCount();
@@ -115,6 +131,10 @@ signals:
     void halted(const QString& profileName, SyncServerSubscriber::HaltReason reason, const QString& errorMessage);
 
 private:
+    friend class TestSyncProtocol;
+
+    struct WorkerState;
+
     enum class EndReason
     {
         StopRequested,
@@ -127,9 +147,11 @@ private:
     };
 
     void launchAttempt();
-    void setActiveSocket(socket_t fd);
-    void shutdownActiveSocket();
-    void joinWorker();
+    void cancelHostLookup();
+    void detachActiveWorker();
+    void onHostLookupFinished(quint64 generation, const QList<QHostAddress>& addresses, const QString& errorMessage);
+    void startWorkerWithAddresses(quint64 generation, const QList<QHostAddress>& resolvedAddresses);
+    void scheduleReconnect(const QString& errorMessage);
     void onWorkerSubscribed(quint64 generation, bool exists, const QString& sha256Hex);
     void onWorkerChanged(quint64 generation, bool exists, const QString& sha256Hex);
     void onWorkerFinished(quint64 generation, int endReasonInt, const QString& errorMessage);
@@ -142,19 +164,20 @@ private:
     QString m_profileName;
     QString m_approval;
     std::function<bool()> m_isSessionValid;
-
-    mutable std::mutex m_shaMutex;
     QString m_knownServerSha256;
 
-    std::mutex m_socketMutex;
-    socket_t m_activeSocket = SSH_INVALID_SOCKET;
-
-    std::atomic<bool> m_stopRequested{false};
     quint64 m_generation = 0;
+    int m_hostLookupId = -1;
+    HostLookupStartFn m_hostLookupStartFn;
+    HostLookupAbortFn m_hostLookupAbortFn;
+
     int m_backoffAttempt = 0;
     int m_heartbeatTimeoutMs = DefaultHeartbeatTimeoutMs;
+    int m_stabilityResetMs = DefaultStabilityResetMs;
 
     QTimer m_backoffTimer;
+    QTimer m_stabilityTimer;
+    std::shared_ptr<WorkerState> m_activeWorker;
     std::thread m_worker;
 
     Q_DISABLE_COPY(SyncServerSubscriber)

@@ -72,6 +72,13 @@ public:
     /// Validates a declared binary .kdbx body size against protocol and negotiated server bounds.
     static bool validateBodySize(quint64 bodyBytes, quint64 effectiveMaxVaultBytes, QString* error);
 
+    /// Verifies that a server's StatOk response after Put matches the SHA-256 digest and byte size
+    /// of the uploaded .kdbx bytes using constant-time comparison.
+    static bool verifyPutResponseStat(const KeepasswmCore::SyncVaultStat& stat,
+                                      const QByteArray& uploadedSha256,
+                                      quint64 uploadedBytes,
+                                      QString* error);
+
     explicit SyncServerConnection(const RemoteParams& params);
     ~SyncServerConnection();
 
