@@ -38,16 +38,21 @@ public:
     bool isCurrentSession(const QDBusObjectPath& sessionHandle) const;
 
 protected:
+    static constexpr int DefaultRequestTimeoutMs = 30000;
+
     explicit DesktopPortal(QObject* parent = nullptr);
     ~DesktopPortal() override;
 
     QString portalRequest(const std::function<void(uint, const QVariantMap&)>& handler);
     QString prepareSession();
+    int requestTimeoutMs() const;
+    void setRequestTimeoutMs(int timeoutMs);
 
     virtual void onSessionClosed(const QVariantMap& details);
 
 private:
     OrgFreedesktopPortalSessionInterface* m_session = nullptr;
+    int m_requestTimeoutMs = DefaultRequestTimeoutMs;
 };
 
 #endif // KEEPASSXC_DESKTOPPORTAL_H

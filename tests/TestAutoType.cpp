@@ -18,13 +18,16 @@
 
 #include "TestAutoType.h"
 
+#include <QElapsedTimer>
 #include <QRegularExpression>
 #include <QTest>
+#include <QTimer>
 
 #include "autotype/AutoType.h"
 #include "autotype/test/AutoTypeTest.h"
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
 #include "autotype/wayland/WaylandKeymapResolver.h"
+#include "gui/osutils/nixutils/DesktopPortal.h"
 #endif
 #include "core/Config.h"
 #include "core/Group.h"
@@ -704,4 +707,73 @@ void TestAutoType::testWaylandKeymapResolverIntlAndMultiLayout()
     QVERIFY(resolver.loadFromRules(emptyRules, 0, {QString()}));
     QVERIFY(resolver.isActive());
 }
+
+void TestAutoType::testDesktopPortalRequestTimeout()
+{
+    class TestPortal : public DesktopPortal
+    {
+    public:
+        using DesktopPortal::portalRequest;
+        using DesktopPortal::setRequestTimeoutMs;
+    };
+
+    TestPortal portal;
+    portal.setRequestTimeoutMs(25);
+
+    int calls = 0;
+    uint lastResponse = 999;
+    QEventLoop loop;
+    portal.portalRequest([&](uint response, const QVariantMap&) {
+        ++calls;
+        lastResponse = response;
+        loop.quit();
+    });
+
+    QTimer watchdog;
+    watchdog.setSingleShot(true);
+    connect(&watchdog, &QTimer::timeout, &loop, &QEventLoop::quit);
+    watchdog.start(1000);
+    loop.exec();
+
+    QCOMPARE(calls, 1);
+    QCOMPARE(lastResponse, 2u);
+}
 #endif
+
+void TestAutoType::testAutoTypeAbortDuringStartDelay()
+{
+    const auto oldStartDelay = config()->get(Config::AutoTypeStartDelay);
+    const auto restoreDelay = qScopeGuard([&] { config()->set(Config::AutoTypeStartDelay, oldStartDelay); });
+    config()->set(Config::AutoTypeStartDelay, 5000);
+
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTimer::singleShot(40, m_autoType, &AutoType::abort);
+    m_autoType->performAutoType(m_entry1);
+
+    QVERIFY(m_autoType->isAborted());
+    QVERIFY2(elapsed.elapsed() < 1500, qPrintable(QString::number(elapsed.elapsed())));
+    QCOMPARE(m_test->actionCount(), 0);
+
+    // A fresh user-initiated Auto-Type after unlock resets abort state and proceeds normally.
+    config()->set(Config::AutoTypeStartDelay, 100);
+    m_autoType->performAutoTypeWithSequence(m_entry1, QStringLiteral("ok"));
+    QVERIFY(!m_autoType->isAborted());
+    QCOMPARE(m_test->actionChars(), QStringLiteral("ok"));
+}
+
+void TestAutoType::testAutoTypeAbortDuringSequenceDelay()
+{
+    const auto oldStartDelay = config()->get(Config::AutoTypeStartDelay);
+    const auto restoreDelay = qScopeGuard([&] { config()->set(Config::AutoTypeStartDelay, oldStartDelay); });
+    config()->set(Config::AutoTypeStartDelay, 100);
+
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTimer::singleShot(160, m_autoType, &AutoType::abort);
+    m_autoType->performAutoTypeWithSequence(m_entry1, QStringLiteral("a{DELAY 5000}b"));
+
+    QVERIFY(m_autoType->isAborted());
+    QVERIFY2(elapsed.elapsed() < 1500, qPrintable(QString::number(elapsed.elapsed())));
+    QCOMPARE(m_test->actionChars(), QStringLiteral("a"));
+}

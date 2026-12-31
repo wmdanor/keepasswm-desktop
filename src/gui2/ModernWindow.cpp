@@ -4333,6 +4333,7 @@ bool ModernWindow::unlockWithCredentials(const QString& password,
 void ModernWindow::lock()
 {
     QScopedValueRollback<bool> lockingGuard(m_locking, true);
+    autoType()->abort();
     stopSyncServerSubscriber();
     m_externalMutationTimer.stop();
     m_searchDebounceTimer.stop();
@@ -4401,6 +4402,7 @@ void ModernWindow::lock()
 void ModernWindow::closeCurrentDatabase()
 {
     QScopedValueRollback<bool> lockingGuard(m_locking, true);
+    autoType()->abort();
     stopSyncServerSubscriber();
     m_password->clear();
     clipboard()->clearCopiedText();
@@ -11968,6 +11970,7 @@ void ModernWindow::closeEvent(QCloseEvent* event)
         m_startupUpdater->cancel();
     }
 #endif
+    autoType()->abort();
     cancelEdit(true);
     m_totpTimer.stop();
     clipboard()->clearCopiedText();

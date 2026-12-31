@@ -32,6 +32,8 @@
 #include "core/Database.h"
 #include "core/Entry.h"
 
+#include <atomic>
+
 class AutoTypePlatformInterface;
 
 class AutoType : public QObject
@@ -57,6 +59,7 @@ public:
         return m_platform && m_platform->hasWindowAccess();
     }
     bool usesDesktopPortal() const;
+    bool isAborted() const;
 
     static AutoType* instance();
     static void createTestInstance();
@@ -69,6 +72,7 @@ public:
 public slots:
     void performGlobalAutoType(const QList<QSharedPointer<Database>>& dbList, const QString& search = {});
     void raiseWindow();
+    void abort();
 
 signals:
     void globalAutoTypeTriggered(const QString& search);
@@ -93,7 +97,9 @@ private:
     void executeAutoTypeActions(const Entry* entry,
                                 const QString& sequence = QString(),
                                 WId window = 0,
-                                AutoTypeExecutor::Mode mode = AutoTypeExecutor::Mode::NORMAL);
+                                AutoTypeExecutor::Mode mode = AutoTypeExecutor::Mode::NORMAL,
+                                bool resetAbort = false);
+    void waitInterruptibly(int ms) const;
     void restoreWindowState();
 
     static QList<QSharedPointer<AutoTypeAction>>
@@ -109,6 +115,7 @@ private:
     WId m_windowForGlobal;
     AutoTypeMatch m_lastMatch;
     QTimer m_lastMatchRetypeTimer;
+    std::atomic<bool> m_aborted{false};
 
     Q_DISABLE_COPY(AutoType)
 };

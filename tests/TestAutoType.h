@@ -52,10 +52,13 @@ private slots:
     void testAutoTypeEffectiveSequences();
     void testAutoTypeEmptyWindowAssociation();
     void testAutoTypeTotp();
+    void testAutoTypeAbortDuringStartDelay();
+    void testAutoTypeAbortDuringSequenceDelay();
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS) && !defined(Q_OS_HAIKU)
     void testWaylandKeymapParseKxkbrc();
     void testWaylandKeymapResolverUsLayout();
     void testWaylandKeymapResolverIntlAndMultiLayout();
+    void testDesktopPortalRequestTimeout();
 #endif
 
 private:

@@ -354,10 +354,45 @@ namespace
                              const QByteArray& user,
                              SshSessionBase::PreparedKey& key,
                              bool* outAuthFailed,
-                             QString* error)
+                             QString* error,
+                             const std::atomic<bool>* stopRequested = nullptr,
+                             bool* outCanceled = nullptr)
     {
         const auto scrubKey = qScopeGuard([&key] { key.reset(); });
-        const auto signedIn = ssh_userauth_publickey(session, nullptr, key.get());
+        if (outCanceled) {
+            *outCanceled = false;
+        }
+        int signedIn = SSH_AUTH_ERROR;
+        if (stopRequested) {
+            ssh_set_blocking(session, 0);
+            const auto restoreBlocking = qScopeGuard([session] { ssh_set_blocking(session, 1); });
+            QElapsedTimer authTimer;
+            authTimer.start();
+            signedIn = SSH_AUTH_AGAIN;
+            while (signedIn == SSH_AUTH_AGAIN) {
+                if (stopRequested->load(std::memory_order_acquire)) {
+                    if (outCanceled) {
+                        *outCanceled = true;
+                    }
+                    if (error) {
+                        *error = SshSessionBase::tr("The connection was canceled.");
+                    }
+                    return false;
+                }
+                signedIn = ssh_userauth_publickey(session, nullptr, key.get());
+                if (signedIn == SSH_AUTH_AGAIN) {
+                    if (authTimer.hasExpired(SshSessionBase::TimeoutSeconds * 1000)) {
+                        if (error) {
+                            *error = SshSessionBase::tr("The server %1 stopped answering.").arg(host);
+                        }
+                        return false;
+                    }
+                    waitForSessionIo(session, 50);
+                }
+            }
+        } else {
+            signedIn = ssh_userauth_publickey(session, nullptr, key.get());
+        }
         // Release private key material immediately after public-key authentication completes.
         key.reset();
         if (signedIn == SSH_AUTH_PARTIAL) {
@@ -404,7 +439,8 @@ struct SshSessionBase::Private
 
     ssh_session session = nullptr;
     std::mutex socketMutex;
-    socket_t activeSocket = SSH_INVALID_SOCKET;
+    socket_t cancelFd = SSH_INVALID_SOCKET;
+    std::atomic<bool> cancelRequested{false};
     std::atomic<int> progress{0};
     std::function<bool()> isSessionValid;
     bool connected = false;
@@ -414,16 +450,45 @@ struct SshSessionBase::Private
     bool authFailed = false;
     bool hostKeyMismatch = false;
 
-    void setActiveSocket(socket_t fd)
+    void setCancelFd(socket_t sessionFd)
     {
         std::lock_guard<std::mutex> lock(socketMutex);
-        activeSocket = fd;
+#ifndef Q_OS_WIN
+        // Keep a private duplicate fd so cancellation shutdown never races with libssh closing/reusing its socket.
+        if (cancelFd != SSH_INVALID_SOCKET) {
+            ::close(cancelFd);
+            cancelFd = SSH_INVALID_SOCKET;
+        }
+        if (sessionFd != SSH_INVALID_SOCKET) {
+            const int dupFd = ::fcntl(sessionFd, F_DUPFD_CLOEXEC, 0);
+            if (dupFd >= 0) {
+                cancelFd = dupFd;
+            }
+        }
+#else
+        cancelFd = sessionFd;
+#endif
+        if (cancelFd != SSH_INVALID_SOCKET && cancelRequested.load(std::memory_order_acquire)) {
+            SshSessionBase::shutDownSocket(cancelFd);
+        }
     }
 
-    void shutdownActiveSocket()
+    void clearCancelFd()
     {
         std::lock_guard<std::mutex> lock(socketMutex);
-        SshSessionBase::shutDownSocket(activeSocket);
+#ifndef Q_OS_WIN
+        if (cancelFd != SSH_INVALID_SOCKET) {
+            ::close(cancelFd);
+        }
+#endif
+        cancelFd = SSH_INVALID_SOCKET;
+    }
+
+    void requestCancel()
+    {
+        cancelRequested.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(socketMutex);
+        SshSessionBase::shutDownSocket(cancelFd);
     }
 };
 
@@ -687,8 +752,10 @@ SshSessionBase::connectAndAuthenticateBackground(ssh_session session,
     }
 
     // Authenticate with the vault SSH private key; authenticateWithKey() scrubs and frees it immediately.
-    if (!authenticateWithKey(session, host, user, key, &result.authFailed, &result.errorMessage)) {
-        if (stopRequested.load(std::memory_order_seq_cst)) {
+    bool authCanceled = false;
+    if (!authenticateWithKey(
+            session, host, user, key, &result.authFailed, &result.errorMessage, &stopRequested, &authCanceled)) {
+        if (authCanceled || stopRequested.load(std::memory_order_seq_cst)) {
             result.canceled = true;
             result.errorMessage.clear();
         } else if (!result.authFailed && !ssh_is_connected(session)) {
@@ -717,12 +784,13 @@ SshSessionBase::~SshSessionBase()
 
 void SshSessionBase::close()
 {
-    d->setActiveSocket(SSH_INVALID_SOCKET);
+    d->cancelRequested.store(true, std::memory_order_release);
     if (d->session) {
         ssh_disconnect(d->session);
         ssh_free(d->session);
         d->session = nullptr;
     }
+    d->clearCancelFd();
     d->connected = false;
 }
 
@@ -771,6 +839,11 @@ bool SshSessionBase::isHostKeyMismatch() const
     return d->hostKeyMismatch;
 }
 
+bool SshSessionBase::isCancelRequested() const
+{
+    return d->cancelRequested.load(std::memory_order_acquire);
+}
+
 void SshSessionBase::noteProgress()
 {
     ++d->progress;
@@ -787,6 +860,7 @@ bool SshSessionBase::run(const std::function<bool(QString*)>& task,
 {
     QString localError;
     QString* errTarget = error ? error : &localError;
+    d->cancelRequested.store(false, std::memory_order_release);
 
     // libssh waits without a limit once it is connected, so end the connection if the server stops answering
     QTimer timer;
@@ -804,39 +878,41 @@ bool SshSessionBase::run(const std::function<bool(QString*)>& task,
         } else if (d->isSessionValid && !d->isSessionValid()) {
             locked = true;
             timer.stop();
-            d->shutdownActiveSocket();
+            d->requestCancel();
         } else if (total.hasExpired(MaxStepSeconds * 1000)) {
             d->timedOut = true;
             timer.stop();
-            d->shutdownActiveSocket();
+            d->requestCancel();
         } else if (d->progress.load(std::memory_order_relaxed) != lastProgress) {
             lastProgress = d->progress.load(std::memory_order_relaxed);
             silence.restart();
         } else if (silence.hasExpired(TimeoutSeconds * 1000)) {
             d->timedOut = true;
             timer.stop();
-            d->shutdownActiveSocket();
+            d->requestCancel();
         }
     });
-    if (d->connected) {
-        timer.start(100);
-    }
+    timer.start(100);
 
     auto future = QtConcurrent::run([&] {
-        const bool result = task(errTarget);
-        finished.store(true, std::memory_order_release);
-        return result;
+        const auto markFinished = qScopeGuard([&] {
+#ifdef Q_OS_WIN
+            d->clearCancelFd();
+#endif
+            finished.store(true, std::memory_order_release);
+        });
+        return task(errTarget);
     });
     QEventLoop loop;
     QFutureWatcher<bool> watcher;
     QObject::connect(&watcher, &QFutureWatcher<bool>::finished, &loop, &QEventLoop::quit);
     watcher.setFuture(future);
     loop.exec();
-    if (d->connected && !finished.load(std::memory_order_acquire)) {
+    if (!finished.load(std::memory_order_acquire)) {
         // Quitting the app ends every event loop, and with it the timer above, but the task can still wait for the
         // server
         locked = true;
-        d->shutdownActiveSocket();
+        d->requestCancel();
     }
     const bool success = future.result();
     if (!success && locked) {
@@ -863,6 +939,7 @@ bool SshSessionBase::open(QWidget* parent,
     QString* errTarget = error ? error : &localError;
 
     close();
+    d->cancelRequested.store(false, std::memory_order_release);
     d->isSessionValid = isSessionValid;
     d->timedOut = false;
     d->unreachable = false;
@@ -905,13 +982,39 @@ bool SshSessionBase::open(QWidget* parent,
     QString fingerprint;
     d->connected = run(
         [&](QString* taskError) {
-            if (ssh_connect(d->session) != SSH_OK) {
-                d->unreachable = true;
-                *taskError =
-                    tr("Could not connect to %1: %2").arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
+            // Non-blocking connect with poll() lets cancelRequested abort stalled handshakes without cross-thread
+            // ssh_get_fd() or ::shutdown() calls.
+            ssh_set_blocking(d->session, 0);
+            QElapsedTimer connectTimer;
+            connectTimer.start();
+            int rc = SSH_AGAIN;
+            while (rc == SSH_AGAIN) {
+                if (d->cancelRequested.load(std::memory_order_acquire)) {
+                    *taskError = tr("The connection was canceled.");
+                    return false;
+                }
+                rc = ssh_connect(d->session);
+                if (rc == SSH_AGAIN) {
+                    if (connectTimer.hasExpired(TimeoutSeconds * 1000)) {
+                        d->unreachable = true;
+                        *taskError = tr("The server %1 stopped answering.").arg(d->host);
+                        return false;
+                    }
+                    waitForSessionIo(d->session, 50);
+                }
+            }
+            if (rc != SSH_OK) {
+                if (d->cancelRequested.load(std::memory_order_acquire)) {
+                    *taskError = tr("The connection was canceled.");
+                } else {
+                    d->unreachable = true;
+                    *taskError =
+                        tr("Could not connect to %1: %2").arg(d->host, QString::fromUtf8(ssh_get_error(d->session)));
+                }
                 return false;
             }
-            d->setActiveSocket(ssh_get_fd(d->session));
+            ssh_set_blocking(d->session, 1);
+            d->setCancelFd(ssh_get_fd(d->session));
             if (!extractServerFingerprintAndKnownHost(d->session, d->host, &knownHost, &fingerprint, taskError)) {
                 if (!ssh_is_connected(d->session)) {
                     d->unreachable = true;
@@ -973,10 +1076,16 @@ bool SshSessionBase::open(QWidget* parent,
 
     return run(
         [&](QString* taskError) {
-            if (!authenticateWithKey(d->session, d->host, d->user, key, &d->authFailed, taskError)) {
+            bool authCanceled = false;
+            if (!authenticateWithKey(
+                    d->session, d->host, d->user, key, &d->authFailed, taskError, &d->cancelRequested, &authCanceled)) {
                 return false;
             }
             if (postAuthSetup) {
+                if (d->cancelRequested.load(std::memory_order_acquire)) {
+                    *taskError = tr("The connection was canceled.");
+                    return false;
+                }
                 return postAuthSetup(d->session, taskError);
             }
             return true;

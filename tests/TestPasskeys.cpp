@@ -817,3 +817,29 @@ void TestPasskeys::testClientDataJsonInjectionAndValidation()
     QCOMPARE(doc.object().value(QStringLiteral("origin")).toString(), QStringLiteral(R"(https://a.example","x":"y)"));
     QCOMPARE(doc.object().value(QStringLiteral("crossOrigin")).toBool(), false);
 }
+
+void TestPasskeys::testBuildSignatureLifecycleAndErrors()
+{
+    const QByteArray authData = QByteArray::fromHex("0102030405060708");
+    const QByteArray clientData = QByteArrayLiteral(R"({"type":"webauthn.get","challenge":"abc"})");
+
+    for (const int alg : {static_cast<int>(WebAuthnAlgorithms::ES256),
+                          static_cast<int>(WebAuthnAlgorithms::RS256),
+                          static_cast<int>(WebAuthnAlgorithms::EDDSA)}) {
+        const auto keyPair = browserPasskeys()->buildCredentialPrivateKey(alg);
+        QVERIFY(!keyPair.privateKeyPem.isEmpty());
+        const QString pem = QString::fromUtf8(keyPair.privateKeyPem);
+        for (int i = 0; i < 3; ++i) {
+            const QByteArray sig = browserPasskeys()->buildSignature(authData, clientData, pem);
+            QVERIFY(!sig.isEmpty());
+        }
+    }
+
+    QVERIFY(browserPasskeys()->buildSignature(authData, clientData, QString()).isEmpty());
+    QVERIFY(browserPasskeys()->buildSignature(authData, clientData, QStringLiteral("not-a-pem")).isEmpty());
+    QVERIFY(browserPasskeys()
+                ->buildSignature(authData,
+                                 clientData,
+                                 QStringLiteral("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"))
+                .isEmpty());
+}

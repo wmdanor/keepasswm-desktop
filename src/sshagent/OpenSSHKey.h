@@ -30,6 +30,7 @@ class OpenSSHKey : public QObject
 public:
     explicit OpenSSHKey(QObject* parent = nullptr);
     OpenSSHKey(const OpenSSHKey& other);
+    ~OpenSSHKey() override;
     bool operator==(const OpenSSHKey& other) const;
 
     bool parsePKCS1PEM(const QByteArray& in);

@@ -93,6 +93,7 @@ private slots:
     void testLockReturnsPromptlyDuringStalledTcpAndSshHandshake();
     void testPreResolvedSshOptionsFdVerifiesKnownHostsByHostname();
     void testPreResolvedSshOptionsFdShutdownNoDoubleClose();
+    void testSshSessionBaseOpenCancelDuringStalledHandshake();
 
 private:
     bool requireServerAndStartSshd(bool regenerateHostKey = false, const QString& customForceCommand = {});
@@ -1256,6 +1257,45 @@ void TestSyncServerIntegration::testPreResolvedSshOptionsFdShutdownNoDoubleClose
         QCOMPARE(::fcntl(trackedFd, F_GETFD), -1);
         QCOMPARE(errno, EBADF);
     }
+}
+
+void TestSyncServerIntegration::testSshSessionBaseOpenCancelDuringStalledHandshake()
+{
+    QTcpServer stallingServer;
+    QVERIFY(stallingServer.listen(QHostAddress::LocalHost, 0));
+    const quint16 port = stallingServer.serverPort();
+    QList<QTcpSocket*> accepted;
+    connect(&stallingServer, &QTcpServer::newConnection, this, [&] {
+        while (auto* sock = stallingServer.nextPendingConnection()) {
+            accepted.append(sock);
+        }
+    });
+    const auto cleanupAccepted = qScopeGuard([&accepted] { qDeleteAll(accepted); });
+
+    const QString localPath = m_dir.filePath(QStringLiteral("ssh-open-cancel-local.kdbx"));
+    auto db = createVault(localPath, QStringLiteral("Entry"));
+    QVERIFY(db);
+    RemoteParams params = addServerTarget(db, QStringLiteral("Vault.kdbx"));
+    params.sftpHost = QStringLiteral("127.0.0.1");
+    params.sftpPort = port;
+
+    std::atomic<bool> sessionValid{true};
+    QTimer invalidateTimer;
+    invalidateTimer.setSingleShot(true);
+    connect(&invalidateTimer, &QTimer::timeout, this, [&] { sessionValid.store(false, std::memory_order_release); });
+    invalidateTimer.start(150);
+
+    SshSessionBase ssh(params);
+    QString err;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const bool opened =
+        ssh.open(nullptr, db, &err, [&sessionValid] { return sessionValid.load(std::memory_order_acquire); }, false);
+
+    QVERIFY(!opened);
+    QVERIFY2(elapsed.elapsed() < 3000, qPrintable(QString::number(elapsed.elapsed())));
+    QVERIFY(err.contains(QStringLiteral("canceled"), Qt::CaseInsensitive));
+    QVERIFY(!ssh.isServerUnreachable());
 }
 
 #include "TestSyncServerIntegration.moc"

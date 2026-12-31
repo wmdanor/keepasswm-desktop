@@ -138,6 +138,7 @@ public:
     bool needsConfirmation() const;
     bool isAuthFailed() const;
     bool isHostKeyMismatch() const;
+    bool isCancelRequested() const;
 
     void noteProgress();
     void markServerUnreachable();

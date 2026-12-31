@@ -210,6 +210,10 @@ if(KPXC_FEATURE_BROWSER)
 
     add_unit_test(NAME testpasskeys SOURCES TestPasskeys.cpp
         LIBS browser ${TEST_LIBRARIES})
+
+    add_unit_test(NAME testnativemessagingproxy
+        SOURCES TestNativeMessagingProxy.cpp ../src/proxy/NativeMessagingProxy.cpp ../src/browser/BrowserShared.cpp
+        LIBS Qt6::Core Qt6::Network Qt6::Concurrent Qt6::Test)
 endif()
 
 if(KPXC_FEATURE_NETWORK OR KPXC_FEATURE_BROWSER)

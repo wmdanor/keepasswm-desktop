@@ -18,8 +18,11 @@
 
 #include "TestDatabase.h"
 
+#include <QBuffer>
+#include <QFile>
 #include <QRegularExpression>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTest>
 
 #include "config-keepassx-tests.h"
@@ -27,7 +30,9 @@
 #include "core/Metadata.h"
 #include "core/Tools.h"
 #include "crypto/Crypto.h"
+#include "format/KdbxXmlReader.h"
 #include "format/KeePass2Writer.h"
+#include "streams/qtiocompressor.h"
 #include "util/TemporaryFile.h"
 
 #ifdef Q_OS_WIN
@@ -391,4 +396,139 @@ void TestDatabase::testCustomAttributeKeys()
     };
 
     QCOMPARE(db.customAttributeKeys(), expectedKeys);
+}
+
+void TestDatabase::testXmlImportNullRandomStreamAndCompressedBinaryCap()
+{
+    auto gzipBytes = [](const QByteArray& raw) {
+        QByteArray compressed;
+        QBuffer buf(&compressed);
+        buf.open(QIODevice::WriteOnly);
+        QtIOCompressor compressor(&buf);
+        compressor.setStreamFormat(QtIOCompressor::GzipFormat);
+        compressor.open(QIODevice::WriteOnly);
+        compressor.write(raw);
+        compressor.close();
+        return compressed;
+    };
+
+    // 1. Protected string without random stream raises an error instead of crashing.
+    const QByteArray protectedStringXml =
+        QByteArrayLiteral("<KeePassFile><Meta/><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name>"
+                          "<Entry><UUID>AQEBAQEBAQEBAQEBAQEBAQ==</UUID>"
+                          "<String><Key>Password</Key><Value Protected=\"True\">AAAA</Value></String>"
+                          "</Entry></Group></Root></KeePassFile>");
+    {
+        QBuffer buf;
+        buf.setData(protectedStringXml);
+        buf.open(QIODevice::ReadOnly);
+        Database db;
+        KdbxXmlReader reader(KeePass2::FILE_VERSION_4);
+        reader.readDatabase(&buf, &db, nullptr);
+        QVERIFY(reader.hasError());
+        QVERIFY(reader.errorString().contains(QStringLiteral("random stream"), Qt::CaseInsensitive));
+    }
+
+    // 2. Database::import() propagates both missing-file and missing-random-stream errors.
+    {
+        Database db;
+        QString err;
+        QVERIFY(!db.import(QStringLiteral("/nonexistent-keepasswm-test-file.xml"), &err));
+        QVERIFY(!err.isEmpty());
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString xmlPath = dir.filePath(QStringLiteral("protected.xml"));
+        QFile xmlFile(xmlPath);
+        QVERIFY(xmlFile.open(QIODevice::WriteOnly));
+        QCOMPARE(xmlFile.write(protectedStringXml), protectedStringXml.size());
+        xmlFile.close();
+
+        err.clear();
+        QVERIFY(!db.import(xmlPath, &err));
+        QVERIFY(err.contains(QStringLiteral("random stream"), Qt::CaseInsensitive));
+    }
+
+    // 3. Protected binary without random stream raises an error instead of crashing.
+    const QByteArray protectedBinaryXml = QByteArrayLiteral(
+        "<KeePassFile><Meta><Binaries><Binary ID=\"0\" Protected=\"True\">AAAA</Binary></Binaries></Meta>"
+        "<Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name></Group></Root></KeePassFile>");
+    {
+        QBuffer buf;
+        buf.setData(protectedBinaryXml);
+        buf.open(QIODevice::ReadOnly);
+        Database db;
+        KdbxXmlReader reader(KeePass2::FILE_VERSION_3);
+        reader.readDatabase(&buf, &db, nullptr);
+        QVERIFY(reader.hasError());
+        QVERIFY(reader.errorString().contains(QStringLiteral("random stream"), Qt::CaseInsensitive));
+    }
+
+    // 4. Valid small compressed binary still imports cleanly.
+    {
+        const QByteArray gz = gzipBytes(QByteArrayLiteral("hello-keepasswm"));
+        const QByteArray xml =
+            QByteArrayLiteral("<KeePassFile><Meta><Binaries><Binary ID=\"0\" Compressed=\"True\">") + gz.toBase64()
+            + QByteArrayLiteral(
+                "</Binary></Binaries></Meta><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name>"
+                "<Entry><UUID>AQEBAQEBAQEBAQEBAQEBAQ==</UUID>"
+                "<Binary><Key>note.txt</Key><Value Ref=\"0\"/></Binary>"
+                "</Entry></Group></Root></KeePassFile>");
+        QBuffer buf;
+        buf.setData(xml);
+        buf.open(QIODevice::ReadOnly);
+        Database db;
+        KdbxXmlReader reader(KeePass2::FILE_VERSION_3);
+        reader.readDatabase(&buf, &db, nullptr);
+        QVERIFY2(!reader.hasError(), qPrintable(reader.errorString()));
+        QCOMPARE(db.rootGroup()->entries().size(), 1);
+        QCOMPARE(db.rootGroup()->entries().first()->attachments()->value(QStringLiteral("note.txt")),
+                 QByteArrayLiteral("hello-keepasswm"));
+    }
+
+    // 5. Invalid gzip compressed binary raises an error.
+    {
+        const QByteArray xml =
+            QByteArrayLiteral("<KeePassFile><Meta><Binaries><Binary ID=\"0\" Compressed=\"True\">")
+            + QByteArrayLiteral("not-valid-gzip").toBase64()
+            + QByteArrayLiteral("</Binary></Binaries></Meta>"
+                                "<Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name></Group></Root>"
+                                "</KeePassFile>");
+        QBuffer buf;
+        buf.setData(xml);
+        buf.open(QIODevice::ReadOnly);
+        Database db;
+        KdbxXmlReader reader(KeePass2::FILE_VERSION_3);
+        reader.readDatabase(&buf, &db, nullptr);
+        QVERIFY(reader.hasError());
+    }
+
+    // 6. Oversized compressed binary (>128 MiB uncompressed) fails cleanly without unbounded allocation.
+    {
+        QByteArray gz;
+        QBuffer gzBuf(&gz);
+        gzBuf.open(QIODevice::WriteOnly);
+        QtIOCompressor compressor(&gzBuf);
+        compressor.setStreamFormat(QtIOCompressor::GzipFormat);
+        QVERIFY(compressor.open(QIODevice::WriteOnly));
+        const QByteArray zeroMiB(1024 * 1024, '\0');
+        for (int i = 0; i < 129; ++i) {
+            QCOMPARE(compressor.write(zeroMiB), zeroMiB.size());
+        }
+        compressor.close();
+
+        const QByteArray xml =
+            QByteArrayLiteral("<KeePassFile><Meta><Binaries><Binary ID=\"0\" Compressed=\"True\">") + gz.toBase64()
+            + QByteArrayLiteral("</Binary></Binaries></Meta>"
+                                "<Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name></Group></Root>"
+                                "</KeePassFile>");
+        QBuffer buf;
+        buf.setData(xml);
+        buf.open(QIODevice::ReadOnly);
+        Database db;
+        KdbxXmlReader reader(KeePass2::FILE_VERSION_3);
+        reader.readDatabase(&buf, &db, nullptr);
+        QVERIFY(reader.hasError());
+        QVERIFY(reader.errorString().contains(QStringLiteral("maximum allowed size"), Qt::CaseInsensitive));
+    }
 }

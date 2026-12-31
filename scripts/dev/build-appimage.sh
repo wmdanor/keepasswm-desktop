@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BUILD_DIR="$REPO_ROOT/build"
 OUTPUT=""
-CACHE_DIR="/tmp/kpxc-appimage-cache"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/keepasswm/appimage-cache"
 UPDATE_INFO=""
 SKIP_GUI_SMOKE=0
 
@@ -62,6 +62,10 @@ if [[ -z "$OUTPUT" ]]; then
 fi
 OUTPUT="$(realpath -m "$OUTPUT")"
 BUILD_DIR="$(realpath "$BUILD_DIR")"
+if [[ -L "$CACHE_DIR" ]]; then
+    echo "ERROR: cache directory must not be a symlink: $CACHE_DIR" >&2
+    exit 1
+fi
 CACHE_DIR="$(realpath -m "$CACHE_DIR")"
 
 for tool in cmake patchelf curl sha256sum python3; do
@@ -71,32 +75,65 @@ for tool in cmake patchelf curl sha256sum python3; do
     fi
 done
 
+verify_sha256() {
+    local expected_sha="$1"
+    local file="$2"
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    local digest
+    digest="$(sha256sum -- "$file")" || return 1
+    digest="${digest#\\}"
+    [[ "${digest%% *}" == "$expected_sha" ]]
+}
+
 download_verified() {
     local url="$1"
     local expected_sha="$2"
     local dest="$3"
-    if [[ -f "$dest" ]]; then
-        if echo "${expected_sha}  ${dest}" | sha256sum -c - >/dev/null 2>&1; then
+    if [[ -f "$dest" && ! -L "$dest" ]]; then
+        if verify_sha256 "$expected_sha" "$dest"; then
             return 0
         fi
         rm -f "$dest"
     fi
-    mkdir -p "$(dirname "$dest")"
-    local tmp="${dest}.tmp.$$"
-    curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 -o "$tmp" "$url"
-    echo "${expected_sha}  ${tmp}" | sha256sum -c - >/dev/null
+    mkdir -p -m 0700 "$(dirname "$dest")"
+    local tmp
+    tmp="$(mktemp "${dest}.tmp.XXXXXX")"
+    if ! curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 -o "$tmp" "$url" \
+        || ! verify_sha256 "$expected_sha" "$tmp"; then
+        rm -f "$tmp"
+        echo "ERROR: failed to download or verify $url" >&2
+        return 1
+    fi
     mv -f "$tmp" "$dest"
 }
 
-mkdir -p "$CACHE_DIR"
-APPIMAGETOOL="$CACHE_DIR/appimagetool-1.9.1-x86_64.AppImage"
-RUNTIME="$CACHE_DIR/runtime-20251108-x86_64"
-download_verified "$APPIMAGETOOL_URL" "$APPIMAGETOOL_SHA256" "$APPIMAGETOOL"
-download_verified "$RUNTIME_URL" "$RUNTIME_SHA256" "$RUNTIME"
+mkdir -p -m 0700 "$CACHE_DIR"
+chmod 0700 "$CACHE_DIR"
+WORK_DIR="$(mktemp -d)"
+chmod 0700 "$WORK_DIR"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+CACHED_APPIMAGETOOL="$CACHE_DIR/appimagetool-1.9.1-x86_64.AppImage"
+CACHED_RUNTIME="$CACHE_DIR/runtime-20251108-x86_64"
+download_verified "$APPIMAGETOOL_URL" "$APPIMAGETOOL_SHA256" "$CACHED_APPIMAGETOOL"
+download_verified "$RUNTIME_URL" "$RUNTIME_SHA256" "$CACHED_RUNTIME"
+
+TOOLS_DIR="$WORK_DIR/tools"
+mkdir -p -m 0700 "$TOOLS_DIR"
+APPIMAGETOOL="$TOOLS_DIR/appimagetool-1.9.1-x86_64.AppImage"
+RUNTIME="$TOOLS_DIR/runtime-20251108-x86_64"
+cp -- "$CACHED_APPIMAGETOOL" "$APPIMAGETOOL"
+cp -- "$CACHED_RUNTIME" "$RUNTIME"
+if ! verify_sha256 "$APPIMAGETOOL_SHA256" "$APPIMAGETOOL"; then
+    echo "ERROR: SHA-256 verification failed for copied appimagetool." >&2
+    exit 1
+fi
+if ! verify_sha256 "$RUNTIME_SHA256" "$RUNTIME"; then
+    echo "ERROR: SHA-256 verification failed for copied runtime." >&2
+    exit 1
+fi
 chmod 0755 "$APPIMAGETOOL"
 
-WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
 APPDIR="$WORK_DIR/AppDir"
 mkdir -p "$APPDIR/usr"
 

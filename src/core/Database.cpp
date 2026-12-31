@@ -555,6 +555,9 @@ bool Database::import(const QString& xmlExportPath, QString* error)
     KdbxXmlReader reader(KeePass2::FILE_VERSION_4);
     QFile file(xmlExportPath);
     if (!file.open(QIODevice::ReadOnly)) {
+        if (error) {
+            *error = file.errorString();
+        }
         return false;
     }
 

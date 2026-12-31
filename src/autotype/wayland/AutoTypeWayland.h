@@ -21,6 +21,8 @@
 #include "autotype/AutoTypePlatform.h"
 #include "autotype/wayland/WaylandKeymapResolver.h"
 
+#include <atomic>
+
 class AutoTypeExecutorWayland;
 class NixUtils;
 
@@ -43,6 +45,9 @@ public:
 
     void prepareAutoType() override;
     void finishAutoType() override;
+    void abortAutoType() override;
+    void resetAbort() override;
+    bool isAborted() const;
     void refreshKeymap();
 
     AutoTypeExecutor& executor() const override;
@@ -53,6 +58,7 @@ private:
 
     AutoTypeExecutor* m_executor = nullptr;
     WaylandKeymapResolver m_keymapResolver;
+    std::atomic<bool> m_aborted{false};
 };
 
 class AutoTypeExecutorWayland : public AutoTypeExecutor
