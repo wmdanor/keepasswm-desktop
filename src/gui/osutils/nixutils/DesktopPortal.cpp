@@ -141,7 +141,8 @@ void DesktopPortal::setRequestTimeoutMs(int timeoutMs)
 }
 
 // Implements only 0.9+ requests where the path is known before making the call
-QString DesktopPortal::portalRequest(const std::function<void(uint, const QVariantMap&)>& handler)
+QString DesktopPortal::portalRequest(const std::function<void(uint, const QVariantMap&)>& handler,
+                                     const std::function<void()>& onTimeout)
 {
     static uint next;
     auto bus = QDBusConnection::sessionBus();
@@ -177,7 +178,7 @@ QString DesktopPortal::portalRequest(const std::function<void(uint, const QVaria
                     reqGuard->deleteLater();
                 }
             });
-    connect(timer, &QTimer::timeout, req, [reqGuard, handler, completed]() {
+    connect(timer, &QTimer::timeout, req, [reqGuard, handler, onTimeout, completed]() {
         if (*completed) {
             return;
         }
@@ -185,6 +186,9 @@ QString DesktopPortal::portalRequest(const std::function<void(uint, const QVaria
         qWarning() << "DesktopPortal::portalRequest: timed out waiting for portal response, closing request";
         if (reqGuard) {
             reqGuard->Close();
+        }
+        if (onTimeout) {
+            onTimeout();
         }
         // Portal response code 2 signals cancellation/timeout to callers awaiting completion.
         handler(2, {});

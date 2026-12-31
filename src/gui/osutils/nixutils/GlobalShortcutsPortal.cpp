@@ -301,27 +301,30 @@ void GlobalShortcutsPortal::callBindShortcuts()
     XdpShortcuts shortcuts = {
         {QLatin1String("autotype"), {{QStringLiteral("description"), tr("Trigger global Auto-Type")}}}};
 
-    auto bindToken = portalRequest([this](uint bindResponse, const QVariantMap& bindResults) {
-        if (bindResponse != 0) {
-            qWarning() << "GlobalShortcutsPortal: BindShortcuts returned response" << bindResponse
-                       << "(shortcut may still be active; known GNOME/KDE desktop portal quirk in older versions)";
-        } else {
-            m_shortcutsBound = true;
-            auto bound = qdbus_cast<XdpShortcuts>(bindResults.value("shortcuts"));
-            if (!bound.isEmpty()) {
-                for (const auto& [id, map] : bound) {
-                    const QString desc = map.value(QStringLiteral("trigger_description")).toString();
-                    m_shortcutDescriptions.insert(id, desc);
-                    emit globalShortcutChanged(id, desc);
+    auto timedOut = std::make_shared<bool>(false);
+    auto bindToken = portalRequest(
+        [this, timedOut](uint bindResponse, const QVariantMap& bindResults) {
+            if (bindResponse != 0) {
+                qWarning() << "GlobalShortcutsPortal: BindShortcuts returned response" << bindResponse
+                           << "(shortcut may still be active; known GNOME/KDE desktop portal quirk in older versions)";
+            } else {
+                m_shortcutsBound = true;
+                auto bound = qdbus_cast<XdpShortcuts>(bindResults.value("shortcuts"));
+                if (!bound.isEmpty()) {
+                    for (const auto& [id, map] : bound) {
+                        const QString desc = map.value(QStringLiteral("trigger_description")).toString();
+                        m_shortcutDescriptions.insert(id, desc);
+                        emit globalShortcutChanged(id, desc);
+                    }
                 }
             }
-        }
 
-        // Setting this unconditionally (except on cancellation/timeout) ensures out-of-sync bindings rebind on startup.
-        if (bindResponse != 2) {
-            config()->set(Config::GUI_XDPGlobalShortcutsConfigured, true);
-        }
-    });
+            // Setting this unconditionally (except on local timeout) ensures out-of-sync bindings rebind on startup.
+            if (!*timedOut) {
+                config()->set(Config::GUI_XDPGlobalShortcutsConfigured, true);
+            }
+        },
+        [timedOut]() { *timedOut = true; });
 
     auto reply =
         s_shortcutsInterface->BindShortcuts(sessionPath(), shortcuts, "", {{QLatin1String("handle_token"), bindToken}});

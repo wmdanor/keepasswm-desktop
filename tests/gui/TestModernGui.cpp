@@ -17,6 +17,7 @@
 
 #include "autotype/AutoType.h"
 #include "autotype/AutoTypeSelectDialog.h"
+#include "autotype/test/AutoTypeTest.h"
 #include "config-keepassx-tests.h"
 #ifdef KPXC_FEATURE_BROWSER
 #include "browser/BrowserService.h"
@@ -482,6 +483,7 @@ private slots:
     void testLockingDuringCustomCommandApprovalPrompt();
     void testCustomCommandSshAgentOptIn();
     void testRemoteImportWizardSshAgentOptIn();
+    void testAutoTypeLockOnMinimize();
 
 private:
     bool startSshServer();
@@ -525,6 +527,7 @@ void TestModernGui::initTestCase()
     Config::createConfigFromFile(configFile, configFile);
     QLocale::setDefault(QLocale::c());
     Application::bootstrap();
+    AutoType::createTestInstance();
     QVERIFY(m_dir.isValid());
     m_key = QSharedPointer<CompositeKey>::create();
     m_key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
@@ -16203,6 +16206,74 @@ void TestModernGui::testStandardizedDateAndCardExpiryPickers()
         QVERIFY(viewExp);
         QCOMPARE(viewExp->text(), QStringLiteral("05 / 2029"));
     }
+}
+
+void TestModernGui::testAutoTypeLockOnMinimize()
+{
+    auto* testPlatform = dynamic_cast<AutoTypePlatformTest*>(autoType()->platform());
+    QVERIFY(testPlatform);
+
+    const bool oldLockMin = config()->get(Config::Security_LockDatabaseMinimize).toBool();
+    const bool oldAsk = config()->get(Config::Security_AutoTypeAsk).toBool();
+    const int oldDelay = config()->get(Config::AutoTypeDelay).toInt();
+    const int oldStartDelay = config()->get(Config::AutoTypeStartDelay).toInt();
+    const auto restoreConfig = qScopeGuard([&] {
+        config()->set(Config::Security_LockDatabaseMinimize, oldLockMin);
+        config()->set(Config::Security_AutoTypeAsk, oldAsk);
+        config()->set(Config::AutoTypeDelay, oldDelay);
+        config()->set(Config::AutoTypeStartDelay, oldStartDelay);
+        if (m_window) {
+            m_window->showNormal();
+            m_window->activateWindow();
+        }
+    });
+
+    config()->set(Config::Security_LockDatabaseMinimize, true);
+    config()->set(Config::Security_AutoTypeAsk, false);
+    config()->set(Config::AutoTypeDelay, 1);
+    config()->set(Config::AutoTypeStartDelay, 100);
+
+    QUuid entryId;
+    const QString path = createDisposableVault(QStringLiteral("autotype-lock-min.kdbx"), &entryId);
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host && host->activeDatabase());
+    auto* entry = host->activeDatabase()->rootGroup()->findEntryByUuid(entryId);
+    QVERIFY(entry);
+
+    // 1. Entry-level Auto-Type completes the full sequence even with lock-on-minimize enabled, then locks afterward.
+    testPlatform->clearActions();
+    autoType()->performAutoTypeWithSequence(entry, QStringLiteral("hello"));
+    QCOMPARE(testPlatform->actionChars(), QStringLiteral("hello"));
+    QTRY_COMPARE(pages->currentIndex(), 0);
+
+    // 2. Explicit lock() during an active Auto-Type still aborts immediately and prevents typing.
+    m_window->showNormal();
+    m_window->activateWindow();
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    entry = host->activeDatabase()->rootGroup()->findEntryByUuid(entryId);
+    QVERIFY(entry);
+
+    testPlatform->clearActions();
+    QTimer::singleShot(250, m_window.get(), [this] { m_window->lock(); });
+    autoType()->performAutoTypeWithSequence(entry, QStringLiteral("{DELAY 1200}hello"));
+    QVERIFY(autoType()->isAborted());
+    QVERIFY(testPlatform->actionChars().isEmpty());
+    QCOMPARE(pages->currentIndex(), 0);
+
+    // 3. Manual minimize outside Auto-Type still locks immediately.
+    m_window->showNormal();
+    m_window->activateWindow();
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    m_window->hideWindow();
+    QCOMPARE(pages->currentIndex(), 0);
 }
 
 #include "TestModernGui.moc"

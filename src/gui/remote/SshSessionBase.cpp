@@ -457,7 +457,7 @@ struct SshSessionBase::Private
     bool authFailed = false;
     bool hostKeyMismatch = false;
 
-    void setCancelFd(socket_t sessionFd)
+    bool setCancelFd(socket_t sessionFd)
     {
         std::lock_guard<std::mutex> lock(socketMutex);
 #ifndef Q_OS_WIN
@@ -466,18 +466,24 @@ struct SshSessionBase::Private
             ::close(cancelFd);
             cancelFd = SSH_INVALID_SOCKET;
         }
-        if (sessionFd != SSH_INVALID_SOCKET) {
-            const int dupFd = ::fcntl(sessionFd, F_DUPFD_CLOEXEC, 0);
-            if (dupFd >= 0) {
-                cancelFd = dupFd;
-            }
+        if (sessionFd == SSH_INVALID_SOCKET) {
+            return false;
         }
+        const int dupFd = ::fcntl(sessionFd, F_DUPFD_CLOEXEC, 0);
+        if (dupFd < 0) {
+            return false;
+        }
+        cancelFd = dupFd;
 #else
+        if (sessionFd == SSH_INVALID_SOCKET) {
+            return false;
+        }
         cancelFd = sessionFd;
 #endif
-        if (cancelFd != SSH_INVALID_SOCKET && cancelRequested.load(std::memory_order_acquire)) {
+        if (cancelRequested.load(std::memory_order_acquire)) {
             SshSessionBase::shutDownSocket(cancelFd);
         }
+        return true;
     }
 
     void clearCancelFd()
@@ -904,8 +910,9 @@ bool SshSessionBase::run(const std::function<bool(QString*)>& task,
     const bool attachWinCancelFd = d->session != nullptr && d->connected;
     auto future = QtConcurrent::run([&, attachWinCancelFd] {
 #ifdef Q_OS_WIN
-        if (attachWinCancelFd) {
-            d->setCancelFd(ssh_get_fd(d->session));
+        if (attachWinCancelFd && !d->setCancelFd(ssh_get_fd(d->session))) {
+            *errTarget = tr("Could not connect to %1: unable to prepare connection cancellation.").arg(d->host);
+            return false;
         }
 #else
         Q_UNUSED(attachWinCancelFd);
@@ -1029,7 +1036,15 @@ bool SshSessionBase::open(QWidget* parent,
                 return false;
             }
             ssh_set_blocking(d->session, 1);
-            d->setCancelFd(ssh_get_fd(d->session));
+            if (!d->setCancelFd(ssh_get_fd(d->session))) {
+                if (d->cancelRequested.load(std::memory_order_acquire)) {
+                    *taskError = tr("The connection was canceled.");
+                } else {
+                    d->unreachable = true;
+                    *taskError = tr("Could not connect to %1: unable to prepare connection cancellation.").arg(d->host);
+                }
+                return false;
+            }
             if (!extractServerFingerprintAndKnownHost(d->session, d->host, &knownHost, &fingerprint, taskError)) {
                 if (!ssh_is_connected(d->session)) {
                     d->unreachable = true;

@@ -179,6 +179,12 @@ void KdbxXmlReader::setStrictMode(bool strictMode)
     m_strictMode = strictMode;
 }
 
+void KdbxXmlReader::setBinaryDecompressionLimits(qint64 maxSingleBytes, qint64 maxTotalBytes)
+{
+    m_maxDecompressedBinaryBytes = maxSingleBytes;
+    m_maxTotalDecompressedBinaryBytes = maxTotalBytes;
+}
+
 bool KdbxXmlReader::hasError() const
 {
     return m_error || m_xml.hasError();
@@ -1182,9 +1188,6 @@ QByteArray KdbxXmlReader::readBinary()
 
 QByteArray KdbxXmlReader::readCompressedBinary()
 {
-    constexpr qint64 maxDecompressedBinaryBytes = 128LL * 1024 * 1024;
-    constexpr qint64 maxTotalDecompressedBinaryBytes = 256LL * 1024 * 1024;
-
     QByteArray rawData = readBinary();
     if (hasError()) {
         return {};
@@ -1214,14 +1217,17 @@ QByteArray KdbxXmlReader::readCompressedBinary()
         if (readBytes == 0) {
             break;
         }
-        if (readBytes > maxDecompressedBinaryBytes - result.size()
-            || readBytes > maxTotalDecompressedBinaryBytes - m_totalDecompressedBinaryBytes) {
+        if ((m_maxDecompressedBinaryBytes > 0 && readBytes > m_maxDecompressedBinaryBytes - result.size())
+            || (m_maxTotalDecompressedBinaryBytes > 0
+                && readBytes > m_maxTotalDecompressedBinaryBytes - m_totalDecompressedBinaryBytes)) {
             result.clear();
             raiseError(tr("Decompressed binary exceeds maximum allowed size"));
             return {};
         }
         result.append(chunk, static_cast<qsizetype>(readBytes));
-        m_totalDecompressedBinaryBytes += readBytes;
+        if (m_maxTotalDecompressedBinaryBytes > 0) {
+            m_totalDecompressedBinaryBytes += readBytes;
+        }
     }
     return result;
 }

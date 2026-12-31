@@ -31,6 +31,7 @@
 #include "core/Tools.h"
 #include "crypto/Crypto.h"
 #include "format/KdbxXmlReader.h"
+#include "format/KeePass2.h"
 #include "format/KeePass2Writer.h"
 #include "streams/qtiocompressor.h"
 #include "util/TemporaryFile.h"
@@ -503,32 +504,100 @@ void TestDatabase::testXmlImportNullRandomStreamAndCompressedBinaryCap()
         QVERIFY(reader.hasError());
     }
 
-    // 6. Oversized compressed binary (>128 MiB uncompressed) fails cleanly without unbounded allocation.
-    {
+    auto makeZeroGzipMiB = [](int mib) {
         QByteArray gz;
         QBuffer gzBuf(&gz);
         gzBuf.open(QIODevice::WriteOnly);
         QtIOCompressor compressor(&gzBuf);
         compressor.setStreamFormat(QtIOCompressor::GzipFormat);
-        QVERIFY(compressor.open(QIODevice::WriteOnly));
+        compressor.open(QIODevice::WriteOnly);
         const QByteArray zeroMiB(1024 * 1024, '\0');
-        for (int i = 0; i < 129; ++i) {
-            QCOMPARE(compressor.write(zeroMiB), zeroMiB.size());
+        for (int i = 0; i < mib; ++i) {
+            compressor.write(zeroMiB);
         }
         compressor.close();
+        return gz;
+    };
 
+    // 6. Plain XML import rejects a single oversized compressed binary (>128 MiB uncompressed).
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray gz = makeZeroGzipMiB(129);
         const QByteArray xml =
             QByteArrayLiteral("<KeePassFile><Meta><Binaries><Binary ID=\"0\" Compressed=\"True\">") + gz.toBase64()
             + QByteArrayLiteral("</Binary></Binaries></Meta>"
                                 "<Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name></Group></Root>"
                                 "</KeePassFile>");
-        QBuffer buf;
-        buf.setData(xml);
-        buf.open(QIODevice::ReadOnly);
+        const QString xmlPath = dir.filePath(QStringLiteral("single-oversized.xml"));
+        QFile xmlFile(xmlPath);
+        QVERIFY(xmlFile.open(QIODevice::WriteOnly));
+        QCOMPARE(xmlFile.write(xml), xml.size());
+        xmlFile.close();
+
         Database db;
-        KdbxXmlReader reader(KeePass2::FILE_VERSION_3);
-        reader.readDatabase(&buf, &db, nullptr);
-        QVERIFY(reader.hasError());
-        QVERIFY(reader.errorString().contains(QStringLiteral("maximum allowed size"), Qt::CaseInsensitive));
+        QString err;
+        QVERIFY(!db.import(xmlPath, &err));
+        QVERIFY(err.contains(QStringLiteral("maximum allowed size"), Qt::CaseInsensitive));
+    }
+
+    // 7. Plain XML import rejects cumulative oversized compressed binaries (3 x 90 MiB > 256 MiB).
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray gz90 = makeZeroGzipMiB(90).toBase64();
+        QByteArray xml = QByteArrayLiteral("<KeePassFile><Meta><Binaries>");
+        for (int i = 0; i < 3; ++i) {
+            xml += QByteArrayLiteral("<Binary ID=\"") + QByteArray::number(i)
+                   + QByteArrayLiteral("\" Compressed=\"True\">") + gz90 + QByteArrayLiteral("</Binary>");
+        }
+        xml += QByteArrayLiteral("</Binaries></Meta>"
+                                 "<Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>Root</Name></Group></Root>"
+                                 "</KeePassFile>");
+        const QString xmlPath = dir.filePath(QStringLiteral("total-oversized.xml"));
+        QFile xmlFile(xmlPath);
+        QVERIFY(xmlFile.open(QIODevice::WriteOnly));
+        QCOMPARE(xmlFile.write(xml), xml.size());
+        xmlFile.close();
+
+        Database db;
+        QString err;
+        QVERIFY(!db.import(xmlPath, &err));
+        QVERIFY(err.contains(QStringLiteral("maximum allowed size"), Qt::CaseInsensitive));
+    }
+
+    // 8. Authenticated KDBX 3.1 vault save and reopen still succeeds with an attachment above the XML import cap.
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString vaultPath = dir.filePath(QStringLiteral("large-kdbx3.kdbx"));
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
+        const qint64 largeSize = 129LL * 1024 * 1024;
+        {
+            Database db;
+            auto kdf = KeePass2::uuidToKdf(KeePass2::KDF_AES_KDBX3);
+            QVERIFY(kdf);
+            kdf->setRounds(1);
+            QVERIFY(db.changeKdf(kdf));
+            QVERIFY(db.setKey(key));
+            auto* entry = new Entry();
+            entry->setUuid(QUuid::createUuid());
+            entry->setTitle(QStringLiteral("Large Attachment"));
+            entry->attachments()->set(QStringLiteral("big.bin"), QByteArray(static_cast<qsizetype>(largeSize), '\0'));
+            entry->setGroup(db.rootGroup());
+
+            QString err;
+            QVERIFY2(db.saveAs(vaultPath, Database::Atomic, {}, &err), qPrintable(err));
+        }
+
+        Database reopened;
+        QString err;
+        QVERIFY2(reopened.open(vaultPath, key, &err), qPrintable(err));
+        QCOMPARE(reopened.formatVersion(), KeePass2::FILE_VERSION_3_1);
+        QCOMPARE(reopened.rootGroup()->entries().size(), 1);
+        QCOMPARE(
+            qint64(reopened.rootGroup()->entries().first()->attachments()->value(QStringLiteral("big.bin")).size()),
+            largeSize);
     }
 }

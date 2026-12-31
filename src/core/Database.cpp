@@ -553,6 +553,8 @@ bool Database::extract(QByteArray& xmlOutput, QString* error)
 bool Database::import(const QString& xmlExportPath, QString* error)
 {
     KdbxXmlReader reader(KeePass2::FILE_VERSION_4);
+    reader.setBinaryDecompressionLimits(KdbxXmlReader::DefaultImportMaxBinaryBytes,
+                                        KdbxXmlReader::DefaultImportMaxTotalBinaryBytes);
     QFile file(xmlExportPath);
     if (!file.open(QIODevice::ReadOnly)) {
         if (error) {

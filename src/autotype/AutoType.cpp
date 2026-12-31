@@ -240,6 +240,11 @@ bool AutoType::isAborted() const
     return m_aborted.load(std::memory_order_acquire);
 }
 
+bool AutoType::isAutoTypeInProgress() const
+{
+    return m_autoTypeActive.load(std::memory_order_acquire);
+}
+
 void AutoType::abort()
 {
     m_aborted.store(true, std::memory_order_release);
@@ -342,10 +347,12 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
     if (!m_inAutoType.tryLock()) {
         return;
     }
+    m_autoTypeActive.store(true, std::memory_order_release);
     bool unlocked = false;
     auto unlock = [&] {
         if (!unlocked) {
             unlocked = true;
+            m_autoTypeActive.store(false, std::memory_order_release);
             m_inAutoType.unlock();
         }
     };

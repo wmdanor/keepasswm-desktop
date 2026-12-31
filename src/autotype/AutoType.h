@@ -60,6 +60,7 @@ public:
     }
     bool usesDesktopPortal() const;
     bool isAborted() const;
+    bool isAutoTypeInProgress() const;
 
     static AutoType* instance();
     static void createTestInstance();
@@ -116,6 +117,7 @@ private:
     AutoTypeMatch m_lastMatch;
     QTimer m_lastMatchRetypeTimer;
     std::atomic<bool> m_aborted{false};
+    std::atomic<bool> m_autoTypeActive{false};
 
     Q_DISABLE_COPY(AutoType)
 };

@@ -94,6 +94,7 @@ int Clipboard::secondsToClear()
 void Clipboard::clearCopiedText()
 {
     m_timer->stop();
+    m_secondsToClear = 0;
     emit updateCountdown(-1, "");
 
     auto* clipboard = QApplication::clipboard();

@@ -47,7 +47,8 @@ protected:
     explicit DesktopPortal(QObject* parent = nullptr);
     ~DesktopPortal() override;
 
-    QString portalRequest(const std::function<void(uint, const QVariantMap&)>& handler);
+    QString portalRequest(const std::function<void(uint, const QVariantMap&)>& handler,
+                          const std::function<void()>& onTimeout = {});
     QString prepareSession();
     int requestTimeoutMs() const;
     void setRequestTimeoutMs(int timeoutMs);

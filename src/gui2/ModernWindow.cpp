@@ -1389,8 +1389,11 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 
     connect(autoType(), &AutoType::globalAutoTypeTriggered, this, &ModernWindow::performGlobalAutoType);
     connect(autoType(), &AutoType::autotypeFinished, this, [this] {
-        if (std::exchange(m_relockAfterAutoType, false) && config()->get(Config::Security_RelockAutoType).toBool()
-            && m_session.isUnlocked() && !m_session.isBusy()) {
+        const bool relockAutoType =
+            std::exchange(m_relockAfterAutoType, false) && config()->get(Config::Security_RelockAutoType).toBool();
+        const bool lockAfterMinimize =
+            std::exchange(m_lockAfterAutoType, false) && config()->get(Config::Security_LockDatabaseMinimize).toBool();
+        if ((relockAutoType || lockAfterMinimize) && m_session.isUnlocked() && !m_session.isBusy()) {
             lock();
         }
     });
@@ -2891,7 +2894,7 @@ void ModernWindow::hideWindow()
 #endif
 
     if (config()->get(Config::Security_LockDatabaseMinimize).toBool() && m_session.isUnlocked()) {
-        lock();
+        lockOrDeferForAutoType();
     }
 }
 
@@ -4330,6 +4333,15 @@ bool ModernWindow::unlockWithCredentials(const QString& password,
     return true;
 }
 
+void ModernWindow::lockOrDeferForAutoType()
+{
+    if (autoType()->isAutoTypeInProgress()) {
+        m_lockAfterAutoType = true;
+        return;
+    }
+    lock();
+}
+
 void ModernWindow::lock()
 {
     QScopedValueRollback<bool> lockingGuard(m_locking, true);
@@ -4357,6 +4369,7 @@ void ModernWindow::lock()
     m_pendingReloadTriggeredBySave = false;
     m_pendingGlobalAutoType = false;
     m_relockAfterAutoType = false;
+    m_lockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
     closeQuickUnlockDialog();
     AutoTypeQuickDialog::clearRecentState();
@@ -4423,6 +4436,7 @@ void ModernWindow::closeCurrentDatabase()
     m_pendingReloadTriggeredBySave = false;
     m_pendingGlobalAutoType = false;
     m_relockAfterAutoType = false;
+    m_lockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
     m_rememberedYubiKeySlot.reset();
     m_overrideYubiKeySlot.reset();
@@ -11846,7 +11860,7 @@ void ModernWindow::changeEvent(QEvent* event)
             hide();
         }
         if (config()->get(Config::Security_LockDatabaseMinimize).toBool() && m_session.isUnlocked()) {
-            lock();
+            lockOrDeferForAutoType();
         }
     } else if (event->type() == QEvent::ActivationChange && isActiveWindow()) {
         handleWindowActivated();
@@ -11941,6 +11955,7 @@ void ModernWindow::closeEvent(QCloseEvent* event)
     cancelPendingEntryUpdates();
     m_pendingGlobalAutoType = false;
     m_relockAfterAutoType = false;
+    m_lockAfterAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
     closeQuickUnlockDialog();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {

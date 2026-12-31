@@ -145,6 +145,7 @@ private:
     QPointer<DatabaseOpenDialog> m_databaseOpenDialog;
     QPointer<ImportWizard> m_importWizard;
     QTimer m_lockDelayTimer;
+    bool m_lockAfterAutoType = false;
     bool m_databaseOpenInProgress;
     QSet<DatabaseWidget*> m_widgetsPendingClose;
 };
