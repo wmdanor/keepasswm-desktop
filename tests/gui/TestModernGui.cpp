@@ -416,6 +416,7 @@ private slots:
     void testProxyExitsWhenAppCloses();
     void testFirefoxHostFilesFollowTheApp();
     void testChromiumHostFilesFollowTheApp();
+    void testChromiumHostPreservesPreviewOrigin();
     void testManagedSshAgentSettingsAndIntegration();
     void testEditorClearSecretsScrubsDraftsAndStagedAttachments();
     void testModernUpdateDialogAndBanner();
@@ -7930,6 +7931,112 @@ void TestModernGui::testChromiumHostFilesFollowTheApp()
     installer.setBrowserEnabled(brave, false);
     QVERIFY(braveHosts.isEmpty());
     QVERIFY(originHosts.isEmpty());
+#else
+    QSKIP("Requires browser support on Linux");
+#endif
+}
+
+void TestModernGui::testChromiumHostPreservesPreviewOrigin()
+{
+#if defined(KPXC_FEATURE_BROWSER) && defined(Q_OS_LINUX)
+    QTemporaryDir config;
+    QVERIFY(config.isValid());
+    const bool hadConfigHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    const auto oldConfigHome = qgetenv("XDG_CONFIG_HOME");
+    const auto restoreConfigHome = qScopeGuard([&] {
+        if (hadConfigHome) {
+            qputenv("XDG_CONFIG_HOME", oldConfigHome);
+        } else {
+            qunsetenv("XDG_CONFIG_HOME");
+        }
+    });
+    qputenv("XDG_CONFIG_HOME", config.path().toLocal8Bit());
+
+    const QDir hosts(config.filePath(QStringLiteral("chromium/NativeMessagingHosts")));
+    QVERIFY(QDir().mkpath(hosts.path()));
+    const auto extensionHost = hosts.filePath(QStringLiteral("io.github.wmdanor.keepasswm.json"));
+    const auto upstreamHost = hosts.filePath(QStringLiteral("org.keepassxc.keepassxc_browser.json"));
+    const QString mainOrigin = QStringLiteral("chrome-extension://mmcienfgemainnfncakgjkfbjjnihbnh/");
+    const QString previewOrigin = QStringLiteral("chrome-extension://niboalddkefeefggmblpkhnkijcfmmoa/");
+    const QString unknownOrigin = QStringLiteral("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/");
+
+    const auto writeRaw = [](const QString& path, const QByteArray& content) {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return false;
+        }
+        return file.write(content) == content.size();
+    };
+    const auto writeManifest =
+        [&](const QString& path, const QJsonValue& origins, const QByteArray& extraPadding = {}) {
+            QJsonObject obj;
+            obj[QStringLiteral("name")] = QStringLiteral("io.github.wmdanor.keepasswm");
+            obj[QStringLiteral("path")] = QStringLiteral("/removed/KeePassWM.AppImage");
+            obj[QStringLiteral("type")] = QStringLiteral("stdio");
+            obj[QStringLiteral("allowed_origins")] = origins;
+            QByteArray content = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+            if (!extraPadding.isEmpty()) {
+                content.append(extraPadding);
+            }
+            return writeRaw(path, content);
+        };
+    const auto readHost = [](const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+    };
+
+    NativeMessageInstaller installer;
+
+    // Opted-in Preview origin is preserved when updateBinaryPaths() refreshes path
+    QVERIFY(writeManifest(extensionHost, QJsonArray{mainOrigin, previewOrigin}));
+    installer.updateBinaryPaths();
+    auto host = readHost(extensionHost);
+    QCOMPARE(host["path"].toString(), installer.getProxyPath());
+    QCOMPARE(host["allowed_origins"].toArray(), (QJsonArray{mainOrigin, previewOrigin}));
+    QVERIFY(!readHost(upstreamHost)["allowed_origins"].toArray().contains(previewOrigin));
+
+    // Unknown origins are stripped and duplicate Preview origins are collapsed
+    QVERIFY(writeManifest(extensionHost, QJsonArray{mainOrigin, previewOrigin, unknownOrigin, previewOrigin}));
+    installer.updateBinaryPaths();
+    host = readHost(extensionHost);
+    QCOMPARE(host["allowed_origins"].toArray(), (QJsonArray{mainOrigin, previewOrigin}));
+
+    // Without Preview opt-in, unknown origins are stripped and Preview is not added automatically
+    QVERIFY(writeManifest(extensionHost, QJsonArray{unknownOrigin}));
+    installer.updateBinaryPaths();
+    host = readHost(extensionHost);
+    QCOMPARE(host["allowed_origins"].toArray(), QJsonArray{mainOrigin});
+
+    // Non-array allowed_origins fails closed
+    QVERIFY(writeManifest(extensionHost, previewOrigin));
+    installer.updateBinaryPaths();
+    host = readHost(extensionHost);
+    QCOMPARE(host["allowed_origins"].toArray(), QJsonArray{mainOrigin});
+
+    // Malformed JSON fails closed
+    QVERIFY(writeRaw(extensionHost, QByteArrayLiteral("{not json")));
+    installer.updateBinaryPaths();
+    host = readHost(extensionHost);
+    QCOMPARE(host["allowed_origins"].toArray(), QJsonArray{mainOrigin});
+
+    // Oversized manifest (> 65536 bytes) fails closed even if it lists Preview
+    QVERIFY(writeManifest(extensionHost, QJsonArray{mainOrigin, previewOrigin}, QByteArray(65536, ' ')));
+    installer.updateBinaryPaths();
+    host = readHost(extensionHost);
+    QCOMPARE(host["allowed_origins"].toArray(), QJsonArray{mainOrigin});
+
+    // Symlinked manifest fails closed in hasPreviewExtensionOrigin()
+    QVERIFY(QFile::remove(extensionHost));
+    const auto symlinkTarget = config.filePath(QStringLiteral("preview-target.json"));
+    QVERIFY(writeManifest(symlinkTarget, QJsonArray{mainOrigin, previewOrigin}));
+    QVERIFY(QFile::link(symlinkTarget, extensionHost));
+    QVERIFY(QFileInfo(extensionHost).isSymLink());
+    installer.updateBinaryPaths();
+    host = readHost(extensionHost);
+    QCOMPARE(host["allowed_origins"].toArray(), QJsonArray{mainOrigin});
+
+    installer.setBrowserEnabled(BrowserShared::SupportedBrowsers::CHROMIUM, false);
+    QVERIFY(hosts.isEmpty());
 #else
     QSKIP("Requires browser support on Linux");
 #endif
