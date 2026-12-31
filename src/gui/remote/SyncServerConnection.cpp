@@ -323,6 +323,30 @@ bool SyncServerConnection::validateBodySize(quint64 bodyBytes, quint64 effective
     return true;
 }
 
+bool SyncServerConnection::verifyPutResponseStat(const KeepasswmCore::SyncVaultStat& stat,
+                                                 const QByteArray& uploadedSha256,
+                                                 quint64 uploadedBytes,
+                                                 QString* error)
+{
+    if (!stat.exists || uploadedSha256.size() != 32 || stat.sha256.size() != 32 || stat.size != uploadedBytes
+        || !Botan::constant_time_compare(reinterpret_cast<const uint8_t*>(uploadedSha256.constData()),
+                                         reinterpret_cast<const uint8_t*>(stat.sha256.constData()),
+                                         32)) {
+        if (error) {
+            *error = tr("The sync server reported a different database checksum after upload.");
+        }
+        return false;
+    }
+    const QString expectedHex = QString::fromLatin1(uploadedSha256.toHex());
+    if (stat.sha256Hex != expectedHex) {
+        if (error) {
+            *error = tr("The sync server reported a different database checksum after upload.");
+        }
+        return false;
+    }
+    return true;
+}
+
 quint64 SyncServerConnection::statCount()
 {
     return s_statCount.load(std::memory_order_relaxed);
@@ -702,6 +726,7 @@ SyncServerConnection::put(const QString& localPath, const std::optional<QByteArr
                 return false;
             }
 
+            QCryptographicHash hasher(QCryptographicHash::Sha256);
             QByteArray buffer(StreamChunkBytes, Qt::Uninitialized);
             quint64 remaining = bodyBytes;
             while (remaining > 0) {
@@ -713,11 +738,13 @@ SyncServerConnection::put(const QString& localPath, const std::optional<QByteArr
                     d->markDesync();
                     return false;
                 }
+                hasher.addData(QByteArrayView(buffer.constData(), static_cast<qsizetype>(got)));
                 if (!d->writeAll(buffer.constData(), static_cast<qsizetype>(got), taskError)) {
                     return false;
                 }
                 remaining -= static_cast<quint64>(got);
             }
+            const QByteArray uploadedDigest = hasher.result();
 
             KeepasswmCore::SyncServerMessage resp;
             if (!d->readServerMessage(&resp, taskError)) {
@@ -725,6 +752,10 @@ SyncServerConnection::put(const QString& localPath, const std::optional<QByteArr
             }
             if (resp.kind == KeepasswmCore::SyncServerMessageKind::StatOk && resp.id.has_value() && *resp.id == reqId
                 && resp.stat.exists) {
+                if (!verifyPutResponseStat(resp.stat, uploadedDigest, bodyBytes, taskError)) {
+                    d->markDesync();
+                    return false;
+                }
                 d->lastRemoteStat.valid = true;
                 d->lastRemoteStat.size = resp.stat.size;
                 d->lastRemoteStat.mtimeSec = resp.stat.mtime;

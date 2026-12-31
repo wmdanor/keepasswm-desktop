@@ -36,6 +36,7 @@ RemoteSettings::~RemoteSettings() = default;
 void RemoteSettings::setDatabase(const QSharedPointer<Database>& db)
 {
     m_remoteParams.clear();
+    m_preservedSftpObjects.clear();
     m_db = db;
     loadSettings();
 }
@@ -148,18 +149,26 @@ QString RemoteSettings::toSftpConfig() const
         object["keyEntry"] = params->sftpKeyEntry.toString(QUuid::WithoutBraces);
         config << object;
     }
+    for (const auto& preserved : m_preservedSftpObjects) {
+        config << preserved;
+    }
     return config.isEmpty() ? QString() : QJsonDocument(config).toJson(QJsonDocument::Compact);
 }
 
 void RemoteSettings::fromSftpConfig(const QString& data)
 {
+    m_preservedSftpObjects.clear();
     for (const auto& item : QJsonDocument::fromJson(data.toUtf8()).array()) {
+        if (!item.isObject()) {
+            continue;
+        }
         const auto object = item.toObject();
         const QJsonValue protocolVal = object.value(QStringLiteral("protocol"));
         RemoteTransport transport = RemoteTransport::Sftp;
         if (!protocolVal.isUndefined() && !protocolVal.isNull()) {
             if (!protocolVal.isString()) {
-                qWarning() << "RemoteSettings::fromSftpConfig: Ignoring target with non-string protocol";
+                qWarning() << "RemoteSettings::fromSftpConfig: Preserving target with non-string protocol";
+                m_preservedSftpObjects.append(object);
                 continue;
             }
             const QString protocol = protocolVal.toString();
@@ -168,8 +177,11 @@ void RemoteSettings::fromSftpConfig(const QString& data)
             } else if (protocol == QLatin1String("kpwm-sync-v1")) {
                 transport = RemoteTransport::KeepasswmServer;
             } else {
-                // Never silently downgrade an unrecognized protocol to plain SFTP.
-                qWarning() << "RemoteSettings::fromSftpConfig: Ignoring target with unsupported protocol:" << protocol;
+                // Never silently downgrade an unrecognized protocol to plain SFTP,
+                // but preserve the raw JSON object so saving other targets does not delete it.
+                qWarning() << "RemoteSettings::fromSftpConfig: Preserving target with unsupported protocol:"
+                           << protocol;
+                m_preservedSftpObjects.append(object);
                 continue;
             }
         }

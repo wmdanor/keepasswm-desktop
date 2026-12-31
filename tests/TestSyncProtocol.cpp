@@ -28,11 +28,13 @@
 #include "gui/remote/SyncServerSubscriber.h"
 #endif
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSignalSpy>
 #include <QTest>
 #include <QtEndian>
 
@@ -103,10 +105,12 @@ private slots:
     void testSharedInvalidServerFrames();
     void testSharedKdbxHeaders();
     void testFramingAndBodyBounds();
+    void testPutResponseHashVerification();
     void testRemoteSettingsJsonBackwardCompatibility();
     void testApprovalForTransportInvalidation();
     void testContinuousSyncPolicyKeepasswmServer();
     void testSubscriberBackoffSchedule();
+    void testSubscriberBackoffStabilityReset();
 };
 
 void TestSyncProtocol::testVersionAdvertisesSyncOps()
@@ -405,6 +409,54 @@ void TestSyncProtocol::testFramingAndBodyBounds()
 #endif
 }
 
+void TestSyncProtocol::testPutResponseHashVerification()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    const QByteArray payload = QByteArrayLiteral("\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5\x00\x00\x04\x00"
+                                                 "test-kdbx-body");
+    const QByteArray uploadedSha = QCryptographicHash::hash(payload, QCryptographicHash::Sha256);
+    const QString uploadedHex = QString::fromLatin1(uploadedSha.toHex());
+
+    KeepasswmCore::SyncVaultStat validStat;
+    validStat.exists = true;
+    validStat.sha256 = uploadedSha;
+    validStat.sha256Hex = uploadedHex;
+    validStat.size = static_cast<quint64>(payload.size());
+    validStat.mtime = 1700000000;
+
+    QString err;
+    QVERIFY2(SyncServerConnection::verifyPutResponseStat(validStat, uploadedSha, validStat.size, &err),
+             qPrintable(err));
+
+    // Flip 1 bit in server-returned SHA-256 -> must reject.
+    KeepasswmCore::SyncVaultStat wrongShaStat = validStat;
+    wrongShaStat.sha256[31] = static_cast<char>(wrongShaStat.sha256[31] ^ 0x01);
+    wrongShaStat.sha256Hex = QString::fromLatin1(wrongShaStat.sha256.toHex());
+    err.clear();
+    QVERIFY(!SyncServerConnection::verifyPutResponseStat(wrongShaStat, uploadedSha, validStat.size, &err));
+    QVERIFY(!err.isEmpty());
+
+    // Mismatched hex representation vs raw digest -> must reject.
+    KeepasswmCore::SyncVaultStat wrongHexStat = validStat;
+    wrongHexStat.sha256Hex = QString(64, QLatin1Char('0'));
+    QVERIFY(!SyncServerConnection::verifyPutResponseStat(wrongHexStat, uploadedSha, validStat.size, &err));
+
+    // Mismatched reported byte size -> must reject.
+    KeepasswmCore::SyncVaultStat wrongSizeStat = validStat;
+    wrongSizeStat.size = validStat.size + 1;
+    QVERIFY(!SyncServerConnection::verifyPutResponseStat(wrongSizeStat, uploadedSha, validStat.size, &err));
+
+    // Non-existent stat or truncated digest -> must reject.
+    KeepasswmCore::SyncVaultStat missingStat = validStat;
+    missingStat.exists = false;
+    QVERIFY(!SyncServerConnection::verifyPutResponseStat(missingStat, uploadedSha, validStat.size, &err));
+
+    KeepasswmCore::SyncVaultStat shortShaStat = validStat;
+    shortShaStat.sha256.chop(1);
+    QVERIFY(!SyncServerConnection::verifyPutResponseStat(shortShaStat, uploadedSha, validStat.size, &err));
+#endif
+}
+
 void TestSyncProtocol::testRemoteSettingsJsonBackwardCompatibility()
 {
     auto db = QSharedPointer<Database>::create();
@@ -478,21 +530,71 @@ void TestSyncProtocol::testRemoteSettingsJsonBackwardCompatibility()
         qDeleteAll(all);
     }
 
-    // Explicit "protocol": "sftp" loads as Sftp; unknown protocol is never downgraded to Sftp.
+    // Explicit "protocol": "sftp" loads as Sftp; unknown protocol is never downgraded to Sftp,
+    // AND unknown protocol targets are preserved verbatim when saving other settings.
     const QString mixedJson = QStringLiteral(
         R"([{"name":"ExplicitSftp","protocol":"sftp","host":"h","port":22,"user":"u","path":"a.kdbx"},)"
-        R"({"name":"FutureProto","protocol":"kpwm-sync-v2","host":"h","port":22,"user":"u","path":"a.kdbx"},)"
+        R"({"name":"FutureProto","protocol":"kpwm-sync-v2","host":"future.example","port":2222,"user":"u","path":"a.kdbx","futureFlag":true},)"
         R"({"name":"BadTypeProto","protocol":123,"host":"h","port":22,"user":"u","path":"a.kdbx"}])");
     db->metadata()->customData()->set(CustomData::SftpSyncSettings, mixedJson);
     {
         RemoteSettings reloaded(db);
-        const auto all = reloaded.getAllRemoteParams();
         const auto* explicitSftp = reloaded.getRemoteParams(QStringLiteral("ExplicitSftp"));
         QVERIFY(explicitSftp && explicitSftp->effectiveTransport() == RemoteTransport::Sftp);
         QVERIFY(!reloaded.getRemoteParams(QStringLiteral("FutureProto")));
         QVERIFY(!reloaded.getRemoteParams(QStringLiteral("BadTypeProto")));
-        qDeleteAll(all);
+
+        // Add another supported target and save; unknown protocol targets must survive unchanged.
+        auto* added = new RemoteParams();
+        added->name = QStringLiteral("AddedServer");
+        added->useSftp = true;
+        added->transport = RemoteTransport::KeepasswmServer;
+        added->sftpHost = QStringLiteral("new.example");
+        added->sftpPort = 22;
+        added->sftpUser = QStringLiteral("sync");
+        added->sftpPath = QStringLiteral("Vault.kdbx");
+        added->sftpKeyEntry = keyId;
+        reloaded.addRemoteParams(added);
+        reloaded.saveSettings();
+        qDeleteAll(reloaded.getAllRemoteParams());
     }
+
+    const QJsonArray savedArr =
+        QJsonDocument::fromJson(db->metadata()->customData()->value(CustomData::SftpSyncSettings).toUtf8()).array();
+    QCOMPARE(savedArr.size(), 4);
+    bool preservedFuture = false;
+    bool preservedBadType = false;
+    bool savedAdded = false;
+    for (const QJsonValue& item : savedArr) {
+        const QJsonObject obj = item.toObject();
+        const QString name = obj.value(QStringLiteral("name")).toString();
+        if (name == QLatin1String("FutureProto")) {
+            QCOMPARE(obj.value(QStringLiteral("protocol")).toString(), QStringLiteral("kpwm-sync-v2"));
+            QCOMPARE(obj.value(QStringLiteral("host")).toString(), QStringLiteral("future.example"));
+            QCOMPARE(obj.value(QStringLiteral("futureFlag")).toBool(), true);
+            preservedFuture = true;
+        } else if (name == QLatin1String("BadTypeProto")) {
+            QCOMPARE(obj.value(QStringLiteral("protocol")).toInt(), 123);
+            preservedBadType = true;
+        } else if (name == QLatin1String("AddedServer")) {
+            QCOMPARE(obj.value(QStringLiteral("protocol")).toString(), QStringLiteral("kpwm-sync-v1"));
+            savedAdded = true;
+        }
+    }
+    QVERIFY(preservedFuture);
+    QVERIFY(preservedBadType);
+    QVERIFY(savedAdded);
+
+    // Switching database on an existing RemoteSettings instance must not leak preserved unknown targets.
+    auto otherDb = QSharedPointer<Database>::create();
+    {
+        RemoteSettings switcher(db);
+        qDeleteAll(switcher.getAllRemoteParams());
+        switcher.setDatabase(otherDb);
+        switcher.saveSettings();
+        qDeleteAll(switcher.getAllRemoteParams());
+    }
+    QVERIFY(!otherDb->metadata()->customData()->contains(CustomData::SftpSyncSettings));
 }
 
 void TestSyncProtocol::testApprovalForTransportInvalidation()
@@ -606,6 +708,84 @@ void TestSyncProtocol::testSubscriberBackoffSchedule()
     QCOMPARE(SyncServerSubscriber::nextBackoffDelayMs(0, 1.0), 1200);
     QCOMPARE(SyncServerSubscriber::nextBackoffDelayMs(6, 0.0), 48000);
     QCOMPARE(SyncServerSubscriber::nextBackoffDelayMs(6, 1.0), 60000);
+#endif
+}
+
+void TestSyncProtocol::testSubscriberBackoffStabilityReset()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    auto db = QSharedPointer<Database>::create();
+    RemoteParams params;
+    params.name = QStringLiteral("SyncServer");
+    params.useSftp = true;
+    params.transport = RemoteTransport::KeepasswmServer;
+    params.sftpHost = QStringLiteral("flaky.example.invalid");
+    params.sftpPort = 22;
+    params.sftpUser = QStringLiteral("sync");
+    params.sftpPath = QStringLiteral("Passwords.kdbx");
+    params.sftpKeyEntry = QUuid::createUuid();
+
+    SyncServerSubscriber sub;
+    sub.setStabilityResetMs(120);
+    int nextLookupId = 1;
+    sub.setHostLookupHookForTest(
+        [&nextLookupId](const QString&, SyncServerSubscriber::HostLookupCallback) { return nextLookupId++; },
+        [](int) {});
+
+    QSignalSpy reconnectSpy(&sub, &SyncServerSubscriber::reconnecting);
+    const QString sha(64, QLatin1Char('a'));
+
+    sub.start(params, db, params.name, QStringLiteral("approval-1"), sha, [] { return true; });
+    QCOMPARE(sub.state(), SyncServerSubscriber::State::Connecting);
+    QCOMPARE(sub.backoffAttempt(), 0);
+
+    // Three rapid subscribe -> immediate drop cycles must escalate backoff (not reset to ~1s every time).
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        if (cycle > 0) {
+            sub.m_backoffTimer.stop();
+            sub.m_state = SyncServerSubscriber::State::Connecting;
+            ++sub.m_generation;
+        }
+        sub.onWorkerSubscribed(sub.m_generation, true, sha);
+        QCOMPARE(sub.state(), SyncServerSubscriber::State::Subscribed);
+        QCOMPARE(sub.backoffAttempt(), cycle);
+        QVERIFY(sub.m_stabilityTimer.isActive());
+
+        sub.onWorkerFinished(
+            sub.m_generation, static_cast<int>(SyncServerSubscriber::EndReason::Disconnected), QStringLiteral("drop"));
+        QCOMPARE(sub.state(), SyncServerSubscriber::State::Backoff);
+        QCOMPARE(sub.backoffAttempt(), cycle + 1);
+        QVERIFY(!sub.m_stabilityTimer.isActive());
+    }
+
+    QCOMPARE(reconnectSpy.count(), 3);
+    const int delay0 = reconnectSpy.at(0).at(1).toInt();
+    const int delay1 = reconnectSpy.at(1).at(1).toInt();
+    const int delay2 = reconnectSpy.at(2).at(1).toInt();
+    QVERIFY2(delay0 >= 800 && delay0 <= 1200, qPrintable(QString::number(delay0)));
+    QVERIFY2(delay1 >= 1600 && delay1 <= 2400, qPrintable(QString::number(delay1)));
+    QVERIFY2(delay2 >= 3200 && delay2 <= 4800, qPrintable(QString::number(delay2)));
+
+    // Staying subscribed past the stability window resets backoff back to 0.
+    sub.m_backoffTimer.stop();
+    sub.m_state = SyncServerSubscriber::State::Connecting;
+    ++sub.m_generation;
+    sub.onWorkerSubscribed(sub.m_generation, true, sha);
+    QCOMPARE(sub.backoffAttempt(), 3);
+    QTRY_COMPARE_WITH_TIMEOUT(sub.backoffAttempt(), 0, 1000);
+
+    // Subsequent disconnect after a stable session starts fresh from attempt 0 (~1s).
+    sub.onWorkerFinished(
+        sub.m_generation, static_cast<int>(SyncServerSubscriber::EndReason::Disconnected), QStringLiteral("late-drop"));
+    QCOMPARE(sub.backoffAttempt(), 1);
+    QCOMPARE(reconnectSpy.count(), 4);
+    const int delayAfterStable = reconnectSpy.at(3).at(1).toInt();
+    QVERIFY2(delayAfterStable >= 800 && delayAfterStable <= 1200, qPrintable(QString::number(delayAfterStable)));
+
+    sub.stop();
+    QCOMPARE(sub.state(), SyncServerSubscriber::State::Stopped);
+    QCOMPARE(sub.backoffAttempt(), 0);
+    QVERIFY(!sub.m_stabilityTimer.isActive());
 #endif
 }
 

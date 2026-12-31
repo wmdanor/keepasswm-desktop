@@ -61,6 +61,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <fcntl.h>
 #include <memory>
 #include <pwd.h>
 #include <signal.h>
@@ -87,6 +89,9 @@ private slots:
     void testDesyncMalformedFrameClosesSession();
     void testSettingsWidgetKeepasswmServerUiAndTestButton();
     void testStallingTcpConnectDoesNotBusySpinAndAbortsPromptly();
+    void testLockReturnsPromptlyDuringStalledDnsLookup();
+    void testLockReturnsPromptlyDuringStalledTcpAndSshHandshake();
+    void testPreResolvedSshOptionsFdVerifiesKnownHostsByHostname();
 
 private:
     bool requireServerAndStartSshd(bool regenerateHostKey = false, const QString& customForceCommand = {});
@@ -176,8 +181,11 @@ void TestSyncServerIntegration::initTestCase()
 
 void TestSyncServerIntegration::init()
 {
-    const bool needsServer =
-        qstrcmp(QTest::currentTestFunction(), "testStallingTcpConnectDoesNotBusySpinAndAbortsPromptly") != 0;
+    const char* testName = QTest::currentTestFunction();
+    const bool needsServer = qstrcmp(testName, "testStallingTcpConnectDoesNotBusySpinAndAbortsPromptly") != 0
+                             && qstrcmp(testName, "testLockReturnsPromptlyDuringStalledDnsLookup") != 0
+                             && qstrcmp(testName, "testLockReturnsPromptlyDuringStalledTcpAndSshHandshake") != 0
+                             && qstrcmp(testName, "testPreResolvedSshOptionsFdVerifiesKnownHostsByHostname") != 0;
     if (needsServer && !m_envAvailable) {
         QSKIP(qPrintable(m_skipReason));
     }
@@ -961,6 +969,220 @@ void TestSyncServerIntegration::testStallingTcpConnectDoesNotBusySpinAndAbortsPr
     // A busy-spin loop would consume ~450 ms of thread CPU time; proper poll-flag waiting uses only a few ms.
     QVERIFY2(workerCpuMs < 150,
              qPrintable(QStringLiteral("Worker consumed %1 ms CPU during 450 ms stall").arg(workerCpuMs)));
+}
+
+void TestSyncServerIntegration::testLockReturnsPromptlyDuringStalledDnsLookup()
+{
+    const QString localPath = m_dir.filePath(QStringLiteral("stall-dns-local.kdbx"));
+    auto db = createVault(localPath, QStringLiteral("SecretEntry"));
+    QVERIFY(db);
+    RemoteParams params = addServerTarget(db, QStringLiteral("SlowDns.kdbx"));
+    params.sftpHost = QStringLiteral("slow-resolver.example.invalid");
+    params.sftpPort = 2222;
+    {
+        RemoteSettings settings(db);
+        delete settings.getRemoteParams(params.name);
+        settings.removeRemoteParams(params.name);
+        settings.addRemoteParams(new RemoteParams(params));
+        settings.saveSettings();
+        qDeleteAll(settings.getAllRemoteParams());
+    }
+    QVERIFY(db->save());
+    allowAutomaticSync(localPath, params.name);
+
+    bool lookupStarted = false;
+    QString lookupHost;
+    int abortedLookupId = -1;
+    SyncServerSubscriber::HostLookupCallback pendingCallback;
+    const auto resetHook = qScopeGuard([this] {
+        if (m_window && m_window->m_syncServerSubscriber) {
+            m_window->m_syncServerSubscriber->setHostLookupHookForTest({}, {});
+        }
+    });
+    m_window->m_syncServerSubscriber->setHostLookupHookForTest(
+        [&](const QString& host, SyncServerSubscriber::HostLookupCallback onDone) {
+            lookupStarted = true;
+            lookupHost = host;
+            pendingCallback = std::move(onDone);
+            // Simulate a multi-second dead DNS resolver by leaving the lookup pending.
+            return 42;
+        },
+        [&](int lookupId) { abortedLookupId = lookupId; });
+
+    const quint64 connectAttemptsBefore = SyncServerSubscriber::connectAttemptCount();
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_session.isUnlocked(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(lookupStarted, 3000);
+    QCOMPARE(lookupHost, QStringLiteral("slow-resolver.example.invalid"));
+    QCOMPARE(m_window->m_syncServerSubscriber->state(), SyncServerSubscriber::State::Connecting);
+    // While DNS is pending, no worker thread is spawned and no SSH private key is extracted yet.
+    QCOMPARE(SyncServerSubscriber::connectAttemptCount(), connectAttemptsBefore);
+
+    QElapsedTimer lockTimer;
+    lockTimer.start();
+    m_window->lock();
+    const qint64 lockMs = lockTimer.elapsed();
+
+    QVERIFY(!m_window->m_session.isUnlocked());
+    QCOMPARE(m_window->m_syncServerSubscriber->state(), SyncServerSubscriber::State::Stopped);
+    QCOMPARE(abortedLookupId, 42);
+    QVERIFY2(lockMs < 500, qPrintable(QStringLiteral("lock() took %1 ms during stalled DNS").arg(lockMs)));
+
+    // Even if the stalled resolver returns late after lock, the stale callback must be ignored safely.
+    QVERIFY(pendingCallback != nullptr);
+    pendingCallback({QHostAddress(QHostAddress::LocalHost)}, {});
+    QApplication::processEvents();
+    QVERIFY(!m_window->m_session.isUnlocked());
+    QCOMPARE(m_window->m_syncServerSubscriber->state(), SyncServerSubscriber::State::Stopped);
+    QCOMPARE(SyncServerSubscriber::connectAttemptCount(), connectAttemptsBefore);
+}
+
+void TestSyncServerIntegration::testLockReturnsPromptlyDuringStalledTcpAndSshHandshake()
+{
+    QTcpServer stallingServer;
+    QVERIFY(stallingServer.listen(QHostAddress::LocalHost, 0));
+    std::unique_ptr<QTcpSocket> acceptedSocket;
+    connect(&stallingServer, &QTcpServer::newConnection, &stallingServer, [&] {
+        // Accept TCP and withhold the SSH banner to keep the worker inside ssh_connect().
+        acceptedSocket.reset(stallingServer.nextPendingConnection());
+    });
+
+    const QString localPath = m_dir.filePath(QStringLiteral("stall-handshake-local.kdbx"));
+    auto db = createVault(localPath, QStringLiteral("SecretEntry"));
+    QVERIFY(db);
+    RemoteParams params = addServerTarget(db, QStringLiteral("StallHandshake.kdbx"));
+    // Use "localhost" (not an IP literal) so this also exercises real QHostInfo -> SSH_OPTIONS_FD end-to-end.
+    params.sftpHost = QStringLiteral("localhost");
+    params.sftpPort = static_cast<int>(stallingServer.serverPort());
+    {
+        RemoteSettings settings(db);
+        delete settings.getRemoteParams(params.name);
+        settings.removeRemoteParams(params.name);
+        settings.addRemoteParams(new RemoteParams(params));
+        settings.saveSettings();
+        qDeleteAll(settings.getAllRemoteParams());
+    }
+    QVERIFY(db->save());
+    allowAutomaticSync(localPath, params.name);
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_session.isUnlocked(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(acceptedSocket != nullptr, 5000);
+    QCOMPARE(m_window->m_syncServerSubscriber->state(), SyncServerSubscriber::State::Connecting);
+
+    QElapsedTimer lockTimer;
+    lockTimer.start();
+    m_window->lock();
+    const qint64 lockMs = lockTimer.elapsed();
+
+    QVERIFY(!m_window->m_session.isUnlocked());
+    QCOMPARE(m_window->m_syncServerSubscriber->state(), SyncServerSubscriber::State::Stopped);
+    QVERIFY2(lockMs < 500, qPrintable(QStringLiteral("lock() took %1 ms during stalled SSH handshake").arg(lockMs)));
+}
+
+void TestSyncServerIntegration::testPreResolvedSshOptionsFdVerifiesKnownHostsByHostname()
+{
+    if (!QFileInfo(QStringLiteral("/usr/sbin/sshd")).isExecutable()) {
+        QSKIP("/usr/sbin/sshd is not available");
+    }
+    if (m_sshPort == 0) {
+        QTcpServer portProbe;
+        QVERIFY(portProbe.listen(QHostAddress::LocalHost));
+        m_sshPort = portProbe.serverPort();
+        portProbe.close();
+    }
+
+    OpenSSHKey hostKey;
+    QVERIFY(OpenSSHKeyGen::generateEd25519(hostKey));
+    {
+        QFile keyFile(m_dir.filePath(QStringLiteral("ssh-host-key")));
+        QVERIFY(keyFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(keyFile.write(hostKey.privateKey().toUtf8()) > 0);
+        QVERIFY(keyFile.setPermissions(QFile::ReadOwner | QFile::WriteOwner));
+    }
+    QVERIFY(requireServerAndStartSshd(/*regenerateHostKey=*/false, QStringLiteral("/bin/true")));
+
+    // Write known_hosts entry for a non-existent hostname so libssh MUST NOT call getaddrinfo()
+    // and MUST verify known_hosts using the original SSH_OPTIONS_HOST name rather than 127.0.0.1.
+    const QString aliasHost = QStringLiteral("custom-alias.example.invalid");
+    {
+        QFile kh(m_dir.filePath(QStringLiteral("known-hosts")));
+        QVERIFY(kh.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString line = QStringLiteral("[%1]:%2 %3\n").arg(aliasHost).arg(m_sshPort).arg(hostKey.publicKey());
+        QVERIFY(kh.write(line.toUtf8()) > 0);
+    }
+
+    const QString localPath = m_dir.filePath(QStringLiteral("fd-knownhosts-local.kdbx"));
+    auto db = createVault(localPath, QStringLiteral("Entry"));
+    QVERIFY(db);
+    const RemoteParams params = addServerTarget(db, QStringLiteral("Vault.kdbx"));
+
+    const QList<QHostAddress> preResolved{QHostAddress(QHostAddress::LocalHost)};
+    std::atomic<bool> stopRequested{false};
+
+    // 1. Matching alias hostname succeeds end-to-end (SSH kex + known_hosts + pubkey auth) over SSH_OPTIONS_FD.
+    {
+        QString keyErr;
+        SshSessionBase::PreparedKey key = SshSessionBase::loadPrivateKey(db, params.sftpKeyEntry, &keyErr);
+        QVERIFY2(key != nullptr, qPrintable(keyErr));
+
+        ssh_init();
+        ssh_session session = ssh_new();
+        QVERIFY(session != nullptr);
+        socket_t ownedSocket = SSH_INVALID_SOCKET;
+        const auto res = SshSessionBase::connectAndAuthenticateBackground(session,
+                                                                          aliasHost,
+                                                                          m_sshPort,
+                                                                          params.sftpUser.toUtf8(),
+                                                                          std::move(key),
+                                                                          stopRequested,
+                                                                          {},
+                                                                          preResolved,
+                                                                          &ownedSocket);
+        QVERIFY2(res.ok, qPrintable(res.errorMessage));
+        QVERIFY(ownedSocket != SSH_INVALID_SOCKET);
+        const socket_t savedFd = ownedSocket;
+        const bool mustClose = (ssh_get_fd(session) == ownedSocket);
+        ssh_disconnect(session);
+        ssh_free(session);
+        if (mustClose) {
+            SshSessionBase::closeSocket(ownedSocket);
+        }
+        // Verify fd was cleanly closed (no leak).
+        errno = 0;
+        QCOMPARE(::fcntl(savedFd, F_GETFD), -1);
+        QCOMPARE(errno, EBADF);
+    }
+
+    // 2. Different hostname over the same resolved 127.0.0.1 IP must fail known_hosts (NeedsConfirmation).
+    {
+        QString keyErr;
+        SshSessionBase::PreparedKey key = SshSessionBase::loadPrivateKey(db, params.sftpKeyEntry, &keyErr);
+        QVERIFY2(key != nullptr, qPrintable(keyErr));
+
+        ssh_init();
+        ssh_session session = ssh_new();
+        QVERIFY(session != nullptr);
+        socket_t ownedSocket = SSH_INVALID_SOCKET;
+        const auto res =
+            SshSessionBase::connectAndAuthenticateBackground(session,
+                                                             QStringLiteral("unknown-alias.example.invalid"),
+                                                             m_sshPort,
+                                                             params.sftpUser.toUtf8(),
+                                                             std::move(key),
+                                                             stopRequested,
+                                                             {},
+                                                             preResolved,
+                                                             &ownedSocket);
+        QVERIFY(!res.ok);
+        QVERIFY(res.needsConfirmation);
+        const bool mustClose = (ownedSocket != SSH_INVALID_SOCKET && ssh_get_fd(session) == ownedSocket);
+        ssh_disconnect(session);
+        ssh_free(session);
+        if (mustClose) {
+            SshSessionBase::closeSocket(ownedSocket);
+        }
+    }
 }
 
 #include "TestSyncServerIntegration.moc"
