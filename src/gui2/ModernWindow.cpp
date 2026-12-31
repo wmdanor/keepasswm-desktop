@@ -5938,7 +5938,16 @@ void ModernWindow::openDatabaseSettings(int initialPage, int securityTab)
 
     m_dbSettingsDialog = ClassicBridge::createDatabaseSettingsDialog(
         this, m_session.legacyDatabase(), initialPage, securityTab, [this](bool accepted) {
-            if (!accepted || !m_session.isUnlocked()) {
+            if (!m_session.isUnlocked()) {
+                return;
+            }
+            if (!accepted) {
+                if (m_session.hasChanges()) {
+                    updateSaveAction();
+                    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+                        save();
+                    }
+                }
                 return;
             }
             m_customIconCache.clear();

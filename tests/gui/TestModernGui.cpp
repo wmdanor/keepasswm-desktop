@@ -484,6 +484,7 @@ private slots:
     void testCustomCommandSshAgentOptIn();
     void testRemoteImportWizardSshAgentOptIn();
     void testAutoTypeLockOnMinimize();
+    void testDisconnectAllBrowsersCleansCreatedKeysAndMarksDirtyOnCancel();
 
 private:
     bool startSshServer();
@@ -16274,6 +16275,97 @@ void TestModernGui::testAutoTypeLockOnMinimize()
     QTRY_COMPARE(pages->currentIndex(), 1);
     m_window->hideWindow();
     QCOMPARE(pages->currentIndex(), 0);
+}
+
+void TestModernGui::testDisconnectAllBrowsersCleansCreatedKeysAndMarksDirtyOnCancel()
+{
+#ifndef KPXC_FEATURE_BROWSER
+    QSKIP("Browser integration disabled");
+#else
+    const bool oldBrowserEnabled = browserSettings()->isEnabled();
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto restore = qScopeGuard([&] {
+        browserSettings()->setEnabled(oldBrowserEnabled);
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        MessageBox::setNextAnswer(MessageBox::NoButton);
+    });
+    browserSettings()->setEnabled(true);
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+
+    QUuid entryId;
+    const QString path = createDisposableVault(QStringLiteral("disconnect-browsers.kdbx"), &entryId);
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host && host->activeDatabase());
+    auto db = host->activeDatabase();
+    auto* cd = db->metadata()->customData();
+
+    const QString key1 = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("clientA"));
+    const QString created1 = CustomData::getKeyWithPrefix(CustomData::Created, QStringLiteral("clientA"));
+    const QString key2 = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("clientB"));
+    const QString created2 = CustomData::getKeyWithPrefix(CustomData::Created, QStringLiteral("clientB"));
+    cd->set(key1, QStringLiteral("pubA"));
+    cd->set(created1, QStringLiteral("2026-01-01T00:00:00Z"));
+    cd->set(key2, QStringLiteral("pubB"));
+    cd->set(created2, QStringLiteral("2026-01-02T00:00:00Z"));
+    QVERIFY(m_window->save());
+    QVERIFY(!db->isModified());
+
+    auto* saveAction = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
+    QVERIFY(saveAction);
+    QVERIFY(!saveAction->isEnabled());
+
+    // Open Database Settings, disconnect all browsers, then cancel via discard().
+    m_window->openDatabaseSettings(0, 0);
+    auto* settings = m_window->findChild<DatabaseSettingsDialog*>();
+    QVERIFY(settings);
+    QTRY_VERIFY(settings->isVisible());
+
+    auto* disconnectBtn = settings->findChild<QPushButton*>(QStringLiteral("removeSharedEncryptionKeys"));
+    QVERIFY(disconnectBtn);
+    QVERIFY(disconnectBtn->isEnabled());
+
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    QTimer infoDismissTimer;
+    infoDismissTimer.setInterval(10);
+    connect(&infoDismissTimer, &QTimer::timeout, this, [] {
+        if (auto* msgBox = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            msgBox->accept();
+        }
+    });
+    infoDismissTimer.start();
+    disconnectBtn->click();
+    infoDismissTimer.stop();
+
+    QVERIFY(!cd->contains(key1));
+    QVERIFY(!cd->contains(created1));
+    QVERIFY(!cd->contains(key2));
+    QVERIFY(!cd->contains(created2));
+    const auto tombstones = CustomData::parseDeletedCustomData(cd->value(CustomData::DeletedCustomData));
+    QVERIFY(tombstones.contains(key1));
+    QVERIFY(tombstones.contains(created1));
+    QVERIFY(tombstones.contains(key2));
+    QVERIFY(tombstones.contains(created2));
+
+    // Closing the dialog via Cancel still enables the Save action because the vault has unsaved edits.
+    emit settings->rejected();
+    QTRY_VERIFY(saveAction->isEnabled());
+    QTRY_VERIFY(!m_window->findChild<DatabaseSettingsDialog*>());
+
+    // With AutoSaveAfterEveryChange enabled, closing via Cancel persists the deletion automatically.
+    config()->set(Config::AutoSaveAfterEveryChange, true);
+    m_window->openDatabaseSettings(0, 0);
+    settings = m_window->findChild<DatabaseSettingsDialog*>();
+    QVERIFY(settings);
+    QTRY_VERIFY(settings->isVisible());
+    emit settings->rejected();
+    QTRY_VERIFY(!db->isModified());
+#endif
 }
 
 #include "TestModernGui.moc"

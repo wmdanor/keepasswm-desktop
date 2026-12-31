@@ -21,11 +21,15 @@
 #include "core/Metadata.h"
 #include "core/Tools.h"
 #include "core/Totp.h"
+#include "crypto/kdf/Kdf.h"
+#include "keys/ChallengeResponseKey.h"
+#include "keys/CompositeKey.h"
 
 #include <botan/mem_ops.h>
 
 #include <QCryptographicHash>
 #include <QHash>
+#include <QMap>
 #include <QPair>
 #include <QSet>
 #include <QtEndian>
@@ -431,6 +435,212 @@ namespace
 
         return {computeDigest ? hash.result() : QByteArray(), canonicalSize};
     }
+
+    QByteArray sha256Utf8(const QString& text)
+    {
+        return QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha256);
+    }
+
+    bool constantTimeBytesEqual(const QByteArray& a, const QByteArray& b)
+    {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        if (a.isEmpty()) {
+            return true;
+        }
+        return Botan::constant_time_compare(reinterpret_cast<const uint8_t*>(a.constData()),
+                                            reinterpret_cast<const uint8_t*>(b.constData()),
+                                            static_cast<size_t>(a.size()));
+    }
+
+    bool compositeKeysEqual(const QSharedPointer<const CompositeKey>& a, const QSharedPointer<const CompositeKey>& b)
+    {
+        if (!a && !b) {
+            return true;
+        }
+        if (!a || !b) {
+            return false;
+        }
+        const auto& aKeys = a->keys();
+        const auto& bKeys = b->keys();
+        if (aKeys.size() != bKeys.size()) {
+            return false;
+        }
+        for (int i = 0; i < aKeys.size(); ++i) {
+            if (!aKeys[i] || !bKeys[i] || aKeys[i]->uuid() != bKeys[i]->uuid()
+                || !constantTimeBytesEqual(aKeys[i]->rawKey(), bKeys[i]->rawKey())) {
+                return false;
+            }
+        }
+        const auto& aCrKeys = a->challengeResponseKeys();
+        const auto& bCrKeys = b->challengeResponseKeys();
+        if (aCrKeys.size() != bCrKeys.size()) {
+            return false;
+        }
+        for (int i = 0; i < aCrKeys.size(); ++i) {
+            if (!aCrKeys[i] || !bCrKeys[i] || aCrKeys[i]->uuid() != bCrKeys[i]->uuid()
+                || !constantTimeBytesEqual(aCrKeys[i]->serialize(), bCrKeys[i]->serialize())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void hashAddBytes(QCryptographicHash& hash, const QByteArray& bytes)
+    {
+        const quint32 be = qToBigEndian(static_cast<quint32>(bytes.size()));
+        hash.addData(reinterpret_cast<const char*>(&be), sizeof(be));
+        if (!bytes.isEmpty()) {
+            hash.addData(bytes);
+        }
+    }
+
+    void hashAddU8(QCryptographicHash& hash, quint8 value)
+    {
+        const char byte = static_cast<char>(value);
+        hash.addData(&byte, 1);
+    }
+
+    void hashAddU32(QCryptographicHash& hash, quint32 value)
+    {
+        const quint32 be = qToBigEndian(value);
+        hash.addData(reinterpret_cast<const char*>(&be), sizeof(be));
+    }
+
+    void hashAddI64(QCryptographicHash& hash, qint64 value)
+    {
+        const qint64 be = qToBigEndian(value);
+        hash.addData(reinterpret_cast<const char*>(&be), sizeof(be));
+    }
+
+    QByteArray computeGroupCanonicalDigest(const Group* group)
+    {
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        constexpr char DomainSeparator[] = "kpwm-group-digest-v1";
+        hash.addData(DomainSeparator, sizeof(DomainSeparator));
+        if (!group) {
+            return hash.result();
+        }
+        hash.addData(group->uuid().toRfc4122());
+        hashAddBytes(hash, normalizeCanonicalUtf8(group->name()));
+        hashAddBytes(hash, normalizeCanonicalUtf8(group->notes()));
+        const QUuid iconUuid = group->iconUuid();
+        const quint32 effectiveIconId = iconUuid.isNull() ? static_cast<quint32>(qMax(0, group->iconNumber())) : 0u;
+        hashAddU32(hash, effectiveIconId);
+        hash.addData(iconUuid.toRfc4122());
+        const TimeInfo& ti = group->timeInfo();
+        const bool expires = ti.expires();
+        const qint64 expirySec =
+            (expires && ti.expiryTime().isValid()) ? Clock::serialized(ti.expiryTime()).toUTC().toSecsSinceEpoch() : 0;
+        hashAddU8(hash, expires ? 1u : 0u);
+        hashAddI64(hash, expirySec);
+        hashAddBytes(hash, normalizeCanonicalUtf8(group->defaultAutoTypeSequence()));
+        hashAddU32(hash, static_cast<quint32>(group->autoTypeEnabled()));
+        hashAddU32(hash, static_cast<quint32>(group->searchingEnabled()));
+        hashAddBytes(hash, normalizeCanonicalUtf8(group->tags()));
+
+        QList<QPair<QByteArray, QString>> customFields;
+        if (const auto* cd = group->customData()) {
+            for (const QString& key : cd->keys()) {
+                if (CustomData::isVolatileKey(key)) {
+                    continue;
+                }
+                customFields.append({key.toUtf8(), key});
+            }
+            std::sort(customFields.begin(),
+                      customFields.end(),
+                      [](const QPair<QByteArray, QString>& a, const QPair<QByteArray, QString>& b) {
+                          return compareBytesUnsigned(a.first, b.first) < 0;
+                      });
+            hashAddU32(hash, static_cast<quint32>(customFields.size()));
+            for (const auto& field : asConst(customFields)) {
+                hashAddBytes(hash, field.first);
+                hashAddBytes(hash, normalizeCanonicalUtf8(cd->value(field.second)));
+            }
+        } else {
+            hashAddU32(hash, 0u);
+        }
+        return hash.result();
+    }
+
+    QByteArray computeIconCanonicalDigest(const QUuid& uuid, const Metadata::CustomIconData& icon)
+    {
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        constexpr char DomainSeparator[] = "kpwm-icon-digest-v1";
+        hash.addData(DomainSeparator, sizeof(DomainSeparator));
+        hash.addData(uuid.toRfc4122());
+        hashAddBytes(hash, normalizeCanonicalUtf8(icon.name));
+        hashAddBytes(hash, icon.data);
+        return hash.result();
+    }
+
+    QByteArray computeMetadataSettingsDigest(const Metadata* meta)
+    {
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        constexpr char DomainSeparator[] = "kpwm-settings-digest-v1";
+        hash.addData(DomainSeparator, sizeof(DomainSeparator));
+        if (!meta) {
+            return hash.result();
+        }
+        hashAddBytes(hash, normalizeCanonicalUtf8(normalizedLowerHexRgbOrEmpty(meta->color())));
+        hashAddU8(hash, meta->protectTitle() ? 1u : 0u);
+        hashAddU8(hash, meta->protectUsername() ? 1u : 0u);
+        hashAddU8(hash, meta->protectPassword() ? 1u : 0u);
+        hashAddU8(hash, meta->protectUrl() ? 1u : 0u);
+        hashAddU8(hash, meta->protectNotes() ? 1u : 0u);
+        return hash.result();
+    }
+
+    bool iconTimestamp(const Metadata::CustomIconData& icon, qint64& secOut)
+    {
+        const QDateTime dt = Clock::serialized(icon.lastModified);
+        if (!dt.isValid()) {
+            secOut = 0;
+            return false;
+        }
+        secOut = dt.toUTC().toSecsSinceEpoch();
+        return true;
+    }
+
+    bool itemTimestamp(const CustomData::CustomDataItem& item, qint64& secOut)
+    {
+        const QDateTime dt = Clock::serialized(item.lastModified);
+        if (!dt.isValid()) {
+            secOut = 0;
+            return false;
+        }
+        secOut = dt.toUTC().toSecsSinceEpoch();
+        return true;
+    }
+
+    bool isCustomDataMapEqual(const QMap<QString, CustomData::CustomDataItem>& a,
+                              const QMap<QString, CustomData::CustomDataItem>& b,
+                              bool compareTimestamps)
+    {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        auto itA = a.constBegin();
+        auto itB = b.constBegin();
+        while (itA != a.constEnd()) {
+            if (itA.key() != itB.key() || itA.value().value != itB.value().value) {
+                return false;
+            }
+            if (compareTimestamps) {
+                qint64 secA = 0;
+                qint64 secB = 0;
+                const bool hasA = itemTimestamp(itA.value(), secA);
+                const bool hasB = itemTimestamp(itB.value(), secB);
+                if (hasA != hasB || (hasA && secA != secB)) {
+                    return false;
+                }
+            }
+            ++itA;
+            ++itB;
+        }
+        return true;
+    }
 } // namespace
 
 // Shared cross-platform canonical content digest (kpwm-entry-digest-v1).
@@ -449,6 +659,90 @@ QByteArray Merger::entryContentDigest(const Entry* entry)
 quint64 Merger::entryContentSize(const Entry* entry)
 {
     return computeEntryCanonicalFingerprint(entry, /*computeDigest=*/false).size;
+}
+
+bool Merger::synchronizeMasterKeys(Database* localDb,
+                                   Database* remoteDb,
+                                   bool keysKnownDifferent,
+                                   bool& localKeyUpdated,
+                                   bool& remoteKeyUpdated,
+                                   QString* error)
+{
+    localKeyUpdated = false;
+    remoteKeyUpdated = false;
+
+    if (!localDb || !remoteDb) {
+        if (error) {
+            *error = tr("Missing database handle during key synchronization.");
+        }
+        return false;
+    }
+
+    const bool differs = keysKnownDifferent || !compositeKeysEqual(localDb->key(), remoteDb->key());
+    if (!differs) {
+        return true;
+    }
+
+    const QDateTime localDt = Clock::serialized(localDb->metadata()->databaseKeyChanged());
+    const QDateTime remoteDt = Clock::serialized(remoteDb->metadata()->databaseKeyChanged());
+    const bool localValid = localDt.isValid();
+    const bool remoteValid = remoteDt.isValid();
+    const qint64 localSec = localValid ? localDt.toUTC().toSecsSinceEpoch() : 0;
+    const qint64 remoteSec = remoteValid ? remoteDt.toUTC().toSecsSinceEpoch() : 0;
+
+    // Local strictly newer propagates local -> remote; remote newer or equal propagates remote -> local.
+    const bool localWins = localValid && (!remoteValid || localSec > remoteSec);
+    Database* sourceDb = localWins ? localDb : remoteDb;
+    Database* targetDb = localWins ? remoteDb : localDb;
+
+    if (!sourceDb->key()) {
+        if (error) {
+            *error = tr("Source database has no master key.");
+        }
+        return false;
+    }
+
+    const QSharedPointer<Kdf> oldKdf = targetDb->kdf() ? targetDb->kdf()->clone() : QSharedPointer<Kdf>();
+    const QUuid oldCipher = targetDb->cipher();
+    const quint32 oldFormatVersion = targetDb->formatVersion();
+    const QDateTime oldKeyChanged = targetDb->metadata()->databaseKeyChanged();
+
+    if (sourceDb->kdf()) {
+        targetDb->setKdf(sourceDb->kdf()->clone());
+    }
+    if (!sourceDb->cipher().isNull()) {
+        targetDb->setCipher(sourceDb->cipher());
+    }
+    if (!targetDb->setKey(sourceDb->key(),
+                          /*updateChangedTime=*/false,
+                          /*updateTransformSalt=*/true,
+                          /*transformKey=*/true)) {
+        if (error) {
+            *error = targetDb->keyError();
+        }
+        targetDb->setKdf(oldKdf);
+        if (!oldCipher.isNull()) {
+            targetDb->setCipher(oldCipher);
+        }
+        targetDb->setFormatVersion(oldFormatVersion);
+        if (oldKeyChanged.isValid()) {
+            targetDb->metadata()->setDatabaseKeyChanged(oldKeyChanged);
+        }
+        return false;
+    }
+
+    const QDateTime sourceKeyChanged = sourceDb->metadata()->databaseKeyChanged();
+    if (sourceKeyChanged.isValid()) {
+        targetDb->metadata()->setDatabaseKeyChanged(sourceKeyChanged.toUTC());
+    }
+    targetDb->markAsModified();
+
+    if (localWins) {
+        remoteKeyUpdated = true;
+    } else {
+        localKeyUpdated = true;
+    }
+    return true;
 }
 
 Merger::Change::Change(Type type, QString details)
@@ -1028,8 +1322,20 @@ Merger::resolveGroupConflict(const MergeContext& context, const Group* sourceChi
     const QDateTime timeExisting = targetChildGroup->timeInfo().lastModificationTime();
     const QDateTime timeOther = sourceChildGroup->timeInfo().lastModificationTime();
 
-    // only if the other group is newer, update the existing one. A saved database has no milliseconds.
-    if (compare(timeExisting, timeOther, CompareItemIgnoreMilliseconds) < 0) {
+    const int timeCmp = compare(timeExisting, timeOther, CompareItemIgnoreMilliseconds);
+    bool sourceWins = (timeCmp < 0);
+    if (timeCmp == 0) {
+        const QByteArray targetDigest = computeGroupCanonicalDigest(targetChildGroup);
+        const QByteArray sourceDigest = computeGroupCanonicalDigest(sourceChildGroup);
+        sourceWins = (compareBytesUnsigned(targetDigest, sourceDigest) < 0);
+    }
+
+    if (sourceWins) {
+        const bool oldUpdateTimeinfo = targetChildGroup->canUpdateTimeinfo();
+        if (!m_dryRun) {
+            targetChildGroup->setUpdateTimeinfo(false);
+        }
+
         QStringList modifications;
         auto updateIfNecessary = [&modifications, this](const auto& targetValue,
                                                         const auto& sourceValue,
@@ -1054,34 +1360,106 @@ Merger::resolveGroupConflict(const MergeContext& context, const Group* sourceChi
             sourceChildGroup->notes(),
             [&](auto&& newValue) { targetChildGroup->setNotes(newValue); },
             tr("Notes"));
-        if (sourceChildGroup->iconNumber() == 0) {
-            updateIfNecessary(
-                targetChildGroup->iconUuid(),
-                sourceChildGroup->iconUuid(),
-                [&](auto&& newValue) { targetChildGroup->setIcon(newValue); },
-                tr("Icon (UUID)"));
-        } else {
-            updateIfNecessary(
-                targetChildGroup->iconNumber(),
-                sourceChildGroup->iconNumber(),
-                [&](auto&& newValue) { targetChildGroup->setIcon(newValue); },
-                tr("Icon (Number)"));
+        if (!sourceChildGroup->iconUuid().isNull()) {
+            if (targetChildGroup->iconUuid() != sourceChildGroup->iconUuid() || targetChildGroup->iconNumber() != 0) {
+                modifications << tr("Icon (UUID)");
+                if (!m_dryRun) {
+                    targetChildGroup->setIcon(sourceChildGroup->iconUuid());
+                }
+            }
+        } else if (targetChildGroup->iconNumber() != sourceChildGroup->iconNumber()
+                   || !targetChildGroup->iconUuid().isNull()) {
+            modifications << tr("Icon (Number)");
+            if (!m_dryRun) {
+                targetChildGroup->setIcon(sourceChildGroup->iconNumber());
+            }
         }
         updateIfNecessary(
-            targetChildGroup->timeInfo().expiryTime(),
-            sourceChildGroup->timeInfo().expiryTime(),
-            [&](auto&& newValue) { targetChildGroup->setExpiryTime(newValue); },
-            tr("Expiry time"));
+            targetChildGroup->timeInfo().expires(),
+            sourceChildGroup->timeInfo().expires(),
+            [&](auto&& newValue) { targetChildGroup->setExpires(newValue); },
+            tr("Expires"));
+        if (compare(targetChildGroup->timeInfo().expiryTime(),
+                    sourceChildGroup->timeInfo().expiryTime(),
+                    CompareItemIgnoreMilliseconds)
+            != 0) {
+            modifications << tr("Expiry time");
+            if (!m_dryRun) {
+                targetChildGroup->setExpiryTime(sourceChildGroup->timeInfo().expiryTime().toUTC());
+            }
+        }
         updateIfNecessary(
-            timeExisting,
-            timeOther,
-            [&](auto&& newValue) {
+            targetChildGroup->defaultAutoTypeSequence(),
+            sourceChildGroup->defaultAutoTypeSequence(),
+            [&](auto&& newValue) { targetChildGroup->setDefaultAutoTypeSequence(newValue); },
+            tr("Default Auto-Type sequence"));
+        updateIfNecessary(
+            targetChildGroup->autoTypeEnabled(),
+            sourceChildGroup->autoTypeEnabled(),
+            [&](auto&& newValue) { targetChildGroup->setAutoTypeEnabled(newValue); },
+            tr("Auto-Type enabled"));
+        updateIfNecessary(
+            targetChildGroup->searchingEnabled(),
+            sourceChildGroup->searchingEnabled(),
+            [&](auto&& newValue) { targetChildGroup->setSearchingEnabled(newValue); },
+            tr("Searching enabled"));
+        updateIfNecessary(
+            targetChildGroup->tags(),
+            sourceChildGroup->tags(),
+            [&](auto&& newValue) { targetChildGroup->setTags(newValue); },
+            tr("Tags"));
+
+        // Mirror non-volatile group custom data from the winning group (matching Android PwGroup.AssignProperties).
+        if (auto* targetCd = targetChildGroup->customData()) {
+            const auto* sourceCd = sourceChildGroup->customData();
+            bool customDataChanged = false;
+            const QList<QString> targetKeys = targetCd->keys();
+            for (const QString& key : targetKeys) {
+                if (CustomData::isVolatileKey(key)) {
+                    continue;
+                }
+                if (!sourceCd || !sourceCd->contains(key)) {
+                    customDataChanged = true;
+                    if (!m_dryRun) {
+                        targetCd->removeSilent(key);
+                    }
+                }
+            }
+            if (sourceCd) {
+                const QList<QString> sourceKeys = sourceCd->keys();
+                for (const QString& key : sourceKeys) {
+                    if (CustomData::isVolatileKey(key)) {
+                        continue;
+                    }
+                    const QString sourceVal = sourceCd->value(key);
+                    if (!targetCd->contains(key) || targetCd->value(key) != sourceVal) {
+                        customDataChanged = true;
+                        if (!m_dryRun) {
+                            targetCd->setLoadedItem(key, {sourceVal, QDateTime()});
+                        }
+                    }
+                }
+            }
+            if (customDataChanged) {
+                modifications << tr("Custom data");
+            }
+        }
+
+        if (timeCmp != 0) {
+            modifications << tr("Modification time");
+            if (!m_dryRun) {
                 TimeInfo timeInfo = targetChildGroup->timeInfo();
-                timeInfo.setLastModificationTime(newValue);
+                timeInfo.setLastModificationTime(timeOther.toUTC());
                 targetChildGroup->setTimeInfo(timeInfo);
-            },
-            tr("Modification time"));
-        changes << Change(Change::Type::Modified, *sourceChildGroup, modifications.join(", "));
+            }
+        }
+
+        if (!m_dryRun) {
+            targetChildGroup->setUpdateTimeinfo(oldUpdateTimeinfo);
+        }
+        if (!modifications.isEmpty()) {
+            changes << Change(Change::Type::Modified, *sourceChildGroup, modifications.join(", "));
+        }
     }
     return changes;
 }
@@ -1601,27 +1979,37 @@ Merger::ChangeList Merger::mergeDeletions(const MergeContext& context)
     QList<Group*> groups;
     QList<QUuid> remainingUuids;
 
-    for (const auto& object : (targetDeletions + sourceDeletions)) {
+    auto processDeletion = [&](const DeletedObject& object, bool fromSource) {
+        if (fromSource && m_skipCustomData && context.m_targetDb->metadata()
+            && context.m_targetDb->metadata()->hasCustomIcon(object.uuid)) {
+            return;
+        }
         auto it = mergedDeletions.find(object.uuid);
         if (it == mergedDeletions.end()) {
             mergedDeletions.insert(object.uuid, object);
             auto* entry = context.m_targetRootGroup->findEntryByUuid(object.uuid);
             if (entry) {
                 entries << entry;
-                continue;
+                return;
             }
             auto* group = context.m_targetRootGroup->findGroupByUuid(object.uuid);
             if (group) {
                 groups << group;
-                continue;
+                return;
             }
             remainingUuids << object.uuid;
-            continue;
+            return;
         }
         // Keep the latest deletion timestamp (matching KeePass 2.x / KeePassLib PwDatabase.MergeInDeletionInfo)
         if (compare(object.deletionTime, it->deletionTime, CompareItemIgnoreMilliseconds) > 0) {
             it.value() = object;
         }
+    };
+    for (const auto& object : targetDeletions) {
+        processDeletion(object, false);
+    }
+    for (const auto& object : sourceDeletions) {
+        processDeletion(object, true);
     }
 
     QMap<QUuid, DeletedObject> finalDeletionsMap;
@@ -1656,8 +2044,9 @@ Merger::ChangeList Merger::mergeDeletions(const MergeContext& context)
             continue;
         }
         const auto& object = mergedDeletions[group->uuid()];
-        if (compare(group->timeInfo().lastModificationTime(), object.deletionTime, CompareItemIgnoreMilliseconds) > 0) {
-            // keep deleted group since it was changed after deletion date
+        if (compare(group->timeInfo().lastModificationTime(), object.deletionTime, CompareItemIgnoreMilliseconds)
+            >= 0) {
+            // keep deleted group since it was changed at or after deletion date
             continue;
         }
         if (!group->entriesRecursive(false).isEmpty() || !group->groupsRecursive(false).isEmpty()) {
@@ -1702,26 +2091,189 @@ Merger::ChangeList Merger::mergeDeletions(const MergeContext& context)
 
 Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
 {
-    // TODO HNH: missing handling of recycle bin, names, templates for groups and entries,
-    //           public data (entries of newer dict override keys of older dict - ignoring
-    //           their own age - it is enough if one entry of the whole dict is newer) => possible lost update
     ChangeList changes;
     auto* sourceMetadata = context.m_sourceDb->metadata();
     auto* targetMetadata = context.m_targetDb->metadata();
 
-    for (const auto& iconUuid : sourceMetadata->customIconsOrder()) {
-        if (!targetMetadata->hasCustomIcon(iconUuid)) {
+    const Group::MergeMode mergeMode =
+        (m_mode == Group::Default && context.m_targetGroup) ? context.m_targetGroup->mergeMode() : m_mode;
+    const bool applyDeletions = (mergeMode == Group::Synchronize);
+
+    // Collect merged DeletedObjects tombstones by UUID -> latest deletionTime (needed for dry-run accuracy
+    // as well as live icon deletion/resurrection checks).
+    QMap<QUuid, DeletedObject> mergedIconDeletions;
+    auto collectIconDeletions = [&mergedIconDeletions](const QList<DeletedObject>& list) {
+        for (const auto& obj : list) {
+            const QDateTime dt = Clock::serialized(obj.deletionTime);
+            if (!dt.isValid()) {
+                continue;
+            }
+            auto it = mergedIconDeletions.find(obj.uuid);
+            if (it == mergedIconDeletions.end() || compare(dt, it->deletionTime, CompareItemIgnoreMilliseconds) > 0) {
+                mergedIconDeletions.insert(obj.uuid, obj);
+            }
+        }
+    };
+    collectIconDeletions(context.m_targetDb->deletedObjects());
+    if (applyDeletions) {
+        collectIconDeletions(context.m_sourceDb->deletedObjects());
+    }
+
+    // Some merges (e.g., database import or KeeShare) should not modify existing target icons,
+    // database settings, or database custom data, while still adding missing non-tombstoned icons.
+    if (m_skipCustomData) {
+        for (const auto& iconUuid : sourceMetadata->customIconsOrder()) {
+            if (targetMetadata->hasCustomIcon(iconUuid)) {
+                continue;
+            }
+            if (applyDeletions) {
+                const auto delIt = mergedIconDeletions.constFind(iconUuid);
+                if (delIt != mergedIconDeletions.constEnd()) {
+                    qint64 iconSec = 0;
+                    const bool hasIconTime = iconTimestamp(sourceMetadata->customIcon(iconUuid), iconSec);
+                    const qint64 delSec = Clock::serialized(delIt->deletionTime).toUTC().toSecsSinceEpoch();
+                    if (!hasIconTime || iconSec <= delSec) {
+                        continue;
+                    }
+                }
+            }
             changes << Change(Change::Type::Metadata,
                               tr("Adding new icon %1").arg(QString::fromLatin1(iconUuid.toRfc4122().toHex())));
             if (!m_dryRun) {
                 targetMetadata->addCustomIcon(iconUuid, sourceMetadata->customIcon(iconUuid));
             }
         }
+        return changes;
     }
 
-    // Some merges shouldn't modify the database custom data
-    if (m_skipCustomData) {
-        return changes;
+    // Symmetric Custom Icon merge honoring DeletedObjects tombstones in Synchronize mode.
+    QList<QUuid> allIconUuids = targetMetadata->customIconsOrder();
+    QSet<QUuid> seenIconUuids(allIconUuids.cbegin(), allIconUuids.cend());
+    for (const auto& iconUuid : sourceMetadata->customIconsOrder()) {
+        if (!seenIconUuids.contains(iconUuid)) {
+            seenIconUuids.insert(iconUuid);
+            allIconUuids.append(iconUuid);
+        }
+    }
+
+    QSet<QUuid> obsoleteIconTombstones;
+    for (const auto& iconUuid : asConst(allIconUuids)) {
+        const bool inTarget = targetMetadata->hasCustomIcon(iconUuid);
+        const bool inSource = sourceMetadata->hasCustomIcon(iconUuid);
+
+        Metadata::CustomIconData winIcon;
+        bool winHasTime = false;
+        qint64 winSec = 0;
+
+        if (inTarget && !inSource) {
+            winIcon = targetMetadata->customIcon(iconUuid);
+            winHasTime = iconTimestamp(winIcon, winSec);
+        } else if (!inTarget && inSource) {
+            winIcon = sourceMetadata->customIcon(iconUuid);
+            winHasTime = iconTimestamp(winIcon, winSec);
+        } else if (inTarget && inSource) {
+            const auto tIcon = targetMetadata->customIcon(iconUuid);
+            const auto sIcon = sourceMetadata->customIcon(iconUuid);
+            qint64 tSec = 0;
+            qint64 sSec = 0;
+            const bool tHasTime = iconTimestamp(tIcon, tSec);
+            const bool sHasTime = iconTimestamp(sIcon, sSec);
+
+            if (tIcon.data == sIcon.data && tIcon.name == sIcon.name) {
+                winIcon = tIcon;
+                if (tHasTime && sHasTime) {
+                    winHasTime = true;
+                    winSec = qMax(tSec, sSec);
+                    if (sSec > tSec) {
+                        winIcon.lastModified = QDateTime::fromSecsSinceEpoch(winSec, Qt::UTC);
+                    }
+                } else if (tHasTime) {
+                    winHasTime = true;
+                    winSec = tSec;
+                } else if (sHasTime) {
+                    winHasTime = true;
+                    winSec = sSec;
+                    winIcon.lastModified = QDateTime::fromSecsSinceEpoch(winSec, Qt::UTC);
+                }
+            } else {
+                bool sourceWins = false;
+                if (tHasTime != sHasTime) {
+                    sourceWins = sHasTime;
+                } else if (tHasTime && tSec != sSec) {
+                    sourceWins = (sSec > tSec);
+                } else {
+                    const QByteArray tDigest = computeIconCanonicalDigest(iconUuid, tIcon);
+                    const QByteArray sDigest = computeIconCanonicalDigest(iconUuid, sIcon);
+                    sourceWins = (compareBytesUnsigned(tDigest, sDigest) < 0);
+                }
+                winIcon = sourceWins ? sIcon : tIcon;
+                winHasTime = sourceWins ? sHasTime : tHasTime;
+                winSec = sourceWins ? sSec : tSec;
+            }
+        } else {
+            continue;
+        }
+
+        if (applyDeletions) {
+            const auto delIt = mergedIconDeletions.constFind(iconUuid);
+            if (delIt != mergedIconDeletions.constEnd()) {
+                const qint64 delSec = Clock::serialized(delIt->deletionTime).toUTC().toSecsSinceEpoch();
+                if (!winHasTime || winSec <= delSec) {
+                    if (inTarget) {
+                        changes << Change(
+                            Change::Type::Metadata,
+                            tr("Removed custom icon %1").arg(QString::fromLatin1(iconUuid.toRfc4122().toHex())));
+                        if (!m_dryRun) {
+                            targetMetadata->removeCustomIconSilent(iconUuid);
+                        }
+                    }
+                    continue;
+                }
+                obsoleteIconTombstones.insert(iconUuid);
+            }
+        }
+
+        if (!inTarget) {
+            changes << Change(Change::Type::Metadata,
+                              tr("Adding new icon %1").arg(QString::fromLatin1(iconUuid.toRfc4122().toHex())));
+            if (!m_dryRun) {
+                targetMetadata->addCustomIcon(iconUuid, winIcon);
+            }
+        } else {
+            const auto tIcon = targetMetadata->customIcon(iconUuid);
+            qint64 tSec = 0;
+            const bool tHasTime = iconTimestamp(tIcon, tSec);
+            const bool changed = (tIcon.data != winIcon.data || tIcon.name != winIcon.name || tHasTime != winHasTime
+                                  || (tHasTime && tSec != winSec));
+            if (changed) {
+                changes << Change(Change::Type::Metadata,
+                                  tr("Updated custom icon %1").arg(QString::fromLatin1(iconUuid.toRfc4122().toHex())));
+                if (!m_dryRun) {
+                    targetMetadata->removeCustomIconSilent(iconUuid);
+                    targetMetadata->addCustomIcon(iconUuid, winIcon);
+                }
+            }
+        }
+    }
+
+    if (applyDeletions && !obsoleteIconTombstones.isEmpty()) {
+        const auto currentDeletions = context.m_targetDb->deletedObjects();
+        QList<DeletedObject> filteredDeletions;
+        filteredDeletions.reserve(currentDeletions.size());
+        bool removedAny = false;
+        for (const auto& obj : currentDeletions) {
+            if (obsoleteIconTombstones.contains(obj.uuid)) {
+                removedAny = true;
+                continue;
+            }
+            filteredDeletions.append(obj);
+        }
+        if (removedAny) {
+            changes << Change(Change::Type::Metadata, tr("Removed obsolete icon deletion"));
+            if (!m_dryRun) {
+                context.m_targetDb->setDeletedObjects(filteredDeletions);
+            }
+        }
     }
 
     // Persist symmetrically resolved effective history limits (more generous wins, -1 unlimited beats finite)
@@ -1742,40 +2294,11 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
         }
     }
 
-    // Merge Recycle Bin metadata symmetrically on full-database merges (latest recycleBinChanged wins,
-    // ignoring milliseconds, with deterministic RFC-4122 UUID and enabled tie-breaks so both merge
-    // directions converge). Groups and deletions have already been merged by mergeGroup() and
-    // mergeDeletions(), so a newly cloned Recycle Bin group is already present in targetRootGroup.
+    // Merge Recycle Bin, entry templates group, vault strings, and settings symmetrically on full-database merges.
     if (context.m_targetRootGroup && context.m_sourceGroup == context.m_sourceRootGroup
         && context.m_targetGroup == context.m_targetRootGroup) {
-        const Group* sourceBin = sourceMetadata->recycleBin();
-        const Group* targetBin = targetMetadata->recycleBin();
-        const QUuid sourceBinUuid = (sourceBin && sourceBin != context.m_sourceRootGroup) ? sourceBin->uuid() : QUuid();
-        const QUuid targetBinUuid = targetBin ? targetBin->uuid() : QUuid();
-        const bool sourceEnabled = sourceMetadata->recycleBinEnabled();
-        const bool targetEnabled = targetMetadata->recycleBinEnabled();
-        const QDateTime sourceChanged = sourceMetadata->recycleBinChanged();
-        const QDateTime targetChanged = targetMetadata->recycleBinChanged();
-
-        int binCmp = compare(targetChanged, sourceChanged, CompareItemIgnoreMilliseconds);
-        if (binCmp == 0) {
-            binCmp = compareBytesUnsigned(targetBinUuid.toRfc4122(), sourceBinUuid.toRfc4122());
-        }
-        if (binCmp == 0 && targetEnabled != sourceEnabled) {
-            binCmp = targetEnabled ? 1 : -1;
-        }
-
-        const bool adoptSource = (binCmp < 0);
-        const bool desiredEnabled = adoptSource ? sourceEnabled : targetEnabled;
-        QDateTime desiredChanged = (adoptSource ? sourceChanged : targetChanged).toUTC();
-        const QDateTime altChanged = (adoptSource ? targetChanged : sourceChanged).toUTC();
-        const QUuid prefBinUuid = adoptSource ? sourceBinUuid : targetBinUuid;
-        const QUuid altBinUuid = adoptSource ? targetBinUuid : sourceBinUuid;
-
-        const Group::MergeMode mergeMode =
-            (m_mode == Group::Default && context.m_targetGroup) ? context.m_targetGroup->mergeMode() : m_mode;
         auto isTombstonedEmptyGroup = [&](const Group* group) {
-            if (!group || mergeMode != Group::Synchronize || !group->entriesRecursive(false).isEmpty()
+            if (!group || !applyDeletions || !group->entriesRecursive(false).isEmpty()
                 || !group->groupsRecursive(false).isEmpty()) {
                 return false;
             }
@@ -1795,7 +2318,7 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
                    || checkDeletedList(context.m_sourceDb->deletedObjects());
         };
 
-        auto resolveBinCandidate = [&](const QUuid& candidateUuid, Group*& outGroup, QUuid& outUuid) {
+        auto resolveGroupCandidate = [&](const QUuid& candidateUuid, Group*& outGroup, QUuid& outUuid) {
             outGroup = nullptr;
             outUuid = QUuid();
             if (candidateUuid.isNull()) {
@@ -1820,85 +2343,346 @@ Merger::ChangeList Merger::mergeMetadata(const MergeContext& context)
             }
         };
 
-        Group* desiredBin = nullptr;
-        QUuid desiredBinUuid;
-        resolveBinCandidate(prefBinUuid, desiredBin, desiredBinUuid);
-        // When Recycle Bin remains enabled and the preferred side has no live Recycle Bin (e.g. a
-        // freshly created DB initialized with recycleBin == nullptr and a newer timestamp, or a
-        // deleted bin), preserve the alternate side's live Recycle Bin so recycled entries stay recycled.
-        // When falling back from an unset (null) bin, keep the live bin's own recycleBinChanged timestamp
-        // so an empty DB does not spuriously bump and re-upload an existing vault's metadata.
-        if (desiredBinUuid.isNull() && desiredEnabled && !altBinUuid.isNull()) {
-            resolveBinCandidate(altBinUuid, desiredBin, desiredBinUuid);
-            if (!desiredBinUuid.isNull() && prefBinUuid.isNull()) {
-                desiredChanged = altChanged;
+        // Recycle Bin
+        {
+            const Group* sourceBin = sourceMetadata->recycleBin();
+            const Group* targetBin = targetMetadata->recycleBin();
+            const QUuid sourceBinUuid =
+                (sourceBin && sourceBin != context.m_sourceRootGroup) ? sourceBin->uuid() : QUuid();
+            const QUuid targetBinUuid = targetBin ? targetBin->uuid() : QUuid();
+            const bool sourceEnabled = sourceMetadata->recycleBinEnabled();
+            const bool targetEnabled = targetMetadata->recycleBinEnabled();
+            const QDateTime sourceChanged = sourceMetadata->recycleBinChanged();
+            const QDateTime targetChanged = targetMetadata->recycleBinChanged();
+
+            int binCmp = compare(targetChanged, sourceChanged, CompareItemIgnoreMilliseconds);
+            if (binCmp == 0) {
+                binCmp = compareBytesUnsigned(targetBinUuid.toRfc4122(), sourceBinUuid.toRfc4122());
+            }
+            if (binCmp == 0 && targetEnabled != sourceEnabled) {
+                binCmp = targetEnabled ? 1 : -1;
+            }
+
+            const bool adoptSource = (binCmp < 0);
+            const bool desiredEnabled = adoptSource ? sourceEnabled : targetEnabled;
+            QDateTime desiredChanged = (adoptSource ? sourceChanged : targetChanged).toUTC();
+            const QDateTime altChanged = (adoptSource ? targetChanged : sourceChanged).toUTC();
+            const QUuid prefBinUuid = adoptSource ? sourceBinUuid : targetBinUuid;
+            const QUuid altBinUuid = adoptSource ? targetBinUuid : sourceBinUuid;
+
+            Group* desiredBin = nullptr;
+            QUuid desiredBinUuid;
+            resolveGroupCandidate(prefBinUuid, desiredBin, desiredBinUuid);
+            // When Recycle Bin remains enabled and the preferred side has no live Recycle Bin (e.g. a
+            // freshly created DB initialized with recycleBin == nullptr and a newer timestamp, or a
+            // deleted bin), preserve the alternate side's live Recycle Bin so recycled entries stay recycled.
+            // When falling back from an unset (null) bin, keep the live bin's own recycleBinChanged timestamp
+            // so an empty DB does not spuriously bump and re-upload an existing vault's metadata.
+            if (desiredBinUuid.isNull() && desiredEnabled && !altBinUuid.isNull()) {
+                resolveGroupCandidate(altBinUuid, desiredBin, desiredBinUuid);
+                if (!desiredBinUuid.isNull() && prefBinUuid.isNull()) {
+                    desiredChanged = altChanged;
+                }
+            }
+
+            const bool enabledChanged = (targetEnabled != desiredEnabled);
+            const bool binGroupChanged = (targetBinUuid != desiredBinUuid);
+            const bool timestampChanged =
+                desiredChanged.isValid() && compare(targetChanged, desiredChanged, CompareItemIgnoreMilliseconds) != 0;
+
+            if (enabledChanged || binGroupChanged
+                || ((!desiredBinUuid.isNull() || !desiredEnabled) && timestampChanged)) {
+                changes << Change(Change::Type::Metadata, tr("Updated recycle bin"));
+                if (!m_dryRun) {
+                    if (enabledChanged) {
+                        targetMetadata->setRecycleBinEnabled(desiredEnabled);
+                    }
+                    if (binGroupChanged) {
+                        if (!desiredChanged.isValid()) {
+                            targetMetadata->setUpdateDatetime(false);
+                        }
+                        targetMetadata->setRecycleBin(desiredBin);
+                        if (!desiredChanged.isValid()) {
+                            targetMetadata->setUpdateDatetime(true);
+                        }
+                    }
+                    // Set recycleBinChanged after setRecycleBin(), which otherwise stamps current wall-clock time.
+                    if (desiredChanged.isValid()) {
+                        targetMetadata->setRecycleBinChanged(desiredChanged);
+                    }
+                }
             }
         }
 
-        const bool enabledChanged = (targetEnabled != desiredEnabled);
-        const bool binGroupChanged = (targetBinUuid != desiredBinUuid);
-        const bool timestampChanged =
-            desiredChanged.isValid() && compare(targetChanged, desiredChanged, CompareItemIgnoreMilliseconds) != 0;
+        // Entry Templates Group
+        {
+            const Group* sourceTemplates = sourceMetadata->entryTemplatesGroup();
+            const Group* targetTemplates = targetMetadata->entryTemplatesGroup();
+            const QUuid sourceUuid =
+                (sourceTemplates && sourceTemplates != context.m_sourceRootGroup) ? sourceTemplates->uuid() : QUuid();
+            const QUuid targetUuid = targetTemplates ? targetTemplates->uuid() : QUuid();
+            const QDateTime sourceChanged = sourceMetadata->entryTemplatesGroupChanged();
+            const QDateTime targetChanged = targetMetadata->entryTemplatesGroupChanged();
 
-        if (enabledChanged || binGroupChanged || ((!desiredBinUuid.isNull() || !desiredEnabled) && timestampChanged)) {
-            changes << Change(Change::Type::Metadata, tr("Updated recycle bin"));
-            if (!m_dryRun) {
-                if (enabledChanged) {
-                    targetMetadata->setRecycleBinEnabled(desiredEnabled);
+            const QDateTime sSer = Clock::serialized(sourceChanged);
+            const QDateTime tSer = Clock::serialized(targetChanged);
+            int cmp = 0;
+            if (tSer.isValid() != sSer.isValid()) {
+                cmp = tSer.isValid() ? 1 : -1;
+            } else if (tSer.isValid()) {
+                cmp = compare(tSer, sSer, CompareItemIgnoreMilliseconds);
+            }
+            if (cmp == 0) {
+                cmp = compareBytesUnsigned(targetUuid.toRfc4122(), sourceUuid.toRfc4122());
+            }
+
+            const bool adoptSource = (cmp < 0);
+            const QUuid prefUuid = adoptSource ? sourceUuid : targetUuid;
+            const QUuid altUuid = adoptSource ? targetUuid : sourceUuid;
+            QDateTime desiredChanged = (adoptSource ? sourceChanged : targetChanged).toUTC();
+            const QDateTime altChanged = (adoptSource ? targetChanged : sourceChanged).toUTC();
+
+            Group* desiredGroup = nullptr;
+            QUuid desiredUuid;
+            resolveGroupCandidate(prefUuid, desiredGroup, desiredUuid);
+            if (desiredUuid.isNull() && !altUuid.isNull()) {
+                resolveGroupCandidate(altUuid, desiredGroup, desiredUuid);
+                if (!desiredUuid.isNull() && prefUuid.isNull()) {
+                    desiredChanged = altChanged;
                 }
-                if (binGroupChanged) {
-                    if (!desiredChanged.isValid()) {
-                        targetMetadata->setUpdateDatetime(false);
+            }
+
+            const bool groupChanged = (targetUuid != desiredUuid);
+            const bool tsChanged =
+                desiredChanged.isValid() && compare(targetChanged, desiredChanged, CompareItemIgnoreMilliseconds) != 0;
+            if (groupChanged || (!desiredUuid.isNull() && tsChanged)) {
+                changes << Change(Change::Type::Metadata, tr("Updated entry templates group"));
+                if (!m_dryRun) {
+                    targetMetadata->setUpdateDatetime(false);
+                    targetMetadata->setEntryTemplatesGroup(desiredGroup);
+                    if (desiredChanged.isValid()) {
+                        targetMetadata->setEntryTemplatesGroupChanged(desiredChanged);
                     }
-                    targetMetadata->setRecycleBin(desiredBin);
-                    if (!desiredChanged.isValid()) {
-                        targetMetadata->setUpdateDatetime(true);
-                    }
+                    targetMetadata->setUpdateDatetime(true);
                 }
-                // Set recycleBinChanged after setRecycleBin(), which otherwise stamps current wall-clock time.
-                if (desiredChanged.isValid()) {
-                    targetMetadata->setRecycleBinChanged(desiredChanged);
+            }
+        }
+
+        // Vault string metadata fields (name, description, defaultUserName)
+        auto mergeMetadataString = [&](const QString& targetVal,
+                                       const QDateTime& targetChanged,
+                                       const QString& sourceVal,
+                                       const QDateTime& sourceChanged,
+                                       auto&& setValue,
+                                       auto&& setChanged,
+                                       const QString& label) {
+            const QDateTime tSer = Clock::serialized(targetChanged);
+            const QDateTime sSer = Clock::serialized(sourceChanged);
+            int cmp = 0;
+            if (tSer.isValid() != sSer.isValid()) {
+                cmp = tSer.isValid() ? 1 : -1;
+            } else if (tSer.isValid()) {
+                cmp = compare(tSer, sSer, CompareItemIgnoreMilliseconds);
+            }
+            if (cmp == 0 && targetVal != sourceVal) {
+                cmp = compareBytesUnsigned(sha256Utf8(targetVal), sha256Utf8(sourceVal));
+            }
+            if (cmp < 0 && targetVal != sourceVal) {
+                changes << Change(Change::Type::Metadata, label);
+                if (!m_dryRun) {
+                    targetMetadata->setUpdateDatetime(false);
+                    setValue(sourceVal);
+                    if (sSer.isValid()) {
+                        setChanged(sourceChanged.toUTC());
+                    }
+                    targetMetadata->setUpdateDatetime(true);
+                }
+            }
+        };
+
+        mergeMetadataString(
+            targetMetadata->name(),
+            targetMetadata->nameChanged(),
+            sourceMetadata->name(),
+            sourceMetadata->nameChanged(),
+            [&](const QString& v) { targetMetadata->setName(v); },
+            [&](const QDateTime& dt) { targetMetadata->setNameChanged(dt); },
+            tr("Updated database name"));
+        mergeMetadataString(
+            targetMetadata->description(),
+            targetMetadata->descriptionChanged(),
+            sourceMetadata->description(),
+            sourceMetadata->descriptionChanged(),
+            [&](const QString& v) { targetMetadata->setDescription(v); },
+            [&](const QDateTime& dt) { targetMetadata->setDescriptionChanged(dt); },
+            tr("Updated database description"));
+        mergeMetadataString(
+            targetMetadata->defaultUserName(),
+            targetMetadata->defaultUserNameChanged(),
+            sourceMetadata->defaultUserName(),
+            sourceMetadata->defaultUserNameChanged(),
+            [&](const QString& v) { targetMetadata->setDefaultUserName(v); },
+            [&](const QDateTime& dt) { targetMetadata->setDefaultUserNameChanged(dt); },
+            tr("Updated default user name"));
+
+        // SettingsChanged-gated color + MemoryProtection flags
+        {
+            const QDateTime tSer = Clock::serialized(targetMetadata->settingsChanged());
+            const QDateTime sSer = Clock::serialized(sourceMetadata->settingsChanged());
+            const bool settingsDiffer = (targetMetadata->color() != sourceMetadata->color()
+                                         || targetMetadata->protectTitle() != sourceMetadata->protectTitle()
+                                         || targetMetadata->protectUsername() != sourceMetadata->protectUsername()
+                                         || targetMetadata->protectPassword() != sourceMetadata->protectPassword()
+                                         || targetMetadata->protectUrl() != sourceMetadata->protectUrl()
+                                         || targetMetadata->protectNotes() != sourceMetadata->protectNotes());
+            int cmp = 0;
+            if (tSer.isValid() != sSer.isValid()) {
+                cmp = tSer.isValid() ? 1 : -1;
+            } else if (tSer.isValid()) {
+                cmp = compare(tSer, sSer, CompareItemIgnoreMilliseconds);
+            }
+            if (cmp == 0 && settingsDiffer) {
+                cmp = compareBytesUnsigned(computeMetadataSettingsDigest(targetMetadata),
+                                           computeMetadataSettingsDigest(sourceMetadata));
+            }
+            if (cmp < 0 && settingsDiffer) {
+                changes << Change(Change::Type::Metadata, tr("Updated database settings"));
+                if (!m_dryRun) {
+                    targetMetadata->setUpdateDatetime(false);
+                    targetMetadata->setColor(sourceMetadata->color());
+                    targetMetadata->setProtectTitle(sourceMetadata->protectTitle());
+                    targetMetadata->setProtectUsername(sourceMetadata->protectUsername());
+                    targetMetadata->setProtectPassword(sourceMetadata->protectPassword());
+                    targetMetadata->setProtectUrl(sourceMetadata->protectUrl());
+                    targetMetadata->setProtectNotes(sourceMetadata->protectNotes());
+                    if (sSer.isValid()) {
+                        targetMetadata->setSettingsChanged(sourceMetadata->settingsChanged().toUTC());
+                    }
+                    targetMetadata->setUpdateDatetime(true);
                 }
             }
         }
     }
 
-    // Merge Custom Data if source is newer
-    const auto targetCustomDataModificationTime = targetMetadata->customData()->lastModified();
-    const auto sourceCustomDataModificationTime = sourceMetadata->customData()->lastModified();
-    if (!targetMetadata->customData()->contains(CustomData::LastModified)
-        || (targetCustomDataModificationTime.isValid() && sourceCustomDataModificationTime.isValid()
-            && targetCustomDataModificationTime < sourceCustomDataModificationTime)) {
-        const auto sourceCustomDataKeys = sourceMetadata->customData()->keys();
-        const auto targetCustomDataKeys = targetMetadata->customData()->keys();
+    // Per-key Last-Write-Wins CustomData merge with explicit KEEPASSWM_DELETED_CUSTOM_DATA tombstones.
+    auto* targetCd = targetMetadata->customData();
+    const auto* sourceCd = sourceMetadata->customData();
+    const QMap<QString, qint64> delTarget =
+        CustomData::parseDeletedCustomData(targetCd->value(CustomData::DeletedCustomData));
+    const QMap<QString, qint64> delSource =
+        CustomData::parseDeletedCustomData(sourceCd->value(CustomData::DeletedCustomData));
 
-        // Check missing keys from source. Remove those from target
-        for (const auto& key : targetCustomDataKeys) {
-            // Do not remove protected or auto-generated custom data
-            if (!sourceMetadata->customData()->contains(key) && !sourceMetadata->customData()->isProtected(key)
-                && !targetMetadata->customData()->isAutoGenerated(key)) {
-                auto value = targetMetadata->customData()->value(key);
-                changes << Change(Change::Type::Metadata, tr("Removed custom data %1 [%2]").arg(key, value));
-                if (!m_dryRun) {
-                    targetMetadata->customData()->remove(key);
+    QMap<QString, qint64> mergedDel = delTarget;
+    if (applyDeletions) {
+        for (auto it = delSource.constBegin(); it != delSource.constEnd(); ++it) {
+            if (CustomData::isVolatileKey(it.key())) {
+                continue;
+            }
+            auto cur = mergedDel.find(it.key());
+            if (cur == mergedDel.end() || it.value() > cur.value()) {
+                mergedDel.insert(it.key(), it.value());
+            }
+        }
+    }
+
+    QMap<QString, CustomData::CustomDataItem> targetLive;
+    QSet<QString> allKeys;
+    for (const QString& key : targetCd->keys()) {
+        if (CustomData::isVolatileKey(key)) {
+            continue;
+        }
+        targetLive.insert(key, targetCd->item(key));
+        allKeys.insert(key);
+    }
+    for (const QString& key : sourceCd->keys()) {
+        if (CustomData::isVolatileKey(key)) {
+            continue;
+        }
+        allKeys.insert(key);
+    }
+
+    QMap<QString, CustomData::CustomDataItem> mergedLive;
+    for (const QString& key : asConst(allKeys)) {
+        const bool inTarget = targetLive.contains(key);
+        const bool inSource = sourceCd->contains(key);
+
+        QString winVal;
+        bool winHasTime = false;
+        qint64 winSec = 0;
+
+        if (inTarget && !inSource) {
+            const auto& tItem = targetLive.value(key);
+            winVal = tItem.value;
+            winHasTime = itemTimestamp(tItem, winSec);
+        } else if (!inTarget && inSource) {
+            const auto& sItem = sourceCd->item(key);
+            winVal = sItem.value;
+            winHasTime = itemTimestamp(sItem, winSec);
+        } else {
+            const auto& tItem = targetLive.value(key);
+            const auto& sItem = sourceCd->item(key);
+            qint64 tSec = 0;
+            qint64 sSec = 0;
+            const bool tHasTime = itemTimestamp(tItem, tSec);
+            const bool sHasTime = itemTimestamp(sItem, sSec);
+
+            if (tItem.value == sItem.value) {
+                winVal = tItem.value;
+                if (tHasTime && sHasTime) {
+                    winHasTime = true;
+                    winSec = qMax(tSec, sSec);
+                } else if (tHasTime) {
+                    winHasTime = true;
+                    winSec = tSec;
+                } else if (sHasTime) {
+                    winHasTime = true;
+                    winSec = sSec;
                 }
+            } else {
+                bool sourceWins = false;
+                if (tHasTime != sHasTime) {
+                    sourceWins = sHasTime;
+                } else if (tHasTime && tSec != sSec) {
+                    sourceWins = (sSec > tSec);
+                } else {
+                    sourceWins = (compareBytesUnsigned(sha256Utf8(tItem.value), sha256Utf8(sItem.value)) < 0);
+                }
+                winVal = sourceWins ? sItem.value : tItem.value;
+                winHasTime = sourceWins ? sHasTime : tHasTime;
+                winSec = sourceWins ? sSec : tSec;
             }
         }
 
-        // Transfer new/existing keys
-        for (const auto& key : sourceCustomDataKeys) {
-            // Don't merge auto-generated keys
-            if (sourceMetadata->customData()->isAutoGenerated(key)) {
+        if (applyDeletions && mergedDel.contains(key)) {
+            const qint64 delSec = mergedDel.value(key);
+            if (!winHasTime || winSec < delSec) {
                 continue;
             }
+            mergedDel.remove(key);
+        }
 
-            auto sourceValue = sourceMetadata->customData()->value(key);
-            auto targetValue = targetMetadata->customData()->value(key);
-            // Merge only if the values are not the same.
-            if (sourceValue != targetValue) {
-                changes << Change(Change::Type::Metadata, tr("Adding custom data %1 [%2]").arg(key, sourceValue));
-                if (!m_dryRun) {
-                    targetMetadata->customData()->set(key, sourceValue);
+        mergedLive.insert(key, {winVal, winHasTime ? QDateTime::fromSecsSinceEpoch(winSec, Qt::UTC) : QDateTime()});
+    }
+
+    const bool tombstonesChanged = (delTarget != mergedDel);
+
+    if (!isCustomDataMapEqual(targetLive, mergedLive, /*compareTimestamps=*/true) || tombstonesChanged) {
+        changes << Change(Change::Type::Metadata, tr("Updated database custom data"));
+        if (!m_dryRun) {
+            for (auto it = targetLive.constBegin(); it != targetLive.constEnd(); ++it) {
+                if (!mergedLive.contains(it.key())) {
+                    targetCd->removeSilent(it.key());
+                }
+            }
+            for (auto it = mergedLive.constBegin(); it != mergedLive.constEnd(); ++it) {
+                targetCd->setLoadedItem(it.key(), it.value());
+            }
+            if (tombstonesChanged) {
+                const QString newTombstonesJson = CustomData::serializeDeletedCustomData(mergedDel);
+                if (newTombstonesJson.isEmpty()) {
+                    targetCd->removeSilent(CustomData::DeletedCustomData);
+                } else {
+                    targetCd->setLoadedItem(CustomData::DeletedCustomData, {newTombstonesJson, QDateTime()});
                 }
             }
         }

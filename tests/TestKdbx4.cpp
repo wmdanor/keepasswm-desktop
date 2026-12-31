@@ -178,8 +178,9 @@ void TestKdbx4Format::testFormat400Upgrade()
     sourceDb->changeKdf(fastKdf(KeePass2::uuidToKdf(kdfUuid)));
     sourceDb->setCipher(cipherUuid);
 
-    // CustomData in meta should not cause any version change
-    sourceDb->metadata()->customData()->set("CustomPublicData", "Hey look, I turned myself into a pickle!");
+    // CustomData in meta without per-item LastModificationTime should not cause a 4.1 bump
+    sourceDb->metadata()->customData()->setLoadedItem("CustomPublicData",
+                                                      {"Hey look, I turned myself into a pickle!", {}});
     if (addCustomData) {
         // this, however, should
         sourceDb->rootGroup()->customData()->set("CustomGroupData",
@@ -344,7 +345,7 @@ void TestKdbx4Format::testUpgradeMasterKeyIntegrity()
     if (upgradeAction == "none") {
         // do nothing
     } else if (upgradeAction == "meta-customdata") {
-        db->metadata()->customData()->set("abc", "def");
+        db->metadata()->customData()->setLoadedItem("abc", {"def", {}});
     } else if (upgradeAction == "kdf-aes-kdbx3") {
         db->changeKdf(fastKdf(KeePass2::uuidToKdf(KeePass2::KDF_AES_KDBX3)));
     } else if (upgradeAction == "kdf-argon2") {
@@ -655,4 +656,66 @@ void TestKdbx4Format::testChangeKdfDowngradesToKdbx3()
     QVERIFY(reader.readDatabase(&buffer, key, &reopened));
     QCOMPARE(reader.version(), KeePass2::FILE_VERSION_3_1);
     QCOMPARE(reopened.kdf()->uuid(), KeePass2::KDF_AES_KDBX3);
+}
+
+void TestKdbx4Format::testMetadataCustomDataTimestampUpgradesTo41()
+{
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("test-41-upgrade")));
+
+    // KDBX 4.0 database with timestamped metadata CustomData upgrades to 4.1 and preserves LastModificationTime.
+    {
+        Database db;
+        db.setKey(key, true, true);
+        db.changeKdf(fastKdf(KeePass2::uuidToKdf(KeePass2::KDF_ARGON2D)));
+        QCOMPARE(db.formatVersion(), KeePass2::FILE_VERSION_4);
+
+        const QDateTime expectedModTime = QDateTime(QDate(2026, 12, 31), QTime(12, 34, 56), Qt::UTC);
+        db.metadata()->customData()->set(
+            QStringLiteral("KPXC_BROWSER_clientA"), QStringLiteral("pubkeyA"), expectedModTime);
+        QCOMPARE(KeePass2Writer::kdbxVersionRequired(&db), KeePass2::FILE_VERSION_4_1);
+
+        QBuffer buffer;
+        buffer.open(QBuffer::ReadWrite);
+        KeePass2Writer writer;
+        QVERIFY(writer.writeDatabase(&buffer, &db));
+        QCOMPARE(writer.version(), KeePass2::FILE_VERSION_4_1);
+
+        buffer.seek(0);
+        KeePass2Reader reader;
+        Database reopened;
+        QVERIFY(reader.readDatabase(&buffer, key, &reopened));
+        QCOMPARE(reader.version(), KeePass2::FILE_VERSION_4_1);
+        QCOMPARE(reopened.metadata()->customData()->value(QStringLiteral("KPXC_BROWSER_clientA")),
+                 QStringLiteral("pubkeyA"));
+        QCOMPARE(reopened.metadata()->customData()->lastModified(QStringLiteral("KPXC_BROWSER_clientA")).toUTC(),
+                 expectedModTime);
+    }
+
+    // Legacy KDBX 3.1 database also upgrades to 4.1 when metadata CustomData carries LastModificationTime.
+    {
+        Database db;
+        db.setKey(key, true, true);
+        db.changeKdf(fastKdf(KeePass2::uuidToKdf(KeePass2::KDF_AES_KDBX3)));
+        QCOMPARE(db.formatVersion(), KeePass2::FILE_VERSION_3_1);
+
+        const QDateTime expectedModTime = QDateTime(QDate(2026, 12, 31), QTime(13, 14, 15), Qt::UTC);
+        db.metadata()->customData()->set(QStringLiteral("legacy_key"), QStringLiteral("legacy_val"), expectedModTime);
+        QCOMPARE(KeePass2Writer::kdbxVersionRequired(&db), KeePass2::FILE_VERSION_4_1);
+
+        QBuffer buffer;
+        buffer.open(QBuffer::ReadWrite);
+        KeePass2Writer writer;
+        QVERIFY(writer.writeDatabase(&buffer, &db));
+        QCOMPARE(writer.version(), KeePass2::FILE_VERSION_4_1);
+
+        buffer.seek(0);
+        KeePass2Reader reader;
+        Database reopened;
+        QVERIFY(reader.readDatabase(&buffer, key, &reopened));
+        QCOMPARE(reader.version(), KeePass2::FILE_VERSION_4_1);
+        QCOMPARE(reopened.metadata()->customData()->value(QStringLiteral("legacy_key")), QStringLiteral("legacy_val"));
+        QCOMPARE(reopened.metadata()->customData()->lastModified(QStringLiteral("legacy_key")).toUTC(),
+                 expectedModTime);
+    }
 }

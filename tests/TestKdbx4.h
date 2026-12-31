@@ -69,6 +69,7 @@ private slots:
     void testCustomData();
     void testMinorVersionMismatchAfterSetKdf();
     void testChangeKdfDowngradesToKdbx3();
+    void testMetadataCustomDataTimestampUpgradesTo41();
 };
 
 #endif // KEEPASSXC_TEST_KDBX4_H

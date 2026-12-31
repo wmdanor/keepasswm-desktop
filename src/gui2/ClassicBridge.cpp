@@ -988,7 +988,7 @@ namespace ClassicBridge
         constexpr int MaxAttempts = 5;
         const bool canUpload = directSsh || !params->uploadCommand.isEmpty();
         QList<ClassicBridge::SyncChange> pulledChanges;
-        auto remoteKey = db->key();
+        QSharedPointer<const CompositeKey> fallbackRemoteKey;
         for (int attempt = 0; attempt < MaxAttempts; ++attempt) {
             if (sessionEnded()) {
                 return result;
@@ -1015,21 +1015,28 @@ namespace ClassicBridge
 
             QString openError;
             auto remoteDb = QSharedPointer<Database>::create();
-            if (!remoteDb->open(remotePath, remoteKey, &openError)) {
-                if (automatic) {
-                    result.problem = SyncProblem::NeedsUser;
-                    result.errorMessage = QObject::tr("The database on the server could not be opened with the key of "
-                                                      "this database. Sync yourself to unlock it.\n%1")
-                                              .arg(openError);
-                    return result;
+            bool openedWithDifferentKey = false;
+            if (!remoteDb->open(remotePath, db->key(), &openError)) {
+                if (fallbackRemoteKey && remoteDb->open(remotePath, fallbackRemoteKey, &openError)) {
+                    openedWithDifferentKey = true;
+                } else {
+                    if (automatic) {
+                        result.problem = SyncProblem::NeedsUser;
+                        result.errorMessage =
+                            QObject::tr("The database on the server could not be opened with the key of "
+                                        "this database. Sync yourself to unlock it.\n%1")
+                                .arg(openError);
+                        return result;
+                    }
+                    remoteDb = promptUnlockDatabase(parent, remotePath, QObject::tr("Unlock remote database"));
+                    if (!remoteDb) {
+                        result.canceled = true;
+                        result.errorMessage = QObject::tr("Remote database unlock canceled.");
+                        return result;
+                    }
+                    fallbackRemoteKey = remoteDb->key();
+                    openedWithDifferentKey = true;
                 }
-                remoteDb = promptUnlockDatabase(parent, remotePath, QObject::tr("Unlock remote database"));
-                if (!remoteDb) {
-                    result.canceled = true;
-                    result.errorMessage = QObject::tr("Remote database unlock canceled.");
-                    return result;
-                }
-                remoteKey = remoteDb->key();
             }
             if (sessionEnded()) {
                 return result;
@@ -1077,10 +1084,22 @@ namespace ClassicBridge
                 result.errorMessage = QObject::tr("Sync merge failed: %1").arg(remoteToLocal.lastError());
                 return result;
             }
+            bool localKeyUpdated = false;
+            bool remoteKeyUpdated = false;
+            QString keySyncError;
+            if (!Merger::synchronizeMasterKeys(db.data(),
+                                               remoteDb.data(),
+                                               openedWithDifferentKey,
+                                               localKeyUpdated,
+                                               remoteKeyUpdated,
+                                               &keySyncError)) {
+                result.errorMessage = QObject::tr("Sync key update failed: %1").arg(keySyncError);
+                return result;
+            }
             // Step 8 side-by-side shadow check: C++ Merger stays authoritative; Rust plan is only compared.
             const auto shadowResult = MergeShadowCheck::runShadowCheck(shadowPre, db.data(), remoteDb.data());
-            const bool remoteChanged = !remoteChanges.isEmpty();
-            const bool localChanged = !localChanges.isEmpty();
+            const bool remoteChanged = !remoteChanges.isEmpty() || remoteKeyUpdated;
+            const bool localChanged = !localChanges.isEmpty() || localKeyUpdated;
             result.localChanged |= localChanged;
             collectSafeSyncChanges(localChanges,
                                    SyncChange::Direction::Pulled,

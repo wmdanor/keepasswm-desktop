@@ -82,6 +82,12 @@ public:
     [[nodiscard]] const QString& lastError() const;
     static QByteArray entryContentDigest(const Entry* entry);
     static quint64 entryContentSize(const Entry* entry);
+    static bool synchronizeMasterKeys(Database* localDb,
+                                      Database* remoteDb,
+                                      bool keysKnownDifferent,
+                                      bool& localKeyUpdated,
+                                      bool& remoteKeyUpdated,
+                                      QString* error = nullptr);
 
 private:
     struct MergeContext

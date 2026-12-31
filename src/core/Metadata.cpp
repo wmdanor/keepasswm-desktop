@@ -43,6 +43,7 @@ Metadata::Metadata(QObject* parent)
     , m_updateDatetime(true)
 {
     init();
+    m_customData->setTrackDeletions(true);
     connect(m_customData, &CustomData::modified, this, &Metadata::modified);
 }
 
@@ -338,32 +339,32 @@ void Metadata::setMaintenanceHistoryDays(int value)
 
 void Metadata::setColor(const QString& value)
 {
-    set(m_data.color, value);
+    set(m_data.color, value, m_settingsChanged);
 }
 
 void Metadata::setProtectTitle(bool value)
 {
-    set(m_data.protectTitle, value);
+    set(m_data.protectTitle, value, m_settingsChanged);
 }
 
 void Metadata::setProtectUsername(bool value)
 {
-    set(m_data.protectUsername, value);
+    set(m_data.protectUsername, value, m_settingsChanged);
 }
 
 void Metadata::setProtectPassword(bool value)
 {
-    set(m_data.protectPassword, value);
+    set(m_data.protectPassword, value, m_settingsChanged);
 }
 
 void Metadata::setProtectUrl(bool value)
 {
-    set(m_data.protectUrl, value);
+    set(m_data.protectUrl, value, m_settingsChanged);
 }
 
 void Metadata::setProtectNotes(bool value)
 {
-    set(m_data.protectNotes, value);
+    set(m_data.protectNotes, value, m_settingsChanged);
 }
 
 void Metadata::addCustomIcon(const QUuid& uuid, const CustomIconData& iconData)
@@ -409,6 +410,22 @@ void Metadata::removeCustomIcon(const QUuid& uuid)
     Q_ASSERT(m_customIcons.count() == m_customIconsOrder.count());
     dynamic_cast<Database*>(parent())->addDeletedObject(uuid);
     emitModified();
+}
+
+void Metadata::removeCustomIconSilent(const QUuid& uuid)
+{
+    if (uuid.isNull() || !m_customIcons.contains(uuid)) {
+        return;
+    }
+
+    QByteArray hash = hashIcon(m_customIcons[uuid].data);
+    if (m_customIconsHashes.contains(hash) && m_customIconsHashes[hash] == uuid) {
+        m_customIconsHashes.remove(hash);
+    }
+
+    m_customIcons.remove(uuid);
+    m_customIconsOrder.removeAll(uuid);
+    Q_ASSERT(m_customIcons.count() == m_customIconsOrder.count());
 }
 
 QUuid Metadata::findCustomIcon(const QByteArray& candidate)

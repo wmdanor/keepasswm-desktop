@@ -1537,7 +1537,7 @@ void DatabaseWidget::syncUnlockedDatabase(bool accepted)
 
         RemoteHandler::RemoteResult result;
         QString error;
-        result.success = syncWithDatabase(destinationDb, error);
+        result.success = syncWithDatabase(destinationDb, error, true);
         result.errorMessage = error;
         result.filePath = destinationDb->filePath();
 
@@ -1546,7 +1546,7 @@ void DatabaseWidget::syncUnlockedDatabase(bool accepted)
     switchToMainView();
 }
 
-bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, QString& error)
+bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, QString& error, bool keysKnownDifferent)
 {
     emit updateSyncProgress(50, tr("Syncing..."));
     const auto shadowPre =
@@ -1567,11 +1567,18 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
         error = tr("Error while syncing database %1: %2").arg(m_db->filePath(), secondMerge.lastError());
         return false;
     }
+    bool localKeyUpdated = false;
+    bool remoteKeyUpdated = false;
+    if (!Merger::synchronizeMasterKeys(
+            m_db.data(), otherDb.data(), keysKnownDifferent, localKeyUpdated, remoteKeyUpdated, &error)) {
+        return false;
+    }
     // Step 8 side-by-side shadow check: C++ Merger stays authoritative; Rust plan is only compared.
     const auto shadowResult = MergeShadowCheck::runShadowCheck(shadowPre, m_db.data(), otherDb.data());
     auto changeList = firstChanges + secondChanges;
+    const bool hasSyncChanges = !changeList.isEmpty() || localKeyUpdated || remoteKeyUpdated;
 
-    if (!changeList.isEmpty()) {
+    if (hasSyncChanges) {
         // Save synced databases
         if (!save()) {
             error = tr("Error while saving database %1: %2").arg(m_db->filePath(), error);
@@ -1582,7 +1589,7 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
             return false;
         }
     }
-    if (MergeShadowCheck::shouldRecordSyncResult(shadowResult, !changeList.isEmpty())) {
+    if (MergeShadowCheck::shouldRecordSyncResult(shadowResult, hasSyncChanges)) {
         MergeShadowCheck::recordSyncResult(shadowResult);
     }
     return true;

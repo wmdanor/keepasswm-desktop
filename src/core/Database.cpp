@@ -1018,7 +1018,12 @@ bool Database::setKey(const QSharedPointer<const CompositeKey>& key,
         m_data.transformedDatabaseKey->setRawKey(transformedDatabaseKey);
     }
     if (updateChangedTime) {
-        m_metadata->setDatabaseKeyChanged(Clock::currentDateTimeUtc());
+        QDateTime newChanged = Clock::currentDateTimeUtc();
+        const QDateTime prevChanged = Clock::serialized(m_metadata->databaseKeyChanged());
+        if (prevChanged.isValid() && newChanged.toUTC().toSecsSinceEpoch() <= prevChanged.toUTC().toSecsSinceEpoch()) {
+            newChanged = QDateTime::fromSecsSinceEpoch(prevChanged.toUTC().toSecsSinceEpoch() + 1, Qt::UTC);
+        }
+        m_metadata->setDatabaseKeyChanged(newChanged.toUTC());
     }
 
     if (oldTransformedDatabaseKey.rawKey() != m_data.transformedDatabaseKey->rawKey()) {

@@ -22,12 +22,18 @@
 #include "core/Merger.h"
 #include "core/Metadata.h"
 #include "crypto/Crypto.h"
+#include "crypto/kdf/Kdf.h"
+#include "format/KeePass2.h"
 #include "format/KeePass2Reader.h"
 #include "format/KeePass2Writer.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
 #include <QBuffer>
+#include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRandomGenerator>
 #include <QSignalSpy>
 #include <QTest>
 
@@ -1106,10 +1112,15 @@ void TestMerge::testMergeDuplicateCustomIcons()
 
     Merger merger(dbSource.data(), dbDestination.data());
     merger.merge();
+    Merger reverseMerger(dbDestination.data(), dbSource.data());
+    reverseMerger.merge();
 
     QVERIFY(dbDestination->metadata()->hasCustomIcon(customIconId));
     QCOMPARE(dbDestination->metadata()->customIconsOrder().count(), 1);
-    QCOMPARE(dbDestination->metadata()->customIcon(customIconId).data, customIcon2);
+    QCOMPARE(dbSource->metadata()->customIconsOrder().count(), 1);
+    const QByteArray winner = dbDestination->metadata()->customIcon(customIconId).data;
+    QVERIFY(winner == customIcon1 || winner == customIcon2);
+    QCOMPARE(dbSource->metadata()->customIcon(customIconId).data, winner);
 }
 
 void TestMerge::testMetadata()
@@ -1130,7 +1141,8 @@ void TestMerge::testCustomData()
 
     m_clock->advanceSecond(1);
 
-    dbDestination->metadata()->customData()->set("toBeDeleted", "value");
+    dbDestination->metadata()->customData()->set("keptWithoutTombstone", "value");
+    dbDestination->metadata()->customData()->set("toBeDeletedWithTombstone", "value");
     dbDestination->metadata()->customData()->set("key3", "oldValue");
 
     dbSource2->metadata()->customData()->set("key1", "value1");
@@ -1144,52 +1156,51 @@ void TestMerge::testCustomData()
     dbSource->metadata()->customData()->set("key2", "value2");
     dbSource->metadata()->customData()->set("key3", "newValue");
     dbSource->metadata()->customData()->set("Browser", "n'8=3W@L^6d->d.]St_>]");
+    // Explicit deletion records a tombstone that propagates in Synchronize mode.
+    dbSource->metadata()->customData()->set("toBeDeletedWithTombstone", "value");
+    dbSource->metadata()->customData()->remove("toBeDeletedWithTombstone");
 
     dbDestination2->metadata()->customData()->set("notToBeDeleted", "value");
-    dbDestination2->metadata()->customData()->set("key3", "oldValue");
+    dbDestination2->metadata()->customData()->set("key3", "newerTargetValue");
 
-    // Sanity check.
     QVERIFY(!dbSource->metadata()->customData()->isEmpty());
     QVERIFY(!dbSource2->metadata()->customData()->isEmpty());
 
     m_clock->advanceSecond(1);
 
     Merger merger(dbSource.data(), dbDestination.data());
+    merger.setForcedMergeMode(Group::Synchronize);
     auto changes = merger.merge();
 
     QVERIFY(!changes.isEmpty());
 
-    // Source is newer, data should be merged
+    // Newer per-key values merge, explicit tombstone deletes, and absent keys without tombstones survive.
     QVERIFY(!dbDestination->metadata()->customData()->isEmpty());
     QVERIFY(dbDestination->metadata()->customData()->contains("key1"));
     QVERIFY(dbDestination->metadata()->customData()->contains("key2"));
     QVERIFY(dbDestination->metadata()->customData()->contains("Browser"));
-    QVERIFY(!dbDestination->metadata()->customData()->contains("toBeDeleted"));
+    QVERIFY(dbDestination->metadata()->customData()->contains("keptWithoutTombstone"));
+    QVERIFY(!dbDestination->metadata()->customData()->contains("toBeDeletedWithTombstone"));
     QCOMPARE(dbDestination->metadata()->customData()->value("key1"), QString("value1"));
     QCOMPARE(dbDestination->metadata()->customData()->value("key2"), QString("value2"));
     QCOMPARE(dbDestination->metadata()->customData()->value("Browser"), QString("n'8=3W@L^6d->d.]St_>]"));
-    QCOMPARE(dbDestination->metadata()->customData()->value("key3"),
-             QString("newValue")); // Old value should be replaced
+    QCOMPARE(dbDestination->metadata()->customData()->value("key3"), QString("newValue"));
 
-    // Merging again should not do anything if the values are the same.
-    m_clock->advanceSecond(1);
-    dbSource->metadata()->customData()->set("key3", "oldValue");
-    dbSource->metadata()->customData()->set("key3", "newValue");
+    // Merging again without newer changes is a no-op.
     Merger merger2(dbSource.data(), dbDestination.data());
-    auto changes2 = merger2.merge();
-    QVERIFY(changes2.isEmpty());
+    merger2.setForcedMergeMode(Group::Synchronize);
+    QVERIFY(merger2.merge().isEmpty());
 
+    // Per-key LWW merges disjoint keys from older source while keeping target's newer shared key value.
     Merger merger3(dbSource2.data(), dbDestination2.data());
+    merger3.setForcedMergeMode(Group::Synchronize);
     merger3.merge();
 
-    // Target is newer, no data is merged
-    QVERIFY(!dbDestination2->metadata()->customData()->isEmpty());
-    QVERIFY(!dbDestination2->metadata()->customData()->contains("key1"));
-    QVERIFY(!dbDestination2->metadata()->customData()->contains("key2"));
-    QVERIFY(!dbDestination2->metadata()->customData()->contains("Browser"));
+    QVERIFY(dbDestination2->metadata()->customData()->contains("key1"));
+    QVERIFY(dbDestination2->metadata()->customData()->contains("key2"));
+    QVERIFY(dbDestination2->metadata()->customData()->contains("Browser"));
     QVERIFY(dbDestination2->metadata()->customData()->contains("notToBeDeleted"));
-    QCOMPARE(dbDestination2->metadata()->customData()->value("key3"),
-             QString("oldValue")); // Old value should not be replaced
+    QCOMPARE(dbDestination2->metadata()->customData()->value("key3"), QString("newerTargetValue"));
 }
 
 void TestMerge::testDeletedEntry()
@@ -2245,35 +2256,51 @@ void TestMerge::testSpecHistoryRevertAndMaxSizeAndIsoLastModified()
         QVERIFY(convergeBA.merge().isEmpty());
     }
 
-    // 5. CustomData::lastModified() parses ISO-8601 _LAST_MODIFIED and falls back to item times when invalid.
+    // 5. CustomData::lastModified() parses ISO-8601 _LAST_MODIFIED and falls back to item times when invalid;
+    //    merging uses per-key item timestamps (ignoring _LAST_MODIFIED) and fails safe on corrupt _LAST_MODIFIED.
     {
         QScopedPointer<Database> targetDb(createTestDatabase());
         QScopedPointer<Database> sourceDb(createTestDatabase());
         targetDb->metadata()->customData()->setLoadedItem(CustomData::LastModified,
                                                           {QStringLiteral("2026-01-01T00:00:00Z"), {}});
-        targetDb->metadata()->customData()->setLoadedItem(QStringLiteral("sync_key"), {QStringLiteral("old"), {}});
+        targetDb->metadata()->customData()->setLoadedItem(
+            QStringLiteral("sync_key"), {QStringLiteral("old"), QDateTime(QDate(2026, 1, 1), QTime(0, 0, 0), Qt::UTC)});
         sourceDb->metadata()->customData()->setLoadedItem(CustomData::LastModified,
                                                           {QStringLiteral("2026-02-01T00:00:00Z"), {}});
-        sourceDb->metadata()->customData()->setLoadedItem(QStringLiteral("sync_key"), {QStringLiteral("new"), {}});
+        sourceDb->metadata()->customData()->setLoadedItem(
+            QStringLiteral("sync_key"), {QStringLiteral("new"), QDateTime(QDate(2026, 2, 1), QTime(0, 0, 0), Qt::UTC)});
+
+        QCOMPARE(targetDb->metadata()->customData()->lastModified().toUTC(),
+                 QDateTime(QDate(2026, 1, 1), QTime(0, 0, 0), Qt::UTC));
+        QCOMPARE(sourceDb->metadata()->customData()->lastModified().toUTC(),
+                 QDateTime(QDate(2026, 2, 1), QTime(0, 0, 0), Qt::UTC));
 
         Merger isoMerge(sourceDb.data(), targetDb.data());
         QVERIFY(!isoMerge.merge().isEmpty());
         QCOMPARE(targetDb->metadata()->customData()->value(QStringLiteral("sync_key")), QStringLiteral("new"));
 
-        // Corrupt _LAST_MODIFIED falls back to item modification timestamps.
+        // Corrupt _LAST_MODIFIED falls back to item modification timestamps; valid item time beats missing time.
         QScopedPointer<Database> corruptTarget(createTestDatabase());
-        QScopedPointer<Database> newerSource(createTestDatabase());
+        QScopedPointer<Database> newerGlobalSource(createTestDatabaseStructureClone(
+            corruptTarget.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        const QDateTime itemTime(QDate(2026, 1, 1), QTime(0, 0, 0), Qt::UTC);
         corruptTarget->metadata()->customData()->setLoadedItem(CustomData::LastModified,
                                                                {QStringLiteral("not-a-timestamp"), {}});
-        corruptTarget->metadata()->customData()->setLoadedItem(
-            QStringLiteral("sync_key"), {QStringLiteral("old"), QDateTime(QDate(2026, 1, 1), QTime(0, 0, 0), Qt::UTC)});
-        newerSource->metadata()->customData()->setLoadedItem(CustomData::LastModified,
-                                                             {QStringLiteral("2026-02-01T00:00:00Z"), {}});
-        newerSource->metadata()->customData()->setLoadedItem(QStringLiteral("sync_key"), {QStringLiteral("new"), {}});
+        corruptTarget->metadata()->customData()->setLoadedItem(QStringLiteral("sync_key"),
+                                                               {QStringLiteral("old"), itemTime});
+        corruptTarget->metadata()->customData()->setLoadedItem(QStringLiteral("target_only"),
+                                                               {QStringLiteral("keep"), {}});
+        newerGlobalSource->metadata()->customData()->setLoadedItem(CustomData::LastModified,
+                                                                   {QStringLiteral("2026-02-01T00:00:00Z"), {}});
+        newerGlobalSource->metadata()->customData()->setLoadedItem(QStringLiteral("sync_key"),
+                                                                   {QStringLiteral("new"), {}});
 
-        Merger fallbackMerge(newerSource.data(), corruptTarget.data());
-        QVERIFY(!fallbackMerge.merge().isEmpty());
-        QCOMPARE(corruptTarget->metadata()->customData()->value(QStringLiteral("sync_key")), QStringLiteral("new"));
+        QCOMPARE(corruptTarget->metadata()->customData()->lastModified().toUTC(), itemTime);
+
+        Merger fallbackMerge(newerGlobalSource.data(), corruptTarget.data());
+        QVERIFY(fallbackMerge.merge().isEmpty());
+        QCOMPARE(corruptTarget->metadata()->customData()->value(QStringLiteral("sync_key")), QStringLiteral("old"));
+        QCOMPARE(corruptTarget->metadata()->customData()->value(QStringLiteral("target_only")), QStringLiteral("keep"));
     }
 }
 
@@ -3024,4 +3051,974 @@ Database* TestMerge::createTestDatabaseStructureClone(Database* source, int entr
                                                                 static_cast<Group::CloneFlag>(groupFlags)));
     delete oldGroup;
     return db;
+}
+
+void TestMerge::testMetadataCustomDataTombstonesAndBrowserPairings()
+{
+    auto syncPair = [](Database* a, Database* b) {
+        Merger ab(a, b);
+        ab.setSyncMerge(true);
+        ab.setForcedMergeMode(Group::Synchronize);
+        const auto changesB = ab.merge();
+        Merger ba(b, a);
+        ba.setSyncMerge(true);
+        ba.setForcedMergeMode(Group::Synchronize);
+        const auto changesA = ba.merge();
+        return changesA.size() + changesB.size();
+    };
+
+    // 1. Browser pairing deletion one-by-one (same-second and +2s later) with multi-round sync.
+    for (int advanceSec : {0, 2}) {
+        QScopedPointer<Database> a(createTestDatabase());
+        QScopedPointer<Database> b(
+            createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+
+        const QString p1 = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("chrome1"));
+        const QString c1 = CustomData::getKeyWithPrefix(CustomData::Created, QStringLiteral("chrome1"));
+        const QString p2 = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("firefox1"));
+        const QString c2 = CustomData::getKeyWithPrefix(CustomData::Created, QStringLiteral("firefox1"));
+
+        a->metadata()->customData()->set(p1, QStringLiteral("pub1"));
+        a->metadata()->customData()->set(c1, QStringLiteral("2026-01-01T00:00:00Z"));
+        a->metadata()->customData()->set(p2, QStringLiteral("pub2"));
+        a->metadata()->customData()->set(c2, QStringLiteral("2026-01-01T00:00:01Z"));
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+        QVERIFY(b->metadata()->customData()->contains(p1));
+        QVERIFY(b->metadata()->customData()->contains(p2));
+
+        if (advanceSec > 0) {
+            m_clock->advanceSecond(advanceSec);
+        }
+        a->metadata()->customData()->remove(p1);
+        a->metadata()->customData()->remove(c1);
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+        QVERIFY(!a->metadata()->customData()->contains(p1));
+        QVERIFY(!b->metadata()->customData()->contains(p1));
+        QVERIFY(!a->metadata()->customData()->contains(c1));
+        QVERIFY(!b->metadata()->customData()->contains(c1));
+        QVERIFY(a->metadata()->customData()->contains(p2));
+        QVERIFY(b->metadata()->customData()->contains(p2));
+        // Second sync is idempotent with no resurrection.
+        QCOMPARE(syncPair(a.data(), b.data()), 0);
+        QCOMPARE(syncPair(b.data(), a.data()), 0);
+    }
+
+    // 2. Deleting ALL pairings one-by-one propagates cleanly with no resurrection.
+    {
+        QScopedPointer<Database> a(createTestDatabase());
+        QScopedPointer<Database> b(
+            createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        const QString p1 = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("one"));
+        const QString p2 = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("two"));
+        a->metadata()->customData()->set(p1, QStringLiteral("v1"));
+        a->metadata()->customData()->set(p2, QStringLiteral("v2"));
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+
+        m_clock->advanceSecond(1);
+        a->metadata()->customData()->remove(p1);
+        a->metadata()->customData()->remove(p2);
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+        QVERIFY(!a->metadata()->customData()->contains(p1));
+        QVERIFY(!b->metadata()->customData()->contains(p1));
+        QVERIFY(!a->metadata()->customData()->contains(p2));
+        QVERIFY(!b->metadata()->customData()->contains(p2));
+        QVERIFY(a->metadata()->customData()->contains(CustomData::DeletedCustomData));
+        QCOMPARE(syncPair(a.data(), b.data()), 0);
+    }
+
+    // 3. Concurrent pair-on-B + revoke-on-A in both directions (A->B and B->A).
+    for (bool aFirst : {true, false}) {
+        QScopedPointer<Database> a(createTestDatabase());
+        QScopedPointer<Database> b(
+            createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        const QString oldP = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("old"));
+        const QString newP = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("new"));
+        a->metadata()->customData()->set(oldP, QStringLiteral("oldPub"));
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+
+        m_clock->advanceSecond(2);
+        a->metadata()->customData()->remove(oldP);
+        b->metadata()->customData()->set(newP, QStringLiteral("newPub"));
+        if (aFirst) {
+            QVERIFY(syncPair(a.data(), b.data()) > 0);
+        } else {
+            QVERIFY(syncPair(b.data(), a.data()) > 0);
+        }
+        QVERIFY(!a->metadata()->customData()->contains(oldP));
+        QVERIFY(!b->metadata()->customData()->contains(oldP));
+        QCOMPARE(a->metadata()->customData()->value(newP), QStringLiteral("newPub"));
+        QCOMPARE(b->metadata()->customData()->value(newP), QStringLiteral("newPub"));
+        QCOMPARE(syncPair(a.data(), b.data()), 0);
+    }
+
+    // 4. Re-add pairing after deletion (including same-second monotonic bump) survives offline peer tombstone.
+    {
+        QScopedPointer<Database> a(createTestDatabase());
+        const QString p = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("readded"));
+        a->metadata()->customData()->set(p, QStringLiteral("v1"));
+        a->metadata()->customData()->remove(p);
+
+        QScopedPointer<Database> offlinePeer(
+            createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        offlinePeer->metadata()->customData()->copyDataFrom(a->metadata()->customData());
+
+        // Same clock second: re-add bumps item timestamp strictly past tombstone and clears it.
+        a->metadata()->customData()->set(p, QStringLiteral("v2"));
+        QVERIFY(syncPair(a.data(), offlinePeer.data()) > 0);
+        QCOMPARE(a->metadata()->customData()->value(p), QStringLiteral("v2"));
+        QCOMPARE(offlinePeer->metadata()->customData()->value(p), QStringLiteral("v2"));
+        QVERIFY(!a->metadata()->customData()->contains(CustomData::DeletedCustomData));
+        QVERIFY(!offlinePeer->metadata()->customData()->contains(CustomData::DeletedCustomData));
+
+        // Same clock second: updating an existing live key advances its timestamp monotonically
+        // so sequential local edits beat the stale copy held by the peer instead of tying.
+        const qint64 v2Sec = a->metadata()->customData()->lastModified(p).toUTC().toSecsSinceEpoch();
+        a->metadata()->customData()->set(p, QStringLiteral("v3"));
+        const qint64 v3Sec = a->metadata()->customData()->lastModified(p).toUTC().toSecsSinceEpoch();
+        QVERIFY(v3Sec > v2Sec);
+        QVERIFY(syncPair(a.data(), offlinePeer.data()) > 0);
+        QCOMPARE(a->metadata()->customData()->value(p), QStringLiteral("v3"));
+        QCOMPARE(offlinePeer->metadata()->customData()->value(p), QStringLiteral("v3"));
+    }
+
+    // 5. Legacy keys without LastModificationTime: deleted key vanishes; untouched legacy keys survive.
+    {
+        QScopedPointer<Database> a(createTestDatabase());
+        QScopedPointer<Database> b(
+            createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        a->metadata()->customData()->setLoadedItem(QStringLiteral("legacyDel"), {QStringLiteral("x"), {}});
+        a->metadata()->customData()->setLoadedItem(QStringLiteral("legacyKeep"), {QStringLiteral("y"), {}});
+        b->metadata()->customData()->setLoadedItem(QStringLiteral("legacyDel"), {QStringLiteral("x"), {}});
+        b->metadata()->customData()->setLoadedItem(QStringLiteral("legacyKeep"), {QStringLiteral("y"), {}});
+
+        a->metadata()->customData()->remove(QStringLiteral("legacyDel"));
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+        QVERIFY(!b->metadata()->customData()->contains(QStringLiteral("legacyDel")));
+        QCOMPARE(b->metadata()->customData()->value(QStringLiteral("legacyKeep")), QStringLiteral("y"));
+    }
+
+    // 6. Missing keys WITHOUT tombstones never disappear, even if the other side has much newer timestamps.
+    {
+        QScopedPointer<Database> a(createTestDatabase());
+        QScopedPointer<Database> b(
+            createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        a->metadata()->customData()->set(QStringLiteral("keepMe"), QStringLiteral("safe"));
+        m_clock->advanceSecond(3600);
+        b->metadata()->customData()->set(QStringLiteral("otherKey"), QStringLiteral("newer"));
+        QVERIFY(syncPair(b.data(), a.data()) > 0);
+        QCOMPARE(a->metadata()->customData()->value(QStringLiteral("keepMe")), QStringLiteral("safe"));
+        QCOMPARE(b->metadata()->customData()->value(QStringLiteral("keepMe")), QStringLiteral("safe"));
+        QCOMPARE(a->metadata()->customData()->value(QStringLiteral("otherKey")), QStringLiteral("newer"));
+    }
+
+    // 7. Corrupt / adversarial KEEPASSWM_DELETED_CUSTOM_DATA JSON fails safe (zero deletions, zero crashes).
+    {
+        const QStringList badPayloads = {
+            QStringLiteral("not json"),
+            QStringLiteral("[1,2,3]"),
+            QStringLiteral("\"str\""),
+            QStringLiteral(
+                "{\"k\":1.5,\"k2\":true,\"k3\":\"123\",\"k4\":null,\"k5\":{},\"k6\":[],\"k7\":-62135596801,\"_LAST_"
+                "MODIFIED\":1700000000,\"KPXC_RANDOM_SLUG\":1700000000,\"KEEPASSWM_DELETED_CUSTOM_DATA\":1700000000}"),
+        };
+        for (const QString& bad : badPayloads) {
+            QVERIFY(CustomData::parseDeletedCustomData(bad).isEmpty());
+            QScopedPointer<Database> a(createTestDatabase());
+            QScopedPointer<Database> b(
+                createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+            a->metadata()->customData()->setLoadedItem(QStringLiteral("k"), {QStringLiteral("keep"), {}});
+            a->metadata()->customData()->setLoadedItem(QStringLiteral("k2"), {QStringLiteral("keep"), {}});
+            a->metadata()->customData()->setLoadedItem(QStringLiteral("k7"), {QStringLiteral("keep"), {}});
+            b->metadata()->customData()->setLoadedItem(CustomData::DeletedCustomData, {bad, {}});
+            syncPair(b.data(), a.data());
+            QCOMPARE(a->metadata()->customData()->value(QStringLiteral("k")), QStringLiteral("keep"));
+            QCOMPARE(a->metadata()->customData()->value(QStringLiteral("k2")), QStringLiteral("keep"));
+            QCOMPARE(a->metadata()->customData()->value(QStringLiteral("k7")), QStringLiteral("keep"));
+        }
+    }
+
+    // 8. setSkipDatabaseCustomData(true) leaves target pairings, sync settings, and existing icons untouched.
+    {
+        QScopedPointer<Database> target(createTestDatabase());
+        QScopedPointer<Database> source(
+            createTestDatabaseStructureClone(target.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        const QString pairing = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("stay"));
+        target->metadata()->customData()->set(pairing, QStringLiteral("keepPub"));
+        target->metadata()->customData()->set(CustomData::SftpSyncSettings, QStringLiteral("local-sync"));
+        const QUuid iconId = QUuid::createUuid();
+        target->metadata()->addCustomIcon(iconId,
+                                          QByteArrayLiteral("orig-icon"),
+                                          QStringLiteral("Orig"),
+                                          QDateTime(QDate(2026, 1, 1), QTime(0, 0, 0), Qt::UTC));
+        m_clock->advanceSecond(5);
+        source->metadata()->customData()->set(pairing, QStringLiteral("replacePub"));
+        source->metadata()->customData()->remove(pairing);
+        source->metadata()->customData()->set(CustomData::SftpSyncSettings, QStringLiteral("remote-sync"));
+        source->metadata()->addCustomIcon(iconId,
+                                          QByteArrayLiteral("new-icon"),
+                                          QStringLiteral("New"),
+                                          QDateTime(QDate(2026, 1, 2), QTime(0, 0, 0), Qt::UTC));
+        source->addDeletedObject(iconId);
+
+        Merger skip(source.data(), target.data());
+        skip.setForcedMergeMode(Group::Synchronize);
+        skip.setSkipDatabaseCustomData(true);
+        QVERIFY(skip.merge().isEmpty());
+        QCOMPARE(target->metadata()->customData()->value(pairing), QStringLiteral("keepPub"));
+        QCOMPARE(target->metadata()->customData()->value(CustomData::SftpSyncSettings), QStringLiteral("local-sync"));
+        QVERIFY(target->metadata()->hasCustomIcon(iconId));
+        QCOMPARE(target->metadata()->customIcon(iconId).data, QByteArrayLiteral("orig-icon"));
+    }
+
+    // 9. KDBX 4.0 -> 4.1 round-trip persists per-item LastModificationTime and tombstones.
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("pw")));
+        QScopedPointer<Database> db(createTestDatabase());
+        db->setKey(key, false, true);
+        auto kdf = KeePass2::uuidToKdf(KeePass2::KDF_ARGON2D);
+        kdf->setRounds(2);
+        db->changeKdf(kdf);
+        const QDateTime tLive(QDate(2026, 6, 1), QTime(10, 0, 0), Qt::UTC);
+        db->metadata()->customData()->set(QStringLiteral("liveKey"), QStringLiteral("liveVal"), tLive);
+        db->metadata()->customData()->set(QStringLiteral("deadKey"), QStringLiteral("deadVal"), tLive);
+        m_clock->advanceSecond(10);
+        db->metadata()->customData()->remove(QStringLiteral("deadKey"));
+
+        QBuffer buf;
+        buf.open(QBuffer::ReadWrite);
+        KeePass2Writer writer;
+        QVERIFY(writer.writeDatabase(&buf, db.data()));
+        QCOMPARE(writer.version(), KeePass2::FILE_VERSION_4_1);
+
+        buf.seek(0);
+        KeePass2Reader reader;
+        Database reloaded;
+        QVERIFY(reader.readDatabase(&buf, key, &reloaded));
+        QCOMPARE(reader.version(), KeePass2::FILE_VERSION_4_1);
+        QCOMPARE(reloaded.metadata()->customData()->value(QStringLiteral("liveKey")), QStringLiteral("liveVal"));
+        QCOMPARE(reloaded.metadata()->customData()->lastModified(QStringLiteral("liveKey")).toUTC(), tLive);
+        QVERIFY(!reloaded.metadata()->customData()->contains(QStringLiteral("deadKey")));
+        const auto tombstones =
+            CustomData::parseDeletedCustomData(reloaded.metadata()->customData()->value(CustomData::DeletedCustomData));
+        QVERIFY(tombstones.contains(QStringLiteral("deadKey")));
+    }
+}
+
+void TestMerge::testMasterKeySyncPropagation()
+{
+    auto makeKey = [](const QString& pw) {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(pw));
+        return key;
+    };
+    auto fastAes4 = []() {
+        auto kdf = KeePass2::uuidToKdf(KeePass2::KDF_AES_KDBX4);
+        kdf->setRounds(1);
+        return kdf;
+    };
+
+    const auto keyOld = makeKey(QStringLiteral("old-password"));
+    const auto keyNew = makeKey(QStringLiteral("new-password"));
+
+    // Local rotation propagates to remote even with zero entry changes.
+    {
+        QScopedPointer<Database> localDb(createTestDatabase());
+        QScopedPointer<Database> remoteDb(
+            createTestDatabaseStructureClone(localDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        localDb->changeKdf(fastAes4());
+        remoteDb->changeKdf(fastAes4());
+        QVERIFY(localDb->setKey(keyOld, true, true));
+        QVERIFY(remoteDb->setKey(keyOld, true, true));
+        const QDateTime oldTime = localDb->metadata()->databaseKeyChanged();
+        remoteDb->metadata()->setDatabaseKeyChanged(oldTime);
+
+        m_clock->advanceSecond(5);
+        QVERIFY(localDb->setKey(keyNew, true, true));
+        bool localUpdated = false;
+        bool remoteUpdated = false;
+        QString err;
+        QVERIFY(
+            Merger::synchronizeMasterKeys(localDb.data(), remoteDb.data(), false, localUpdated, remoteUpdated, &err));
+        QVERIFY(!localUpdated);
+        QVERIFY(remoteUpdated);
+        QCOMPARE(remoteDb->key()->rawKey(), keyNew->rawKey());
+        QCOMPARE(remoteDb->metadata()->databaseKeyChanged().toUTC(), localDb->metadata()->databaseKeyChanged().toUTC());
+    }
+
+    // Remote rotation propagates to local.
+    {
+        QScopedPointer<Database> localDb(createTestDatabase());
+        QScopedPointer<Database> remoteDb(
+            createTestDatabaseStructureClone(localDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        localDb->changeKdf(fastAes4());
+        remoteDb->changeKdf(fastAes4());
+        QVERIFY(localDb->setKey(keyOld, true, true));
+        QVERIFY(remoteDb->setKey(keyOld, true, true));
+        remoteDb->metadata()->setDatabaseKeyChanged(localDb->metadata()->databaseKeyChanged());
+
+        m_clock->advanceSecond(5);
+        QVERIFY(remoteDb->setKey(keyNew, true, true));
+        bool localUpdated = false;
+        bool remoteUpdated = false;
+        QVERIFY(Merger::synchronizeMasterKeys(localDb.data(), remoteDb.data(), false, localUpdated, remoteUpdated));
+        QVERIFY(localUpdated);
+        QVERIFY(!remoteUpdated);
+        QCOMPARE(localDb->key()->rawKey(), keyNew->rawKey());
+    }
+
+    // Concurrent entry edits + password rotation preserve all entries and encrypt both sides with newer key.
+    {
+        QScopedPointer<Database> localDb(createTestDatabase());
+        QScopedPointer<Database> remoteDb(
+            createTestDatabaseStructureClone(localDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        localDb->changeKdf(fastAes4());
+        remoteDb->changeKdf(fastAes4());
+        QVERIFY(localDb->setKey(keyOld, true, true));
+        QVERIFY(remoteDb->setKey(keyOld, true, true));
+        remoteDb->metadata()->setDatabaseKeyChanged(localDb->metadata()->databaseKeyChanged());
+
+        m_clock->advanceSecond(2);
+        auto* localNewEntry = localDb->rootGroup()->addEntryWithPath(QStringLiteral("/localAdded"));
+        auto* remoteNewEntry = remoteDb->rootGroup()->addEntryWithPath(QStringLiteral("/remoteAdded"));
+        const QUuid localUuid = localNewEntry->uuid();
+        const QUuid remoteUuid = remoteNewEntry->uuid();
+        m_clock->advanceSecond(3);
+        QVERIFY(remoteDb->setKey(keyNew, true, true));
+
+        Merger lr(localDb.data(), remoteDb.data());
+        lr.setSyncMerge(true);
+        lr.setForcedMergeMode(Group::Synchronize);
+        lr.merge();
+        Merger rl(remoteDb.data(), localDb.data());
+        rl.setSyncMerge(true);
+        rl.setForcedMergeMode(Group::Synchronize);
+        rl.merge();
+        bool localUpdated = false;
+        bool remoteUpdated = false;
+        QVERIFY(Merger::synchronizeMasterKeys(localDb.data(), remoteDb.data(), false, localUpdated, remoteUpdated));
+        QVERIFY(localUpdated);
+        QVERIFY(localDb->rootGroup()->findEntryByUuid(localUuid) != nullptr);
+        QVERIFY(localDb->rootGroup()->findEntryByUuid(remoteUuid) != nullptr);
+        QVERIFY(remoteDb->rootGroup()->findEntryByUuid(localUuid) != nullptr);
+        QVERIFY(remoteDb->rootGroup()->findEntryByUuid(remoteUuid) != nullptr);
+
+        QBuffer buf;
+        buf.open(QBuffer::ReadWrite);
+        KeePass2Writer writer;
+        QVERIFY(writer.writeDatabase(&buf, localDb.data()));
+        buf.seek(0);
+        KeePass2Reader reader;
+        Database reopened;
+        QVERIFY(reader.readDatabase(&buf, keyNew, &reopened));
+    }
+
+    // Rapid same-second setKey advances databaseKeyChanged monotonically.
+    {
+        QScopedPointer<Database> db(createTestDatabase());
+        db->changeKdf(fastAes4());
+        QVERIFY(db->setKey(keyOld, true, true));
+        const QDateTime t1 = db->metadata()->databaseKeyChanged();
+        QVERIFY(db->setKey(keyNew, true, true));
+        const QDateTime t2 = db->metadata()->databaseKeyChanged();
+        QVERIFY(t2.toUTC().toSecsSinceEpoch() > t1.toUTC().toSecsSinceEpoch());
+    }
+
+    // Equal-second tie picks remote.
+    {
+        QScopedPointer<Database> localDb(createTestDatabase());
+        QScopedPointer<Database> remoteDb(
+            createTestDatabaseStructureClone(localDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        localDb->changeKdf(fastAes4());
+        remoteDb->changeKdf(fastAes4());
+        QVERIFY(localDb->setKey(keyOld, false, true));
+        QVERIFY(remoteDb->setKey(keyNew, false, true));
+        const QDateTime sameTime = Clock::serialized(m_clock->advanceSecond(10));
+        localDb->metadata()->setDatabaseKeyChanged(sameTime);
+        remoteDb->metadata()->setDatabaseKeyChanged(sameTime);
+
+        bool localUpdated = false;
+        bool remoteUpdated = false;
+        QVERIFY(Merger::synchronizeMasterKeys(localDb.data(), remoteDb.data(), false, localUpdated, remoteUpdated));
+        QVERIFY(localUpdated);
+        QVERIFY(!remoteUpdated);
+        QCOMPARE(localDb->key()->rawKey(), keyNew->rawKey());
+    }
+}
+
+void TestMerge::testGroupConflictFullFieldSync()
+{
+    auto syncPair = [](Database* a, Database* b) {
+        Merger ab(a, b);
+        ab.setSyncMerge(true);
+        ab.setForcedMergeMode(Group::Synchronize);
+        const auto cb = ab.merge();
+        Merger ba(b, a);
+        ba.setSyncMerge(true);
+        ba.setForcedMergeMode(Group::Synchronize);
+        const auto ca = ba.merge();
+        return ca.size() + cb.size();
+    };
+
+    QScopedPointer<Database> a(createTestDatabase());
+    QScopedPointer<Database> b(
+        createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+    Group* ga = a->rootGroup()->findChildByName(QStringLiteral("group1"));
+    Group* gb = b->rootGroup()->findChildByName(QStringLiteral("group1"));
+    QVERIFY(ga && gb);
+    const QUuid customIconUuid = QUuid::createUuid();
+    a->metadata()->addCustomIcon(customIconUuid, QByteArrayLiteral("g-icon"));
+    b->metadata()->addCustomIcon(customIconUuid, QByteArrayLiteral("g-icon"));
+
+    m_clock->advanceSecond(5);
+    ga->setDefaultAutoTypeSequence(QStringLiteral("{USERNAME}{ENTER}"));
+    ga->setAutoTypeEnabled(Group::Disable);
+    ga->setSearchingEnabled(Group::Disable);
+    ga->setTags(QStringLiteral("work,critical"));
+    ga->setExpires(true);
+    const QDateTime expiry(QDate(2030, 1, 2), QTime(3, 4, 5), Qt::UTC);
+    ga->setExpiryTime(expiry);
+    ga->setIcon(customIconUuid);
+    ga->customData()->set(QStringLiteral("KPXC_BROWSER_HIDE"), QStringLiteral("true"));
+    ga->customData()->set(QStringLiteral("KPXC_BROWSER_RESTRICT_KEY"), QStringLiteral("key1"));
+    ga->customData()->set(QStringLiteral("KPXC_BROWSER_SKIP_AUTOSUBMIT"), QStringLiteral("true"));
+
+    QVERIFY(syncPair(a.data(), b.data()) > 0);
+    QCOMPARE(gb->defaultAutoTypeSequence(), QStringLiteral("{USERNAME}{ENTER}"));
+    QCOMPARE(gb->autoTypeEnabled(), Group::Disable);
+    QCOMPARE(gb->searchingEnabled(), Group::Disable);
+    QCOMPARE(gb->tags(), QStringLiteral("work,critical"));
+    QCOMPARE(gb->timeInfo().expires(), true);
+    QCOMPARE(Clock::serialized(gb->timeInfo().expiryTime().toUTC()), expiry);
+    QCOMPARE(gb->iconUuid(), customIconUuid);
+    QCOMPARE(gb->customData()->value(QStringLiteral("KPXC_BROWSER_HIDE")), QStringLiteral("true"));
+    QCOMPARE(gb->customData()->value(QStringLiteral("KPXC_BROWSER_RESTRICT_KEY")), QStringLiteral("key1"));
+    QCOMPARE(gb->customData()->value(QStringLiteral("KPXC_BROWSER_SKIP_AUTOSUBMIT")), QStringLiteral("true"));
+    QCOMPARE(syncPair(a.data(), b.data()), 0);
+
+    // Removing overrides and switching back to a standard icon propagates cleanly.
+    m_clock->advanceSecond(5);
+    ga->setIcon(Group::DefaultIconNumber);
+    ga->setExpires(false);
+    ga->customData()->remove(QStringLiteral("KPXC_BROWSER_HIDE"));
+    ga->customData()->remove(QStringLiteral("KPXC_BROWSER_RESTRICT_KEY"));
+    QVERIFY(syncPair(a.data(), b.data()) > 0);
+    QVERIFY(gb->iconUuid().isNull());
+    QCOMPARE(gb->iconNumber(), Group::DefaultIconNumber);
+    QCOMPARE(gb->timeInfo().expires(), false);
+    QVERIFY(!gb->customData()->contains(QStringLiteral("KPXC_BROWSER_HIDE")));
+    QVERIFY(!gb->customData()->contains(QStringLiteral("KPXC_BROWSER_RESTRICT_KEY")));
+    QCOMPARE(gb->customData()->value(QStringLiteral("KPXC_BROWSER_SKIP_AUTOSUBMIT")), QStringLiteral("true"));
+
+    // Same-second conflict converges symmetrically in both merge directions.
+    {
+        QScopedPointer<Database> x(createTestDatabase());
+        QScopedPointer<Database> y(
+            createTestDatabaseStructureClone(x.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        const QDateTime sameSec = Clock::serialized(m_clock->advanceSecond(5));
+        Group* gx = x->rootGroup()->findChildByName(QStringLiteral("group1"));
+        Group* gy = y->rootGroup()->findChildByName(QStringLiteral("group1"));
+        gx->setTags(QStringLiteral("alpha"));
+        gy->setTags(QStringLiteral("beta"));
+        TimeInfo ti = gx->timeInfo();
+        ti.setLastModificationTime(sameSec);
+        gx->setTimeInfo(ti);
+        gy->setTimeInfo(ti);
+
+        QVERIFY(syncPair(x.data(), y.data()) > 0);
+        QCOMPARE(gx->tags(), gy->tags());
+        QCOMPARE(syncPair(x.data(), y.data()), 0);
+    }
+
+    // Same-second group edit vs deletion keeps the edited group; non-empty deleted group survives.
+    {
+        QScopedPointer<Database> x(createTestDatabase());
+        QScopedPointer<Database> y(
+            createTestDatabaseStructureClone(x.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        Group* gx = x->rootGroup()->findChildByName(QStringLiteral("group2"));
+        Group* gy = y->rootGroup()->findChildByName(QStringLiteral("group2"));
+        const QUuid g2Uuid = gx->uuid();
+        m_clock->advanceSecond(5);
+        gx->setName(QStringLiteral("group2-edited"));
+        delete gy;
+
+        syncPair(x.data(), y.data());
+        QVERIFY(x->rootGroup()->findGroupByUuid(g2Uuid) != nullptr);
+        QVERIFY(y->rootGroup()->findGroupByUuid(g2Uuid) != nullptr);
+
+        // Non-empty group1 survives deletion even with an older modification time.
+        Group* g1x = x->rootGroup()->findChildByName(QStringLiteral("group1"));
+        const QUuid g1Uuid = g1x->uuid();
+        m_clock->advanceSecond(10);
+        y->addDeletedObject(g1Uuid);
+        syncPair(y.data(), x.data());
+        QVERIFY(x->rootGroup()->findGroupByUuid(g1Uuid) != nullptr);
+    }
+}
+
+void TestMerge::testCustomIconAndVaultMetadataSync()
+{
+    auto syncPair = [](Database* a, Database* b) {
+        Merger ab(a, b);
+        ab.setSyncMerge(true);
+        ab.setForcedMergeMode(Group::Synchronize);
+        const auto cb = ab.merge();
+        Merger ba(b, a);
+        ba.setSyncMerge(true);
+        ba.setForcedMergeMode(Group::Synchronize);
+        const auto ca = ba.merge();
+        return ca.size() + cb.size();
+    };
+
+    // Custom icons: deletion honors DeletedObjects, concurrent distinct icons survive,
+    // newer modified icon beats older tombstone and drops it, missing icon without tombstone survives.
+    {
+        QScopedPointer<Database> a(createTestDatabase());
+        QScopedPointer<Database> b(
+            createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        const QUuid delIcon = QUuid::createUuid();
+        const QUuid keepIcon = QUuid::createUuid();
+        const QUuid aOnly = QUuid::createUuid();
+        const QUuid bOnly = QUuid::createUuid();
+        const QUuid revived = QUuid::createUuid();
+
+        const QDateTime t0 = Clock::serialized(m_clock->advanceSecond(1));
+        a->metadata()->addCustomIcon(delIcon, QByteArrayLiteral("del"), QStringLiteral("del"), t0);
+        a->metadata()->addCustomIcon(revived, QByteArrayLiteral("rev0"), QStringLiteral("rev0"), t0);
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+        a->metadata()->addCustomIcon(keepIcon, QByteArrayLiteral("keep"), QStringLiteral("keep"), t0);
+
+        m_clock->advanceSecond(5);
+        a->metadata()->removeCustomIcon(delIcon);
+        b->metadata()->removeCustomIcon(revived);
+        a->metadata()->addCustomIcon(aOnly, QByteArrayLiteral("a"), QStringLiteral("a"), t0);
+        b->metadata()->addCustomIcon(bOnly, QByteArrayLiteral("b"), QStringLiteral("b"), t0);
+
+        const QDateTime tNewer = Clock::serialized(m_clock->advanceSecond(5));
+        a->metadata()->removeCustomIconSilent(revived);
+        a->metadata()->addCustomIcon(revived, QByteArrayLiteral("rev1"), QStringLiteral("rev1"), tNewer);
+
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+        QVERIFY(!a->metadata()->hasCustomIcon(delIcon));
+        QVERIFY(!b->metadata()->hasCustomIcon(delIcon));
+        QVERIFY(a->metadata()->hasCustomIcon(keepIcon));
+        QVERIFY(b->metadata()->hasCustomIcon(keepIcon));
+        QVERIFY(a->metadata()->hasCustomIcon(aOnly));
+        QVERIFY(b->metadata()->hasCustomIcon(bOnly));
+        QVERIFY(b->metadata()->hasCustomIcon(revived));
+        QCOMPARE(b->metadata()->customIcon(revived).data, QByteArrayLiteral("rev1"));
+        QVERIFY(!a->containsDeletedObject(revived));
+        QVERIFY(!b->containsDeletedObject(revived));
+        QCOMPARE(syncPair(a.data(), b.data()), 0);
+    }
+
+    // Vault name, description, defaultUserName, entryTemplatesGroup, color, and MemoryProtection flags.
+    {
+        QScopedPointer<Database> a(createTestDatabase());
+        QScopedPointer<Database> b(
+            createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        Group* tmplA = a->rootGroup()->findChildByName(QStringLiteral("group2"));
+        m_clock->advanceSecond(5);
+        a->metadata()->setName(QStringLiteral("Vault A"));
+        a->metadata()->setDescription(QStringLiteral("Desc A"));
+        a->metadata()->setDefaultUserName(QStringLiteral("alice"));
+        a->metadata()->setEntryTemplatesGroup(tmplA);
+        a->metadata()->setColor(QStringLiteral("#112233"));
+        a->metadata()->setProtectTitle(true);
+        a->metadata()->setProtectNotes(true);
+
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+        QCOMPARE(b->metadata()->name(), QStringLiteral("Vault A"));
+        QCOMPARE(b->metadata()->description(), QStringLiteral("Desc A"));
+        QCOMPARE(b->metadata()->defaultUserName(), QStringLiteral("alice"));
+        QVERIFY(b->metadata()->entryTemplatesGroup() != nullptr);
+        QCOMPARE(b->metadata()->entryTemplatesGroup()->uuid(), tmplA->uuid());
+        QCOMPARE(b->metadata()->color(), QStringLiteral("#112233"));
+        QCOMPARE(b->metadata()->protectTitle(), true);
+        QCOMPARE(b->metadata()->protectNotes(), true);
+        QCOMPARE(syncPair(a.data(), b.data()), 0);
+
+        // Same-second tie-break converges deterministically.
+        const QDateTime tie = Clock::serialized(m_clock->advanceSecond(5));
+        a->metadata()->setUpdateDatetime(false);
+        b->metadata()->setUpdateDatetime(false);
+        a->metadata()->setName(QStringLiteral("TieOne"));
+        a->metadata()->setNameChanged(tie);
+        b->metadata()->setName(QStringLiteral("TieTwo"));
+        b->metadata()->setNameChanged(tie);
+        a->metadata()->setColor(QStringLiteral("#aa0000"));
+        a->metadata()->setSettingsChanged(tie);
+        b->metadata()->setColor(QStringLiteral("#0000aa"));
+        b->metadata()->setSettingsChanged(tie);
+        a->metadata()->setUpdateDatetime(true);
+        b->metadata()->setUpdateDatetime(true);
+
+        QVERIFY(syncPair(a.data(), b.data()) > 0);
+        QCOMPARE(a->metadata()->name(), b->metadata()->name());
+        QCOMPARE(a->metadata()->color(), b->metadata()->color());
+        QCOMPARE(syncPair(a.data(), b.data()), 0);
+    }
+}
+
+void TestMerge::testCrossPlatformGoldenVectors()
+{
+    QMap<QString, qint64> sample;
+    sample.insert(QStringLiteral("zeta"), 1767218400LL);
+    sample.insert(QStringLiteral("alpha"), 1767218401LL);
+    sample.insert(QStringLiteral("KPXC_BROWSER_chrome"), 1767218402LL);
+    sample.insert(QStringLiteral("caf\u00e9"), 1767218403LL);
+    sample.insert(QStringLiteral("\u03b1"), 1767218404LL);
+    const QString serialized = CustomData::serializeDeletedCustomData(sample);
+    QVERIFY(!serialized.isEmpty());
+    QCOMPARE(CustomData::parseDeletedCustomData(serialized), sample);
+
+    const QString valA = QStringLiteral("value-alpha");
+    const QString valB = QStringLiteral("value-beta");
+    const QByteArray hashA = QCryptographicHash::hash(valA.toUtf8(), QCryptographicHash::Sha256);
+    const QByteArray hashB = QCryptographicHash::hash(valB.toUtf8(), QCryptographicHash::Sha256);
+    const bool bWins = std::memcmp(hashA.constData(), hashB.constData(), static_cast<size_t>(hashA.size())) < 0;
+    const QString expectedWinner = bWins ? valB : valA;
+
+    QScopedPointer<Database> a(createTestDatabase());
+    QScopedPointer<Database> b(
+        createTestDatabaseStructureClone(a.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+    const QDateTime tie = QDateTime(QDate(2026, 12, 31), QTime(22, 0, 0), Qt::UTC);
+    a->metadata()->customData()->setLoadedItem(QStringLiteral("tieKey"), {valA, tie});
+    b->metadata()->customData()->setLoadedItem(QStringLiteral("tieKey"), {valB, tie});
+    Merger ab(a.data(), b.data());
+    ab.setForcedMergeMode(Group::Synchronize);
+    ab.merge();
+    Merger ba(b.data(), a.data());
+    ba.setForcedMergeMode(Group::Synchronize);
+    ba.merge();
+    QCOMPARE(a->metadata()->customData()->value(QStringLiteral("tieKey")), expectedWinner);
+    QCOMPARE(b->metadata()->customData()->value(QStringLiteral("tieKey")), expectedWinner);
+
+    qInfo().noquote() << "GOLDEN_TOMBSTONE_JSON:" << serialized;
+    qInfo().noquote() << "GOLDEN_SHA256_A:" << QString::fromLatin1(hashA.toHex());
+    qInfo().noquote() << "GOLDEN_SHA256_B:" << QString::fromLatin1(hashB.toHex());
+    qInfo().noquote() << "GOLDEN_TIE_WINNER:" << expectedWinner;
+
+    auto addBeU32 = [](QCryptographicHash& h, quint32 v) {
+        const char buf[4] = {static_cast<char>((v >> 24) & 0xff),
+                             static_cast<char>((v >> 16) & 0xff),
+                             static_cast<char>((v >> 8) & 0xff),
+                             static_cast<char>(v & 0xff)};
+        h.addData(buf, 4);
+    };
+    auto addBytes = [&addBeU32](QCryptographicHash& h, const QByteArray& bytes) {
+        addBeU32(h, static_cast<quint32>(bytes.size()));
+        if (!bytes.isEmpty()) {
+            h.addData(bytes);
+        }
+    };
+    auto addU8 = [](QCryptographicHash& h, quint8 v) {
+        const char b = static_cast<char>(v);
+        h.addData(&b, 1);
+    };
+
+    // Settings A/B golden vector (normalized lower hex RGB).
+    {
+        auto hashSettings = [&](const QByteArray& colorUtf8, bool pt, bool pu, bool pp, bool purl, bool pn) {
+            QCryptographicHash h(QCryptographicHash::Sha256);
+            constexpr char Domain[] = "kpwm-settings-digest-v1";
+            h.addData(Domain, sizeof(Domain));
+            addBytes(h, colorUtf8);
+            addU8(h, pt ? 1u : 0u);
+            addU8(h, pu ? 1u : 0u);
+            addU8(h, pp ? 1u : 0u);
+            addU8(h, purl ? 1u : 0u);
+            addU8(h, pn ? 1u : 0u);
+            return h.result();
+        };
+        const QByteArray sHashA = hashSettings(QByteArrayLiteral("#112233"), false, true, true, false, true);
+        const QByteArray sHashB = hashSettings(QByteArray(), false, false, true, false, false);
+        const bool settingsBWins =
+            std::memcmp(sHashA.constData(), sHashB.constData(), static_cast<size_t>(sHashA.size())) < 0;
+
+        QScopedPointer<Database> sA(createTestDatabase());
+        QScopedPointer<Database> sB(
+            createTestDatabaseStructureClone(sA.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        sA->metadata()->setUpdateDatetime(false);
+        sB->metadata()->setUpdateDatetime(false);
+        sA->metadata()->setColor(QStringLiteral("#112233"));
+        sA->metadata()->setProtectTitle(false);
+        sA->metadata()->setProtectUsername(true);
+        sA->metadata()->setProtectPassword(true);
+        sA->metadata()->setProtectUrl(false);
+        sA->metadata()->setProtectNotes(true);
+        sA->metadata()->setSettingsChanged(tie);
+        sB->metadata()->setColor(QString());
+        sB->metadata()->setProtectTitle(false);
+        sB->metadata()->setProtectUsername(false);
+        sB->metadata()->setProtectPassword(true);
+        sB->metadata()->setProtectUrl(false);
+        sB->metadata()->setProtectNotes(false);
+        sB->metadata()->setSettingsChanged(tie);
+        sA->metadata()->setUpdateDatetime(true);
+        sB->metadata()->setUpdateDatetime(true);
+
+        Merger abS(sA.data(), sB.data());
+        abS.setForcedMergeMode(Group::Synchronize);
+        abS.merge();
+        Merger baS(sB.data(), sA.data());
+        baS.setForcedMergeMode(Group::Synchronize);
+        baS.merge();
+
+        const QString expectedColor = settingsBWins ? QString() : QStringLiteral("#112233");
+        QCOMPARE(sA->metadata()->color(), expectedColor);
+        QCOMPARE(sB->metadata()->color(), expectedColor);
+        QCOMPARE(sA->metadata()->protectUsername(), !settingsBWins);
+        QCOMPARE(sA->metadata()->protectNotes(), !settingsBWins);
+
+        qInfo().noquote() << "GOLDEN_SETTINGS_SHA256_A:" << QString::fromLatin1(sHashA.toHex());
+        qInfo().noquote() << "GOLDEN_SETTINGS_SHA256_B:" << QString::fromLatin1(sHashB.toHex());
+        qInfo().noquote() << "GOLDEN_SETTINGS_WINNER:" << (settingsBWins ? QStringLiteral("B") : QStringLiteral("A"));
+    }
+
+    // Icon A/B golden vector.
+    {
+        const QUuid iconUuid(QStringLiteral("{01020304-0506-0708-090a-0b0c0d0e0f10}"));
+        const QByteArray dataA("\x01\x02\x03", 3);
+        const QByteArray dataB("\x04\x05\x06", 3);
+        auto hashIcon = [&](const QByteArray& nameUtf8, const QByteArray& data) {
+            QCryptographicHash h(QCryptographicHash::Sha256);
+            constexpr char Domain[] = "kpwm-icon-digest-v1";
+            h.addData(Domain, sizeof(Domain));
+            h.addData(iconUuid.toRfc4122());
+            addBytes(h, nameUtf8);
+            addBytes(h, data);
+            return h.result();
+        };
+        const QByteArray iHashA = hashIcon(QByteArrayLiteral("icon-a"), dataA);
+        const QByteArray iHashB = hashIcon(QByteArrayLiteral("icon-b"), dataB);
+        const bool iconBWins =
+            std::memcmp(iHashA.constData(), iHashB.constData(), static_cast<size_t>(iHashA.size())) < 0;
+
+        QScopedPointer<Database> iA(createTestDatabase());
+        QScopedPointer<Database> iB(
+            createTestDatabaseStructureClone(iA.data(), Entry::CloneNoFlags, Group::CloneIncludeEntries));
+        iA->metadata()->addCustomIcon(iconUuid, dataA, QStringLiteral("icon-a"), tie);
+        iB->metadata()->addCustomIcon(iconUuid, dataB, QStringLiteral("icon-b"), tie);
+
+        Merger abI(iA.data(), iB.data());
+        abI.setForcedMergeMode(Group::Synchronize);
+        abI.merge();
+        Merger baI(iB.data(), iA.data());
+        baI.setForcedMergeMode(Group::Synchronize);
+        baI.merge();
+
+        const QString expectedName = iconBWins ? QStringLiteral("icon-b") : QStringLiteral("icon-a");
+        const QByteArray expectedData = iconBWins ? dataB : dataA;
+        QCOMPARE(iA->metadata()->customIcon(iconUuid).name, expectedName);
+        QCOMPARE(iB->metadata()->customIcon(iconUuid).name, expectedName);
+        QCOMPARE(iA->metadata()->customIcon(iconUuid).data, expectedData);
+        QCOMPARE(iB->metadata()->customIcon(iconUuid).data, expectedData);
+
+        qInfo().noquote() << "GOLDEN_ICON_SHA256_A:" << QString::fromLatin1(iHashA.toHex());
+        qInfo().noquote() << "GOLDEN_ICON_SHA256_B:" << QString::fromLatin1(iHashB.toHex());
+        qInfo().noquote() << "GOLDEN_ICON_WINNER:" << (iconBWins ? QStringLiteral("B") : QStringLiteral("A"));
+    }
+}
+
+void TestMerge::testRandomizedMultiDeviceSyncConvergence()
+{
+    auto snapshotDb = [](const Database* db) {
+        QStringList parts;
+        const auto* cd = db->metadata()->customData();
+        QStringList cdKeys;
+        for (const QString& k : cd->keys()) {
+            if (!CustomData::isVolatileKey(k)) {
+                cdKeys << k;
+            }
+        }
+        cdKeys.sort();
+        for (const QString& k : cdKeys) {
+            parts << QStringLiteral("CD:%1=%2@%3")
+                         .arg(k, cd->value(k))
+                         .arg(cd->lastModified(k).isValid() ? cd->lastModified(k).toUTC().toSecsSinceEpoch() : -1);
+        }
+        parts << QStringLiteral("DEL_CD:%1").arg(cd->value(CustomData::DeletedCustomData));
+
+        QStringList iconIds;
+        for (const QUuid& u : db->metadata()->customIconsOrder()) {
+            iconIds << u.toString();
+        }
+        iconIds.sort();
+        for (const QString& id : iconIds) {
+            const auto icon = db->metadata()->customIcon(QUuid::fromString(id));
+            parts << QStringLiteral("ICON:%1=%2:%3@%4")
+                         .arg(id, QString::fromLatin1(icon.data.toHex()), icon.name)
+                         .arg(icon.lastModified.isValid() ? icon.lastModified.toUTC().toSecsSinceEpoch() : -1);
+        }
+
+        QStringList groupIds;
+        for (const Group* g : db->rootGroup()->groupsRecursive(false)) {
+            groupIds << g->uuid().toString();
+        }
+        groupIds.sort();
+        for (const QString& id : groupIds) {
+            const Group* g = db->rootGroup()->findGroupByUuid(QUuid::fromString(id));
+            parts << QStringLiteral("GRP:%1=%2|%3|%4@%5")
+                         .arg(id, g->name(), g->tags(), g->customData()->value(QStringLiteral("KPXC_BROWSER_HIDE")))
+                         .arg(Clock::serialized(g->timeInfo().lastModificationTime()).toUTC().toSecsSinceEpoch());
+        }
+
+        QStringList entryIds;
+        for (const Entry* e : db->rootGroup()->entriesRecursive(false)) {
+            entryIds << e->uuid().toString();
+        }
+        entryIds.sort();
+        for (const QString& id : entryIds) {
+            const Entry* e = db->rootGroup()->findEntryByUuid(QUuid::fromString(id));
+            parts << QStringLiteral("ENT:%1=%2@%3")
+                         .arg(id, e->password())
+                         .arg(Clock::serialized(e->timeInfo().lastModificationTime()).toUTC().toSecsSinceEpoch());
+        }
+        return parts.join(QLatin1Char('\n'));
+    };
+
+    auto syncTwoWay = [](Database* x, Database* y) {
+        Merger xy(x, y);
+        xy.setSyncMerge(true);
+        xy.setForcedMergeMode(Group::Synchronize);
+        const auto c1 = xy.merge();
+        Merger yx(y, x);
+        yx.setSyncMerge(true);
+        yx.setForcedMergeMode(Group::Synchronize);
+        const auto c2 = yx.merge();
+        return c1.size() + c2.size();
+    };
+
+    auto cloneFullDb = [](const Database* src) {
+        auto* dst = new Database();
+        dst->setFormatVersion(src->formatVersion());
+        auto* oldRoot =
+            dst->setRootGroup(src->rootGroup()->clone(Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        delete oldRoot;
+        dst->setDeletedObjects(src->deletedObjects());
+        dst->metadata()->customData()->copyDataFrom(src->metadata()->customData());
+        for (const QUuid& u : src->metadata()->customIconsOrder()) {
+            dst->metadata()->addCustomIcon(u, src->metadata()->customIcon(u));
+        }
+        return dst;
+    };
+
+    const QStringList keyPool = {QStringLiteral("KPXC_BROWSER_a"),
+                                 QStringLiteral("_CREATED_a"),
+                                 QStringLiteral("KPXC_BROWSER_b"),
+                                 QStringLiteral("custom_x")};
+    const QList<QUuid> iconPool = {QUuid(QStringLiteral("{00000000-0000-0000-0000-000000000101}")),
+                                   QUuid(QStringLiteral("{00000000-0000-0000-0000-000000000102}"))};
+
+    for (quint32 seed = 1; seed <= 150; ++seed) {
+        QRandomGenerator rng(seed);
+        QScopedPointer<Database> d0(createTestDatabase());
+        d0->setFormatVersion(KeePass2::FILE_VERSION_4_1);
+        d0->rootGroup()->setMergeMode(Group::Synchronize);
+        const QUuid g1Uuid = d0->rootGroup()->findChildByName(QStringLiteral("group1"))->uuid();
+        const QUuid e1Uuid = d0->rootGroup()->findEntryByPath(QStringLiteral("entry1"))->uuid();
+
+        const int deviceCount = (seed % 2 == 0) ? 2 : 3;
+        std::vector<QScopedPointer<Database>> devices(static_cast<size_t>(deviceCount));
+        devices[0].reset(cloneFullDb(d0.data()));
+        for (int i = 1; i < deviceCount; ++i) {
+            devices[static_cast<size_t>(i)].reset(cloneFullDb(d0.data()));
+        }
+
+        // Track oracle of latest CustomData mutations and deletions per key.
+        QMap<QString, qint64> lastLiveSec;
+        QMap<QString, qint64> lastDelSec;
+
+        const int steps = 8;
+        for (int step = 0; step < steps; ++step) {
+            m_clock->advanceSecond(rng.bounded(0, 3));
+            const int idx = static_cast<int>(rng.bounded(0, deviceCount));
+            Database* dev = devices[static_cast<size_t>(idx)].data();
+            const int op = static_cast<int>(rng.bounded(0, 5));
+            if (op == 0) {
+                const QString k = keyPool.at(rng.bounded(keyPool.size()));
+                const QString v = QStringLiteral("v_%1_%2").arg(seed).arg(step);
+                dev->metadata()->customData()->set(k, v);
+                const qint64 itemSec = dev->metadata()->customData()->lastModified(k).toUTC().toSecsSinceEpoch();
+                if (itemSec >= lastLiveSec.value(k, -1)) {
+                    lastLiveSec.insert(k, itemSec);
+                }
+            } else if (op == 1) {
+                const QString k = keyPool.at(rng.bounded(keyPool.size()));
+                if (dev->metadata()->customData()->contains(k)) {
+                    dev->metadata()->customData()->remove(k);
+                    const auto delMap = CustomData::parseDeletedCustomData(
+                        dev->metadata()->customData()->value(CustomData::DeletedCustomData));
+                    if (delMap.contains(k) && delMap.value(k) >= lastDelSec.value(k, -1)) {
+                        lastDelSec.insert(k, delMap.value(k));
+                    }
+                }
+            } else if (op == 2) {
+                const QUuid icon = iconPool.at(rng.bounded(iconPool.size()));
+                const QDateTime now = Clock::serialized(Clock::currentDateTimeUtc());
+                if (dev->metadata()->hasCustomIcon(icon) && rng.bounded(2) == 0) {
+                    dev->metadata()->removeCustomIcon(icon);
+                } else {
+                    dev->metadata()->removeCustomIconSilent(icon);
+                    dev->metadata()->addCustomIcon(
+                        icon, QStringLiteral("i_%1_%2").arg(seed).arg(step).toUtf8(), QStringLiteral("n"), now);
+                }
+            } else if (op == 3) {
+                if (Group* g = dev->rootGroup()->findGroupByUuid(g1Uuid)) {
+                    g->setTags(QStringLiteral("t_%1").arg(step));
+                    if (rng.bounded(2) == 0) {
+                        g->customData()->set(QStringLiteral("KPXC_BROWSER_HIDE"), QStringLiteral("true"));
+                    } else {
+                        g->customData()->remove(QStringLiteral("KPXC_BROWSER_HIDE"));
+                    }
+                }
+            } else {
+                if (Entry* e = dev->rootGroup()->findEntryByUuid(e1Uuid)) {
+                    e->beginUpdate();
+                    e->setPassword(QStringLiteral("pw_%1_%2").arg(seed).arg(step));
+                    e->endUpdate();
+                }
+            }
+        }
+
+        // Verify commutativity sync(A, B) == sync(B, A) on the first two devices.
+        QScopedPointer<Database> abA(cloneFullDb(devices[0].data()));
+        QScopedPointer<Database> abB(cloneFullDb(devices[1].data()));
+        syncTwoWay(abA.data(), abB.data());
+        QScopedPointer<Database> baA(cloneFullDb(devices[0].data()));
+        QScopedPointer<Database> baB(cloneFullDb(devices[1].data()));
+        syncTwoWay(baB.data(), baA.data());
+        QCOMPARE(snapshotDb(abA.data()), snapshotDb(abB.data()));
+        QCOMPARE(snapshotDb(baA.data()), snapshotDb(baB.data()));
+        QCOMPARE(snapshotDb(abA.data()), snapshotDb(baA.data()));
+
+        // Converge all devices and verify idempotence.
+        for (int round = 0; round < 2; ++round) {
+            for (int i = 1; i < deviceCount; ++i) {
+                syncTwoWay(devices[0].data(), devices[static_cast<size_t>(i)].data());
+            }
+        }
+        const QString settled = snapshotDb(devices[0].data());
+        for (int i = 1; i < deviceCount; ++i) {
+            QCOMPARE(snapshotDb(devices[static_cast<size_t>(i)].data()), settled);
+            QCOMPARE(syncTwoWay(devices[0].data(), devices[static_cast<size_t>(i)].data()), 0);
+        }
+
+        // Check CustomData oracle invariants: no live item lost without strictly newer tombstone,
+        // and no deleted item resurrected without a same-second-or-newer live edit.
+        const auto* cd = devices[0]->metadata()->customData();
+        for (const QString& k : keyPool) {
+            const bool hasLive = lastLiveSec.contains(k);
+            const bool hasDel = lastDelSec.contains(k);
+            if (!hasLive && !hasDel) {
+                continue;
+            }
+            if (hasLive && (!hasDel || lastLiveSec.value(k) >= lastDelSec.value(k))) {
+                QVERIFY2(cd->contains(k), qPrintable(QStringLiteral("seed %1 lost live key %2").arg(seed).arg(k)));
+            } else if (hasDel && (!hasLive || lastDelSec.value(k) > lastLiveSec.value(k))) {
+                QVERIFY2(!cd->contains(k), qPrintable(QStringLiteral("seed %1 resurrected key %2").arg(seed).arg(k)));
+            }
+        }
+    }
 }
