@@ -181,7 +181,9 @@ void DatabaseSettingsWidgetBrowser::removeSharedEncryptionKeys()
     }
 
     for (const QString& key : keysToRemove) {
+        const QString strippedKey = key.mid(CustomData::BrowserKeyPrefix.size());
         m_db->metadata()->customData()->remove(key);
+        m_db->metadata()->customData()->remove(CustomData::getKeyWithPrefix(CustomData::Created, strippedKey));
     }
 
     const int count = keysToRemove.count();

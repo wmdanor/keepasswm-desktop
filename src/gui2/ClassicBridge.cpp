@@ -72,6 +72,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QMessageBox>
 #include <QPointer>
 #include <QSaveFile>
 #include <QScopeGuard>
@@ -646,8 +647,10 @@ namespace ClassicBridge
         openWidget->load(filePath);
         layout->addWidget(openWidget);
 
+        QSharedPointer<Database> unlockedDb;
         QObject::connect(openWidget, &DatabaseOpenWidget::dialogFinished, &dialog, [&](bool accepted) {
             if (accepted) {
+                unlockedDb = openWidget->database();
                 dialog.accept();
             } else {
                 dialog.reject();
@@ -658,7 +661,7 @@ namespace ClassicBridge
             openWidget->clearForms();
             return {};
         }
-        return openWidget->database();
+        return unlockedDb;
     }
 
     RemoteSyncResult syncWithRemote(QWidget* parent,
@@ -988,7 +991,8 @@ namespace ClassicBridge
         constexpr int MaxAttempts = 5;
         const bool canUpload = directSsh || !params->uploadCommand.isEmpty();
         QList<ClassicBridge::SyncChange> pulledChanges;
-        auto remoteKey = db->key();
+        QSharedPointer<const CompositeKey> fallbackRemoteKey;
+        bool confirmedKeySync = false;
         for (int attempt = 0; attempt < MaxAttempts; ++attempt) {
             if (sessionEnded()) {
                 return result;
@@ -1015,26 +1019,71 @@ namespace ClassicBridge
 
             QString openError;
             auto remoteDb = QSharedPointer<Database>::create();
-            if (!remoteDb->open(remotePath, remoteKey, &openError)) {
-                if (automatic) {
-                    result.problem = SyncProblem::NeedsUser;
-                    result.errorMessage = QObject::tr("The database on the server could not be opened with the key of "
-                                                      "this database. Sync yourself to unlock it.\n%1")
-                                              .arg(openError);
-                    return result;
+            bool openedWithDifferentKey = false;
+            if (!remoteDb->open(remotePath, db->key(), &openError)) {
+                if (fallbackRemoteKey && remoteDb->open(remotePath, fallbackRemoteKey, &openError)) {
+                    openedWithDifferentKey = true;
+                } else {
+                    if (automatic) {
+                        result.problem = SyncProblem::NeedsUser;
+                        result.errorMessage =
+                            QObject::tr("The database on the server could not be opened with the key of "
+                                        "this database. Sync yourself to unlock it.\n%1")
+                                .arg(openError);
+                        return result;
+                    }
+                    remoteDb = promptUnlockDatabase(parent, remotePath, QObject::tr("Unlock remote database"));
+                    if (!remoteDb) {
+                        result.canceled = true;
+                        result.errorMessage = QObject::tr("Remote database unlock canceled.");
+                        return result;
+                    }
+                    fallbackRemoteKey = remoteDb->key();
+                    openedWithDifferentKey = true;
                 }
-                remoteDb = promptUnlockDatabase(parent, remotePath, QObject::tr("Unlock remote database"));
-                if (!remoteDb) {
-                    result.canceled = true;
-                    result.errorMessage = QObject::tr("Remote database unlock canceled.");
-                    return result;
-                }
-                remoteKey = remoteDb->key();
             }
             if (sessionEnded()) {
                 return result;
             }
             remoteDb->markAsTemporaryDatabase();
+
+            const auto keyDecision = Merger::planMasterKeySync(db.data(), remoteDb.data(), openedWithDifferentKey);
+            if (keyDecision != Merger::MasterKeySyncDecision::KeepSame && !confirmedKeySync) {
+                if (automatic) {
+                    result.problem = SyncProblem::NeedsUser;
+                    result.errorMessage =
+                        QObject::tr("The database on the server uses a different master key. Sync yourself to "
+                                    "confirm updating it.");
+                    return result;
+                }
+                const bool updatingRemote = (keyDecision == Merger::MasterKeySyncDecision::UseLocal);
+                const QString text =
+                    updatingRemote
+                        ? QObject::tr("This database and the remote server copy use different master keys.\n\n"
+                                      "Continuing will replace the master key on the remote server copy with "
+                                      "the master key of this local database. Other devices will need the new "
+                                      "master key to open the server copy.")
+                        : QObject::tr("This database and the remote server copy use different master keys.\n\n"
+                                      "Continuing will replace the master key of this local database with "
+                                      "the master key from the remote server copy.");
+                QMessageBox msgBox(QMessageBox::Warning,
+                                   QObject::tr("Update master key?"),
+                                   text,
+                                   QMessageBox::Ok | QMessageBox::Cancel,
+                                   parent);
+                msgBox.setTextFormat(Qt::PlainText);
+                msgBox.setDefaultButton(QMessageBox::Cancel);
+                const bool acceptedKeyUpdate = (msgBox.exec() == QMessageBox::Ok);
+                if (sessionEnded() || postponed()) {
+                    return result;
+                }
+                if (!acceptedKeyUpdate) {
+                    result.canceled = true;
+                    result.errorMessage = QObject::tr("Master key update canceled.");
+                    return result;
+                }
+                confirmedKeySync = true;
+            }
 
             progress(QObject::tr("Merging…"));
             // Nothing may run an event loop between this check and the merge
@@ -1077,10 +1126,24 @@ namespace ClassicBridge
                 result.errorMessage = QObject::tr("Sync merge failed: %1").arg(remoteToLocal.lastError());
                 return result;
             }
+            bool localKeyUpdated = false;
+            bool remoteKeyUpdated = false;
+            QString keySyncError;
+            if (!Merger::synchronizeMasterKeys(db.data(),
+                                               remoteDb.data(),
+                                               openedWithDifferentKey,
+                                               localKeyUpdated,
+                                               remoteKeyUpdated,
+                                               &keySyncError)) {
+                result.errorMessage = QObject::tr("Sync key update failed: %1").arg(keySyncError);
+                return result;
+            }
+            result.localKeyUpdated |= localKeyUpdated;
+            result.remoteKeyUpdated |= remoteKeyUpdated;
             // Step 8 side-by-side shadow check: C++ Merger stays authoritative; Rust plan is only compared.
             const auto shadowResult = MergeShadowCheck::runShadowCheck(shadowPre, db.data(), remoteDb.data());
-            const bool remoteChanged = !remoteChanges.isEmpty();
-            const bool localChanged = !localChanges.isEmpty();
+            const bool remoteChanged = !remoteChanges.isEmpty() || remoteKeyUpdated;
+            const bool localChanged = !localChanges.isEmpty() || localKeyUpdated;
             result.localChanged |= localChanged;
             collectSafeSyncChanges(localChanges,
                                    SyncChange::Direction::Pulled,

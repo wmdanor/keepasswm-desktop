@@ -301,7 +301,7 @@ private slots:
     void unlockDatabase(bool accepted);
     void mergeDatabase(bool accepted);
     void syncUnlockedDatabase(bool accepted);
-    bool syncWithDatabase(const QSharedPointer<Database>& otherDb, QString& error);
+    bool syncWithDatabase(const QSharedPointer<Database>& otherDb, QString& error, bool keysKnownDifferent = false);
     void uploadAndFinishSync(const RemoteParams* params, RemoteHandler::RemoteResult result);
     void finishSync(const RemoteParams* params, RemoteHandler::RemoteResult result);
     void emitCurrentModeChanged();

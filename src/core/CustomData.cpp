@@ -20,6 +20,39 @@
 #include "core/Clock.h"
 #include "core/Global.h"
 
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QJsonValue>
+#include <QMap>
+
+#include <cmath>
+
+namespace
+{
+    // Minimum and maximum valid KDBX / keepasswm-core UTC Unix timestamps
+    // (0001-01-01T00:00:00Z through 9999-12-31T23:59:59Z).
+    constexpr qint64 KpwmMinTime = -62135596800LL;
+    constexpr qint64 KpwmMaxTime = 253402300799LL;
+    constexpr double MaxExactJsonInt = 9007199254740991.0; // 2^53 - 1
+
+    qint64 clampUnixSecond(qint64 sec)
+    {
+        return qBound(KpwmMinTime, sec, KpwmMaxTime);
+    }
+
+    qint64 bumpSecond(qint64 sec)
+    {
+        if (sec >= KpwmMaxTime) {
+            return KpwmMaxTime;
+        }
+        if (sec < KpwmMinTime) {
+            return KpwmMinTime;
+        }
+        return sec + 1;
+    }
+} // namespace
+
 const QString CustomData::LastModified = QStringLiteral("_LAST_MODIFIED");
 const QString CustomData::Created = QStringLiteral("_CREATED_");
 const QString CustomData::BrowserKeyPrefix = QStringLiteral("KPXC_BROWSER_");
@@ -28,6 +61,7 @@ const QString CustomData::FdoSecretsExposedGroup = QStringLiteral("FDO_SECRETS_E
 const QString CustomData::RandomSlug = QStringLiteral("KPXC_RANDOM_SLUG");
 const QString CustomData::RemoteProgramSettings = QStringLiteral("KPXC_REMOTE_SYNC_SETTINGS");
 const QString CustomData::SftpSyncSettings = QStringLiteral("KEEPASSWM_SFTP_SYNC_SETTINGS");
+const QString CustomData::DeletedCustomData = QStringLiteral("KEEPASSWM_DELETED_CUSTOM_DATA");
 
 // Fallback item for return by reference
 static const CustomData::CustomDataItem NULL_ITEM{};
@@ -61,6 +95,81 @@ QString CustomData::getKeyWithPrefix(const QString& prefix, const QString& key)
     return keyWithPrefix;
 }
 
+QMap<QString, qint64> CustomData::parseDeletedCustomData(const QString& json)
+{
+    QMap<QString, qint64> result;
+    if (json.trimmed().isEmpty()) {
+        return result;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        return result;
+    }
+
+    const QJsonObject obj = doc.object();
+    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+        const QString& key = it.key();
+        if (isVolatileKey(key)) {
+            continue;
+        }
+        const QJsonValue val = it.value();
+        if (!val.isDouble()) {
+            continue;
+        }
+        const double d = val.toDouble();
+        if (!std::isfinite(d) || d < -MaxExactJsonInt || d > MaxExactJsonInt || std::fabs(d - std::trunc(d)) > 0.0) {
+            continue;
+        }
+        const qint64 sec = static_cast<qint64>(std::llround(d));
+        if (sec < KpwmMinTime || sec > KpwmMaxTime) {
+            continue;
+        }
+        result.insert(key, sec);
+    }
+    return result;
+}
+
+QString CustomData::serializeDeletedCustomData(const QMap<QString, qint64>& deleted)
+{
+    if (deleted.isEmpty()) {
+        return {};
+    }
+
+    QJsonObject obj;
+    for (auto it = deleted.constBegin(); it != deleted.constEnd(); ++it) {
+        if (isVolatileKey(it.key()) || it.value() < KpwmMinTime || it.value() > KpwmMaxTime) {
+            continue;
+        }
+        obj.insert(it.key(), static_cast<qint64>(it.value()));
+    }
+    if (obj.isEmpty()) {
+        return {};
+    }
+    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+void CustomData::updateDeletedCustomData(const QMap<QString, qint64>& deleted)
+{
+    const QString serialized = serializeDeletedCustomData(deleted);
+    if (serialized.isEmpty()) {
+        m_data.remove(DeletedCustomData);
+    } else {
+        m_data.insert(DeletedCustomData, {serialized, QDateTime()});
+    }
+}
+
+void CustomData::setTrackDeletions(bool enabled)
+{
+    m_trackDeletions = enabled;
+}
+
+bool CustomData::tracksDeletions() const
+{
+    return m_trackDeletions;
+}
+
 const CustomData::CustomDataItem& CustomData::item(const QString& key) const
 {
     auto item = m_data.find(key);
@@ -89,17 +198,47 @@ bool CustomData::containsValue(const QString& value) const
 void CustomData::set(const QString& key, CustomDataItem item)
 {
     bool addAttribute = !m_data.contains(key);
-    bool changeValue = !addAttribute && (m_data.value(key).value != item.value);
+    const CustomDataItem prevItem = addAttribute ? CustomDataItem{} : m_data.value(key);
+    bool changeValue = !addAttribute && (prevItem.value != item.value);
+    bool clearedTombstone = false;
+    QMap<QString, qint64> deleted;
 
     if (addAttribute) {
         emit aboutToBeAdded(key);
     }
 
-    if (!item.lastModified.isValid()) {
-        item.lastModified = Clock::currentDateTimeUtc();
+    const bool explicitTimestamp = item.lastModified.isValid();
+    item.lastModified = explicitTimestamp ? item.lastModified.toUTC() : Clock::currentDateTimeUtc();
+    if (m_trackDeletions && !isVolatileKey(key)) {
+        if (!explicitTimestamp && changeValue) {
+            const QDateTime prevDt = Clock::serialized(prevItem.lastModified);
+            if (prevDt.isValid()) {
+                const qint64 prevSec = prevDt.toUTC().toSecsSinceEpoch();
+                const qint64 itemSec = Clock::serialized(item.lastModified).toUTC().toSecsSinceEpoch();
+                if (itemSec <= prevSec) {
+                    item.lastModified = QDateTime::fromSecsSinceEpoch(bumpSecond(prevSec), Qt::UTC);
+                }
+            }
+        }
+        if (m_data.contains(DeletedCustomData)) {
+            deleted = parseDeletedCustomData(m_data.value(DeletedCustomData).value);
+            if (deleted.contains(key)) {
+                const qint64 prevDel = deleted.take(key);
+                const QDateTime itemUtc = item.lastModified.toUTC();
+                if (Clock::serialized(itemUtc).toSecsSinceEpoch() <= prevDel) {
+                    item.lastModified = QDateTime::fromSecsSinceEpoch(bumpSecond(prevDel), Qt::UTC);
+                } else {
+                    item.lastModified = itemUtc;
+                }
+                clearedTombstone = true;
+            }
+        }
     }
-    if (addAttribute || changeValue) {
+    if (addAttribute || changeValue || clearedTombstone) {
         m_data.insert(key, item);
+        if (clearedTombstone) {
+            updateDeletedCustomData(deleted);
+        }
         if (!isAutoGenerated(key)) {
             updateLastModified();
         }
@@ -128,7 +267,25 @@ void CustomData::remove(const QString& key)
     emit aboutToBeRemoved(key);
 
     if (m_data.contains(key)) {
+        const CustomDataItem removedItem = m_data.value(key);
         m_data.remove(key);
+        if (m_trackDeletions && !isVolatileKey(key)) {
+            qint64 delSec = clampUnixSecond(Clock::currentDateTimeUtc().toSecsSinceEpoch());
+            const QDateTime itemDt = Clock::serialized(removedItem.lastModified);
+            if (itemDt.isValid()) {
+                const qint64 itemSec = itemDt.toUTC().toSecsSinceEpoch();
+                if (itemSec >= delSec) {
+                    delSec = bumpSecond(itemSec);
+                }
+            }
+            QMap<QString, qint64> deleted = parseDeletedCustomData(m_data.value(DeletedCustomData).value);
+            if (deleted.contains(key) && deleted.value(key) >= delSec) {
+                delSec = bumpSecond(deleted.value(key));
+            }
+            delSec = clampUnixSecond(delSec);
+            deleted.insert(key, delSec);
+            updateDeletedCustomData(deleted);
+        }
         if (!isAutoGenerated(key)) {
             updateLastModified();
         }
@@ -138,8 +295,17 @@ void CustomData::remove(const QString& key)
     emit removed(key);
 }
 
+void CustomData::removeSilent(const QString& key)
+{
+    m_data.remove(key);
+}
+
 void CustomData::rename(const QString& oldKey, const QString& newKey)
 {
+    if (m_trackDeletions && (isVolatileKey(oldKey) || isVolatileKey(newKey))) {
+        return;
+    }
+
     const bool containsOldKey = m_data.contains(oldKey);
     const bool containsNewKey = m_data.contains(newKey);
     Q_ASSERT(containsOldKey && !containsNewKey);
@@ -147,12 +313,42 @@ void CustomData::rename(const QString& oldKey, const QString& newKey)
         return;
     }
 
-    CustomDataItem data = m_data.value(oldKey);
+    const CustomDataItem oldItem = m_data.value(oldKey);
+    CustomDataItem data = oldItem;
 
     emit aboutToRename(oldKey, newKey);
 
     m_data.remove(oldKey);
     data.lastModified = Clock::currentDateTimeUtc();
+    if (m_trackDeletions) {
+        QMap<QString, qint64> deleted = parseDeletedCustomData(m_data.value(DeletedCustomData).value);
+        bool tombstonesChanged = false;
+        if (!isVolatileKey(oldKey)) {
+            qint64 delSec = clampUnixSecond(data.lastModified.toUTC().toSecsSinceEpoch());
+            const QDateTime oldDt = Clock::serialized(oldItem.lastModified);
+            if (oldDt.isValid()) {
+                const qint64 oldSec = oldDt.toUTC().toSecsSinceEpoch();
+                if (oldSec >= delSec) {
+                    delSec = bumpSecond(oldSec);
+                }
+            }
+            if (deleted.contains(oldKey) && deleted.value(oldKey) >= delSec) {
+                delSec = bumpSecond(deleted.value(oldKey));
+            }
+            deleted.insert(oldKey, clampUnixSecond(delSec));
+            tombstonesChanged = true;
+        }
+        if (!isVolatileKey(newKey) && deleted.contains(newKey)) {
+            const qint64 prevDel = deleted.take(newKey);
+            if (Clock::serialized(data.lastModified).toUTC().toSecsSinceEpoch() <= prevDel) {
+                data.lastModified = QDateTime::fromSecsSinceEpoch(bumpSecond(prevDel), Qt::UTC);
+            }
+            tombstonesChanged = true;
+        }
+        if (tombstonesChanged) {
+            updateDeletedCustomData(deleted);
+        }
+    }
     m_data.insert(newKey, data);
 
     updateLastModified();
@@ -226,7 +422,12 @@ bool CustomData::isProtected(const QString& key) const
 
 bool CustomData::isAutoGenerated(const QString& key) const
 {
-    return key == LastModified || key == RandomSlug;
+    return isVolatileKey(key);
+}
+
+bool CustomData::isVolatileKey(const QString& key)
+{
+    return key == LastModified || key == RandomSlug || key == DeletedCustomData;
 }
 
 bool CustomData::operator==(const CustomData& other) const

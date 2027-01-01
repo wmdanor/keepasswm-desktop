@@ -484,6 +484,8 @@ private slots:
     void testCustomCommandSshAgentOptIn();
     void testRemoteImportWizardSshAgentOptIn();
     void testAutoTypeLockOnMinimize();
+    void testDisconnectAllBrowsersCleansCreatedKeysAndMarksDirtyOnCancel();
+    void testMasterKeySyncConfirmationAndReporting();
 
 private:
     bool startSshServer();
@@ -16274,6 +16276,274 @@ void TestModernGui::testAutoTypeLockOnMinimize()
     QTRY_COMPARE(pages->currentIndex(), 1);
     m_window->hideWindow();
     QCOMPARE(pages->currentIndex(), 0);
+}
+
+void TestModernGui::testDisconnectAllBrowsersCleansCreatedKeysAndMarksDirtyOnCancel()
+{
+#ifndef KPXC_FEATURE_BROWSER
+    QSKIP("Browser integration disabled");
+#else
+    const bool oldBrowserEnabled = browserSettings()->isEnabled();
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto restore = qScopeGuard([&] {
+        browserSettings()->setEnabled(oldBrowserEnabled);
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        MessageBox::setNextAnswer(MessageBox::NoButton);
+    });
+    browserSettings()->setEnabled(true);
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+
+    QUuid entryId;
+    const QString path = createDisposableVault(QStringLiteral("disconnect-browsers.kdbx"), &entryId);
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host && host->activeDatabase());
+    auto db = host->activeDatabase();
+    auto* cd = db->metadata()->customData();
+
+    const QString key1 = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("clientA"));
+    const QString created1 = CustomData::getKeyWithPrefix(CustomData::Created, QStringLiteral("clientA"));
+    const QString key2 = CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, QStringLiteral("clientB"));
+    const QString created2 = CustomData::getKeyWithPrefix(CustomData::Created, QStringLiteral("clientB"));
+    cd->set(key1, QStringLiteral("pubA"));
+    cd->set(created1, QStringLiteral("2026-01-01T00:00:00Z"));
+    cd->set(key2, QStringLiteral("pubB"));
+    cd->set(created2, QStringLiteral("2026-01-02T00:00:00Z"));
+    QVERIFY(m_window->save());
+    QVERIFY(!db->isModified());
+
+    auto* saveAction = m_window->findChild<QAction*>(QStringLiteral("actionSaveDatabase"));
+    QVERIFY(saveAction);
+    QVERIFY(!saveAction->isEnabled());
+
+    // Open Database Settings, disconnect all browsers, then cancel via discard().
+    m_window->openDatabaseSettings(0, 0);
+    auto* settings = m_window->findChild<DatabaseSettingsDialog*>();
+    QVERIFY(settings);
+    QTRY_VERIFY(settings->isVisible());
+
+    auto* disconnectBtn = settings->findChild<QPushButton*>(QStringLiteral("removeSharedEncryptionKeys"));
+    QVERIFY(disconnectBtn);
+    QVERIFY(disconnectBtn->isEnabled());
+
+    MessageBox::setNextAnswer(MessageBox::Yes);
+    QTimer infoDismissTimer;
+    infoDismissTimer.setInterval(10);
+    connect(&infoDismissTimer, &QTimer::timeout, this, [] {
+        if (auto* msgBox = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            msgBox->accept();
+        }
+    });
+    infoDismissTimer.start();
+    disconnectBtn->click();
+    infoDismissTimer.stop();
+
+    QVERIFY(!cd->contains(key1));
+    QVERIFY(!cd->contains(created1));
+    QVERIFY(!cd->contains(key2));
+    QVERIFY(!cd->contains(created2));
+    const auto tombstones = CustomData::parseDeletedCustomData(cd->value(CustomData::DeletedCustomData));
+    QVERIFY(tombstones.contains(key1));
+    QVERIFY(tombstones.contains(created1));
+    QVERIFY(tombstones.contains(key2));
+    QVERIFY(tombstones.contains(created2));
+
+    // Closing the dialog via Cancel still enables the Save action because the vault has unsaved edits.
+    emit settings->rejected();
+    QTRY_VERIFY(saveAction->isEnabled());
+    QTRY_VERIFY(!m_window->findChild<DatabaseSettingsDialog*>());
+
+    // With AutoSaveAfterEveryChange enabled, closing via Cancel persists the deletion automatically.
+    config()->set(Config::AutoSaveAfterEveryChange, true);
+    m_window->openDatabaseSettings(0, 0);
+    settings = m_window->findChild<DatabaseSettingsDialog*>();
+    QVERIFY(settings);
+    QTRY_VERIFY(settings->isVisible());
+    emit settings->rejected();
+    QTRY_VERIFY(!db->isModified());
+#endif
+}
+
+void TestModernGui::testMasterKeySyncConfirmationAndReporting()
+{
+    const QString serverPath = m_dir.filePath(QStringLiteral("key-sync-server.kdbx"));
+    const QString localPath = m_dir.filePath(QStringLiteral("key-sync-local.kdbx"));
+    const QString dlScriptPath = m_dir.filePath(QStringLiteral("key-sync-dl.sh"));
+    const QString ulScriptPath = m_dir.filePath(QStringLiteral("key-sync-ul.sh"));
+
+    auto writeScript = [](const QString& scriptPath, const QString& body) {
+        QFile f(scriptPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return false;
+        }
+        f.write(body.toUtf8());
+        f.close();
+        return f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    };
+    QVERIFY(writeScript(dlScriptPath, QStringLiteral("#!/bin/sh\ncp '%1' \"$1\"\n").arg(serverPath)));
+    QVERIFY(writeScript(ulScriptPath, QStringLiteral("#!/bin/sh\ncp \"$1\" '%1'\n").arg(serverPath)));
+
+    auto makeKey = [](const QString& pw) {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(pw));
+        return key;
+    };
+    auto fastAes4 = []() {
+        auto kdf = KeePass2::uuidToKdf(KeePass2::KDF_AES_KDBX4);
+        kdf->setRounds(1);
+        return kdf;
+    };
+
+    const auto keyOld = makeKey(QStringLiteral("old-key-pw"));
+    const auto keyRemoteNew = makeKey(QStringLiteral("remote-new-pw"));
+    const auto keyLocalNewer = makeKey(QStringLiteral("local-newer-pw"));
+
+    auto localDb = QSharedPointer<Database>::create();
+    localDb->changeKdf(fastAes4());
+    QVERIFY(localDb->setKey(keyOld, true, true));
+    auto* localEntry = new Entry;
+    localEntry->setUuid(QUuid::createUuid());
+    localEntry->setTitle(QStringLiteral("Shared Entry"));
+    localEntry->setGroup(localDb->rootGroup());
+    const QDateTime tOld = QDateTime(QDate(2026, 6, 1), QTime(12, 0, 0), Qt::UTC);
+    localDb->metadata()->setDatabaseKeyChanged(tOld);
+    QVERIFY(localDb->saveAs(localPath));
+
+    {
+        RemoteSettings remoteSettings(localDb);
+        auto* params = new RemoteParams;
+        params->name = QStringLiteral("KeySync");
+        params->downloadCommand = QStringLiteral("\"%1\" {TEMP_DATABASE}").arg(dlScriptPath);
+        params->downloadTimeoutMsec = 5000;
+        params->uploadCommand = QStringLiteral("\"%1\" {TEMP_DATABASE}").arg(ulScriptPath);
+        params->uploadTimeoutMsec = 5000;
+        remoteSettings.addRemoteParams(params);
+        remoteSettings.saveSettings();
+        RemoteSyncState::approveCommand(localPath, *params, localDb);
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
+    QVERIFY(localDb->save());
+    {
+        RemoteSettings remoteSettings(localDb);
+        const auto* params = remoteSettings.getRemoteParams(QStringLiteral("KeySync"));
+        QVERIFY(params);
+        RemoteSyncState::approveCommand(localPath, *params, localDb);
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
+
+    // Create remote copy with a newer master key.
+    QFile::remove(serverPath);
+    QVERIFY(QFile::copy(localPath, serverPath));
+    {
+        Database serverDb;
+        QVERIFY(serverDb.open(serverPath, keyOld));
+        QVERIFY(serverDb.setKey(keyRemoteNew, false, true));
+        serverDb.metadata()->setDatabaseKeyChanged(tOld.addSecs(60));
+        QVERIFY(serverDb.save());
+    }
+
+    auto driveUnlockAndConfirm = [&](const QString& unlockPassword,
+                                     bool acceptConfirm,
+                                     const QString& expectedSubstring,
+                                     bool& sawConfirmDialog) {
+        sawConfirmDialog = false;
+        auto* timer = new QTimer(this);
+        timer->setInterval(10);
+        auto unlocked = QSharedPointer<bool>::create(false);
+        connect(timer, &QTimer::timeout, this, [&, timer, unlocked, unlockPassword, acceptConfirm, expectedSubstring] {
+            QWidget* modal = QApplication::activeModalWidget();
+            if (!modal) {
+                return;
+            }
+            if (!*unlocked && modal->objectName() == QStringLiteral("classicUnlockDialog")) {
+                auto* pwWidget = modal->findChild<QWidget*>(QStringLiteral("editPassword"));
+                QVERIFY(pwWidget);
+                auto* lineEdit = pwWidget->findChild<QLineEdit*>();
+                QVERIFY(lineEdit);
+                lineEdit->setText(unlockPassword);
+                auto* buttonBox = modal->findChild<QDialogButtonBox*>(QStringLiteral("buttonBox"));
+                QVERIFY(buttonBox);
+                auto* okBtn = buttonBox->button(QDialogButtonBox::Ok);
+                QVERIFY(okBtn);
+                *unlocked = true;
+                okBtn->click();
+                return;
+            }
+            if (auto* box = qobject_cast<QMessageBox*>(modal)) {
+                sawConfirmDialog = true;
+                QCOMPARE(box->textFormat(), Qt::PlainText);
+                QCOMPARE(box->icon(), QMessageBox::Warning);
+                QCOMPARE(box->defaultButton(), box->button(QMessageBox::Cancel));
+                QVERIFY2(box->text().contains(expectedSubstring), qPrintable(box->text()));
+                timer->stop();
+                auto* btn = box->button(acceptConfirm ? QMessageBox::Ok : QMessageBox::Cancel);
+                QVERIFY(btn);
+                btn->click();
+            }
+        });
+        timer->start();
+        return timer;
+    };
+
+    // 1. Cancel on UseRemote leaves local key unchanged.
+    bool sawConfirm = false;
+    QTimer* t1 =
+        driveUnlockAndConfirm(QStringLiteral("remote-new-pw"), false, QStringLiteral("local database"), sawConfirm);
+    const auto canceledRes = ClassicBridge::syncWithRemote(
+        m_window.get(), localDb, QStringLiteral("KeySync"), [&](QString*) { return localDb->save(); });
+    t1->stop();
+    t1->deleteLater();
+    QVERIFY(sawConfirm);
+    QVERIFY(canceledRes.canceled);
+    QVERIFY(!canceledRes.success);
+    QVERIFY(!canceledRes.localKeyUpdated);
+    QVERIFY(!canceledRes.remoteKeyUpdated);
+    {
+        Database check;
+        QVERIFY(check.open(localPath, keyOld));
+    }
+
+    // 2. Accept on UseRemote updates local master key and sets localKeyUpdated.
+    sawConfirm = false;
+    QTimer* t2 =
+        driveUnlockAndConfirm(QStringLiteral("remote-new-pw"), true, QStringLiteral("local database"), sawConfirm);
+    const auto useRemoteRes = ClassicBridge::syncWithRemote(
+        m_window.get(), localDb, QStringLiteral("KeySync"), [&](QString*) { return localDb->save(); });
+    t2->stop();
+    t2->deleteLater();
+    QVERIFY(sawConfirm);
+    QVERIFY2(useRemoteRes.success, qPrintable(useRemoteRes.errorMessage));
+    QVERIFY(useRemoteRes.localKeyUpdated);
+    QVERIFY(!useRemoteRes.remoteKeyUpdated);
+    {
+        Database check;
+        QVERIFY(check.open(localPath, keyRemoteNew));
+    }
+
+    // 3. Accept on UseLocal updates remote master key and sets remoteKeyUpdated.
+    QVERIFY(localDb->setKey(keyLocalNewer, false, true));
+    localDb->metadata()->setDatabaseKeyChanged(tOld.addSecs(120));
+    QVERIFY(localDb->save());
+    sawConfirm = false;
+    QTimer* t3 =
+        driveUnlockAndConfirm(QStringLiteral("remote-new-pw"), true, QStringLiteral("remote server copy"), sawConfirm);
+    const auto useLocalRes = ClassicBridge::syncWithRemote(
+        m_window.get(), localDb, QStringLiteral("KeySync"), [&](QString*) { return localDb->save(); });
+    t3->stop();
+    t3->deleteLater();
+    QVERIFY(sawConfirm);
+    QVERIFY2(useLocalRes.success, qPrintable(useLocalRes.errorMessage));
+    QVERIFY(!useLocalRes.localKeyUpdated);
+    QVERIFY(useLocalRes.remoteKeyUpdated);
+    {
+        Database check;
+        QVERIFY(check.open(serverPath, keyLocalNewer));
+    }
 }
 
 #include "TestModernGui.moc"

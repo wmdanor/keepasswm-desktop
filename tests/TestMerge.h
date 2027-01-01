@@ -64,6 +64,12 @@ private slots:
     void testTransientAddedDeletedCancellation();
     void testMergeRecycleBinMetadata();
     void testEntryAndGroupLocationChangedPreservationAndMsSkew();
+    void testMetadataCustomDataTombstonesAndBrowserPairings();
+    void testMasterKeySyncPropagation();
+    void testGroupConflictFullFieldSync();
+    void testCustomIconAndVaultMetadataSync();
+    void testCrossPlatformGoldenVectors();
+    void testRandomizedMultiDeviceSyncConvergence();
 
 private:
     Database* createTestDatabase();

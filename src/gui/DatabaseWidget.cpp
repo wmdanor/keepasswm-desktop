@@ -1537,7 +1537,7 @@ void DatabaseWidget::syncUnlockedDatabase(bool accepted)
 
         RemoteHandler::RemoteResult result;
         QString error;
-        result.success = syncWithDatabase(destinationDb, error);
+        result.success = syncWithDatabase(destinationDb, error, true);
         result.errorMessage = error;
         result.filePath = destinationDb->filePath();
 
@@ -1546,8 +1546,29 @@ void DatabaseWidget::syncUnlockedDatabase(bool accepted)
     switchToMainView();
 }
 
-bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, QString& error)
+bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, QString& error, bool keysKnownDifferent)
 {
+    const auto keyDecision = Merger::planMasterKeySync(m_db.data(), otherDb.data(), keysKnownDifferent);
+    if (keyDecision != Merger::MasterKeySyncDecision::KeepSame) {
+        const bool updatingRemote = (keyDecision == Merger::MasterKeySyncDecision::UseLocal);
+        const QString text = updatingRemote
+                                 ? tr("This database and the remote server copy use different master keys.\n\n"
+                                      "Continuing will replace the master key on the remote server copy with "
+                                      "the master key of this local database. Other devices will need the new "
+                                      "master key to open the server copy.")
+                                 : tr("This database and the remote server copy use different master keys.\n\n"
+                                      "Continuing will replace the master key of this local database with "
+                                      "the master key from the remote server copy.");
+        QMessageBox msgBox(
+            QMessageBox::Warning, tr("Update master key?"), text, QMessageBox::Ok | QMessageBox::Cancel, this);
+        msgBox.setTextFormat(Qt::PlainText);
+        msgBox.setDefaultButton(QMessageBox::Cancel);
+        if (msgBox.exec() != QMessageBox::Ok) {
+            error = tr("Master key update canceled.");
+            return false;
+        }
+    }
+
     emit updateSyncProgress(50, tr("Syncing..."));
     const auto shadowPre =
         MergeShadowCheck::capturePreMerge(m_db.data(), otherDb.data(), MergeShadowCheck::SyncMode::Synchronize);
@@ -1567,11 +1588,18 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
         error = tr("Error while syncing database %1: %2").arg(m_db->filePath(), secondMerge.lastError());
         return false;
     }
+    bool localKeyUpdated = false;
+    bool remoteKeyUpdated = false;
+    if (!Merger::synchronizeMasterKeys(
+            m_db.data(), otherDb.data(), keysKnownDifferent, localKeyUpdated, remoteKeyUpdated, &error)) {
+        return false;
+    }
     // Step 8 side-by-side shadow check: C++ Merger stays authoritative; Rust plan is only compared.
     const auto shadowResult = MergeShadowCheck::runShadowCheck(shadowPre, m_db.data(), otherDb.data());
     auto changeList = firstChanges + secondChanges;
+    const bool hasSyncChanges = !changeList.isEmpty() || localKeyUpdated || remoteKeyUpdated;
 
-    if (!changeList.isEmpty()) {
+    if (hasSyncChanges) {
         // Save synced databases
         if (!save()) {
             error = tr("Error while saving database %1: %2").arg(m_db->filePath(), error);
@@ -1582,8 +1610,13 @@ bool DatabaseWidget::syncWithDatabase(const QSharedPointer<Database>& otherDb, Q
             return false;
         }
     }
-    if (MergeShadowCheck::shouldRecordSyncResult(shadowResult, !changeList.isEmpty())) {
+    if (MergeShadowCheck::shouldRecordSyncResult(shadowResult, hasSyncChanges)) {
         MergeShadowCheck::recordSyncResult(shadowResult);
+    }
+    if (localKeyUpdated) {
+        showMessage(tr("Local master key updated."), MessageWidget::Information);
+    } else if (remoteKeyUpdated) {
+        showMessage(tr("Remote master key updated."), MessageWidget::Information);
     }
     return true;
 }

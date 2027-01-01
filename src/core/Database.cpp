@@ -1018,7 +1018,17 @@ bool Database::setKey(const QSharedPointer<const CompositeKey>& key,
         m_data.transformedDatabaseKey->setRawKey(transformedDatabaseKey);
     }
     if (updateChangedTime) {
-        m_metadata->setDatabaseKeyChanged(Clock::currentDateTimeUtc());
+        constexpr qint64 KpwmMaxTime = 253402300799LL; // 9999-12-31T23:59:59Z
+        QDateTime newChanged = Clock::currentDateTimeUtc();
+        const QDateTime prevChanged = Clock::serialized(m_metadata->databaseKeyChanged());
+        if (prevChanged.isValid() && newChanged.toUTC().toSecsSinceEpoch() <= prevChanged.toUTC().toSecsSinceEpoch()) {
+            const qint64 prevSec = prevChanged.toUTC().toSecsSinceEpoch();
+            const qint64 bumpedSec = (prevSec >= KpwmMaxTime) ? KpwmMaxTime : (prevSec + 1);
+            newChanged = QDateTime::fromSecsSinceEpoch(bumpedSec, Qt::UTC);
+        } else if (newChanged.toUTC().toSecsSinceEpoch() > KpwmMaxTime) {
+            newChanged = QDateTime::fromSecsSinceEpoch(KpwmMaxTime, Qt::UTC);
+        }
+        m_metadata->setDatabaseKeyChanged(newChanged.toUTC());
     }
 
     if (oldTransformedDatabaseKey.rawKey() != m_data.transformedDatabaseKey->rawKey()) {
